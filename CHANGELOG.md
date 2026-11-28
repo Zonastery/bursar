@@ -6,7 +6,31 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 2.1.0](https://github.com/Zonastery/bursar/compare/v2.1.0...HEAD).
+See the [comparison with 2.1.1](https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD).
+
+## [2.1.1] - 2026-11-28
+
+### Fixed
+
+- Use the winning checkout's catalog revision and billed account for payment
+  settlement, including when the original offer has been retired.
+- Preserve auto-recharge enrollments across catalog updates and use the same
+  active limits for status and charging.
+- Report YAML validation errors for the right offer and infer a single rate
+  card for both omitted and null values.
+
+### Changed
+
+- Filter storefront offers by provider environment, availability dates, and
+  trusted region.
+- Publish the verified npm tarball and support resuming npm publication from
+  the original release tag after a partial publish.
+
+### Database rollout
+
+- This release updates the original PostgreSQL migrations for a fresh Bursar
+  schema. Existing installations with earlier migration checksums need a
+  separate upgrade plan.
 
 ## [2.1.0] - 2026-11-27
 
@@ -180,7 +204,8 @@ See the [comparison with 2.1.0](https://github.com/Zonastery/bursar/compare/v2.1
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
-[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/Zonastery/bursar/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/Zonastery/bursar/compare/v2.0.6...v2.1.0
 [2.0.6]: https://github.com/Zonastery/bursar/compare/v2.0.5...v2.0.6
 [2.0.5]: https://github.com/Zonastery/bursar/compare/v2.0.4...v2.0.5
