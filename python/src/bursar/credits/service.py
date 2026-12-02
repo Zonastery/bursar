@@ -123,17 +123,74 @@ from bursar.errors import (
     ConcurrencyLimitError,
     CreditError,
     FeatureNotEntitledError,
+    IdempotencyConflictError,
     InsufficientCreditsError,
     LeaseExpiredError,
     LeaseNotFoundError,
     OperationNotAllowedError,
     QuotaExceededError,
+    StaleQuoteError,
 )
 from bursar.metrics import UsageMetrics
 from bursar.retry import BursarRetryOptions, retry_bursar_operation
 from bursar.shared.idempotency import require_stable_key, scope_stable_key
 from bursar.shared.logger import NormalizedLogger, normalize_logger
 from bursar.telemetry import Instrumentation, get_default_instrumentation
+
+
+def _canonical_decimal(value: Decimal) -> str:
+    if not value.is_finite():
+        raise ValueError("usage values must be finite")
+    if value.is_zero():
+        return "0"
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        raise ValueError("usage values must be finite")
+    # Strip insignificant coefficient zeros without consulting the ambient context.
+    digits = list(digits)
+    while digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    # Reject before formatting an enormous exponent into an unbounded string.
+    expanded_length = sign + max(len(digits) + exponent, 1) + max(-exponent, 0) + (exponent < 0)
+    if expanded_length > 16384:
+        raise ValueError("usage value exceeds the maximum encoded size")
+    coefficient = "".join(str(digit) for digit in digits)
+    point = len(digits) + exponent
+    if exponent >= 0:
+        text = coefficient + "0" * exponent
+    elif point > 0:
+        text = coefficient[:point] + "." + coefficient[point:]
+    else:
+        text = "0." + "0" * (-point) + coefficient
+    return ("-" if sign else "") + text
+
+
+def _rated_measures(metrics: UsageMetrics) -> dict[str, Any]:
+    return {key: _canonical_decimal(value) for key, value in metrics.measures.items()}
+
+
+def _rated_dimensions(metrics: UsageMetrics) -> dict[str, Any]:
+    return {
+        key: _canonical_decimal(value) if isinstance(value, Decimal) else value
+        for key, value in metrics.dimensions.items()
+    }
+
+
+_RATED_SYSTEM_KEYS = frozenset(
+    {"operation", "measures", "dimensions", "breakdownTotal", "breakdown_total", "idempotencyKey", "idempotency_key"}
+)
+
+
+def _caller_metadata(metadata: CreditMetadata | None, *, rated: bool = False) -> dict[str, Any]:
+    if metadata is None:
+        return {}
+    return {
+        key: value
+        for key, value in metadata.model_dump(by_alias=True).items()
+        if value is not None and (not rated or key not in _RATED_SYSTEM_KEYS)
+    }
+
 
 #: Default lease TTL (seconds) for ``reserve`` and ``run_billed``.
 #: Long batch/agentic jobs call :meth:`CreditsService.renew` before this elapses.
@@ -228,6 +285,7 @@ class CreditsService:
         self._analytics = analytics or store
         self._usage_store = usage_store or store
         self._engine = engine
+        self._active_pricing: tuple[PricingEngine, int | None] | None = (engine, None) if engine else None
         self._emitter = emitter
         self._logger: NormalizedLogger = normalize_logger(options.logger)
         # Financial-safety policy. ``policy`` is the preset
@@ -254,12 +312,13 @@ class CreditsService:
         # monotonic timestamps use seconds internally.
         self._catalog_cache_ttl_seconds = catalog_cache_ttl_ms / 1_000
         self._lazy_expiry = lazy_expiry
-        self._catalog_loaded_at: float = 0.0
+        self._catalog_loaded_at: float = time.monotonic() if engine is not None else 0.0
         # Guards refresh_catalog_if_stale() so only one thread loads the catalog
         # at a time. Double-checked locking (the time check runs before AND after
         # acquiring the lock) prevents stampede when the TTL expires concurrently.
         self._catalog_refresh_lock = threading.Lock()
-        self._version_engines: dict[int, PricingEngine] = {}
+        self._version_engines: OrderedDict[int, PricingEngine] = OrderedDict()
+        self._version_engines_lock = threading.RLock()
         self._post_deduction_hooks: set[Callable[[PostDeductionContext], None | Awaitable[None]]] = set()
         if post_deduction is not None:
             self._post_deduction_hooks.add(post_deduction)
@@ -328,18 +387,57 @@ class CreditsService:
                 )
 
     def _engine_for_catalog_version(self, catalog_version: int) -> PricingEngine:
-        """Load and cache an immutable historical catalog revision."""
-        cached = self._version_engines.get(catalog_version)
-        if cached is not None:
-            return cached
+        """Load an immutable historical revision, retaining a bounded LRU."""
+        with self._version_engines_lock:
+            cached = self._version_engines.get(catalog_version)
+            if cached is not None:
+                self._version_engines.move_to_end(catalog_version)
+                return cached
+            cfg = self._store.get_catalog_revision(catalog_version)
+            if cfg is None or cfg.config is None:
+                raise CatalogNotLoadedError(f"Catalog revision {catalog_version} is unavailable for the pinned plan")
+            engine = PricingEngine.from_dict(
+                cfg.config if isinstance(cfg.config, dict) else {}, getattr(self._store, "provider_environment", None)
+            )
+            self._version_engines[catalog_version] = engine
+            if len(self._version_engines) > 128:
+                self._version_engines.popitem(last=False)
+            return engine
 
-        cfg = self._store.get_catalog_revision(catalog_version)
-        if cfg is None or cfg.config is None:
-            raise CatalogNotLoadedError(f"Catalog revision {catalog_version} is unavailable for the pinned plan")
+    def _pricing_snapshot(self, user_id: str) -> tuple[Any, PricingEngine, int | None]:
+        """Select pricing and its guard from one assignment and one active snapshot."""
+        plan = self._store.get_user_plan(user_id)
+        version = getattr(plan, "catalog_version", None)
+        if isinstance(version, int):
+            return plan, self._engine_for_catalog_version(version), version
+        snapshot = self._active_pricing
+        get_active = getattr(self._store, "get_active_catalog", None)
+        if snapshot is None:
+            if callable(get_active):
+                with self._catalog_refresh_lock:
+                    if self._active_pricing is None:
+                        self.load_catalog_from_store()
+                    snapshot = self._active_pricing
+        elif callable(get_active):
+            self.refresh_catalog_if_stale()
+            snapshot = self._active_pricing
+        if snapshot is None:
+            raise CatalogNotLoadedError("Catalog is not loaded; call catalog.load() first.")
+        return plan, snapshot[0], snapshot[1]
 
-        engine = PricingEngine.from_dict(cfg.config if isinstance(cfg.config, dict) else {})
-        self._version_engines[catalog_version] = engine
-        return engine
+    def _with_fresh_quote(self, action: Callable[[], Any]) -> Any:
+        for attempt in range(2):
+            try:
+                return action()
+            except StoreError as error:
+                if not error.details or error.details.get("sql_state") != "PZ003":
+                    raise
+                if attempt:
+                    raise StaleQuoteError("Pricing changed before admission", cause=error) from error
+                if callable(getattr(self._store, "get_active_catalog", None)):
+                    with self._catalog_refresh_lock:
+                        self.load_catalog_from_store()
+        raise RuntimeError("unreachable")
 
     def _engine_for_user(self, user_id: str | None) -> PricingEngine:
         """Return the pricing engine pinned to the user's catalog version."""
@@ -375,10 +473,14 @@ class CreditsService:
             )
 
     def _emit_quota_events(self, user_id: str, idempotency_key: str) -> None:
-        events = self._store.list_quota_events(
-            user_id,
-            ListQuotaEventsOptions(idempotency_key=idempotency_key, limit=100),
-        )
+        try:
+            events = self._store.list_quota_events(
+                user_id,
+                ListQuotaEventsOptions(idempotency_key=idempotency_key, limit=100),
+            )
+        except Exception as error:
+            self._logger.warn("failed to fetch quota events", {"user_id": user_id, "error": str(error)})
+            return
         for event in events:
             data = {
                 "quota_key": event.quota_key,
@@ -431,8 +533,14 @@ class CreditsService:
         if active is None:
             raise CatalogNotLoadedError("No active catalog revision is available")
         engine_dict = active.config if isinstance(active.config, dict) else {}
-        self._engine = PricingEngine.from_dict(engine_dict)
-        self._version_engines.clear()
+        engine = PricingEngine.from_dict(engine_dict, getattr(self._store, "provider_environment", None))
+        self._engine = engine
+        self._active_pricing = (engine, active.version)
+        with self._version_engines_lock:
+            self._version_engines[active.version] = engine
+            self._version_engines.move_to_end(active.version)
+            if len(self._version_engines) > 128:
+                self._version_engines.popitem(last=False)
         self._catalog_loaded_at = time.monotonic()
 
     def publish_and_activate_catalog(
@@ -444,15 +552,19 @@ class CreditsService:
         """Publish and activate a catalog revision, then update the local engine."""
         from bursar.config import canonical_bursar_config_dict
 
-        canonical = canonical_bursar_config_dict(config)
-        next_engine = PricingEngine.from_dict(canonical)
+        canonical = canonical_bursar_config_dict(config, getattr(self._store, "provider_environment", None))
+        next_engine = PricingEngine.from_dict(canonical, getattr(self._store, "provider_environment", None))
         revision_id = (
             self._store.publish_and_activate_catalog(canonical, label)
             if rollout is None
             else self._store.publish_and_activate_catalog(canonical, label, rollout)
         )
         self._engine = next_engine
-        self._version_engines.clear()
+        self._active_pricing = (
+            None if callable(getattr(self._store, "get_active_catalog", None)) else (next_engine, None)
+        )
+        with self._version_engines_lock:
+            self._version_engines.clear()
         self._catalog_loaded_at = time.monotonic()
         return revision_id
 
@@ -464,7 +576,7 @@ class CreditsService:
         """Publish an inactive catalog draft without mutating the live catalog."""
         from bursar.config import canonical_bursar_config_dict
 
-        canonical = canonical_bursar_config_dict(config)
+        canonical = canonical_bursar_config_dict(config, getattr(self._store, "provider_environment", None))
         return self._store.publish_catalog_draft(canonical, label)
 
     def activate_catalog_revision(
@@ -933,6 +1045,8 @@ class CreditsService:
         user_id: str,
         operation_type: str,
         billing_mode_override: BillingMode | None = None,
+        *,
+        plan_snapshot: Any = None,
     ) -> OperationPolicy:
         """Resolve policy in precedence order: per-call override, plan, preset.
 
@@ -947,7 +1061,7 @@ class CreditsService:
         # must surface to the caller rather than silently demoting the user to the
         # constructor preset (which can flip a paid/overdraft user to strict_prepaid
         # and block legitimate requests without any signal.
-        plan = self._store.get_user_plan(user_id)
+        plan = plan_snapshot if plan_snapshot is not None else self._store.get_user_plan(user_id)
 
         if plan is not None and plan.plan_id:
             credit_policy = plan.credit_policy
@@ -1004,6 +1118,8 @@ class CreditsService:
             pricing_context = self._store.get_lease_pricing_context(user_id, lease_id)
             if pricing_context is None:
                 raise LeaseNotFoundError(f"Lease not found. User={user_id}")
+            if pricing_context.operation is not None and pricing_context.operation != metrics_or_amount.operation:
+                raise ValueError("usage metrics operation must match the reserved operation")
             engine = self._engine_for_catalog_version(pricing_context.catalog_version)
             rate_card = pricing_context.rate_card or engine.get_rate_card_for_plan(pricing_context.plan_key)
         else:
@@ -1014,12 +1130,14 @@ class CreditsService:
             rate_card = engine.get_rate_card_for_plan(plan.plan_key)
         breakdown = engine.calculate(metrics_or_amount, rate_card=rate_card)
         model = metrics_or_amount.dimensions.get("model")
-        return breakdown.total, str(model) if model is not None else None
+        return breakdown.total, model if isinstance(model, str) else None
 
     def _raise_lease_error(self, error: str, user_id: str, amount: Decimal) -> None:
         """Map a store business code to the corresponding typed exception."""
         if error in ("concurrency_limit", "max_concurrent_reached"):
             raise ConcurrencyLimitError(f"Concurrency limit reached. User={user_id}")
+        if error == "idempotency_conflict":
+            raise IdempotencyConflictError(f"Idempotency key conflicts with a prior request. User={user_id}")
         if error == "quota_exceeded":
             raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
         if error == "feature_not_entitled":
@@ -1052,7 +1170,7 @@ class CreditsService:
         return self._instrumentation.run(
             "credits.reserve",
             None,
-            lambda: self._reserve_uninstrumented(user_id, metrics_or_amount, options),
+            lambda: self._with_fresh_quote(lambda: self._reserve_uninstrumented(user_id, metrics_or_amount, options)),
         )
 
     def _reserve_uninstrumented(
@@ -1087,19 +1205,30 @@ class CreditsService:
             if isinstance(metrics_or_amount, UsageMetrics)
             else "usage"
         )
+        if isinstance(metrics_or_amount, UsageMetrics) and effective_operation != metrics_or_amount.operation:
+            raise ValueError("operation_type must match the usage metrics operation")
+        plan = None
+        expected_version = None
+        if isinstance(metrics_or_amount, UsageMetrics):
+            plan, engine, expected_version = self._pricing_snapshot(user_id)
+            amount = engine.calculate(metrics_or_amount, rate_card=plan.rate_card).total
+            dimension_model = metrics_or_amount.dimensions.get("model")
+            derived_model = dimension_model if isinstance(dimension_model, str) else None
+        else:
+            amount, derived_model = self._cost_of(metrics_or_amount, user_id)
         policy = self._resolve_policy(
             user_id,
             effective_operation,
             options.billing_mode,
+            plan_snapshot=plan,
         )
         floor = self._resolve_floor(policy)
-        amount, derived_model = self._cost_of(metrics_or_amount, user_id)
         # When caller passes a raw Decimal/int (no model in metrics), fall back to
         # the explicit ``model`` kwarg so cap checks and analytics are not blind.
         effective_model = derived_model if derived_model is not None else options.model
         ttl_seconds = options.ttl if options.ttl is not None else self._default_ttl
-        measures = dict(metrics_or_amount.measures) if isinstance(metrics_or_amount, UsageMetrics) else {}
-        dimensions = dict(metrics_or_amount.dimensions) if isinstance(metrics_or_amount, UsageMetrics) else {}
+        measures = _rated_measures(metrics_or_amount) if isinstance(metrics_or_amount, UsageMetrics) else {}
+        dimensions = _rated_dimensions(metrics_or_amount) if isinstance(metrics_or_amount, UsageMetrics) else {}
         lease_idempotency_key = options.idempotency_key
 
         result = self._store.create_lease(
@@ -1107,14 +1236,17 @@ class CreditsService:
             amount,
             effective_operation,
             CreateLeaseOptions(
+                expected_plan_id=plan.plan_id if plan is not None else None,
+                expected_revision_no=expected_version,
                 billing_mode=policy.billing_mode,
                 floor=floor,
                 max_concurrent=policy.max_concurrent,
                 ttl_seconds=ttl_seconds,
                 model=effective_model,
                 overdraft_floor=policy.overdraft_floor,
-                metadata=options.metadata,
+                metadata=CreditMetadata(**_caller_metadata(options.metadata)),
                 feature=options.feature,
+                region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
                 idempotency_key=lease_idempotency_key,
                 measures=measures,
                 dimensions=dimensions,
@@ -1202,10 +1334,10 @@ class CreditsService:
                 effective_idempotency_key,
                 options.metadata,
             )
-            measures = dict(metrics_or_amount.measures)
-            dimensions = dict(metrics_or_amount.dimensions)
+            measures = _rated_measures(metrics_or_amount)
+            dimensions = _rated_dimensions(metrics_or_amount)
         else:
-            base: dict[str, Any] = options.metadata.model_dump(exclude_none=True) if options.metadata else {}
+            base: dict[str, Any] = _caller_metadata(options.metadata)
             base["idempotency_key"] = effective_idempotency_key
             tx_meta = CreditMetadata(**base)
             measures = {}
@@ -1220,6 +1352,7 @@ class CreditsService:
                 model=model,
                 metadata=tx_meta,
                 feature=options.feature,
+                region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
                 measures=measures,
                 dimensions=dimensions,
             ),
@@ -1306,6 +1439,12 @@ class CreditsService:
         """
         options = options or CanAffordOptions()
         feature = options.feature
+        if (
+            isinstance(metrics_or_amount, UsageMetrics)
+            and options.operation_type is not None
+            and options.operation_type != metrics_or_amount.operation
+        ):
+            raise ValueError("operation_type must match the usage metrics operation")
         worst_case, _ = self._cost_of(metrics_or_amount, user_id)
         avail = self._store.get_available(user_id)
 
@@ -1315,7 +1454,8 @@ class CreditsService:
         try:
             policy = self._resolve_policy(
                 user_id,
-                options.operation_type,
+                options.operation_type
+                or (metrics_or_amount.operation if isinstance(metrics_or_amount, UsageMetrics) else "usage"),
                 options.billing_mode,
             )
         except Exception:
@@ -1404,7 +1544,10 @@ class CreditsService:
         try:
             work_result, actual = options.do_work()
         except Exception:
-            operation.release()
+            try:
+                operation.release()
+            except Exception as cleanup_error:
+                self._logger.warn("failed to release lease after work failure", {"error": str(cleanup_error)})
             raise
 
         # Never release after successful work: a failed settle may have an
@@ -1440,7 +1583,10 @@ class CreditsService:
         try:
             work_result, actual = await options.do_work()
         except Exception:
-            await asyncio.to_thread(operation.release)
+            try:
+                await asyncio.to_thread(operation.release)
+            except Exception as cleanup_error:
+                self._logger.warn("failed to release lease after work failure", {"error": str(cleanup_error)})
             raise
         deduction = await asyncio.to_thread(
             retry_bursar_operation,
@@ -1582,15 +1728,13 @@ class CreditsService:
         System-owned keys (``idempotency_key``, ``model``, ``breakdown_total``)
         are applied after caller metadata so they always win.
         """
-        base: dict[str, Any] = {}
-        # Caller metadata first — system fields below overwrite any collisions.
-        if metadata:
-            base.update(metadata.model_dump(exclude_none=True))
+        base: dict[str, Any] = _caller_metadata(metadata, rated=True)
         # Protected system fields come last so callers cannot overwrite them.
         base["operation"] = metrics.operation
-        base["measures"] = {key: str(value) for key, value in metrics.measures.items()}
-        base["dimensions"] = dict(metrics.dimensions)
-        base["breakdown_total"] = str(breakdown_total)
+        base["measures"] = _rated_measures(metrics)
+        base["dimensions"] = _rated_dimensions(metrics)
+        base.pop("breakdown_total", None)
+        base["breakdownTotal"] = format(breakdown_total, ".6f")
         base["idempotency_key"] = idempotency_key
         return CreditMetadata(**base)
 
@@ -1612,6 +1756,8 @@ class CreditsService:
                 "feature": feature,
             },
         )
+        if error == "idempotency_conflict":
+            raise IdempotencyConflictError(f"Idempotency key conflicts with a prior request. User={user_id}")
         if error == "quota_exceeded":
             raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
         if error == "feature_not_entitled":
@@ -1639,12 +1785,14 @@ class CreditsService:
         return self._instrumentation.run(
             "credits.deduct",
             None,
-            lambda: self._deduct_uninstrumented(
-                user_id,
-                metrics,
-                idempotency_key=idempotency_key,
-                metadata=metadata,
-                feature=feature,
+            lambda: self._with_fresh_quote(
+                lambda: self._deduct_uninstrumented(
+                    user_id,
+                    metrics,
+                    idempotency_key=idempotency_key,
+                    metadata=metadata,
+                    feature=feature,
+                )
             ),
         )
 
@@ -1656,6 +1804,7 @@ class CreditsService:
         idempotency_key: str,
         metadata: CreditMetadata | None = None,
         feature: str | None = None,
+        flat_job: bool = False,
     ) -> DeductionResult:
         """Calculate the cost and charge it in one atomic store transaction.
 
@@ -1684,8 +1833,12 @@ class CreditsService:
         """
         self._maybe_lazy_expire(user_id)
         # 1) Calculate cost as an exact Decimal with no truncation.
-        engine = self._engine_for_user(user_id)
-        plan = self._store.get_user_plan(user_id)
+        plan, engine, expected_version = self._pricing_snapshot(user_id)
+        if flat_job:
+            pricing = engine._config.pricing
+            operation = pricing.operations.get(metrics.operation) if pricing is not None else None
+            measures = {"jobs": Decimal(1)} if operation is not None and "jobs" in operation.measures else {}
+            metrics = UsageMetrics(operation=metrics.operation, measures=measures)
         breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
         cost = breakdown.total
 
@@ -1705,12 +1858,14 @@ class CreditsService:
             user_id,
             cost,
             idempotency_key=effective_idempotency_key,
+            expected_plan_id=plan.plan_id,
+            expected_revision_no=expected_version,
             operation=metrics.operation,
             feature=feature,
-            model=str(model_dimension) if model_dimension is not None else None,
-            region=str(region_dimension) if region_dimension is not None else None,
-            measures=dict(metrics.measures),
-            dimensions=dict(metrics.dimensions),
+            model=model_dimension if isinstance(model_dimension, str) else None,
+            region=region_dimension if isinstance(region_dimension, str) else None,
+            measures=_rated_measures(metrics),
+            dimensions=_rated_dimensions(metrics),
             metadata=tx_meta,
         )
 
@@ -1757,13 +1912,24 @@ class CreditsService:
         idempotency_key: str,
         metadata: CreditMetadata | None = None,
     ) -> UsageRecordResult:
+        return self._with_fresh_quote(
+            lambda: self._record_usage_quoted(user_id, metrics, idempotency_key=idempotency_key, metadata=metadata)
+        )
+
+    def _record_usage_quoted(
+        self,
+        user_id: str,
+        metrics: UsageMetrics,
+        *,
+        idempotency_key: str,
+        metadata: CreditMetadata | None = None,
+    ) -> UsageRecordResult:
         """Record priced usage without debiting the account again.
 
         This supports priced usage receipts that should be retained without
         affecting the account balance, such as externally billed usage.
         """
-        engine = self._engine_for_user(user_id)
-        plan = self._store.get_user_plan(user_id)
+        plan, engine, expected_version = self._pricing_snapshot(user_id)
         effective_idempotency_key = require_stable_key(idempotency_key, "record_usage idempotency_key")
         breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
         tx_meta = self._build_tx_metadata(
@@ -1779,13 +1945,17 @@ class CreditsService:
             metrics.operation,
             breakdown.total,
             idempotency_key=effective_idempotency_key,
-            model=str(model_dimension) if model_dimension is not None else None,
-            region=str(region_dimension) if region_dimension is not None else None,
-            measures=dict(metrics.measures),
-            dimensions=dict(metrics.dimensions),
+            expected_plan_id=plan.plan_id,
+            expected_revision_no=expected_version,
+            model=model_dimension if isinstance(model_dimension, str) else None,
+            region=region_dimension if isinstance(region_dimension, str) else None,
+            measures=_rated_measures(metrics),
+            dimensions=_rated_dimensions(metrics),
             metadata=tx_meta,
         )
         if result.error is not None:
+            if result.error == "idempotency_conflict":
+                raise IdempotencyConflictError(f"Idempotency key conflicts with a prior request. User={user_id}")
             raise StoreError(f"Usage record failed: {result.error}")
         if result.usage_id is None:
             raise StoreError("successful usage record is missing usage_id")
@@ -1801,12 +1971,19 @@ class CreditsService:
         feature: str | None = None,
     ) -> DeductionResult:
         """Deduct the configured fixed cost for one named job."""
-        return self.deduct(
-            user_id,
-            UsageMetrics(operation=job_name, measures={"jobs": Decimal(1)}),
-            idempotency_key=idempotency_key,
-            metadata=metadata,
-            feature=feature,
+        return self._instrumentation.run(
+            "credits.deduct",
+            None,
+            lambda: self._with_fresh_quote(
+                lambda: self._deduct_uninstrumented(
+                    user_id,
+                    UsageMetrics(operation=job_name),
+                    idempotency_key=idempotency_key,
+                    metadata=metadata,
+                    feature=feature,
+                    flat_job=True,
+                )
+            ),
         )
 
     def refund_credits(
@@ -1912,6 +2089,21 @@ class CreditsService:
         idempotency_key: str,
         metadata: CreditMetadata | None = None,
     ) -> TeamDeductionResult:
+        return self._with_fresh_quote(
+            lambda: self._deduct_team_quoted(
+                team_id, user_id, metrics, idempotency_key=idempotency_key, metadata=metadata
+            )
+        )
+
+    def _deduct_team_quoted(
+        self,
+        team_id: str,
+        user_id: str,
+        metrics: UsageMetrics,
+        *,
+        idempotency_key: str,
+        metadata: CreditMetadata | None = None,
+    ) -> TeamDeductionResult:
         """Deduct from a team's shared balance pool.
 
         Calculates cost via the pricing engine, then debits the team pool.
@@ -1928,31 +2120,18 @@ class CreditsService:
         """
         effective_idempotency_key = require_stable_key(idempotency_key, "deduct_team idempotency_key")
         self._maybe_lazy_expire(user_id)
-        engine = self._engine_for_user(user_id)
-        plan = self._store.get_user_plan(user_id)
+        plan, engine, expected_version = self._pricing_snapshot(user_id)
         breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
         cost = breakdown.total  # exact Decimal, no truncation
 
-        if cost <= 0:
-            team_bal = self._store.get_team_balance(team_id)
-            if team_bal is None:
-                raise StoreError(f"Team not found: {team_id}")
-            return TeamDeductionResult(
-                entry_id=None,
-                team_id=team_id,
-                user_id=user_id,
-                amount=Decimal(0),
-                team_balance_after=team_bal.balance,
-                idempotent=False,
-            )
-
-        team_metadata_data = metadata.model_dump(exclude_none=True) if metadata else {}
+        team_metadata_data = _caller_metadata(metadata, rated=True)
+        team_metadata_data.pop("breakdown_total", None)
         team_metadata_data.update(
             {
                 "operation": metrics.operation,
-                "measures": dict(metrics.measures),
-                "dimensions": {key: str(value) for key, value in metrics.dimensions.items()},
-                "breakdown_total": str(breakdown.total),
+                "measures": _rated_measures(metrics),
+                "dimensions": _rated_dimensions(metrics),
+                "breakdownTotal": format(breakdown.total, ".6f"),
             }
         )
         team_metadata = CreditMetadata(**team_metadata_data)
@@ -1962,6 +2141,8 @@ class CreditsService:
             cost,
             team_metadata,
             idempotency_key=effective_idempotency_key,
+            expected_plan_id=plan.plan_id,
+            expected_revision_no=expected_version,
         )
 
         # Consistent with deduct(): on error emit a failure event and raise
@@ -1981,9 +2162,13 @@ class CreditsService:
                 raise CapReachedError(
                     f"Team member spend cap exceeded. Team={team_id}, user={user_id}, requested={cost}"
                 )
-            raise InsufficientCreditsError(
-                f"Team deduction failed: {result.error}. Team={team_id}, user={user_id}, requested={cost}"
-            )
+            if result.error == "idempotency_conflict":
+                raise IdempotencyConflictError(f"Team idempotency key conflicts with a prior request. Team={team_id}")
+            if result.error == "not_team_member":
+                raise OperationNotAllowedError(f"Active team membership is required. Team={team_id}, user={user_id}")
+            if result.error in ("insufficient_credits", "insufficient_headroom"):
+                raise InsufficientCreditsError(f"Insufficient team credits. Team={team_id}, user={user_id}")
+            raise StoreError(f"Team deduction failed: {result.error}. Team={team_id}, user={user_id}")
 
         if result.team_balance_after is None:
             raise StoreError("team deduction succeeded without a committed balance")

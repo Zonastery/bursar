@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from math import ceil, isfinite
 from threading import RLock
 from typing import Any, Literal, Protocol, cast
@@ -163,6 +165,7 @@ class PostgresClient:
             instrumentation=instrumentation,
         )
         self._instrumentation = self._options.instrumentation or get_default_instrumentation()
+        self._exact_json_numbers = False
         self._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         self._access_role = _normalize_access_role(access_role, self._tenant_id)
         self._usage_backend = _normalize_backend(usage_backend, ("postgres", "clickhouse"), "usage_backend")
@@ -217,6 +220,7 @@ class PostgresClient:
             instrumentation=instrumentation,
         )
         instance._instrumentation = instance._options.instrumentation or get_default_instrumentation()
+        instance._exact_json_numbers = False
         instance._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         instance._access_role = _normalize_access_role(access_role, instance._tenant_id)
         instance._usage_backend = _normalize_backend(usage_backend, ("postgres", "clickhouse"), "usage_backend")
@@ -295,6 +299,14 @@ class PostgresClient:
             if getattr(conn, "autocommit", False):
                 conn.autocommit = False
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
+                # Scope JSON numeric decoding to this cursor, including borrowed pools.
+                if self._exact_json_numbers and isinstance(cursor, psycopg2.extensions.cursor):
+
+                    def loads(value: str) -> Any:
+                        return json.loads(value, parse_float=Decimal)
+
+                    psycopg2.extras.register_default_json(cursor, loads=loads)
+                    psycopg2.extras.register_default_jsonb(cursor, loads=loads)
                 phase = "configure"
                 self._configure(cursor)
                 phase = "query"
@@ -337,14 +349,13 @@ class PostgresClient:
         if self._tenant_id is not None:
             expressions.extend(
                 [
-                    "set_config('bursar.tenant_id', %s, true)",
+                    "bursar.bind_tenant_context(%s::uuid, %s::text)",
                     "set_config('bursar.usage_backend', %s, true)",
                     "set_config('bursar.billing_payload_backend', %s, true)",
-                    "set_config('bursar.provider_environment', %s, true)",
                 ]
             )
             params.extend(
-                [self._tenant_id, self._usage_backend, self._billing_payload_backend, self._provider_environment]
+                [self._tenant_id, self._provider_environment, self._usage_backend, self._billing_payload_backend]
             )
         for name, value in settings:
             expressions.append(f"set_config('{name}', %s, true)")

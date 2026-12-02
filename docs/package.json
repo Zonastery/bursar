@@ -3,11 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "generate": "npm run generate:schema-artifact && npm run generate:api && npm run generate:notebooks && npm run generate:erd",
+    "generate": "npm run generate:schema-artifact && npm run generate:api && npm run generate:notebooks",
     "generate:schema-artifact": "cp pricing-config.schema.json static/pricing-config.schema.json",
     "generate:api": "bash scripts/gen-api-docs.sh",
     "generate:notebooks": "bash scripts/run-python.sh scripts/gen-notebook-docs.py",
     "generate:erd": "bash scripts/generate_erd_docs.sh",
+    "check:erd": "node scripts/verify-erd.mjs",
     "prebuild": "npm run generate",
     "prestart": "npm run generate",
     "docusaurus": "docusaurus",
@@ -25,31 +26,32 @@
     "smoke:typescript": "tsc -p scripts/smoke/tsconfig.json",
     "format": "prettier --write \"**/*.{css,json,md,mdx,ts,tsx,yaml,yml}\"",
     "format:check": "prettier --check \"**/*.{css,json,md,mdx,ts,tsx,yaml,yml}\"",
-    "check": "npm run format:check && npm run typecheck && npm run smoke && npm run build"
+    "check": "npm run format:check && npm run typecheck && npm run smoke && npm run check:erd && npm run build"
   },
   "dependencies": {
-    "@docusaurus/core": "3.10.1",
-    "@docusaurus/preset-classic": "3.10.1",
-    "@docusaurus/theme-mermaid": "^3.10.1",
+    "@docusaurus/core": "3.10.2",
+    "@docusaurus/preset-classic": "3.10.2",
+    "@docusaurus/theme-mermaid": "^3.10.2",
     "@easyops-cn/docusaurus-search-local": "^0.55.3",
-    "@mdx-js/react": "^3.0.0",
-    "clsx": "^2.0.0",
-    "prism-react-renderer": "^2.3.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "@mdx-js/react": "^3.1.1",
+    "clsx": "^2.1.1",
+    "prism-react-renderer": "^2.4.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@docusaurus/module-type-aliases": "3.10.1",
-    "@docusaurus/tsconfig": "3.10.1",
-    "@docusaurus/types": "3.10.1",
-    "@types/react": "^19.0.0",
-    "db-schema-toolkit": "1.1.13",
-    "docusaurus-plugin-llms": "^0.5.1",
-    "docusaurus-plugin-typedoc": "^1.2.0",
-    "prettier": "^3.6.2",
-    "typedoc": "^0.28.0",
-    "typedoc-plugin-markdown": "^4.6.0",
-    "typescript": "~6.0.2"
+    "@docusaurus/module-type-aliases": "3.10.2",
+    "@docusaurus/tsconfig": "3.10.2",
+    "@docusaurus/types": "3.10.2",
+    "@types/react": "^19.3.0",
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "db-schema-toolkit": "3.0.1",
+    "docusaurus-plugin-llms": "^0.6.1",
+    "docusaurus-plugin-typedoc": "^1.4.3",
+    "prettier": "^3.10.1",
+    "typedoc": "^0.28.20",
+    "typedoc-plugin-markdown": "^4.14.1",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   },
   "browserslist": {
     "production": [

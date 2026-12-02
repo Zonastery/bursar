@@ -1,7 +1,8 @@
+import { PricingDecimal } from "../../pricing-decimal.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 
-import { StoreClosedError, StoreError } from "../../errors.js";
+import { StaleQuoteError, StoreClosedError, StoreError } from "../../errors.js";
 import {
   canonicalBursarConfigDict,
   canonicalCatalogRolloutDict,
@@ -67,13 +68,14 @@ import type {
   LedgerEntry,
 } from "../types/index.js";
 import { requireStableKey } from "../../shared/idempotency.js";
-import type {
-  AddCreditsOptions,
-  DeductTeamOptions,
-  RefundCreditsOptions,
-} from "../service-types.js";
+import type { AddCreditsOptions, RefundCreditsOptions } from "../service-types.js";
 import { CreditStore } from "../store.js";
-import type { CreateLeaseOptions, CreateTeamOptions, SettleLeaseOptions } from "../store.js";
+import type {
+  CreateLeaseOptions,
+  CreateTeamOptions,
+  DeductTeamStoreOptions,
+  SettleLeaseOptions,
+} from "../store.js";
 import { BalanceRepository } from "./repositories/balance.js";
 import { DeductionRepository } from "./repositories/deduction.js";
 import { LeaseRepository } from "./repositories/lease.js";
@@ -118,6 +120,15 @@ export interface PostgresStoreOptions extends PostgresConnectionOptions {
   /** Injectable `pg.Pool` constructor for custom runtimes and tests. */
   poolConstructor?: PgPoolConstructor;
   usageBackend?: "postgres" | "clickhouse";
+}
+
+function mapStaleQuote(error: unknown): never {
+  if (error instanceof StoreError && error.details?.sqlState === "PZ003") {
+    throw new StaleQuoteError("Pricing changed before admission", {
+      cause: error,
+    });
+  }
+  throw error;
 }
 
 export class PostgresStore extends CreditStore {
@@ -218,11 +229,34 @@ export class PostgresStore extends CreditStore {
     return this.postgres.query(text, params);
   }
 
+  withUsageBackend<T>(expected: "postgres" | "clickhouse", action: () => Promise<T>): Promise<T> {
+    return this.postgres.withUsageBackend(expected, action);
+  }
+
   async close(): Promise<void> {
     await this.postgres.close();
   }
 
   private static readonly RPC_NAME_RE = /^[a-z_][a-z0-9_]*$/;
+  // Cast cursor timestamps to text before pg can truncate their microseconds.
+  private static readonly CURSOR_PROJECTIONS = new Map([
+    [
+      "list_ledger",
+      "entry_id, account_id, actor_user_id, amount, entry_type, operation, reference_entry_id, " +
+        "idempotency_key, metadata, created_at::text AS created_at",
+    ],
+    [
+      "list_usage_charges",
+      "usage_id, account_id, operation, requested, charged, allowance_requested, allowance_covered, " +
+        "billing_disposition, feature, model, region, event_at::text AS event_at, " +
+        "idempotency_key, metadata, created_at",
+    ],
+    [
+      "list_subject_quota_events",
+      "event_id, quota_key, operation_key, measure_key, event_type, threshold_percent, " +
+        "idempotency_key, usage_charge_id, created_at::text AS created_at",
+    ],
+  ]);
   private static readonly SCALAR_RPC_NAMES = new Set([
     "apply_due_plan_assignment_changes",
     "release_lease",
@@ -238,7 +272,8 @@ export class PostgresStore extends CreditStore {
       throw new StoreError(`Invalid RPC name: ${name}`);
     }
     const placeholders = params.map((_, i) => `$${i + 1}`).join(", ");
-    const rows = await this.query(`SELECT * FROM bursar.${name}(${placeholders})`, params);
+    const sql = `SELECT ${PostgresStore.CURSOR_PROJECTIONS.get(name) ?? "*"} FROM bursar.${name}(${placeholders})`;
+    const rows = await this.query(sql, params);
     if (PostgresStore.SCALAR_RPC_NAMES.has(name) && rows.length === 1) {
       const row = rows[0];
       if (row === undefined) return rows;
@@ -314,18 +349,22 @@ export class PostgresStore extends CreditStore {
     const measures = options?.measures ?? {};
     const dimensions = options?.dimensions ?? {};
 
-    const row = await this.deductionRepo.deductWithAllowance({
-      userId,
-      operation,
-      amount: decParam(amount),
-      idempotencyKey,
-      feature,
-      model,
-      region,
-      measures: JSON.stringify(measures),
-      dimensions: JSON.stringify(dimensions),
-      metadata: JSON.stringify(metadata ?? {}),
-    });
+    const row = await this.deductionRepo
+      .deductWithAllowance({
+        userId,
+        operation,
+        amount: decParam(amount),
+        idempotencyKey,
+        feature,
+        model,
+        region,
+        measures: JSON.stringify(measures),
+        dimensions: JSON.stringify(dimensions),
+        metadata: JSON.stringify(metadata ?? {}),
+        expectedPlanId: options.expectedPricing?.planId ?? null,
+        expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
+      })
+      .catch(mapStaleQuote);
 
     if (row.error !== null) {
       return {
@@ -362,18 +401,22 @@ export class PostgresStore extends CreditStore {
     options: DeductWithAllowanceOptions,
   ): Promise<UsageRecordResult> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    const row = await this.deductionRepo.recordUsage({
-      userId,
-      operation,
-      amount: decParam(amount),
-      idempotencyKey,
-      feature: options?.feature ?? null,
-      model: options?.model ?? null,
-      region: options?.region ?? null,
-      measures: JSON.stringify(options?.measures ?? {}),
-      dimensions: JSON.stringify(options?.dimensions ?? {}),
-      metadata: JSON.stringify(options?.metadata ?? {}),
-    });
+    const row = await this.deductionRepo
+      .recordUsage({
+        userId,
+        operation,
+        amount: decParam(amount),
+        idempotencyKey,
+        feature: options?.feature ?? null,
+        model: options?.model ?? null,
+        region: options?.region ?? null,
+        measures: JSON.stringify(options?.measures ?? {}),
+        dimensions: JSON.stringify(options?.dimensions ?? {}),
+        metadata: JSON.stringify(options?.metadata ?? {}),
+        expectedPlanId: options.expectedPricing?.planId ?? null,
+        expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
+      })
+      .catch(mapStaleQuote);
     if (row.error_code !== null) {
       return {
         usageId: null,
@@ -399,19 +442,23 @@ export class PostgresStore extends CreditStore {
     options: CreateLeaseOptions,
   ): Promise<LeaseResult> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    const row = await this.leaseRepo.createLease({
-      userId,
-      amount: decParam(amount),
-      operationType,
-      idempotencyKey,
-      ttlSeconds: options?.ttlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
-      metadata: JSON.stringify(options?.metadata ?? {}),
-      feature: options?.feature ?? null,
-      measures: JSON.stringify(options?.measures ?? {}),
-      dimensions: JSON.stringify(options?.dimensions ?? {}),
-      minimumBalance: options?.floor == null ? null : decParam(options.floor),
-      maxConcurrent: options?.maxConcurrent ?? null,
-    });
+    const row = await this.leaseRepo
+      .createLease({
+        userId,
+        amount: decParam(amount),
+        operationType,
+        idempotencyKey,
+        ttlSeconds: options?.ttlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
+        metadata: JSON.stringify(options?.metadata ?? {}),
+        feature: options?.feature ?? null,
+        measures: JSON.stringify(options?.measures ?? {}),
+        dimensions: JSON.stringify(options?.dimensions ?? {}),
+        minimumBalance: options?.floor == null ? null : decParam(options.floor),
+        maxConcurrent: options?.maxConcurrent ?? null,
+        expectedPlanId: options.expectedPricing?.planId ?? null,
+        expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
+      })
+      .catch(mapStaleQuote);
 
     const availability = await this.getAvailable(userId);
     if (row.error !== null) {
@@ -497,6 +544,7 @@ export class PostgresStore extends CreditStore {
     if (!row) return null;
     return {
       catalogVersion: row.catalog_revision_no,
+      operationType: row.operation,
       planId: row.plan_id ?? null,
       planKey: row.plan_key ?? null,
       rateCard: row.rate_card ?? null,
@@ -581,8 +629,8 @@ export class PostgresStore extends CreditStore {
     label?: string | null,
     rollout?: CatalogRollout | null,
   ): Promise<string> {
-    const canonical = canonicalBursarConfigDict(config);
-    const parsed = loadConfigFromDict(canonical);
+    const canonical = canonicalBursarConfigDict(config, this.providerEnvironment);
+    const parsed = loadConfigFromDict(canonical, this.providerEnvironment);
     const rolloutDocument = canonicalCatalogRolloutDict(
       validateCatalogRollout(parsed, loadCatalogRollout(rollout ?? {})),
     );
@@ -598,7 +646,7 @@ export class PostgresStore extends CreditStore {
     config: BursarConfigData | JsonObject,
     label?: string | null,
   ): Promise<string> {
-    const canonical = canonicalBursarConfigDict(config);
+    const canonical = canonicalBursarConfigDict(config, this.providerEnvironment);
     const row = await this.catalogRepo.publishCatalogDraft(
       JSON.stringify(canonical),
       label ?? null,
@@ -626,7 +674,10 @@ export class PostgresStore extends CreditStore {
     const target = await this.getCatalogRevision(version);
     const parsedRollout = loadCatalogRollout(rollout ?? {});
     if (target != null) {
-      validateCatalogRollout(loadConfigFromDict(target.config), parsedRollout);
+      validateCatalogRollout(
+        loadConfigFromDict(target.config, this.providerEnvironment),
+        parsedRollout,
+      );
     }
     const row = await this.catalogRepo.activateCatalogRevision(
       version,
@@ -649,6 +700,7 @@ export class PostgresStore extends CreditStore {
         creditPolicy: null,
         admission: null,
         allowedOperations: [],
+        operationAccess: null,
         planAssignedAt: null,
         planAssignmentEndsAt: null,
         assignmentSourceType: null,
@@ -711,6 +763,7 @@ export class PostgresStore extends CreditStore {
               operations: admissionOperations,
             },
       allowedOperations: row.allowed_operations,
+      operationAccess: row.operation_access,
       planAssignedAt: row.plan_assigned_at,
       planAssignmentEndsAt: row.plan_assignment_ends_at,
       assignmentSourceType: row.assignment_source_type,
@@ -815,7 +868,7 @@ export class PostgresStore extends CreditStore {
     }
     const rows = await this.planRepo.listQuotaEvents(
       userId,
-      options?.after?.toISOString() ?? null,
+      options?.after instanceof Date ? options.after.toISOString() : (options?.after ?? null),
       limit,
       options?.idempotencyKey ?? null,
       options?.afterId ?? null,
@@ -861,7 +914,7 @@ export class PostgresStore extends CreditStore {
     const stableKey = requireStableKey(options?.idempotencyKey);
     const row = await this.deductionRepo.refundCredits(
       entryId,
-      options?.amount != null ? decParam(new Decimal(options.amount)) : null,
+      options?.amount != null ? decParam(new PricingDecimal(options.amount)) : null,
       stableKey,
       options?.reason ?? null,
       JSON.stringify(options?.metadata ?? {}),
@@ -1081,20 +1134,26 @@ export class PostgresStore extends CreditStore {
     teamId: string,
     userId: string,
     amount: Decimal,
-    options: DeductTeamOptions,
+    options: DeductTeamStoreOptions,
   ): Promise<TeamDeductionResult> {
+    if (amount.isNegative() && !amount.isZero())
+      throw new RangeError("team deduction amount must be non-negative");
     const meta: CreditMetadata = { ...(options?.metadata ?? {}) };
     const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
     meta.idempotency_key = effectiveIdempotencyKey;
     const operation = z.string().min(1).safeParse(meta.operation).data ?? "team_usage";
-    const row = await this.teamRepo.deductTeam(
-      teamId,
-      userId,
-      decParam(amount),
-      effectiveIdempotencyKey,
-      operation,
-      JSON.stringify(meta),
-    );
+    const row = await this.teamRepo
+      .deductTeam(
+        teamId,
+        userId,
+        decParam(amount),
+        effectiveIdempotencyKey,
+        operation,
+        JSON.stringify(meta),
+        options.expectedPricing?.planId ?? null,
+        options.expectedPricing?.catalogVersion ?? null,
+      )
+      .catch(mapStaleQuote);
     if (row.error !== null) {
       return {
         entryId: null,
@@ -1107,7 +1166,7 @@ export class PostgresStore extends CreditStore {
       };
     }
     return {
-      entryId: requireText(row.entry_id, "deduct_team"),
+      entryId: row.entry_id,
       teamId: row.team_id,
       userId: row.user_id,
       amount: dec(row.amount),

@@ -44,7 +44,7 @@ from bursar.credits.postgres.store import PostgresStore, run_migrations
 
 TEST_TENANT_ID = "00000000-0000-0000-0000-000000000001"
 TEST_TENANT_SLUG = "bursar-tests"
-DEFAULT_POSTGRES_IMAGE = "bursar/postgres-test:17.10-pg-jsonschema-0.3.4"
+DEFAULT_POSTGRES_IMAGE = "bursar/postgres-test:17.12-pg-jsonschema-0.3.4"
 POSTGRES_BUILD_CONTEXT = Path(__file__).resolve().parents[2] / "tests" / "postgres"
 RESET_SQL = (POSTGRES_BUILD_CONTEXT / "reset_bursar.sql").read_text(encoding="utf-8")
 
@@ -167,7 +167,7 @@ def pg_database_url(migrated_pg_database_url: str) -> Iterator[str]:
         # intentionally receives no direct EXECUTE grant on operator RPCs.
         cursor.execute("SET LOCAL ROLE bursar_operator")
         cursor.execute(
-            "SELECT bursar.create_tenant(%s, %s, %s)",
+            "SELECT bursar.create_tenant(%s, %s, %s, 'test')",
             (TEST_TENANT_ID, TEST_TENANT_SLUG, "Bursar tests"),
         )
     try:

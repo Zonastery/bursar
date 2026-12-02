@@ -1,7 +1,7 @@
 {
   "name": "@zonastery/bursar",
-  "version": "2.0.4",
-  "packageManager": "bun@1.4.0",
+  "version": "2.1.1",
+  "packageManager": "bun@1.4.4",
   "description": "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS",
   "type": "module",
   "sideEffects": false,
@@ -68,7 +68,8 @@
       "import": "./dist/integrations/better-auth.js",
       "default": "./dist/integrations/better-auth.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./pricing-config.schema.json": "./dist/generated/pricing-config.schema.json"
   },
   "engines": {
     "node": ">=22"
@@ -78,13 +79,14 @@
   ],
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "bun run clean && tsc && bun run check:browser",
+    "build": "bun run clean && tsc && node scripts/package-starter.mjs && bun run check:browser",
     "check:browser": "bun build tests/browser-entry-smoke.ts --target=browser --outfile=dist/.browser-entry-smoke.js --reject-unresolved && node -e \"require('node:fs').rmSync('dist/.browser-entry-smoke.js', { force: true })\"",
     "generate:config-types": "json2ts -i src/generated/pricing-config.schema.json -o src/generated/pricing-config.types.ts --unknownAny && oxfmt --config .oxfmtrc.json --write src/generated/pricing-config.types.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "vitest run --maxWorkers=1",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:providers": "vitest --config vitest.providers.config.ts run --coverage",
-    "test:concurrency": "vitest run tests/store-integration.test.ts tests/billing-integration.test.ts -t concurrent",
+    "test:concurrency": "vitest run tests/store-integration.test.ts tests/billing-integration.test.ts tests/commerce-integration.test.ts -t 'concurrent|race'",
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",
     "lint": "bun run test:anti-slop && oxlint --config .oxlintrc.json --format=agent --report-unused-disable-directives --deny-warnings src/ tests/ scripts/",
@@ -92,7 +94,8 @@
     "format": "oxfmt --config .oxfmtrc.json --check src/ tests/ scripts/",
     "format:fix": "oxfmt --config .oxfmtrc.json --write src/ tests/ scripts/",
     "knip": "knip --exclude exports,nsExports,types,nsTypes,enumMembers,namespaceMembers",
-    "prepublishOnly": "bun run build && vitest run"
+    "prepublishOnly": "bun run build && vitest run",
+    "test:cli": "vitest run --maxWorkers=1 tests/cli-package.test.ts"
   },
   "keywords": [
     "ai-saas",
@@ -132,10 +135,10 @@
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "decimal.js": "^10.6.0",
-    "js-yaml": "^5.3.0",
-    "lru-cache": "^11.5.2",
-    "p-retry": "^8.0.0",
-    "zod": "^4.4.3"
+    "js-yaml": "^5.5.0",
+    "lru-cache": "^11.5.3",
+    "p-retry": "^9.0.0",
+    "zod": "^4.6.7"
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.9.0",
@@ -147,7 +150,7 @@
     "dodopayments": "^2.40.1",
     "next": "^16.3.0",
     "pg": "^8.0.0",
-    "stripe": "^22.2.0"
+    "stripe": "^23.1.0"
   },
   "peerDependenciesMeta": {
     "@opentelemetry/api": {
@@ -182,29 +185,29 @@
     }
   },
   "devDependencies": {
-    "@opentelemetry/api": "^1.9.1",
-    "@aws-sdk/client-s3": "^3.1115.0",
-    "@dodopayments/better-auth": "^1.6.5",
-    "@dodopayments/nextjs": "^0.3.8",
-    "@dodopayments/react-native-checkout": "^1.2.0",
-    "@oxlint/plugins": "1.79.0",
-    "@testcontainers/postgresql": "^12.1.0",
-    "@types/node": "^26.2.0",
+    "@opentelemetry/api": "^1.10.0",
+    "@aws-sdk/client-s3": "^3.1170.0",
+    "@dodopayments/better-auth": "^1.6.7",
+    "@dodopayments/nextjs": "^0.3.10",
+    "@dodopayments/react-native-checkout": "^1.2.1",
+    "@oxlint/plugins": "1.94.0",
+    "@testcontainers/postgresql": "^12.2.1",
+    "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-v8": "^4.1.11",
-    "better-auth": "^1.7.1",
-    "dodopayments": "^2.47.0",
-    "json-schema-to-typescript": "^15.0.4",
-    "knip": "^6.32.2",
-    "lefthook": "^2.1.10",
-    "next": "^16.3.2",
-    "oxfmt": "^0.64.0",
-    "oxlint": "^1.79.0",
-    "pg": "^8.23.0",
-    "stripe": "^22.5.0",
-    "testcontainers": "^12.1.0",
+    "@vitest/coverage-v8": "^5.1.0",
+    "better-auth": "^1.7.25",
+    "dodopayments": "^2.63.0",
+    "json-schema-to-typescript": "^16.0.0",
+    "knip": "^6.45.1",
+    "lefthook": "^2.2.2",
+    "next": "^16.4.6",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
+    "pg": "^8.23.1",
+    "stripe": "^23.1.0",
+    "testcontainers": "^12.2.1",
     "typescript": "^7.0.2",
-    "vitest": "^4.1.11"
+    "vitest": "^5.1.0"
   },
   "knip": {
     "entry": [
@@ -217,5 +220,8 @@
     "ignoreDependencies": [
       "lefthook"
     ]
+  },
+  "bin": {
+    "bursar-config": "./dist/cli.js"
   }
 }

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
+import { utcTimestamp } from "../../../shared/timestamp.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import { isPostgresRow, type PostgresRow, type PostgresValue } from "../../../shared/json.js";
 import { optionalRecordRow, requireRow, safeParse } from "../../../shared/postgres-validation.js";
@@ -9,7 +10,9 @@ const count = z.union([
   z.number().int().nonnegative(),
   z.string().regex(/^\d+$/).transform(Number),
 ]);
-const timestamp = z.union([z.string().min(1), z.date().transform((value) => value.toISOString())]);
+const timestamp = z
+  .union([z.string().min(1), z.date()])
+  .transform((value) => (value instanceof Date ? value.toISOString() : utcTimestamp(value)));
 const calendarDate = z.union([
   z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   z.date().transform((value) => value.toISOString().slice(0, 10)),

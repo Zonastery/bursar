@@ -18,7 +18,7 @@ SHELL := /bin/bash
 GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.19.0
 
 TEST_PG_NAME ?= bursar-test-pg
-TEST_PG_IMAGE ?= bursar/postgres-test:17.10-pg-jsonschema-0.3.4
+TEST_PG_IMAGE ?= bursar/postgres-test:17.12-pg-jsonschema-0.3.4
 TEST_PG_BUILD_CONTEXT ?= tests/postgres
 TEST_PG_PORT ?= 55432
 TEST_PG_DATABASE ?= bursar
@@ -134,4 +134,4 @@ go-vet:                              ## Run Go's standard static analysis
 	cd golang && go vet ./...
 
 go-staticcheck:                      ## Run the pinned Staticcheck analysis
-	cd golang && go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+	cd golang && go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...

@@ -5,10 +5,21 @@ import type { PgPool, PgPoolConstructor } from "../src/credits/postgres/store.js
 import { PostgresStore as BasePostgresStore } from "../src/credits/postgres/store.js";
 import { PostgresBillingStore as BasePostgresBillingStore } from "../src/billing/postgres/store.js";
 import { PostgresClient } from "../src/shared/postgres-client.js";
+import { normalizePostgresError } from "../src/shared/postgres-errors.js";
+import { decimalValue } from "../src/credits/postgres/value-mappers.js";
+import { BucketRepository } from "../src/credits/postgres/repositories/bucket.js";
 import { StoreUnavailableError } from "../src/errors.js";
 import { LeaseRepository } from "../src/credits/postgres/repositories/lease.js";
 import { TeamRepository } from "../src/credits/postgres/repositories/team.js";
 import type { PostgresParams, PostgresRow } from "../src/shared/json.js";
+
+it("keeps tenant guard SQLSTATE distinct from stale quotes", () => {
+  const error = normalizePostgresError(
+    Object.assign(new Error("tenant rejected"), { code: "PZ001" }),
+  );
+  expect(error.message).toContain("tenant is inactive");
+  expect(error.details?.sqlState).toBe("PZ001");
+});
 
 const D = (n: number | string) => new Decimal(n);
 const TEST_TENANT_ID = "00000000-0000-0000-0000-000000000001";
@@ -39,7 +50,11 @@ class PostgresStore extends BasePostgresStore {
 
 class PostgresBillingStore extends BasePostgresBillingStore {
   constructor(poolOrUrl: PgPool | string) {
-    super({ postgres: poolOrUrl, tenantId: TEST_TENANT_ID, providerEnvironment: "test" });
+    super({
+      postgres: poolOrUrl,
+      tenantId: TEST_TENANT_ID,
+      providerEnvironment: "test",
+    });
   }
 }
 
@@ -134,6 +149,15 @@ function makeRecordingPool(
 }
 
 describe("PostgresStore", () => {
+  it("rejects tiny negative team deductions before rounding", async () => {
+    const store = new PostgresStore("postgresql://localhost/db", makeMockPool([]));
+    await expect(
+      store.deductTeam("team", "user", new Decimal("-0.0000001"), {
+        idempotencyKey: "key",
+      }),
+    ).rejects.toThrow(/non-negative/);
+  });
+
   it("binds the provider environment on every tenant transaction", async () => {
     const query = vi.fn(async (text: string, _params?: unknown[]) => ({
       rows: text === "SELECT 1 AS value" ? [{ value: 1 }] : [],
@@ -151,15 +175,40 @@ describe("PostgresStore", () => {
     await expect(postgres.query("SELECT 1 AS value")).resolves.toEqual([{ value: 1 }]);
 
     const configureCall = query.mock.calls.find(([text]) => text.startsWith("SELECT set_config("));
-    expect(configureCall?.[0]).toContain("bursar.provider_environment");
+    expect(configureCall?.[0]).toContain("bursar.bind_tenant_context($3::uuid, $4::text)");
     expect(configureCall?.[1]).toEqual([
       "30000",
       "30000",
       TEST_TENANT_ID,
-      "postgres",
-      "postgres",
       "sandbox",
+      "postgres",
+      "postgres",
     ]);
+  });
+
+  it("holds the usage fence until the external read completes", async () => {
+    const calls: string[] = [];
+    const query = vi.fn(async (text: string) => {
+      calls.push(text);
+      return { rows: [] };
+    });
+    const client = { query, release: vi.fn() };
+    const postgres = new PostgresClient(
+      testPool({
+        query: vi.fn(),
+        connect: vi.fn().mockResolvedValue(client),
+        end: vi.fn(),
+      }),
+      { tenantId: TEST_TENANT_ID, providerEnvironment: "test" },
+    );
+    const result = await postgres.withUsageBackend("clickhouse", async () => {
+      expect(calls.at(-1)).toContain("check_usage_backend");
+      expect(calls).not.toContain("COMMIT");
+      return "receipt";
+    });
+    expect(result).toBe("receipt");
+    expect(calls.at(-1)).toBe("COMMIT");
+    expect(client.release).toHaveBeenCalled();
   });
 
   it("constructor stores database URL", () => {
@@ -174,11 +223,52 @@ describe("PostgresStore", () => {
     expect(result.balance.toString()).toBe("0");
   });
 
+  it("preserves database values and bucket sums despite host Decimal settings", async () => {
+    const precision = Decimal.precision;
+    const minE = Decimal.minE;
+    try {
+      Decimal.set({ precision: 3, minE: -2 });
+      expect(decimalValue("0.000001").toFixed(6)).toBe("0.000001");
+      const buckets = new BucketRepository(async () => [
+        {
+          bucket_key: "a",
+          label: "A",
+          priority: 1,
+          expires: false,
+          balance: "99999999999999.999998",
+        },
+        {
+          bucket_key: "b",
+          label: "B",
+          priority: 2,
+          expires: false,
+          balance: "0.000001",
+        },
+      ]);
+      const result = await buckets.getBucketBalances("00000000-0000-4000-8000-000000000001");
+      expect(result.total_balance).toBe("99999999999999.999999");
+    } finally {
+      Decimal.set({ precision, minE });
+    }
+  });
+
+  it("rejects PostgreSQL numeric values already coerced to JavaScript numbers", () => {
+    expect(() => decimalValue(Number("90071992547409.123456"))).toThrow();
+    expect(() => decimalValue(["1"])).toThrow();
+    expect(decimalValue("90071992547409.123456").toString()).toBe("90071992547409.123456");
+  });
+
   it("getBalance parses NUMERIC string columns to exact Decimal", async () => {
     // Postgres returns NUMERIC as a string via pg.
     const store = new PostgresStore(
       "postgresql://localhost/db",
-      makeMockPool([{ bucket_key: "purchased", balance: "100.1234", lifetime_purchased: "0" }]),
+      makeMockPool([
+        {
+          bucket_key: "purchased",
+          balance: "100.1234",
+          lifetime_purchased: "0",
+        },
+      ]),
     );
     const result = await store.getBalance("user-1");
     expect(result.balance.toString()).toBe("100.1234");
@@ -201,6 +291,7 @@ describe("PostgresStore", () => {
           plan_label: "Pro",
           rate_card: null,
           allowed_operations: [],
+          operation_access: "all",
           credit_allowance_amount: "100",
           credit_allowance_priority: 20,
           credit_allowance_reset_unit: "month",
@@ -317,10 +408,23 @@ describe("PostgresStore", () => {
     expect(award.amount.toString()).toBe("12.5");
   });
 
+  it("keeps precise quota cursors while accepting Date cursors", async () => {
+    const { ctor, calls } = makeRecordingPool([]);
+    const store = new PostgresStore("postgresql://localhost/db", ctor);
+    const exact = "2026-01-01T00:00:00.123456Z";
+    await store.listQuotaEvents(TEST_USER_ID, { after: exact });
+    await store.listQuotaEvents(TEST_USER_ID, {
+      after: new Date("2026-01-01T00:00:00.123Z"),
+    });
+    expect(calls[0]!.params?.[1]).toBe(exact);
+    expect(calls[1]!.params?.[1]).toBe("2026-01-01T00:00:00.123Z");
+  });
+
   it("reads the immutable lease pricing context", async () => {
     const { ctor, calls } = makeRecordingPool([
       {
         catalog_revision_no: "7",
+        operation: "completion",
         plan_id: TEST_PLAN_ID,
         plan_key: "pro",
         rate_card: "premium",
@@ -332,6 +436,7 @@ describe("PostgresStore", () => {
       store.getLeasePricingContext(TEST_USER_ID, "00000000-0000-0000-0000-000000000016"),
     ).resolves.toEqual({
       catalogVersion: 7,
+      operationType: "completion",
       planId: TEST_PLAN_ID,
       planKey: "pro",
       rateCard: "premium",
@@ -352,40 +457,8 @@ describe("PostgresStore", () => {
     );
   });
 
-  it("removes a team member through the scalar RPC", async () => {
-    const { ctor, calls } = makeRecordingPool([{ remove_team_member: true }]);
-    const store = new PostgresStore("postgresql://localhost/db", ctor);
-
-    await expect(store.removeTeamMember("team-1", "user-1")).resolves.toBe(true);
-    expect(calls[0]!.text).toContain("remove_team_member");
-    expect(calls[0]!.params).toEqual(["team-1", "user-1"]);
-  });
-
   // ── Credit tiers ─────────────────────────────────────────────────────
   describe("credit tiers", () => {
-    it("addCredits sends the bucket to post_credit", async () => {
-      const { ctor, calls } = makeRecordingPool([
-        {
-          entry_id: "tx-tier-1",
-          user_id: "user-1",
-          balance_after: "20",
-          lifetime_purchased: "20",
-          bucket_key: "gifted",
-          replayed: false,
-          error_code: null,
-        },
-      ]);
-      const store = new PostgresStore("postgresql://localhost/db", ctor);
-      const result = await store.addCredits("user-1", D(20), {
-        bucket: "gifted",
-        idempotencyKey: "gifted-20",
-      });
-      expect(calls[0]!.text).toContain("post_credit");
-      expect(calls[0]!.params.slice(0, 4)).toEqual(["user-1", "grant", "20", "adjustment"]);
-      expect(calls[0]!.params[6]!).toBe("gifted");
-      expect(result.bucket).toBe("gifted");
-    });
-
     it("addCredits omits tier as null when not specified, and defaults result.bucket to 'default'", async () => {
       const { ctor, calls } = makeRecordingPool([
         {
@@ -581,6 +654,8 @@ describe("PostgresStore", () => {
         JSON.stringify({ foo: "bar" }),
         JSON.stringify({ input_tokens: 2 }),
         JSON.stringify({ model: "gpt-4", region: "us-east" }),
+        null,
+        null,
       ]);
       if (result.error !== null) throw new Error(result.error);
       // Parses NUMERIC strings to exact Decimal.
@@ -654,28 +729,6 @@ describe("PostgresStore", () => {
       });
       expect(result.error).toBe("insufficient_credits");
     });
-
-    it("surfaces idempotent replay", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool(
-          [
-            {
-              charge_id: TEST_CHARGE_ID,
-              ledger_entry_id: TEST_LEDGER_ID,
-              charged: "10.0000",
-              allowance_covered: "0.0000",
-              replayed: true,
-              error_code: null,
-            },
-          ],
-          [{ balance_after: "90.0000", bucket_breakdown: null }],
-        ),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(10), { idempotencyKey: "k" });
-      expect(result.idempotent).toBe(true);
-      expect(result.entryId).toBe(TEST_LEDGER_ID);
-    });
   });
 
   describe("recordUsage", () => {
@@ -713,6 +766,8 @@ describe("PostgresStore", () => {
         JSON.stringify({ workflowStep: "outline" }),
         JSON.stringify({ requests: 1 }),
         JSON.stringify({ provider: "linkup" }),
+        null,
+        null,
       ]);
       expect(result).toMatchObject({
         usageId: TEST_CHARGE_ID,
@@ -1267,25 +1322,17 @@ describe("PostgresStore", () => {
     });
   });
 
-  // PG7 — NUMERIC string precision: values with more than 6dp are quantized to
-  // 6dp ROUND_HALF_UP by the store's internal dec() + quantizeMoney helpers.
-  // This tests that the store's parsing pipeline does not silently truncate or
-  // lose precision when the DB returns a high-precision NUMERIC string.
-  it("NUMERIC string with >6dp is parsed and quantized to 6dp ROUND_HALF_UP (PG7)", async () => {
-    // Simulate a DB row where amount has 10 decimal places (more than our 6dp contract).
-    // "100.1234567890" → rounds to "100.1235" (5th dp = 5 → rounds up).
+  it("returns the same six-place amount committed by PostgreSQL", async () => {
     const store = new PostgresStore(
       "postgresql://localhost/db",
       makeMockPool([
         {
           entry_id: "tx-pg7",
-          user_id: "user-1",
-          amount: "100.1234567890",
-          balance_after: "100.1235",
-          lifetime_purchased: "100.1235",
-          bucket_key: "purchased",
+          balance_after: "100.123457",
           replayed: false,
           error_code: null,
+          lifetime_purchased: "100.123457",
+          bucket_key: "purchased",
         },
       ]),
     );
@@ -1293,12 +1340,41 @@ describe("PostgresStore", () => {
       type: "purchase",
       idempotencyKey: "quantized-purchase",
     });
-    // The store parses the raw DB string "100.1234567890" via dec() into a Decimal.
-    // The amount field is read directly from the DB row — Decimal("100.1234567890").
-    // Quantization to 6dp ROUND_HALF_UP: 100.12345... → 100.1235.
-    const quantized = result.amount.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-    expect(quantized.equals(D("100.1235"))).toBe(true);
+    expect(result.amount.toString()).toBe("100.123457");
   });
+
+  it.each(["expired", "released", "settled", "settling"] as const)(
+    "does not authorize a %s lease replay",
+    async (status) => {
+      const callproc = vi.fn().mockResolvedValue([
+        {
+          lease_id: TEST_LEASE_ID,
+          status,
+          reserved_amount: "3",
+          error_code: null,
+        },
+      ]);
+      const repository = new LeaseRepository(callproc);
+      const result = await repository.createLease({
+        userId: TEST_USER_ID,
+        amount: "3",
+        operationType: "usage",
+        idempotencyKey: "same-key",
+        ttlSeconds: 60,
+        metadata: "{}",
+        feature: null,
+        measures: "{}",
+        dimensions: "{}",
+        minimumBalance: "0",
+        maxConcurrent: null,
+      });
+      expect(result).toMatchObject({
+        lease_id: null,
+        error: `${status}_lease`,
+      });
+      expect(callproc).toHaveBeenCalledOnce();
+    },
+  );
 
   it("accepts canonical six-place amounts in lease and team postconditions", async () => {
     const lease = new LeaseRepository(async (name) => {
@@ -1314,7 +1390,13 @@ describe("PostgresStore", () => {
         ];
       }
       if (name === "get_credit_operation_details") {
-        return [{ balance_after: "91.876543", allowance_covered: "0", bucket_breakdown: {} }];
+        return [
+          {
+            balance_after: "91.876543",
+            allowance_covered: "0",
+            bucket_breakdown: {},
+          },
+        ];
       }
       throw new Error(`unexpected RPC: ${name}`);
     });
