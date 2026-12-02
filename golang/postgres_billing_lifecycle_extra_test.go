@@ -207,6 +207,17 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	if paymentFailedWithSubscription.Action != "payment_failed_recorded" {
 		t.Fatalf("payment failed subscription result = %+v", paymentFailedWithSubscription)
 	}
+	staleFailedSubscription := *subscription
+	staleFailedSubscription.Refs = nil
+	stalePayment := process(BillingEvent{
+		EventID: "evt-" + runID + "-stale-payment-failed", Provider: "alpha", Type: BillingEventPaymentFailed,
+		OccurredAt: now.Add(time.Minute), AccountID: accountID,
+		Payment:      &BillingPayment{ProviderPaymentID: "pay-stale-failed-" + runID, Status: "failed", Currency: "USD", AmountMinor: 500, Purpose: "subscription"},
+		Subscription: &staleFailedSubscription,
+	})
+	if !stalePayment.Ignored {
+		t.Fatalf("stale payment failure result = %+v, want ignored", stalePayment)
+	}
 	outOfBounds := process(BillingEvent{EventID: "evt-" + runID + "-topup-out-of-bounds", Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(31 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-topup-out-of-bounds-" + runID, AmountMinor: 501, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}})
 	if outOfBounds.Action != "payment_succeeded_out_of_bounds" {
 		t.Fatalf("out-of-bounds top-up result = %+v", outOfBounds)
@@ -268,6 +279,13 @@ func TestPostgresBillingLifecycleNoPersistenceBranches(t *testing.T) {
 	}
 	if offer, err := processor.offerForEvent(ctx, BillingEvent{}, "", false); err != nil || offer != nil {
 		t.Fatalf("offer without subscription refs = %+v, %v", offer, err)
+	}
+	if _, err := processor.offerForEvent(ctx, BillingEvent{
+		Provider:     "stripe",
+		Subscription: &BillingSubscription{Refs: &ProviderRef{PriceID: "price-1"}},
+		Metadata:     map[string]any{"checkout_intent_id": 42},
+	}, "account-1", true); err == nil {
+		t.Fatal("offer resolution accepted a non-string checkout intent ID")
 	}
 }
 

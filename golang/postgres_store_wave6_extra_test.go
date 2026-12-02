@@ -339,6 +339,18 @@ func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
 	if _, err := NewPostgresStore(ctx, "postgres://unused", poolAndURL); err == nil {
 		t.Fatal("NewPostgresStore accepted both a URL and a pool")
 	}
+	invalidRole := validOptions
+	invalidRole.Pool = &pgxpool.Pool{}
+	invalidRole.AccessRole = PostgresAccessRole("invalid")
+	if _, err := NewPostgresStore(ctx, "", invalidRole); err == nil {
+		t.Fatal("NewPostgresStore accepted an invalid access role")
+	}
+	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidRole); err == nil {
+		t.Fatal("NewPostgresStoreFromPool accepted an invalid access role")
+	}
+	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: storageTestTenant, ProviderEnvironment: ProviderEnvironment("invalid")}); err == nil {
+		t.Fatal("postgresStoreClientOptions accepted an invalid provider environment")
+	}
 
 	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: "bad", ProviderEnvironment: ProviderEnvironmentTest}); err == nil {
 		t.Fatal("invalid tenant accepted")
