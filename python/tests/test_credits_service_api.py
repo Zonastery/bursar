@@ -318,7 +318,7 @@ def test_team_pricing_retries_stale_quote_with_new_assignment() -> None:
 def test_team_decimal_canonicalization_bounds_expansion_after_removing_insignificant_zeros() -> None:
     from bursar.credits.service import _canonical_decimal
 
-    assert _canonical_decimal(Decimal("1." + "0" * 17000)) == "1"
+    assert _canonical_decimal(Decimal((0, (1,) + (0,) * 17000, -17000))) == "1"
     assert _canonical_decimal(Decimal("-0E+999999")) == "0"
     with pytest.raises(ValueError, match="maximum encoded size"):
         _canonical_decimal(Decimal("1e100000"))
@@ -596,3 +596,20 @@ def test_metadata_rejects_invalid_known_fields(fields: dict[str, object]) -> Non
 
     with pytest.raises(ValidationError):
         CreditMetadata(**fields)
+
+
+def test_canonical_decimal_supports_large_coefficients_with_pure_python_decimal() -> None:
+    import _pydecimal
+    import sys
+
+    from bursar.credits.service import _canonical_decimal
+
+    limit = sys.get_int_max_str_digits()
+    long_fraction = _pydecimal.Decimal((0, (1,) * 5000, -4999))
+    long_integer = _pydecimal.Decimal((1, (1,), 10000))
+    assert _canonical_decimal(long_fraction) == "1." + "1" * 4999
+    assert _canonical_decimal(long_integer) == "-1" + "0" * 10000
+    assert _canonical_decimal(_pydecimal.Decimal((0, (1,) + (0,) * 17000, -17000))) == "1"
+    with pytest.raises(ValueError, match="maximum encoded size"):
+        _canonical_decimal(_pydecimal.Decimal((0, (1,), 16384)))
+    assert sys.get_int_max_str_digits() == limit

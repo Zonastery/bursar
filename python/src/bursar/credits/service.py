@@ -151,15 +151,19 @@ def _canonical_decimal(value: Decimal) -> str:
     while digits[-1] == 0:
         digits.pop()
         exponent += 1
-    value = Decimal((sign, tuple(digits), exponent))
     # Reject before formatting an enormous exponent into an unbounded string.
     expanded_length = sign + max(len(digits) + exponent, 1) + max(-exponent, 0) + (exponent < 0)
     if expanded_length > 16384:
         raise ValueError("usage value exceeds the maximum encoded size")
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if Decimal(text) == 0 else text
+    coefficient = "".join(str(digit) for digit in digits)
+    point = len(digits) + exponent
+    if exponent >= 0:
+        text = coefficient + "0" * exponent
+    elif point > 0:
+        text = coefficient[:point] + "." + coefficient[point:]
+    else:
+        text = "0." + "0" * (-point) + coefficient
+    return ("-" if sign else "") + text
 
 
 def _rated_measures(metrics: UsageMetrics) -> dict[str, Any]:
