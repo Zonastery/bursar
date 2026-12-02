@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { Decimal } from "decimal.js";
 import pg from "pg";
+import { randomUUID } from "node:crypto";
 import { CreditsService } from "../src/credits/service.js";
+import { Bursar } from "../src/bursar.js";
 import { CreditEventEmitter } from "../src/credits/events.js";
 import {
   FeatureNotEntitledError,
@@ -1420,6 +1422,53 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const swept = await store.sweepExpiredCredits(false, userId);
     expect(preview.expiredByBucket?.grant?.toString()).toBe("90071992547409.123456");
     expect(swept.expiredByBucket?.grant?.toString()).toBe("90071992547409.123456");
+  });
+
+  it("releases a failed billed operation without charging and allows a new operation", async () => {
+    const userId = randomUUID();
+    const bursar = new Bursar({ creditStore: store });
+    await bursar.catalog.publishAndActivate(structuredClone(CONFIG));
+    await bursar.credits.addCredits(userId, new Decimal("5"), {
+      type: "purchase",
+      idempotencyKey: "billed-failure-funding",
+    });
+    const failure = new Error("worker crashed");
+
+    await expect(
+      bursar.credits.runBilled(userId, {
+        estimate: new Decimal("5"),
+        operationKey: "billed-failure",
+        doWork: async () => {
+          const held = await bursar.credits.getAvailable(userId);
+          expect(held.available.toString()).toBe("0");
+          expect(held.reserved.toString()).toBe("5");
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+
+    const afterFailure = await financialSnapshot(userId);
+    expect(new Decimal(afterFailure.balance).toString()).toBe("5");
+    expect(new Decimal(afterFailure.ledger_total).toString()).toBe("5");
+    expect(afterFailure.usage_entries).toBe(0);
+    expect(afterFailure.usage_charges).toBe(0);
+    const released = await bursar.credits.getAvailable(userId);
+    expect(released.available.toString()).toBe("5");
+    expect(released.reserved.toString()).toBe("0");
+
+    const completed = await bursar.credits.runBilled(userId, {
+      estimate: new Decimal("5"),
+      operationKey: "billed-after-failure",
+      doWork: async () => ({ result: "done", actual: new Decimal("2") }),
+    });
+    expect(completed.result).toBe("done");
+    expect(completed.deduction.amount.toString()).toBe("2");
+    const final = await financialSnapshot(userId);
+    expect(new Decimal(final.balance).toString()).toBe("3");
+    expect(new Decimal(final.ledger_total).toString()).toBe("3");
+    expect(final.usage_entries).toBe(1);
+    expect(final.usage_charges).toBe(1);
+    expect((await bursar.credits.getAvailable(userId)).reserved.toString()).toBe("0");
   });
 
   it("replays lease settlement and rejects changed payloads without extra accounting", async () => {

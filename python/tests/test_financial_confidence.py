@@ -14,7 +14,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from bursar.credits.events import CreditEventEmitter
@@ -27,7 +27,6 @@ from bursar.credits.types import (
     DeductionResult,
     LeaseResult,
     RefundResult,
-    ReleaseResult,
 )
 from bursar.errors import RefundError
 
@@ -69,30 +68,8 @@ def _planless_store(**overrides: Any) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_add_credits_preserves_six_decimal_places_without_float_coercion() -> None:
-    store = _planless_store(
-        add_credits=MagicMock(
-            return_value=AddCreditsResult(
-                entry_id="grant-1",
-                user_id=USER_ID,
-                amount=Decimal("0.000001"),
-                new_balance=Decimal("0.000001"),
-                lifetime_purchased=Decimal("0.000001"),
-                bucket=None,
-            )
-        )
-    )
-    service = CreditsService(store=cast(Any, store))
-
-    service.add_credits(USER_ID, Decimal("0.000001"), idempotency_key="grant:precise")
-
-    amount = store.add_credits.call_args.args[1]
-    assert amount == Decimal("0.000001")
-    assert amount.as_tuple().exponent == -6
-    assert not isinstance(amount, float)
-
-
 @given(st.decimals(min_value="0.000001", max_value="1000000", places=6))
+@example(Decimal("0.000001"))
 def test_finite_six_place_decimal_grants_are_forwarded_unchanged(amount: Decimal) -> None:
     """No representable money value is silently rounded in the Python facade."""
     store = _planless_store(
@@ -111,7 +88,9 @@ def test_finite_six_place_decimal_grants_are_forwarded_unchanged(amount: Decimal
 
     service.add_credits(USER_ID, amount, idempotency_key="grant:property")
 
-    assert store.add_credits.call_args.args[1] == amount
+    forwarded = store.add_credits.call_args.args[1]
+    assert isinstance(forwarded, Decimal)
+    assert forwarded == amount
 
 
 @pytest.mark.parametrize("amount", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), 0.1])
@@ -206,34 +185,6 @@ def test_run_billed_scopes_replay_keys_and_settles_actual_decimal_cost() -> None
     assert create_options.idempotency_key == "checkout:42:reserve"
     assert settle_options.idempotency_key == "checkout:42:settle"
     assert store.settle_lease.call_args.args[2] == actual
-
-
-def test_run_billed_releases_reservation_when_work_fails_before_settlement() -> None:
-    store = _planless_store(
-        create_lease=MagicMock(return_value=_successful_lease()),
-        settle_lease=MagicMock(),
-        release_lease=MagicMock(
-            return_value=ReleaseResult(
-                lease_id="lease-1",
-                user_id=USER_ID,
-                released=True,
-                reason="work_failed",
-            )
-        ),
-    )
-    service = CreditsService(store=cast(Any, store))
-
-    def fail() -> tuple[Any, Decimal]:
-        raise RuntimeError("provider timeout")
-
-    with pytest.raises(RuntimeError, match="provider timeout"):
-        service.run_billed(
-            USER_ID,
-            RunBilledOptions(estimate=Decimal("3"), do_work=fail, operation_key="job:timeout"),
-        )
-
-    store.release_lease.assert_called_once_with(USER_ID, "lease-1")
-    store.settle_lease.assert_not_called()
 
 
 def test_failed_refund_emits_failure_only_and_never_a_success_event() -> None:

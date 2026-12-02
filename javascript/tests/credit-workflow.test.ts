@@ -749,35 +749,6 @@ describe("credit lease workflow", () => {
     });
   });
 
-  it("releases the lease and rethrows when work fails", async () => {
-    const releaseLease = vi.fn().mockResolvedValue({ released: true, reason: "work_failed" });
-    const service = makeService({
-      getUserPlan: vi.fn().mockResolvedValue({
-        userId: "user-1",
-        planId: null,
-        planKey: null,
-        planLabel: null,
-        allowance: null,
-        entitlements: {},
-        creditPolicy: null,
-        admission: null,
-      }),
-      createLease: vi.fn().mockResolvedValue(leaseResult()),
-      releaseLease,
-      settleLease: vi.fn(),
-      listQuotaEvents: vi.fn().mockResolvedValue([]),
-    });
-
-    await expect(
-      service.runBilled("user-1", {
-        estimate: new PricingDecimal(10),
-        operationKey: "job:44",
-        doWork: vi.fn().mockRejectedValue(new Error("worker crashed")),
-      }),
-    ).rejects.toThrow("worker crashed");
-    expect(releaseLease).toHaveBeenCalledWith("user-1", "lease-1");
-  });
-
   it("preserves the work error when lease release also fails", async () => {
     const workError = new Error("worker crashed");
     const releaseLease = vi.fn().mockRejectedValue(new Error("release failed"));

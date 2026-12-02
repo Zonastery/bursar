@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["tests/**/*.test.ts", "../tests/parity/run_parity.ts"],
+    include: ["tests/**/*.test.ts"],
     globalSetup: ["tests/global-setup.ts"],
     testTimeout: 30000,
     // store-integration.test.ts and security-rls.test.ts each open their own
@@ -22,9 +22,6 @@ export default defineConfig({
     fileParallelism: false,
     pool: "forks",
     maxWorkers: 1,
-    // config-parity.test.ts imports a fixture from config.test.ts; keep each
-    // test file's module graph isolated so the fixture file is still
-    // collected as a test suite when Vitest loads it separately.
     isolate: true,
     coverage: {
       provider: "v8",

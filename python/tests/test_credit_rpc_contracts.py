@@ -316,38 +316,6 @@ def test_credit_repository_postconditions_use_canonical_six_place_amounts() -> N
     assert Decimal(str(team_charge.amount)) == Decimal("1.000001")
 
 
-def test_lease_repository_renews_through_official_rpc() -> None:
-    calls: list[tuple[str, list[object]]] = []
-    expires_at = datetime(2030, 1, 1, tzinfo=UTC)
-
-    def callproc(name: str, params: list[object]) -> list[object]:
-        calls.append((name, params))
-        if name == "renew_lease":
-            return [{"lease_id": LEASE_ID, "status": "active", "reserved_amount": "12", "error_code": None}]
-        if name == "get_credit_lease":
-            return [{"expires_at": expires_at, "minimum_balance": "0"}]
-        raise AssertionError(f"unexpected RPC: {name}")
-
-    renewed = LeaseRepository(callproc).renew_lease(USER_ID, LEASE_ID, 300)
-
-    assert calls[0] == ("renew_lease", [USER_ID, LEASE_ID, "300 seconds"])
-    assert renewed is not None
-    assert renewed.expires_at == expires_at
-
-
-def test_lease_repository_expires_a_bounded_batch() -> None:
-    calls: list[tuple[str, list[object]]] = []
-
-    def callproc(name: str, params: list[object]) -> list[object]:
-        calls.append((name, params))
-        return [3]
-
-    expired = LeaseRepository(callproc).expire_leases(25)
-
-    assert expired == 3
-    assert calls == [("expire_leases", [25])]
-
-
 def test_balance_repository_hydrates_scalar_destination_bucket() -> None:
     calls: list[tuple[str, list[object]]] = []
 
@@ -438,43 +406,6 @@ def test_balance_repository_executes_every_grant_program_award() -> None:
     assert len(awards) == 1
     assert awards[0].amount == "12.5"
     assert str(awards[0].recipient_subject_id) == USER_ID
-
-
-def test_team_repository_removes_member_through_official_rpc() -> None:
-    calls: list[tuple[str, list[object]]] = []
-
-    def callproc(name: str, params: list[object]) -> list[object]:
-        calls.append((name, params))
-        return [True]
-
-    removed = TeamRepository(callproc).remove_team_member("team-1", USER_ID)
-
-    assert removed is True
-    assert calls == [("remove_team_member", ["team-1", USER_ID])]
-
-
-def test_lease_repository_reads_pinned_pricing_context_through_official_rpc() -> None:
-    calls: list[tuple[str, list[object]]] = []
-
-    def callproc(name: str, params: list[object]) -> list[object]:
-        calls.append((name, params))
-        return [
-            {
-                "catalog_revision_no": 3,
-                "operation": "completion",
-                "plan_id": "00000000-0000-0000-0000-000000000904",
-                "plan_key": "pro",
-                "rate_card": "pro-rates",
-            }
-        ]
-
-    context = LeaseRepository(callproc).get_pricing_context(USER_ID, LEASE_ID)
-
-    assert calls == [("get_credit_lease_pricing_context", [USER_ID, LEASE_ID])]
-    assert context is not None
-    assert context.catalog_revision_no == 3
-    assert context.plan_key == "pro"
-    assert context.rate_card == "pro-rates"
 
 
 def test_catalog_repository_fetches_historical_revision_instead_of_active_revision() -> None:

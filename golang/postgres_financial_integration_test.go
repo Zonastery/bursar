@@ -320,6 +320,25 @@ func TestPostgresCheckoutTopupRefundFinancialInvariants(t *testing.T) {
 	if !balance.Balance.Equal(MustAmount("2469.135782")) {
 		t.Fatalf("top-up balance = %s, want 2469.135782", balance.Balance)
 	}
+	// Providers can redeliver the same payment under a new event ID. Event-level
+	// deduplication alone must not issue a second credit grant.
+	redeliveredPayment := payment
+	redeliveredPayment.EventID = "evt-" + runID + "-topup-redelivery"
+	redelivery, err := sdk.IngestBillingEvent(ctx, redeliveredPayment)
+	if err != nil || !redelivery.Handled {
+		t.Fatalf("payment identity redelivery = %+v, error = %v", redelivery, err)
+	}
+	balance, err = sdk.Credits.GetBalance(ctx, accountID)
+	if err != nil || !balance.Balance.Equal(MustAmount("2469.135782")) {
+		t.Fatalf("balance after payment identity redelivery = %s, error = %v; want 2469.135782", balance.Balance, err)
+	}
+	ledger, err := sdk.Credits.ListLedgerEntries(ctx, accountID, ListLedgerEntriesOptions{Limit: 10})
+	if err != nil || len(ledger.Items) != 1 || ledger.NextCursor != nil {
+		t.Fatalf("ledger after payment redelivery = %+v, error = %v; want one entry", ledger, err)
+	}
+	if !ledger.Items[0].Amount.Equal(MustAmount("2469.135782")) {
+		t.Fatalf("top-up ledger amount = %s, want 2469.135782", ledger.Items[0].Amount)
+	}
 	status, err := sdk.Commerce.GetCheckoutStatus(ctx, checkout.Intent.ID, actorID)
 	if err != nil || status.Status != CheckoutStatusSucceeded {
 		t.Fatalf("checkout status = %+v, error = %v", status, err)

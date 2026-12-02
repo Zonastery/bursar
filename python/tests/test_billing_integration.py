@@ -46,7 +46,7 @@ from bursar.billing.types import (
 from bursar.credits.service import CreditsService
 from bursar.errors import StoreError
 from tests.conftest import TEST_TENANT_ID
-from tests.dodo_fixtures import map_dodo_event
+from tests.dodo_fixtures import dodo_event_id, map_dodo_event
 
 pytestmark = [pytest.mark.integration]
 
@@ -3259,82 +3259,52 @@ class TestDodoBillingIntegration:
             )
         )
 
-        # subscription.active → subscription.created via Dodo mapper
-        asyncio.run(
-            map_dodo_event(
-                "subscription.active",
-                {
-                    "subscription_id": "sub_dodo_lifecycle",
-                    "status": "active",
-                    "product_id": DODO_PRODUCT_ID,
-                    "payment_frequency_interval": "Month",
-                    "payment_frequency_count": 1,
-                    "previous_billing_date": datetime.now(UTC).strftime(
-                        "%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)"
-                    ),
-                    "next_billing_date": (datetime.now(UTC) + timedelta(days=30)).strftime(
-                        "%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)"
-                    ),
-                },
-                USER_ID5,
-                {},
-                sink,
-            )
-        )
+        # The real payload has no data.id; its dates use JavaScript's date format.
+        payload = {
+            "subscription_id": "sub_dodo_lifecycle",
+            "status": "active",
+            "product_id": DODO_PRODUCT_ID,
+            "payment_frequency_interval": "Month",
+            "payment_frequency_count": 1,
+            "previous_billing_date": "Sat Jul 18 2026 05:15:24 GMT+0000 (Coordinated Universal Time)",
+            "next_billing_date": "Tue Aug 18 2026 05:15:24 GMT+0000 (Coordinated Universal Time)",
+        }
+        for _ in range(2):
+            asyncio.run(map_dodo_event("subscription.active", payload, USER_ID5, {}, sink))
 
         stored = bs.get_billing_subscription("dodo", "sub_dodo_lifecycle")
         assert stored is not None
         assert stored.status == "active"
         assert stored.interval == "month"
         assert stored.interval_count == 1
-        assert stored.current_period_start is not None
-        assert stored.current_period_start.startswith("202")
-        assert stored.current_period_end is not None
-        assert stored.current_period_end.startswith("202")
+        assert datetime.fromisoformat(stored.current_period_start) == datetime(2026, 7, 18, 5, 15, 24, tzinfo=UTC)
+        assert datetime.fromisoformat(stored.current_period_end) == datetime(2026, 8, 18, 5, 15, 24, tzinfo=UTC)
 
         plan = cm.get_user_plan(USER_ID5)
         assert plan.plan_id is not None
         assert plan.plan_assigned_at is not None
 
-    def test_duplicate_event_returns_duplicate(self, pg_database_url: str, pg_store: object) -> None:
-        bs, _, sink = _make_components(pg_database_url, pg_store)
-
-        sink.ingest_billing_event(
-            BillingEvent(
-                provider="dodo",
-                event_id="dodo:customer.created:cus_dodo_dup",
-                event_type=BillingEventType.customer_created,
-                occurred_at=_now(),
-                account_id=USER_ID5,
-                customer=BillingCustomerInfo(provider_customer_id="cus_dodo_dup"),
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                """
+                SELECT status, attempt_count
+                FROM bursar.billing_events
+                WHERE provider = 'dodo' AND provider_event_id = %s
+                """,
+                (dodo_event_id("subscription.active", "sub_dodo_lifecycle"),),
             )
-        )
-
-        asyncio.run(
-            map_dodo_event(
-                "subscription.active",
-                {"subscription_id": "sub_dodo_dup", "status": "active", "product_id": DODO_PRODUCT_ID},
-                USER_ID5,
-                {},
-                sink,
+            assert cursor.fetchall() == [("completed", 1)]
+            cursor.execute(
+                """
+                SELECT count(*)
+                FROM bursar.account_plan_assignments AS assignment
+                JOIN bursar.credit_accounts AS account ON account.id = assignment.account_id
+                WHERE account.subject_id = %s AND account.account_kind = 'personal'
+                """,
+                (USER_ID5,),
             )
-        )
-        subscription = bs.get_billing_subscription("dodo", "sub_dodo_dup")
-        assert subscription is not None
-        assert subscription.status == "active"
-
-        asyncio.run(
-            map_dodo_event(
-                "subscription.active",
-                {"subscription_id": "sub_dodo_dup", "status": "active", "product_id": DODO_PRODUCT_ID},
-                USER_ID5,
-                {},
-                sink,
-            )
-        )
-        subscription = bs.get_billing_subscription("dodo", "sub_dodo_dup")
-        assert subscription is not None
-        assert subscription.status == "active"
+            assert cursor.fetchone() == (1,)
 
     def test_multiple_events_distinct_ids(self, pg_database_url: str, pg_store: object) -> None:
         bs, _, sink = _make_components(pg_database_url, pg_store)
@@ -3350,74 +3320,34 @@ class TestDodoBillingIntegration:
             )
         )
 
-        asyncio.run(
-            map_dodo_event(
-                "subscription.active",
-                {"subscription_id": "sub_dodo_multi_1", "status": "active", "product_id": DODO_PRODUCT_ID},
-                USER_ID5,
-                {},
-                sink,
+        subscription_id = "sub_dodo_multi_1"
+        event_types = ("subscription.active", "subscription.renewed", "subscription.updated")
+        for event_type in event_types:
+            asyncio.run(
+                map_dodo_event(
+                    event_type,
+                    {"subscription_id": subscription_id, "status": "active", "product_id": DODO_PRODUCT_ID},
+                    USER_ID5,
+                    {},
+                    sink,
+                )
             )
-        )
-        asyncio.run(
-            map_dodo_event(
-                "subscription.renewed",
-                {"subscription_id": "sub_dodo_multi_1", "status": "active", "product_id": DODO_PRODUCT_ID},
-                USER_ID5,
-                {},
-                sink,
+
+        assert bs.get_billing_subscription("dodo", subscription_id) is not None
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                """
+                SELECT event.provider_event_id, event.event_type,
+                       payload.envelope->'subscription'->>'providerSubscriptionId'
+                FROM bursar.billing_events AS event
+                JOIN bursar.billing_event_payloads AS payload ON payload.event_id = event.id
+                WHERE event.provider = 'dodo' AND event.provider_event_id = ANY(%s)
+                """,
+                ([dodo_event_id(event_type, subscription_id) for event_type in event_types],),
             )
-        )
-        asyncio.run(
-            map_dodo_event(
-                "subscription.updated",
-                {"subscription_id": "sub_dodo_multi_1", "status": "active"},
-                USER_ID5,
-                {},
-                sink,
-            )
-        )
-
-        assert bs.get_billing_subscription("dodo", "sub_dodo_multi_1") is not None
-
-    def test_js_date_parsed_to_valid_iso(self, pg_database_url: str, pg_store: object) -> None:
-        bs, _, sink = _make_components(pg_database_url, pg_store)
-
-        sink.ingest_billing_event(
-            BillingEvent(
-                provider="dodo",
-                event_id="dodo:customer.created:cus_dodo_date",
-                event_type=BillingEventType.customer_created,
-                occurred_at=_now(),
-                account_id=USER_ID5,
-                customer=BillingCustomerInfo(provider_customer_id="cus_dodo_date"),
-            )
-        )
-
-        js_date = datetime.now(UTC).strftime("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)")
-        js_date_future = (datetime.now(UTC) + timedelta(days=30)).strftime(
-            "%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)"
-        )
-
-        asyncio.run(
-            map_dodo_event(
-                "subscription.active",
-                {
-                    "subscription_id": "sub_dodo_date",
-                    "status": "active",
-                    "product_id": DODO_PRODUCT_ID,
-                    "previous_billing_date": js_date,
-                    "next_billing_date": js_date_future,
-                },
-                USER_ID5,
-                {},
-                sink,
-            )
-        )
-
-        sub = bs.get_billing_subscription("dodo", "sub_dodo_date")
-        assert sub is not None
-        assert sub.current_period_start is not None
-        assert sub.current_period_start.startswith("202")
-        assert sub.current_period_end is not None
-        assert sub.current_period_end.startswith("202")
+            assert set(cursor.fetchall()) == {
+                (dodo_event_id("subscription.active", subscription_id), "subscription.created", subscription_id),
+                (dodo_event_id("subscription.renewed", subscription_id), "subscription.renewed", subscription_id),
+                (dodo_event_id("subscription.updated", subscription_id), "subscription.updated", subscription_id),
+            }

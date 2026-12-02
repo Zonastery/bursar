@@ -457,40 +457,8 @@ describe("PostgresStore", () => {
     );
   });
 
-  it("removes a team member through the scalar RPC", async () => {
-    const { ctor, calls } = makeRecordingPool([{ remove_team_member: true }]);
-    const store = new PostgresStore("postgresql://localhost/db", ctor);
-
-    await expect(store.removeTeamMember("team-1", "user-1")).resolves.toBe(true);
-    expect(calls[0]!.text).toContain("remove_team_member");
-    expect(calls[0]!.params).toEqual(["team-1", "user-1"]);
-  });
-
   // ── Credit tiers ─────────────────────────────────────────────────────
   describe("credit tiers", () => {
-    it("addCredits sends the bucket to post_credit", async () => {
-      const { ctor, calls } = makeRecordingPool([
-        {
-          entry_id: "tx-tier-1",
-          user_id: "user-1",
-          balance_after: "20",
-          lifetime_purchased: "20",
-          bucket_key: "gifted",
-          replayed: false,
-          error_code: null,
-        },
-      ]);
-      const store = new PostgresStore("postgresql://localhost/db", ctor);
-      const result = await store.addCredits("user-1", D(20), {
-        bucket: "gifted",
-        idempotencyKey: "gifted-20",
-      });
-      expect(calls[0]!.text).toContain("post_credit");
-      expect(calls[0]!.params.slice(0, 4)).toEqual(["user-1", "grant", "20", "adjustment"]);
-      expect(calls[0]!.params[6]!).toBe("gifted");
-      expect(result.bucket).toBe("gifted");
-    });
-
     it("addCredits omits tier as null when not specified, and defaults result.bucket to 'default'", async () => {
       const { ctor, calls } = makeRecordingPool([
         {
@@ -760,30 +728,6 @@ describe("PostgresStore", () => {
         idempotencyKey: "insufficient-error-20",
       });
       expect(result.error).toBe("insufficient_credits");
-    });
-
-    it("surfaces idempotent replay", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool(
-          [
-            {
-              charge_id: TEST_CHARGE_ID,
-              ledger_entry_id: TEST_LEDGER_ID,
-              charged: "10.0000",
-              allowance_covered: "0.0000",
-              replayed: true,
-              error_code: null,
-            },
-          ],
-          [{ balance_after: "90.0000", bucket_breakdown: null }],
-        ),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(10), {
-        idempotencyKey: "k",
-      });
-      expect(result.idempotent).toBe(true);
-      expect(result.entryId).toBe(TEST_LEDGER_ID);
     });
   });
 

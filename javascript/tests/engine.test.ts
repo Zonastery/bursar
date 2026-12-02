@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { BursarConfigData } from "../src/config.js";
 import { PricingEngine } from "../src/engine.js";
 import { ConfigError } from "../src/errors.js";
-import { baseConfig } from "./config.test.js";
+import { baseConfig } from "./helpers/config-fixture.js";
 
 function mutableConfig(): BursarConfigData {
   return structuredClone(baseConfig());
