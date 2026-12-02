@@ -52,5 +52,5 @@ jobs:
         working-directory: javascript
         run: |
           for iteration in $(seq 1 "$BURSAR_RACE_ITERATIONS"); do
-            bunx --no-install vitest run tests/store-integration.test.ts tests/billing-integration.test.ts -t concurrent
+            bun run test:concurrency
           done

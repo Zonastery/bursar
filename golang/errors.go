@@ -40,6 +40,7 @@ const (
 	ErrorCodeExpression                     ErrorCode = "EXPRESSION_ERROR"
 	ErrorCodeFeatureNotEntitled             ErrorCode = "FEATURE_NOT_ENTITLED"
 	ErrorCodeInsufficientCredits            ErrorCode = "INSUFFICIENT_CREDITS"
+	ErrorCodeIdempotencyConflict            ErrorCode = "IDEMPOTENCY_CONFLICT"
 	ErrorCodeLeaseExpired                   ErrorCode = "LEASE_EXPIRED"
 	ErrorCodeLeaseNotFound                  ErrorCode = "LEASE_NOT_FOUND"
 	ErrorCodeOperationNotAllowed            ErrorCode = "OPERATION_NOT_ALLOWED"

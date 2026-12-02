@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { evaluateExpression } from "../dist/expr.js";
+import { evaluateExpression, quantizeMoney } from "../dist/expr.js";
 import { loadConfigFromDict } from "../dist/config.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../");
@@ -9,7 +9,7 @@ const expressions = {};
 for (const c of JSON.parse(readFileSync(resolve(root, "tests/parity/expression_cases.json")))
   .expression_cases) {
   try {
-    expressions[c.name] = evaluateExpression(c.expr, c.vars ?? {}).toFixed(4);
+    expressions[c.name] = quantizeMoney(evaluateExpression(c.expr, c.vars ?? {})).toFixed(6);
   } catch {
     expressions[c.name] = "error";
   }

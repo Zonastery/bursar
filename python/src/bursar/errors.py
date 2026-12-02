@@ -37,6 +37,7 @@ BURSAR_ERROR_CODES = frozenset(
         "EXPRESSION_ERROR",
         "FEATURE_NOT_ENTITLED",
         "INSUFFICIENT_CREDITS",
+        "IDEMPOTENCY_CONFLICT",
         "LEASE_EXPIRED",
         "LEASE_NOT_FOUND",
         "OPERATION_NOT_ALLOWED",
@@ -45,6 +46,7 @@ BURSAR_ERROR_CODES = frozenset(
         "PROVIDER_RESPONSE_INVALID",
         "QUOTA_EXCEEDED",
         "REFUND_REJECTED",
+        "STALE_QUOTE",
         "STORE_CLOSED",
         "STORE_ERROR",
         "STORE_TIMEOUT",
@@ -247,6 +249,21 @@ class StoreClosedError(StoreError, RuntimeError):
     """The application attempted to use a store after closing it."""
 
     code = "STORE_CLOSED"
+    category: BursarErrorCategory = "conflict"
+
+
+class StaleQuoteError(CreditError):
+    """The plan or catalog changed before a priced operation committed."""
+
+    code = "STALE_QUOTE"
+    category: BursarErrorCategory = "conflict"
+    retryable = True
+
+
+class IdempotencyConflictError(CreditError):
+    """A stable key was reused for a different operation."""
+
+    code = "IDEMPOTENCY_CONFLICT"
     category: BursarErrorCategory = "conflict"
 
 

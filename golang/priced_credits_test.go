@@ -2,8 +2,11 @@ package bursar
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type pricedCreditsStoreStub struct {
@@ -160,7 +163,7 @@ func TestMetricPricedCreditMethodsUseCatalogAndLeaseSnapshots(t *testing.T) {
 		if store.settleOptions.IdempotencyKey != "lease:lease-1:settle" {
 			t.Fatalf("settle idempotency key = %q", store.settleOptions.IdempotencyKey)
 		}
-		if store.settleOptions.Metadata["breakdown_total"] != "0.006" {
+		if store.settleOptions.Metadata["breakdownTotal"] != "0.006000" {
 			t.Fatalf("settle metadata = %#v", store.settleOptions.Metadata)
 		}
 	})
@@ -195,7 +198,7 @@ func TestMetricPricedCreditMethodsUseCatalogAndLeaseSnapshots(t *testing.T) {
 		}
 		assertAmount(t, result.Amount, "0.004000")
 		assertAmount(t, store.teamAmount, "0.004000")
-		if store.teamOptions.Operation != "completion" || store.teamOptions.Metadata["breakdown_total"] != "0.004" {
+		if store.teamOptions.Operation != "completion" || store.teamOptions.Metadata["breakdownTotal"] != "0.004000" {
 			t.Fatalf("team options = %#v", store.teamOptions)
 		}
 	})
@@ -346,5 +349,60 @@ func assertAmount(t *testing.T, got Amount, want string) {
 	t.Helper()
 	if expected := MustAmount(want); !got.Equal(expected) {
 		t.Fatalf("amount = %s, want %s", got, expected)
+	}
+}
+
+func TestTeamMetadataUsesCanonicalWireValues(t *testing.T) {
+	metadata, err := pricedTeamMetadata(UsageMetrics{Operation: "op", Measures: map[string]Amount{"n": MustAmount("1.2000")}, Dimensions: map[string]any{"string": "1.00", "bool": true, "number": MustAmount("2.300")}}, CostBreakdown{Total: MustAmount("0")}, "key", CreditMetadata{"operation": "spoof"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	measures := metadata["measures"].(map[string]string)
+	dimensions := metadata["dimensions"].(map[string]any)
+	if metadata["operation"] != "op" || metadata["breakdownTotal"] != "0.000000" || measures["n"] != "1.2" || dimensions["string"] != "1.00" || dimensions["bool"] != true || dimensions["number"] != "2.3" {
+		t.Fatalf("metadata = %#v", metadata)
+	}
+}
+
+func TestLeaseReplayRejectsTerminalStatus(t *testing.T) {
+	result, err := createLeaseResultFromRows("user", BillingModeStrict, map[string]any{"status": "settled"}, AvailableResult{}, nil)
+	if err != nil || result.ErrorCode != "settled_lease" || result.LeaseID != "" {
+		t.Fatalf("result = %#v, error = %v", result, err)
+	}
+}
+
+func TestFreshQuoteRetriesOnlyOnceOnStalePricing(t *testing.T) {
+	store := &pricedCreditsStoreStub{active: &CatalogRevision{ID: "v1", Version: 1, Config: pricedCreditsCatalog("pro", "0.01")}}
+	catalog, err := NewCatalogService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	_, err = withFreshQuote(context.Background(), catalog, func() (int, error) {
+		attempts++
+		return 0, NewStoreError("stale", ErrorOptions{Cause: &pgconn.PgError{Code: "PZ003"}})
+	})
+	if err == nil || attempts != 2 || store.activeCalls != 1 {
+		t.Fatalf("attempts=%d refreshes=%d error=%v", attempts, store.activeCalls, err)
+	}
+}
+
+func TestRatedMetadataAliases(t *testing.T) {
+	metadata := CreditMetadata{"reference_id": "42", "referenceId": "42", "trace_id": "0123456789abcdef0123456789abcdef"}
+	if err := validateMetadataAliases(metadata); err != nil {
+		t.Fatal(err)
+	}
+	wire := callerMetadata(metadata, true)
+	if wire["referenceId"] != "42" || wire["traceId"] != metadata["trace_id"] {
+		t.Fatalf("wire metadata = %#v", wire)
+	}
+	metadata["referenceId"] = "different"
+	if err := validateMetadataAliases(metadata); err == nil {
+		t.Fatal("expected conflicting aliases to fail")
+	}
+	for _, value := range []CreditMetadata{{"traceId": "bad"}, {"spanId": "bad"}, {"providerRequestId": strings.Repeat("x", 513)}, {"referenceId": 3}} {
+		if err := validateMetadataAliases(value); err == nil {
+			t.Fatalf("accepted invalid metadata %#v", value)
+		}
 	}
 }

@@ -16,6 +16,7 @@ import type {
   DailySpendRow,
   DeductionResult,
   DeductWithAllowanceOptions,
+  ExpectedPricingContext,
   ExecuteGrantProgramRequest,
   GrantProgramAwardResult,
   GetUserPlanResult,
@@ -67,7 +68,7 @@ export interface OperationUsageOptions {
 }
 
 /** Options for atomically acquiring a lease. */
-export interface CreateLeaseOptions extends OperationUsageOptions {
+export interface CreateLeaseOptions extends OperationUsageOptions, ExpectedPricingContext {
   /**
    * Replay-safe acquisition key. Supplying the same key with the same request
    * returns the original lease; conflicting reuse is rejected.
@@ -80,6 +81,9 @@ export interface CreateLeaseOptions extends OperationUsageOptions {
   ttlSeconds?: number;
   metadata?: CreditMetadata | null;
 }
+
+/** Store-level team debit options, including the optional priced quote guard. */
+export interface DeductTeamStoreOptions extends DeductTeamOptions, ExpectedPricingContext {}
 
 /** Options for replay-safe team creation. */
 export interface CreateTeamOptions {
@@ -371,7 +375,7 @@ export abstract class CreditStore {
     _teamId: string,
     _userId: string,
     _amount: Decimal,
-    _options: DeductTeamOptions,
+    _options: DeductTeamStoreOptions,
   ): Promise<TeamDeductionResult> {
     throw new CapabilityNotSupportedError("deductTeam is not supported by this store");
   }
