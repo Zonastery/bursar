@@ -7,6 +7,9 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, inject, vi } from "vitest";
 import { Decimal } from "decimal.js";
 import pg from "pg";
+import { createHmac } from "node:crypto";
+import DodoPayments from "dodopayments";
+import { DodoProvider } from "../src/providers/dodo/provider.js";
 import { PostgresStore } from "../src/credits/postgres/store.js";
 import { CreditsService } from "../src/credits/service.js";
 import { PostgresBillingStore, BillingService, BillingEventType } from "../src/billing/index.js";
@@ -18,7 +21,7 @@ import type {
 } from "../src/billing/index.js";
 import type { PaymentProvider } from "../src/providers/types.js";
 import { TEST_TENANT_ID, applyMigrations, truncateBursarTables } from "./helpers/bootstrap.js";
-import { mapDodoEvent } from "./helpers/dodo-fixtures.js";
+import { dodoEventId, mapDodoEvent } from "./helpers/dodo-fixtures.js";
 
 const DATABASE_URL = inject("DATABASE_URL");
 
@@ -1212,23 +1215,53 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       customer: { providerCustomerId: "cus_dodo_lifecycle" },
     });
 
-    // Step 2: subscription.active → subscription.created via Dodo mapper
-    // Payload has no data.id and JS toString dates — realistic Dodo payload
-    await mapDodoEvent(
-      "subscription.active",
-      {
+    // Exercise the official local signature verifier and the real event mapper.
+    // The subscription payload intentionally has no data.id and uses JS dates.
+    const secret = Buffer.from("bursar-test-webhook-secret");
+    const webhookKey = `whsec_${secret.toString("base64")}`;
+    const rawBody = JSON.stringify({
+      type: "subscription.active",
+      timestamp: "2026-07-18T05:15:24.000Z",
+      data: {
         subscription_id: "sub_dodo_lifecycle",
         status: "active",
         product_id: dodoProductId,
         payment_frequency_interval: "Month",
         payment_frequency_count: 1,
-        previous_billing_date: new Date().toString(),
-        next_billing_date: new Date(Date.now() + 86400000 * 30).toString(),
+        previous_billing_date: new Date("2026-07-18T05:15:24.000Z").toString(),
+        next_billing_date: new Date("2026-08-18T05:15:24.000Z").toString(),
+        metadata: { bursar_account_id: USER_ID5 },
       },
-      USER_ID5,
-      {},
-      bm,
-    );
+    });
+    const webhookId = "msg_dodo_lifecycle";
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac("sha256", secret)
+      .update(`${webhookId}.${timestamp}.${rawBody}`)
+      .digest("base64");
+    const request = {
+      rawBody,
+      headers: {
+        "webhook-id": webhookId,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": `v1,${signature}`,
+      },
+    };
+    const client = new DodoPayments({ bearerToken: "test-token" });
+    const provider = new DodoProvider({ getClient: () => client, webhookKey, eventSink: bm });
+    const ingest = vi.spyOn(bm, "ingestBillingEvent");
+    const invalidRequest = {
+      ...request,
+      headers: { ...request.headers, "webhook-signature": "v1,invalid" },
+    };
+    expect((await provider.handleWebhook(invalidRequest)).received).toBe(false);
+    expect(ingest).not.toHaveBeenCalled();
+    expect((await provider.handleWebhook(request)).received).toBe(true);
+    expect((await provider.handleWebhook(request)).received).toBe(true);
+    expect(ingest).toHaveBeenCalledTimes(2);
+    await expect(ingest.mock.results[1]!.value).resolves.toMatchObject({
+      handled: true,
+      action: "duplicate",
+    });
 
     // Verify subscription was created
     const stored = await bs.getBillingSubscription("dodo", "sub_dodo_lifecycle");
@@ -1236,9 +1269,8 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(stored!.status).toBe("active");
     expect(stored!.interval).toBe("month");
     expect(stored!.intervalCount).toBe(1);
-    // Dates should be valid ISO 8601 (not raw JS toString)
-    expect(stored!.currentPeriodStart).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(stored!.currentPeriodEnd).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(stored!.currentPeriodStart).toBe("2026-07-18T05:15:24.000Z");
+    expect(stored!.currentPeriodEnd).toBe("2026-08-18T05:15:24.000Z");
 
     // Verify plan was provisioned
     const plan = await cm.getUserPlan(USER_ID5);
@@ -1270,40 +1302,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect((await cm.getUserPlan(USER_ID5)).planId).not.toBeNull();
   });
 
-  it("dodo: duplicate event ID returns duplicate via event mapper (regression: no rawId collision)", async () => {
-    const { bs, bm } = await makePgComponents(pool);
-
-    // First call — should succeed
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_dup",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-    expect((await bs.getBillingSubscription("dodo", "sub_dodo_dup"))?.status).toBe("active");
-
-    // Second call with same payload — should be handled as duplicate (not error)
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_dup",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    // Subscription should still be active (not overwritten by duplicate)
-    expect((await bs.getBillingSubscription("dodo", "sub_dodo_dup"))?.status).toBe("active");
-  });
-
   it("dodo: multiple subscription events with distinct IDs all succeed (regression: original Bug 1)", async () => {
     const { bs, bm } = await makePgComponents(pool);
 
@@ -1317,80 +1315,43 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       customer: { providerCustomerId: "cus_dodo_multi" },
     });
 
-    // Three different subscription events — each should produce a unique event ID
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_multi_1",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
+    const events = [
+      ["subscription.active", "subscription.created"],
+      ["subscription.renewed", "subscription.renewed"],
+      ["subscription.updated", "subscription.updated"],
+    ] as const;
+    for (const [providerType] of events) {
+      await mapDodoEvent(
+        providerType,
+        { subscription_id: "sub_dodo_multi_1", status: "active", product_id: dodoProductId },
+        USER_ID5,
+        {},
+        bm,
+      );
+    }
+
+    const eventIds = events.map(([providerType]) => dodoEventId(providerType, "sub_dodo_multi_1"));
+    const persisted = await pool.query<{
+      provider_event_id: string;
+      event_type: string;
+      status: string;
+    }>(
+      `SELECT provider_event_id, event_type, status FROM bursar.billing_events
+       WHERE tenant_id = $1::uuid AND provider = 'dodo' AND provider_environment = 'test'
+         AND provider_event_id = ANY($2::text[])`,
+      [TEST_TENANT_ID, eventIds],
     );
-    await mapDodoEvent(
-      "subscription.renewed",
-      {
-        subscription_id: "sub_dodo_multi_1",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
+    expect(persisted.rows).toHaveLength(3);
+    expect(persisted.rows).toEqual(
+      expect.arrayContaining(
+        events.map(([providerType, eventType]) => ({
+          provider_event_id: dodoEventId(providerType, "sub_dodo_multi_1"),
+          event_type: eventType,
+          status: "completed",
+        })),
+      ),
     );
-    await mapDodoEvent(
-      "subscription.updated",
-      { subscription_id: "sub_dodo_multi_1", status: "active" },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    // All three should have created billing_events entries without collisions
-    const sub = await bs.getBillingSubscription("dodo", "sub_dodo_multi_1");
-    expect(sub).not.toBeNull();
-  });
-
-  it("dodo: dates in JS toString() format stored as valid timestamptz (regression: Bug 2)", async () => {
-    const { bs, bm } = await makePgComponents(pool);
-
-    await bm.ingestBillingEvent({
-      provider: "dodo",
-      eventId: "evt_dodo_date_cus",
-      eventType: "customer.created",
-      occurredAt: new Date().toISOString(),
-      accountId: USER_ID5,
-      customer: { providerCustomerId: "cus_dodo_date" },
-    });
-
-    // Use JS toString() dates — the exact format Dodo sends
-    const jsDate = new Date().toString();
-    const jsDateFuture = new Date(Date.now() + 86400000 * 30).toString();
-
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_date",
-        status: "active",
-        product_id: dodoProductId,
-        previous_billing_date: jsDate,
-        next_billing_date: jsDateFuture,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    const sub = await bs.getBillingSubscription("dodo", "sub_dodo_date");
-    expect(sub).not.toBeNull();
-    // Must be valid ISO 8601, not the raw JS toString format
-    expect(sub!.currentPeriodStart).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(sub!.currentPeriodEnd).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    // Verify stored timestamps are parseable by Postgres (would error if not)
-    expect(() => new Date(sub!.currentPeriodStart!).toISOString()).not.toThrow();
-    expect(() => new Date(sub!.currentPeriodEnd!).toISOString()).not.toThrow();
+    expect(await bs.getBillingSubscription("dodo", "sub_dodo_multi_1")).not.toBeNull();
   });
 
   it("sync offers adds new", async () => {

@@ -106,6 +106,8 @@ bursar config quote ./bursar.yaml --operation export_report # calculate offline
 bursar config schema                     # print the config JSON Schema
 ```
 
+Configuration files accept one JSON or YAML document with string mapping keys. Duplicate keys, YAML aliases, and YAML version directives are rejected. Quote monetary amounts to preserve their exact decimal value.
+
 JavaScript developers can run `npx bursar-config init`, `npx bursar-config validate`, and `npx bursar-config quote` locally.
 
 Then select the database-backed financial namespace:

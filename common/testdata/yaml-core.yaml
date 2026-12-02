@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json
+# Start with a small credit grant and a single priced operation.
+version: 1
+catalog:
+  default_plan: on
+credits:
+  on_signup: "20"
+pricing:
+  operations:
+    export_report:
+      charge:
+        type: flat
+        amount: "2"
+plans:
+  on:
+    display_name: 2025-01-01
+    rank: 012
+    allowed_operations: [export_report]

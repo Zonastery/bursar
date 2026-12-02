@@ -119,3 +119,13 @@ func TestScopeScalarProviderBindingsOnlyAtPublicationBoundary(t *testing.T) {
 		t.Fatalf("scalar bindings were not scoped: %#v", stripe)
 	}
 }
+
+func TestNormalizeRejectsInlineRootCardConflict(t *testing.T) {
+	raw := map[string]any{"pricing": map[string]any{
+		"operations": map[string]any{"report": map[string]any{"charge": map[string]any{"type": "flat", "amount": "2"}}},
+		"rate_cards": map[string]any{"custom": map[string]any{"operations": map[string]any{"report": map[string]any{}}}},
+	}}
+	if err := normalizeCatalog(raw, ""); err == nil {
+		t.Fatal("expected conflicting prices to be rejected")
+	}
+}

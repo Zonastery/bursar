@@ -512,3 +512,17 @@ def test_null_rate_card_matches_omitted_default() -> None:
     explicit = canonical_bursar_config_dict({**base, "plans": {"free": {"display_name": "Free", "rate_card": None}}})
     assert omitted == explicit
     assert omitted["plans"]["free"]["rate_card"] == "custom"
+
+
+def test_inline_charge_conflicts_with_root_card() -> None:
+    from bursar.config.authoring import normalize_config
+    from bursar.errors import ConfigError
+
+    data = {
+        "pricing": {
+            "operations": {"report": {"charge": {"type": "flat", "amount": "2"}}},
+            "rate_cards": {"custom": {"operations": {"report": {}}}},
+        }
+    }
+    with pytest.raises(ConfigError, match=r"pricing.operations.report.charge conflicts"):
+        normalize_config(data)

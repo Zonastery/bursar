@@ -1022,7 +1022,7 @@ AS $$
             bucket.account_id,
             jsonb_object_agg(
                 bucket.bucket_key,
-                bucket.amount
+                bucket.amount::text
                 ORDER BY bucket.bucket_key
             ) AS bucket_breakdown
         FROM (
@@ -1100,7 +1100,8 @@ RETURNS TABLE (
     catalog_revision_no bigint,
     plan_id uuid,
     plan_key text,
-    rate_card text
+    rate_card text,
+    operation text
 )
 LANGUAGE sql
 STABLE
@@ -1111,7 +1112,8 @@ AS $$
         revision.revision_no,
         lease.plan_id,
         plan.plan_key,
-        plan.rate_card
+        plan.rate_card,
+        lease.operation
     FROM bursar.credit_leases AS lease
     JOIN bursar.credit_accounts AS account
       ON account.id = lease.account_id

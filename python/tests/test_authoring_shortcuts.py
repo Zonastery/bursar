@@ -29,15 +29,19 @@ def test_single_nonstandard_card_is_inferred_and_inline_charge_fills_it() -> Non
 
 def test_inline_is_base_for_roots_and_explicit_inherited_price_wins() -> None:
     raw = catalog()
+    price = {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "3"}}}
     raw["pricing"]["rate_cards"] = {
-        "basic": {
-            "operations": {"report": {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "3"}}}}
-        },
-        "premium": {"extends": "basic"},
+        "basic": {"operations": {}},
+        "premium": {"extends": "basic", "operations": {"report": price}},
         "other": {"operations": {}},
     }
     with pytest.raises(ConfigError):
         canonical_bursar_config_dict(raw)
+    conflicting = deepcopy(raw)
+    conflicting["plans"]["free"]["rate_card"] = "basic"
+    conflicting["pricing"]["rate_cards"]["basic"]["operations"]["report"] = price
+    with pytest.raises(ConfigError, match=r"pricing.operations.report.charge conflicts"):
+        canonical_bursar_config_dict(conflicting)
     raw["plans"]["free"]["rate_card"] = "premium"
     config = canonical_bursar_config_dict(raw)
     engine = PricingEngine.from_dict(config)

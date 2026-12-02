@@ -4,16 +4,22 @@ import {
   ConcurrencyLimitError,
   ConfigError,
   FeatureNotEntitledError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
   LeaseExpiredError,
   LeaseNotFoundError,
   OperationNotAllowedError,
   QuotaExceededError,
   StoreError,
+  StaleQuoteError,
 } from "../errors.js";
 
 export function raiseLeaseError(error: string, userId: string, amount: Decimal): never {
   switch (error) {
+    case "idempotency_conflict":
+      throw new IdempotencyConflictError(
+        `Idempotency key conflicts with a prior request. user=${userId}`,
+      );
     case "max_concurrent_reached":
       throw new ConcurrencyLimitError(`Concurrency limit reached. user=${userId}`);
     case "quota_exceeded":
@@ -33,6 +39,7 @@ export function raiseLeaseError(error: string, userId: string, amount: Decimal):
       throw new LeaseNotFoundError(`Lease not found. user=${userId}`);
     case "released_lease":
     case "settled_lease":
+    case "settling_lease":
       throw new LeaseNotFoundError(`Lease is already finalized. user=${userId}`);
     case "policy_mismatch":
       throw new ConfigError(`Invalid operation policy. user=${userId}`);
@@ -48,6 +55,12 @@ export function raiseLeaseError(error: string, userId: string, amount: Decimal):
 
 export function raiseDeductError(error: string, userId: string, cost: Decimal): never {
   switch (error) {
+    case "idempotency_conflict":
+      throw new IdempotencyConflictError(
+        `Idempotency key conflicts with a prior request. user=${userId}`,
+      );
+    case "stale_quote":
+      throw new StaleQuoteError(`Pricing changed; retry the deduction. user=${userId}`);
     case "quota_exceeded":
       throw new QuotaExceededError(`Usage quota exceeded. user=${userId}`);
     case "feature_not_entitled":

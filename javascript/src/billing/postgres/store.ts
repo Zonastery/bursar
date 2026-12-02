@@ -1,3 +1,4 @@
+import { PricingDecimal } from "../../pricing-decimal.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import type { JsonObject, PostgresValue } from "../../shared/json.js";
@@ -82,7 +83,7 @@ const BillingCreditPostingRowSchema = z
     balance_after: z
       .union([z.string(), z.number(), z.instanceof(Decimal)])
       .nullable()
-      .transform((value) => (value === null ? null : new Decimal(value))),
+      .transform((value) => (value === null ? null : new PricingDecimal(value))),
     replayed: pgBoolean,
     error_code: z.string().min(1).nullable(),
   })
@@ -678,10 +679,10 @@ export class PostgresBillingStore extends BillingStore {
       throw new TypeError("amountMinor must be a non-negative safe integer");
     }
     const unitAmount = topupConfig.amountMinor;
-    if (unitAmount <= 0 || amountMinor % unitAmount !== 0) return new Decimal(0);
+    if (unitAmount <= 0 || amountMinor % unitAmount !== 0) return new PricingDecimal(0);
     const quantity = amountMinor / unitAmount;
     if (quantity < topupConfig.minQuantity || quantity > topupConfig.maxQuantity) {
-      return new Decimal(0);
+      return new PricingDecimal(0);
     }
     return topupConfig.creditsPerUnit.mul(quantity);
   }

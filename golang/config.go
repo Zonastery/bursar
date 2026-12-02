@@ -555,10 +555,29 @@ func decodeJSONValue(decoder *json.Decoder) (any, error) {
 // and duplicate mapping keys before applying the same schema and semantics as
 // JSON input.
 func LoadConfigYAML(data []byte) (*BursarConfig, error) {
+	// Version directives only occur in the header before document content.
+	for _, line := range strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "%YAML") && (len(line) == 5 || strings.ContainsAny(line[5:6], " \t\r")) {
+			return nil, newConfigError("YAML version directives are not supported", nil)
+		}
+		if !strings.HasPrefix(line, "%") {
+			break
+		}
+	}
 	var node yaml.Node
-	if err := yaml.Unmarshal(data, &node); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&node); err != nil {
 		return nil, newConfigError("invalid YAML configuration", err)
 	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, newConfigError("configuration must contain a single YAML document", err)
+	}
+	normalizeYAMLScalars(&node)
 	if err := validateYAMLNode(&node); err != nil {
 		return nil, err
 	}
@@ -618,6 +637,32 @@ func validateConfigStructure(data map[string]any) error {
 	return nil
 }
 
+// yaml.v3 resolves timestamps and legacy leading-zero octal using YAML 1.1
+// rules. Normalize implicit scalars to YAML 1.2 core before validation.
+func normalizeYAMLScalars(node *yaml.Node) {
+	if node.Kind == yaml.ScalarNode {
+		if node.Tag == "!!timestamp" && node.Style&yaml.TaggedStyle == 0 {
+			node.Tag = "!!str"
+		} else if node.Tag == "!!int" {
+			value := node.Value
+			sign := ""
+			if strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") {
+				sign, value = value[:1], value[1:]
+			}
+			if len(value) > 1 && value[0] == '0' && value[1] >= '0' && value[1] <= '9' {
+				value = strings.TrimLeft(value, "0")
+				if value == "" {
+					value = "0"
+				}
+				node.Value = sign + value
+			}
+		}
+	}
+	for _, child := range node.Content {
+		normalizeYAMLScalars(child)
+	}
+}
+
 func validateYAMLNode(node *yaml.Node) error {
 	if node == nil {
 		return newConfigError("configuration must be an object", nil)
@@ -628,6 +673,17 @@ func validateYAMLNode(node *yaml.Node) error {
 			if err := validateYAMLNode(child); err != nil {
 				return err
 			}
+		}
+	case yaml.ScalarNode:
+		switch node.Tag {
+		case "!!str", "!!null", "!!bool", "!!int":
+		case "!!float":
+			lower := strings.ToLower(node.Value)
+			if strings.Contains(lower, ".inf") || strings.Contains(lower, ".nan") {
+				return newConfigError("YAML configuration must contain JSON values", nil)
+			}
+		default:
+			return newConfigError("YAML configuration must contain JSON values", nil)
 		}
 	case yaml.AliasNode:
 		return newConfigError("YAML aliases are not supported in configuration", nil)
@@ -1105,12 +1161,13 @@ func parseBursarConfig(raw map[string]any) (*BursarConfig, error) {
 			return nil, err
 		}
 	}
-	if pricing != nil {
-		for policyKey, policy := range admission.Policies {
-			for operation := range policy.Operations {
-				if _, exists := pricing.Operations[operation]; !exists {
-					return nil, newConfigError(fmt.Sprintf("admission policy '%s' references unknown operation %s", policyKey, operation), nil)
-				}
+	for policyKey, policy := range admission.Policies {
+		for operation := range policy.Operations {
+			if pricing == nil {
+				return nil, newConfigError(fmt.Sprintf("admission policy '%s' references unknown operation %s", policyKey, operation), nil)
+			}
+			if _, exists := pricing.Operations[operation]; !exists {
+				return nil, newConfigError(fmt.Sprintf("admission policy '%s' references unknown operation %s", policyKey, operation), nil)
 			}
 		}
 	}

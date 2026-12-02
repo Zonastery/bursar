@@ -8,6 +8,32 @@ page after the Python and TypeScript packages are published successfully.
 
 See the [comparison with 2.1.1](https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD).
 
+### Changed
+
+- Reject duplicate pricing definitions and invalid rollout fields. Usage
+  operations must match the operation specified for a reservation or
+  affordability check.
+- Publish the exact npm tarball and Python wheel exercised by package smoke,
+  together with the source distribution from which the wheel was built. Release
+  recovery runs the checks against the original tag.
+- Priced personal and team receipt metadata uses canonical decimal text for measures, fixed
+  six-place totals, and retains boolean dimension types. String dimensions remain
+  distinct from numeric dimensions.
+
+### Fixed
+
+- Preserve free team receipts and reserved credit buckets, correct ledger
+  pagination, and retain decimal precision when reading monetary values.
+- Reject stale priced writes in the JavaScript, Python, and Go SDKs and reprice once where
+  possible. This covers immediate deductions, metric reservations, usage
+  recording, and team operations.
+
+### Database rollout
+
+- Baseline SQL migrations have changed, including their checksums. Use a fresh
+  Bursar schema or plan a separate upgrade for existing installations. Do not
+  reapply the revised baseline to an existing schema.
+
 ## [2.1.1] - 2026-11-28
 
 ### Fixed

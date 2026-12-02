@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { LeaseNotFoundError } from "../src/errors.js";
+import { LeaseNotFoundError, StaleQuoteError } from "../src/errors.js";
 import { CatalogRuntime } from "../src/credits/catalog-runtime.js";
 import { PricingEngine } from "../src/engine.js";
 import type { CreditStore } from "../src/credits/store.js";
@@ -61,10 +61,27 @@ function testStore(value: Partial<CreditStore>): CreditStore {
 }
 
 describe("CatalogRuntime lease pricing", () => {
+  it("retries a confirmed stale quote only once, even with cache TTL zero", async () => {
+    const runtime = new CatalogRuntime(
+      testStore({}),
+      PricingEngine.fromDict(CONFIG),
+      noopLogger,
+      0,
+    );
+    const reload = vi.spyOn(runtime, "loadFromStore").mockResolvedValue();
+    const action = vi.fn().mockRejectedValue(new StaleQuoteError("stale"));
+    await expect(runtime.withFreshQuote(action)).rejects.toBeInstanceOf(StaleQuoteError);
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
   it("installs a published catalog only after persistence succeeds", async () => {
     const original = PricingEngine.fromDict(CONFIG);
     const publishAndActivateCatalog = vi.fn().mockResolvedValue("revision-2");
-    const store = testStore({ publishAndActivateCatalog });
+    const store = testStore({
+      publishAndActivateCatalog,
+      getActiveCatalog: vi.fn().mockResolvedValue({ id: "revision-2", version: 2, config: CONFIG }),
+    });
     const runtime = new CatalogRuntime(store, original, noopLogger, 0);
 
     await expect(runtime.publishAndActivate(CONFIG, "release-2")).resolves.toBe("revision-2");
@@ -109,9 +126,33 @@ describe("CatalogRuntime lease pricing", () => {
     await Promise.all([first, second]);
   });
 
+  it("uses one plan snapshot for the catalog revision and rate card", async () => {
+    const getUserPlan = vi
+      .fn()
+      .mockResolvedValueOnce({ catalogVersion: 7, rateCard: "captured" })
+      .mockResolvedValueOnce({ catalogVersion: 8, rateCard: "current" });
+    const getCatalogRevision = vi.fn().mockResolvedValue({ config: CONFIG });
+    const runtime = new CatalogRuntime(
+      testStore({ getUserPlan, getCatalogRevision }),
+      null,
+      noopLogger,
+      0,
+    );
+
+    const result = await runtime.costOf(
+      { operation: "completion", measures: { tokens: 3 } },
+      "user-1",
+    );
+
+    expect(result.amount.toString()).toBe("6");
+    expect(getUserPlan).toHaveBeenCalledOnce();
+    expect(getCatalogRevision).toHaveBeenCalledWith(7);
+  });
+
   it("uses the catalog and rate card captured at lease admission", async () => {
     const getLeasePricingContext = vi.fn().mockResolvedValue({
       catalogVersion: 7,
+      operationType: "completion",
       planId: "plan-id",
       planKey: "captured_plan",
       rateCard: "captured",
@@ -141,6 +182,23 @@ describe("CatalogRuntime lease pricing", () => {
     expect(getUserPlan).not.toHaveBeenCalled();
   });
 
+  it("rejects settlement metrics for a different operation", async () => {
+    const getCatalogRevision = vi.fn();
+    const runtime = new CatalogRuntime(
+      testStore({
+        getLeasePricingContext: vi.fn().mockResolvedValue({ operationType: "completion" }),
+        getCatalogRevision,
+      }),
+      null,
+      noopLogger,
+      0,
+    );
+    await expect(runtime.costOf({ operation: "export" }, "user-1", "lease-1")).rejects.toThrow(
+      /must match the reserved operation/,
+    );
+    expect(getCatalogRevision).not.toHaveBeenCalled();
+  });
+
   it("rejects metric settlement when the subject-owned lease is missing", async () => {
     const store = testStore({
       getLeasePricingContext: vi.fn().mockResolvedValue(null),
@@ -167,6 +225,7 @@ describe("catalog provider environments", () => {
         providerEnvironment: environment,
         publishAndActivateCatalog,
         publishCatalogDraft,
+        getActiveCatalog: vi.fn().mockResolvedValue({ id: "revision", version: 1, config: CONFIG }),
       });
       const runtime = new CatalogRuntime(store, null, noopLogger, 0);
       const config: BursarConfigData = {

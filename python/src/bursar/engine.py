@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal, localcontext
 from typing import Any
 
 from bursar.breakdown import CostBreakdown
@@ -55,6 +55,10 @@ class PricingEngine:
         return self._config.model_dump(mode="json", exclude_none=True)
 
     def calculate(self, metrics: UsageMetrics, *, rate_card: str | None = None) -> CostBreakdown:
+        with localcontext(Context(prec=50, rounding=ROUND_HALF_UP)):
+            return self._calculate(metrics, rate_card=rate_card)
+
+    def _calculate(self, metrics: UsageMetrics, *, rate_card: str | None = None) -> CostBreakdown:
         pricing = self._require_pricing()
         operation_name = metrics.operation
         definition = pricing.operations.get(operation_name)

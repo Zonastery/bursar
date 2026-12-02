@@ -212,6 +212,10 @@ try {
 }
 ```
 
+When supplying `operationType` for a reservation or affordability check, it
+must match the operation in the usage metrics. When settling a reservation, the metrics
+operation must also match the reserved operation.
+
 `StoreError.indeterminate` means a transport failure occurred when a mutation
 may have reached PostgreSQL. Retry only with the same idempotency key. A plain
 `StoreError` is deliberately non-retryable; custom stores should throw
@@ -247,7 +251,8 @@ for the full S3 and ClickHouse setup.
 cd javascript
 bun ci                        # Bun 1.4.4; installs the committed bun.lock
 bun run typecheck
-bun run test                  # integration tests use a disposable testcontainer by default
+bun run test                  # full suite; requires disposable PostgreSQL
+bun run test:unit             # database-free suites only
 bun run lint
 bun run build
 ```
@@ -255,7 +260,8 @@ bun run build
 Bun manages development dependencies and scripts; consumers of the published
 package do not need it. See
 [CONTRIBUTING.md](https://github.com/Zonastery/bursar/blob/main/CONTRIBUTING.md).
-An externally supplied `DATABASE_URL` also requires
+The full suite starts a disposable testcontainer by default and fails if it
+cannot start PostgreSQL. An externally supplied `DATABASE_URL` also requires
 `BURSAR_ALLOW_DATABASE_RESET=1`; the integration harness truncates Bursar data.
 
 ## License

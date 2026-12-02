@@ -46,6 +46,7 @@ export {
   ExpressionError,
   FeatureNotEntitledError,
   ImportError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
   LeaseExpiredError,
   LeaseNotFoundError,
@@ -54,6 +55,7 @@ export {
   ProviderCapabilityNotSupportedError,
   ProviderResponseError,
   CatalogNotLoadedError,
+  StaleQuoteError,
   RefundError,
   QuotaExceededError,
   StoreError,
@@ -178,7 +180,12 @@ export type {
 } from "./credits/types/index.js";
 
 // Store options
-export type { CreateLeaseOptions, CreateTeamOptions, SettleLeaseOptions } from "./credits/store.js";
+export type {
+  CreateLeaseOptions,
+  CreateTeamOptions,
+  DeductTeamStoreOptions,
+  SettleLeaseOptions,
+} from "./credits/store.js";
 export type {
   AddCreditsOptions,
   BeginBilledOperationOptions,

@@ -12,7 +12,7 @@ ENV UV_LINK_MODE=copy \
 
 # Install exactly the hashed production dependency set from uv.lock. Installing
 # the project non-editably builds a wheel without retaining build tooling.
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,id=zonastery-bursar-uv,target=/root/.cache/uv,sharing=locked \
     uv sync --frozen --no-dev --extra postgres --no-editable

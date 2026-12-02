@@ -725,6 +725,7 @@ DECLARE
     v_balance numeric;
     v_digest bytea;
     v_available numeric;
+    v_target_available numeric;
     v_reserved numeric := 0;
     v_remaining numeric;
     v_take numeric;
@@ -997,18 +998,20 @@ BEGIN
             v_debit_bucket_key := p_bucket_key;
         END IF;
 
-        SELECT COALESCE(sum(granted - consumed), 0)
-        INTO v_available
+        SELECT COALESCE(sum(granted - consumed), 0),
+               COALESCE(sum(granted - consumed) FILTER (
+                   WHERE v_debit_bucket_key IS NULL
+                      OR bucket_key = v_debit_bucket_key
+               ), 0)
+        INTO v_available, v_target_available
         FROM bursar.credit_lots
         WHERE account_id = v_account
           AND consumed < granted
-          AND (expires_at IS NULL OR expires_at > now())
-          AND (
-              v_debit_bucket_key IS NULL
-              OR bucket_key = v_debit_bucket_key
-          );
+          AND (expires_at IS NULL OR expires_at > now());
 
-        IF p_kind IN ('usage', 'reservation') THEN
+        -- Every discretionary debit must preserve admitted lease holds.
+        -- Refund clawbacks remain an explicit debt-producing exception below.
+        IF p_kind <> 'refund_clawback' THEN
             SELECT COALESCE(
                 sum(lease.reserved_amount - lease.reserved_allowance),
                 0
@@ -1025,7 +1028,10 @@ BEGIN
                v_balance + p_amount - v_reserved < p_minimum_balance
                OR (
                    p_minimum_balance >= 0
-                   AND v_available - v_reserved < -p_amount
+                   AND (
+                       v_available - v_reserved < -p_amount
+                       OR v_target_available < -p_amount
+                   )
                )
            )
         THEN

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { BursarConfigData } from "../src/config.js";
 import { PricingEngine } from "../src/engine.js";
 import { ConfigError } from "../src/errors.js";
-import { baseConfig } from "./config.test.js";
+import { baseConfig } from "./helpers/config-fixture.js";
 
 function mutableConfig(): BursarConfigData {
   return structuredClone(baseConfig());
@@ -15,6 +15,100 @@ function completionPricing(config: BursarConfigData) {
 }
 
 describe("typed pricing engine", () => {
+  it("isolates pricing and breakdown arithmetic from host Decimal settings", () => {
+    const config = mutableConfig();
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "per_unit", measure: "input_tokens", rate: "1.000000000000000000001" },
+    };
+    const engine = PricingEngine.fromDict(config);
+    const input = new Decimal("99999999999999.999999");
+    const precision = Decimal.precision;
+    const rounding = Decimal.rounding;
+    try {
+      Decimal.set({ precision: 7, rounding: Decimal.ROUND_DOWN });
+      const quote = engine.calculate({
+        operation: "completion",
+        measures: { input_tokens: input },
+        dimensions: { model: "other" },
+      });
+      expect(quote.total.toFixed(6)).toBe("99999999999999.999999");
+      expect(quote.total).toBeInstanceOf(Decimal);
+    } finally {
+      Decimal.set({ precision, rounding });
+    }
+  });
+
+  it("preserves pricing inputs and outputs under host exponent limits", () => {
+    const config = mutableConfig();
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "per_unit", measure: "input_tokens", rate: "0.000001" },
+    };
+    const minE = Decimal.minE;
+    const maxE = Decimal.maxE;
+    try {
+      Decimal.set({ minE: -2, maxE: 2 });
+      const engine = PricingEngine.fromDict(config);
+      const quote = engine.calculate({
+        operation: "completion",
+        measures: { input_tokens: 1 },
+        dimensions: { model: "other" },
+      });
+      expect(quote.total.toFixed(6)).toBe("0.000001");
+      expect(quote.total).toBeInstanceOf(Decimal);
+    } finally {
+      Decimal.set({ minE, maxE });
+    }
+  });
+
+  it("isolates expression arithmetic from host precision and rounding", () => {
+    const config = mutableConfig();
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "expression", formula: "input_tokens * 0.00000049999999999999999999" },
+    };
+    const engine = PricingEngine.fromDict(config);
+    const precision = Decimal.precision;
+    const rounding = Decimal.rounding;
+    try {
+      Decimal.set({ precision: 3, rounding: Decimal.ROUND_UP });
+      expect(
+        engine
+          .calculate({
+            operation: "completion",
+            measures: { input_tokens: new Decimal(1) },
+            dimensions: { model: "other" },
+          })
+          .total.toFixed(6),
+      ).toBe("0.000000");
+    } finally {
+      Decimal.set({ precision, rounding });
+    }
+  });
+
+  it("avoids intermediate rounding across the six-place boundary", () => {
+    const config = mutableConfig();
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "per_unit", measure: "input_tokens", rate: "0.00000049999999999999999999" },
+    };
+    const engine = PricingEngine.fromDict(config);
+    expect(
+      engine
+        .calculate({
+          operation: "completion",
+          measures: { input_tokens: 1 },
+          dimensions: { model: "other" },
+        })
+        .total.toFixed(6),
+    ).toBe("0.000000");
+  });
+
   it("serializes its parsed configuration without re-validating camelCase fields", () => {
     const engine = PricingEngine.fromDict(baseConfig());
     const schema = engine.pricingSchema;
@@ -168,6 +262,45 @@ describe("typed pricing engine", () => {
         dimensions: { model: "gpt-fast", extra: "x" },
       }),
     ).toThrow(/undeclared dimensions extra/);
+  });
+
+  it("matches numeric dimensions independently of host exponent limits", () => {
+    const config = mutableConfig();
+    config.pricing!.operations.completion!.dimensions = {
+      weight: { type: "number", required: true },
+    };
+    completionPricing(config).rules = [
+      { when: { weight: { op: "eq", value: "0.000002" } }, charge: { type: "flat", amount: "10" } },
+    ];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "flat", amount: "1" },
+    };
+    const minE = Decimal.minE;
+    try {
+      Decimal.set({ minE: -2 });
+      const engine = PricingEngine.fromDict(config);
+      expect(
+        engine
+          .calculate({
+            operation: "completion",
+            measures: { input_tokens: 1 },
+            dimensions: { weight: "0.000001" },
+          })
+          .total.toString(),
+      ).toBe("1");
+      expect(
+        engine
+          .calculate({
+            operation: "completion",
+            measures: { input_tokens: 1 },
+            dimensions: { weight: "0.000002" },
+          })
+          .total.toString(),
+      ).toBe("10");
+    } finally {
+      Decimal.set({ minE });
+    }
   });
 
   it("validates dimension types and required flags", () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { canonicalBursarConfigDict } from "../src/config.js";
 import { normalizeConfig } from "../src/config/normalize.js";
+import { ConfigError } from "../src/errors.js";
 import { PricingEngine } from "../src/engine.js";
 import type { JsonObject } from "../src/shared/json.js";
 
@@ -16,6 +17,20 @@ const starter = {
 };
 
 describe("configuration shortcuts", () => {
+  it("leaves caller input unchanged and round-trips canonical output", () => {
+    const input = structuredClone(starter);
+    const before = structuredClone(input);
+    const canonical = canonicalBursarConfigDict(input);
+    expect(input).toEqual(before);
+    expect(canonicalBursarConfigDict(canonical)).toEqual(canonical);
+  });
+
+  it("reports non-JSON programmatic input as a ConfigError", () => {
+    expect(() => canonicalBursarConfigDict({ version: 1, credits: {}, extra: undefined })).toThrow(
+      ConfigError,
+    );
+  });
+
   it("infers the sole named card and treats null signup as omitted", () => {
     const config = canonicalBursarConfigDict(starter);
     expect(config.plans?.free?.rate_card).toBe("custom");
@@ -35,8 +50,8 @@ describe("configuration shortcuts", () => {
       pricing: {
         ...starter.pricing,
         rate_cards: {
-          basic: { operations: { report: priced } },
-          premium: { extends: "basic" },
+          basic: { operations: {} },
+          premium: { extends: "basic", operations: { report: priced } },
           other: { operations: {} },
         },
       },
@@ -54,6 +69,19 @@ describe("configuration shortcuts", () => {
       "2",
     );
   });
+  it("rejects an inline charge that conflicts with a root card", () => {
+    const conflict = {
+      ...starter,
+      pricing: {
+        ...starter.pricing,
+        rate_cards: { custom: { operations: { report: { unmatched: { action: "reject" } } } } },
+      },
+    };
+    expect(() => canonicalBursarConfigDict(conflict)).toThrow(
+      "pricing.operations.report.charge conflicts with pricing.rate_cards.custom.operations.report",
+    );
+  });
+
   it("infers Stripe references and rejects irrelevant fields", () => {
     const commerce = {
       providers: { stripe: { type: "stripe" } },

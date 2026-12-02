@@ -90,6 +90,8 @@ class _CreditStoreOptions(BaseModel):
 
 
 class OperationUsageOptions(_CreditStoreOptions):
+    expected_plan_id: str | None = None
+    expected_revision_no: int | None = None
     feature: str | None = None
     model: str | None = None
     region: str | None = None
@@ -181,9 +183,11 @@ class CreditStore(ABC):
         feature: str | None = None,
         model: str | None = None,
         region: str | None = None,
-        measures: dict[str, Decimal | int | float] | None = None,
+        measures: dict[str, Decimal | int | float | str] | None = None,
         dimensions: dict[str, Any] | None = None,
         metadata: CreditMetadata | None = None,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> DeductionResult:
         """Atomically charge a gross cost in a single server-side transaction.
 
@@ -667,6 +671,8 @@ class CreditStore(ABC):
         metadata: CreditMetadata | None = None,
         measures: dict[str, Any] | None = None,
         dimensions: dict[str, Any] | None = None,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> UsageRecordResult:
         """Append priced usage telemetry without debiting the account again."""
         raise CapabilityNotSupportedError("record_usage not supported by this store")
@@ -753,6 +759,8 @@ class CreditStore(ABC):
         metadata: CreditMetadata | None = None,
         *,
         idempotency_key: str,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> TeamDeductionResult:
         """Deduct credits from a team pool, attributed to a user.
 

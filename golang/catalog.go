@@ -206,29 +206,72 @@ func (s *CatalogService) CalculateForUser(ctx context.Context, userID string, me
 	if s == nil || s.store == nil {
 		return CostBreakdown{}, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
+	breakdown, _, err := s.quoteForUser(ctx, userID, metrics)
+	return breakdown, err
+}
+
+func (s *CatalogService) quoteForUser(ctx context.Context, userID string, metrics UsageMetrics) (CostBreakdown, *ExpectedPricing, error) {
+	_, breakdown, expected, err := s.quoteForUserWithMetrics(ctx, userID, func(*PricingEngine) UsageMetrics { return metrics })
+	return breakdown, expected, err
+}
+
+// quoteForUserWithMetrics chooses metrics and prices them against the same
+// captured plan and catalog. Flat jobs need the catalog to determine whether
+// their operation declares the jobs measure.
+func (s *CatalogService) quoteForUserWithMetrics(ctx context.Context, userID string, buildMetrics func(*PricingEngine) UsageMetrics) (UsageMetrics, CostBreakdown, *ExpectedPricing, error) {
 	plan, err := s.store.GetUserPlan(ctx, userID)
 	if err != nil {
-		return CostBreakdown{}, err
+		return UsageMetrics{}, CostBreakdown{}, nil, err
 	}
 	if plan.CatalogVersion == nil {
 		if err := s.RefreshIfStale(ctx); err != nil {
-			return CostBreakdown{}, err
+			return UsageMetrics{}, CostBreakdown{}, nil, err
 		}
 	}
-	engine, err := s.engineForVersion(ctx, plan.CatalogVersion)
-	if err != nil {
-		return CostBreakdown{}, err
+	var engine *PricingEngine
+	var version int
+	if plan.CatalogVersion == nil {
+		// Read the active engine and its revision together; a concurrent refresh
+		// must never pair an old price with a new revision number.
+		s.mu.RLock()
+		engine = s.engine
+		if s.revision != nil {
+			version = s.revision.Version
+		}
+		s.mu.RUnlock()
+		if engine == nil || version == 0 {
+			return UsageMetrics{}, CostBreakdown{}, nil, NewError("catalog is not loaded", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
+		}
+	} else {
+		version = *plan.CatalogVersion
+		engine, err = s.engineForVersion(ctx, plan.CatalogVersion)
+		if err != nil {
+			return UsageMetrics{}, CostBreakdown{}, nil, err
+		}
 	}
+	metrics := buildMetrics(engine)
+	if err := validateRatedWire(metrics); err != nil {
+		return UsageMetrics{}, CostBreakdown{}, nil, err
+	}
+	var breakdown CostBreakdown
 	if plan.RateCard == "" {
-		return engine.Calculate(metrics)
+		breakdown, err = engine.Calculate(metrics)
+	} else {
+		breakdown, err = engine.Calculate(metrics, PricingOptions{RateCard: plan.RateCard})
 	}
-	return engine.Calculate(metrics, PricingOptions{RateCard: plan.RateCard})
+	if err != nil {
+		return UsageMetrics{}, CostBreakdown{}, nil, err
+	}
+	return metrics, breakdown, &ExpectedPricing{PlanID: plan.PlanID, CatalogVersion: version}, nil
 }
 
 // CalculateForLease prices settlement metrics from the catalog/plan snapshot
 // captured when the lease was admitted. This prevents a mid-flight catalog or
 // plan change from changing the final price.
 func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID string, metrics UsageMetrics) (CostBreakdown, error) {
+	if err := validateRatedWire(metrics); err != nil {
+		return CostBreakdown{}, err
+	}
 	if s == nil || s.store == nil {
 		return CostBreakdown{}, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
@@ -238,6 +281,9 @@ func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID 
 	}
 	if pricingContext == nil {
 		return CostBreakdown{}, NewError("lease pricing context was not found", ErrorOptions{Code: ErrorCodeLeaseNotFound, Category: ErrorCategoryNotFound})
+	}
+	if pricingContext.OperationType != "" && metrics.Operation != pricingContext.OperationType {
+		return CostBreakdown{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "usage operation must match reserved operation")
 	}
 	version := pricingContext.CatalogVersion
 	engine, err := s.engineForVersion(ctx, &version)

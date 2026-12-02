@@ -95,21 +95,26 @@ from bursar.shared.postgres_client import PostgresClient, PostgresConnectionOpti
 from bursar.sql import _get_sql_files
 
 
+def _credit_metadata_dict(metadata: CreditMetadata | None) -> dict[str, Any]:
+    if metadata is None:
+        return {}
+    return {key: value for key, value in metadata.model_dump(mode="json", by_alias=True).items() if value is not None}
+
+
 def _dec(value: Any) -> Decimal:
     """Coerce a NUMERIC or JSON value to ``Decimal``.
 
     psycopg2 already returns NUMERIC columns as ``Decimal``; this guards the
-    ``int``/``str`` cases (and a stray ``float``, routed through ``str`` to avoid
-    binary-float error) so no money value is ever truncated via ``int``. Missing,
-    boolean, NaN, and infinite values are rejected instead of becoming zero.
+    ``int``/``str`` cases. Binary floats are rejected because their original
+    decimal value may already have been rounded before reaching the adapter.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, float)):
         raise StoreError(f"PostgreSQL returned a missing or invalid Decimal value: {value!r}")
     if isinstance(value, Decimal):
         parsed = value
     else:
         try:
-            parsed = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+            parsed = Decimal(value)
         except (InvalidOperation, ArithmeticError, TypeError, ValueError) as e:
             raise StoreError(f"Failed to parse Decimal value: {value!r}") from e
     if not parsed.is_finite():
@@ -136,12 +141,13 @@ def _dec_map(value: Any) -> dict[str, Decimal] | None:
     """Coerce a ``{bucket_key: amount}`` JSONB object into ``dict[str, Decimal]``.
 
     Used for ``bucket_breakdown``/``expired_by_bucket`` fields, which come back from
-    RPCs as a JSON object of tier key -> NUMERIC amount. Returns ``None`` for a
-    missing/empty/non-dict value so callers can distinguish "no tier data" from
-    "empty breakdown" the same way the rest of this module treats optional fields.
+    RPCs as a JSON object of tier key -> NUMERIC amount. Missing maps return
+    ``None``; malformed maps and binary floats are rejected.
     """
-    if not value or not isinstance(value, dict):
+    if value is None:
         return None
+    if not isinstance(value, dict):
+        raise StoreError("PostgreSQL returned an invalid decimal map")
     return {str(k): _dec(v) for k, v in value.items()}
 
 
@@ -215,6 +221,7 @@ class PostgresStore(CreditStore):
                 on_pool_error=on_pool_error,
                 postgres_options=postgres_options,
             )
+        self._client._exact_json_numbers = True
 
     @property
     def provider_environment(self) -> ProviderEnvironment:
@@ -451,16 +458,22 @@ class PostgresStore(CreditStore):
         feature: str | None = None,
         model: str | None = None,
         region: str | None = None,
-        measures: dict[str, Decimal | int | float] | None = None,
+        measures: dict[str, Decimal | int | float | str] | None = None,
         dimensions: dict[str, Any] | None = None,
         metadata: CreditMetadata | None = None,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> DeductionResult:
         """Call the plan-aware atomic usage-charge RPC."""
         amount = _dec(amount)
-        meta = metadata.model_dump(mode="json", exclude_none=True) if metadata else {}
+        if amount < 0:
+            raise ValueError("amount must be non-negative")
+        meta = _credit_metadata_dict(metadata)
         effective_idempotency_key = require_stable_key(idempotency_key)
 
         params = DeductParams(
+            expected_plan_id=expected_plan_id,
+            expected_revision_no=expected_revision_no,
             user_id=user_id,
             operation=operation,
             amount=str(amount),
@@ -508,14 +521,18 @@ class PostgresStore(CreditStore):
         feature: str | None = None,
         model: str | None = None,
         region: str | None = None,
-        measures: dict[str, Decimal | int | float] | None = None,
+        measures: dict[str, Decimal | int | float | str] | None = None,
         dimensions: dict[str, Any] | None = None,
         metadata: CreditMetadata | None = None,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> UsageRecordResult:
         """Append priced usage telemetry without creating another debit."""
         requested = _dec(requested)
         effective_idempotency_key = require_stable_key(idempotency_key)
         params = DeductParams(
+            expected_plan_id=expected_plan_id,
+            expected_revision_no=expected_revision_no,
             user_id=user_id,
             operation=operation,
             amount=str(requested),
@@ -526,7 +543,7 @@ class PostgresStore(CreditStore):
             measures=json.dumps(measures or {}, cls=DecimalEncoder),
             dimensions=json.dumps(dimensions or {}, cls=DecimalEncoder),
             metadata=json.dumps(
-                metadata.model_dump(mode="json", exclude_none=True) if metadata else {},
+                _credit_metadata_dict(metadata),
                 cls=DecimalEncoder,
             ),
         )
@@ -588,13 +605,15 @@ class PostgresStore(CreditStore):
             effective_dimensions.setdefault("region", options.region)
 
         params = CreateLeaseParams(
+            expected_plan_id=options.expected_plan_id,
+            expected_revision_no=options.expected_revision_no,
             user_id=user_id,
             amount=str(amount),
             operation_type=operation_type,
             idempotency_key=effective_idempotency_key,
             ttl_seconds=options.ttl_seconds,
             metadata=json.dumps(
-                options.metadata.model_dump(mode="json", exclude_none=True) if options.metadata else {},
+                _credit_metadata_dict(options.metadata),
                 cls=DecimalEncoder,
             ),
             feature=options.feature,
@@ -604,7 +623,14 @@ class PostgresStore(CreditStore):
             max_concurrent=options.max_concurrent,
         )
         result = self._lease_repo.create_lease(params)
-        availability = self.get_available(user_id)
+        try:
+            availability = self.get_available(user_id)
+        except Exception as error:
+            if result.error is None:
+                raise StoreError(
+                    "lease committed but availability could not be read", cause=error, indeterminate=True
+                ) from error
+            raise
         if result.error is not None:
             return LeaseResult(
                 lease_id=None,
@@ -656,7 +682,7 @@ class PostgresStore(CreditStore):
         """
         options = options or SettleLeaseOptions()
         amount = _dec(amount)
-        meta = options.metadata.model_dump(mode="json", exclude_none=True) if options.metadata else {}
+        meta = _credit_metadata_dict(options.metadata)
         effective_idempotency_key = options.idempotency_key or f"lease:{lease_id}:settle"
         effective_dimensions = dict(options.dimensions or {})
         if options.model is not None:
@@ -706,6 +732,7 @@ class PostgresStore(CreditStore):
             return None
         return LeasePricingContext(
             catalog_version=result.catalog_revision_no,
+            operation=result.operation,
             plan_id=str(result.plan_id) if result.plan_id is not None else None,
             plan_key=result.plan_key,
             rate_card=result.rate_card,
@@ -1188,7 +1215,7 @@ class PostgresStore(CreditStore):
             require_stable_key(idempotency_key),
             reason,
             json.dumps(
-                metadata.model_dump(mode="json", exclude_none=True) if metadata else {},
+                _credit_metadata_dict(metadata),
                 cls=DecimalEncoder,
             ),
         )
@@ -1575,6 +1602,8 @@ class PostgresStore(CreditStore):
         metadata: CreditMetadata | None = None,
         *,
         idempotency_key: str,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> TeamDeductionResult:
         """Deduct credits from a team's balance on behalf of a member.
 
@@ -1592,7 +1621,9 @@ class PostgresStore(CreditStore):
             StoreError: If the RPC returns no result.
         """
         amount = _dec(amount)
-        meta = metadata.model_dump(mode="json", exclude_none=True) if metadata else {}
+        if amount < 0:
+            raise ValueError("amount must be non-negative")
+        meta = _credit_metadata_dict(metadata)
         effective_key = require_stable_key(idempotency_key)
         meta["idempotency_key"] = effective_key
         operation_meta = meta.get("operation")
@@ -1604,6 +1635,8 @@ class PostgresStore(CreditStore):
             effective_key,
             operation,
             json.dumps(meta),
+            expected_plan_id,
+            expected_revision_no,
         )
         if result.error is not None:
             return TeamDeductionResult(
@@ -1616,7 +1649,7 @@ class PostgresStore(CreditStore):
                 error=str(result.error),
             )
         return TeamDeductionResult(
-            entry_id=_require_text(result.entry_id, "deduct_team"),
+            entry_id=str(result.entry_id) if result.entry_id is not None else None,
             team_id=str(result.team_id),
             user_id=str(result.user_id),
             amount=_dec(result.amount),

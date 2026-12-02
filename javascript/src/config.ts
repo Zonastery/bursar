@@ -5,14 +5,14 @@ import { z } from "zod";
 
 import schema from "./generated/pricing-config.schema.json" with { type: "json" };
 import { ConfigError } from "./errors.js";
-import { normalizeConfig } from "./config/normalize.js";
+import { normalizeValidatedConfig } from "./config/normalize.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
 import { parseAdmission, parseEntitlements } from "./config/parse-access.js";
 import { parseCommerce } from "./config/parse-commerce.js";
 import { parseCredits } from "./config/parse-credits.js";
 import { parsePlans } from "./config/parse-plans.js";
 import { parsePricing } from "./config/parse-pricing.js";
-import { asObject, identifier, semanticError, type JsonObject } from "./config/parse-utils.js";
+import { asObject, semanticError, type JsonObject } from "./config/parse-utils.js";
 import type { JsonValue } from "./shared/json.js";
 import type {
   BursarConfigData,
@@ -25,7 +25,6 @@ export type * from "./config/types.js";
 
 const ajv = new Ajv2020({
   allErrors: true,
-  discriminator: true,
   strict: false,
   // Configs loaded from files cannot contain these values, so reject them at
   // the programmatic dictionary boundary as well. Decimal accepts Infinity
@@ -33,22 +32,8 @@ const ajv = new Ajv2020({
   strictNumbers: true,
 });
 addFormats(ajv, { mode: "full" });
-// Pydantic's mapping annotations are redundant with the branch const values;
-// AJV supports discriminators but rejects the mapping keyword. Keep the public
-// schema intact and omit only that annotation in the compiled copy.
-function compilerCompatible(value: JsonValue, discriminator = false): JsonValue {
-  if (Array.isArray(value)) return value.map((child) => compilerCompatible(child));
-  // The boundary parse guarantees JsonValue; this narrows its scalar variants.
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof
-  if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter(([key]) => !(discriminator && key === "mapping"))
-      .map(([key, child]) => [key, compilerCompatible(child, key === "discriminator")]),
-  );
-}
-const compilerSchema = asObject(compilerCompatible(z.json().parse(schema)), "schema");
-const validateStructure = ajv.compile<BursarConfigData>(compilerSchema);
+// Compile the same standard JSON Schema that is published to consumers.
+const validateStructure = ajv.compile<BursarConfigData>(schema);
 
 function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
   if (!errors?.length) return "configuration does not match the Bursar schema";
@@ -82,27 +67,24 @@ export function loadConfigFromDict<T extends object>(
       validateStructure.errors ?? [],
     );
   }
-  const input = normalizeConfig(
-    asObject(z.record(z.string(), z.json()).parse(data), "config"),
-    environment,
-  );
-
-  const raw = asObject(z.record(z.string(), z.json()).parse(input), "config");
+  // Zod checks JSON-only values and returns an owned deep copy. Normalization
+  // can modify that copy without mutating the caller or cloning it again.
+  const json = z.record(z.string(), z.json()).safeParse(data);
+  if (!json.success) throw new ConfigError("configuration must contain only JSON values");
+  const raw = normalizeValidatedConfig(json.data, environment);
   const pricing = raw.pricing == null ? undefined : parsePricing(raw.pricing);
   const credits = parseCredits(asObject(raw.credits, "credits"));
   const entitlements = parseEntitlements(raw.entitlements);
   const admission = parseAdmission(raw.admission);
 
-  if (pricing != null) {
-    for (const [policyKey, policy] of Object.entries(admission.policies)) {
-      const unknown = Object.keys(policy.operations).filter(
-        (operation) => !pricing.operations[operation],
+  for (const [policyKey, policy] of Object.entries(admission.policies)) {
+    const unknown = Object.keys(policy.operations).filter(
+      (operation) => !pricing?.operations[operation],
+    );
+    if (unknown.length) {
+      semanticError(
+        `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,
       );
-      if (unknown.length) {
-        semanticError(
-          `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,
-        );
-      }
     }
   }
 
@@ -199,81 +181,52 @@ export function canonicalParsedBursarConfigDict(data: ParsedBursarConfig): Bursa
   return canonicalConfig(data);
 }
 
-const rolloutStrategySchema = z.enum(["immediate", "next_renewal", "new_assignments_only"]);
-
-function requirePlainObject(value: JsonValue | undefined, path: string): JsonObject {
-  if (value == null || Array.isArray(value)) {
-    throw new ConfigError(`${path} must be an object`);
-  }
-  const candidate = asObject(value, path);
-  return candidate;
-}
-
-function rejectUnknownKeys(value: JsonObject, allowed: readonly string[], path: string): void {
-  const unknown = Object.keys(value).filter((key) => !allowed.includes(key));
-  if (unknown.length > 0) {
-    throw new ConfigError(`${path} contains unknown field '${unknown[0]}'`);
-  }
-}
-
-const parsedCatalogRolloutSchema = z
+const rolloutPlanSchema = z
   .object({
-    plans: z.record(
-      z.string(),
-      z.object({
-        effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
-        includePinned: z.boolean(),
-      }),
-    ),
+    effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
+    include_pinned: z.boolean().nullable().optional(),
+    includePinned: z.boolean().nullable().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((plan, context) => {
+    if (plan.include_pinned !== undefined && plan.includePinned !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "must not set both include_pinned and includePinned",
+      });
+    }
+  })
+  .transform((plan) => ({
+    effective: plan.effective,
+    includePinned: plan.include_pinned ?? plan.includePinned ?? false,
+  }));
 
-/** Parse a one-release catalog rollout manifest. */
+const catalogRolloutSchema = z
+  .object({
+    plans: z
+      .record(
+        z.string().regex(/^[a-z][a-z0-9_]*$/, "must be a snake_case identifier"),
+        rolloutPlanSchema,
+      )
+      .nullable()
+      .optional(),
+  })
+  .strict()
+  .transform((rollout) => ({ plans: rollout.plans ?? {} }));
+
+/** Parse one strict rollout manifest, accepting wire and JavaScript field names. */
 export function loadCatalogRollout<T>(data?: T): CatalogRollout {
-  const candidate = data === undefined ? {} : data;
-  const parsed = parsedCatalogRolloutSchema.safeParse(candidate);
-  if (parsed.success) return parsed.data;
-  const jsonValue = z.json().safeParse(candidate);
-  if (!jsonValue.success) throw new ConfigError("rollout must be a JSON object");
-  const raw = requirePlainObject(jsonValue.data, "rollout");
-  rejectUnknownKeys(raw, ["plans"], "rollout");
-  const plansRaw = raw.plans == null ? {} : requirePlainObject(raw.plans, "rollout.plans");
-  const plans: CatalogRollout["plans"] = {};
-
-  for (const [planKey, value] of Object.entries(plansRaw)) {
-    identifier(planKey, `rollout.plans.${planKey}`);
-    const plan = requirePlainObject(value, `rollout.plans.${planKey}`);
-    rejectUnknownKeys(
-      plan,
-      ["effective", "include_pinned", "includePinned"],
-      `rollout.plans.${planKey}`,
-    );
-    const effective = rolloutStrategySchema.safeParse(plan.effective);
-    if (!effective.success) {
-      throw new ConfigError(
-        `rollout.plans.${planKey}.effective must be immediate, next_renewal, or new_assignments_only`,
-      );
-    }
-    if (plan.include_pinned != null && plan.includePinned != null) {
-      throw new ConfigError(
-        `rollout.plans.${planKey} must not set both include_pinned and includePinned`,
-      );
-    }
-    const includePinned = plan.include_pinned ?? plan.includePinned;
-    const parsedIncludePinned =
-      includePinned == null
-        ? { success: true as const, data: false }
-        : z.boolean().safeParse(includePinned);
-    if (!parsedIncludePinned.success) {
-      throw new ConfigError(`rollout.plans.${planKey}.include_pinned must be boolean`);
-    }
-    plans[planKey] = {
-      effective: effective.data,
-      includePinned: parsedIncludePinned.data,
-    };
+  const parsed = catalogRolloutSchema.safeParse(data === undefined ? {} : data);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => {
+      const path = ["rollout", ...issue.path].join(".");
+      if (issue.code === "unrecognized_keys")
+        return `${path} contains unknown field '${issue.keys[0]}'`;
+      return `${path} ${issue.message}`;
+    });
+    throw new ConfigError(issues.join("; "));
   }
-
-  return { plans };
+  return parsed.data;
 }
 
 /** Serialize a rollout manifest for the catalog activation RPC. */

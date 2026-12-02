@@ -102,12 +102,12 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
       await expect(
         runtime.bursar.credits.getLedgerEntry(UNKNOWN_SUBJECT_ID, UNKNOWN_SUBJECT_ID),
       ).resolves.toBeNull();
-      await expect(runtime.bursar.credits.getAvailable(UNKNOWN_SUBJECT_ID)).resolves.toMatchObject({
-        userId: UNKNOWN_SUBJECT_ID,
-        balance: new Decimal(0),
-        reserved: new Decimal(0),
-        available: new Decimal(0),
-      });
+      const available = await runtime.bursar.credits.getAvailable(UNKNOWN_SUBJECT_ID);
+      expect(available.userId).toBe(UNKNOWN_SUBJECT_ID);
+      for (const amount of [available.balance, available.reserved, available.available]) {
+        expect(amount).toBeInstanceOf(Decimal);
+        expect(amount.toString()).toBe("0");
+      }
     } finally {
       const firstClose = runtime.close();
       expect(runtime.close()).toBe(firstClose);

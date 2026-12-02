@@ -83,9 +83,10 @@ func normalizeCatalog(raw map[string]any, environment string) error {
 					return newConfigError(fmt.Sprintf("pricing.rate_cards.%s.operations must be an object", cardKey), nil)
 				}
 				for key, price := range shorthand {
-					if _, exists := priceMap[key]; !exists {
-						priceMap[key] = price
+					if _, exists := priceMap[key]; exists {
+						return newConfigError(fmt.Sprintf("pricing.operations.%s.charge conflicts with pricing.rate_cards.%s.operations.%s", key, cardKey, key), nil)
 					}
+					priceMap[key] = price
 				}
 			}
 		}

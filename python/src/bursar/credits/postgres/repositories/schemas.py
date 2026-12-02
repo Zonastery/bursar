@@ -4,10 +4,36 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, get_args
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import BaseModel as PydanticBaseModel
+from pydantic import ConfigDict, Field, StrictBool, field_validator, model_validator
+
+
+def _has_decimal_type(annotation: Any) -> bool:
+    return annotation is Decimal or any(_has_decimal_type(arg) for arg in get_args(annotation))
+
+
+def _contains_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_float(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_float(item) for item in value)
+    return False
+
+
+class BaseModel(PydanticBaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_lossy_decimal_inputs(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for name, field in cls.model_fields.items():
+                if _has_decimal_type(field.annotation) and _contains_float(data.get(name)):
+                    raise ValueError(f"{name} must not contain binary floating-point values")
+        return data
 
 
 class BalanceRow(BaseModel):
@@ -236,7 +262,7 @@ class LeaseRow(BaseModel):
         return value
 
 
-class LeaseMutationRpcRow(BaseModel):
+class LeaseAcquireRpcRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID | None
@@ -246,7 +272,15 @@ class LeaseMutationRpcRow(BaseModel):
 
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
-        if self.error_code is None and (self.lease_id is None or self.status != "active"):
+        if self.error_code is None and self.lease_id is None:
+            raise ValueError("successful lease acquisition requires an identity")
+        return self
+
+
+class LeaseMutationRpcRow(LeaseAcquireRpcRow):
+    @model_validator(mode="after")
+    def validate_active(self) -> Self:
+        if self.error_code is None and self.status != "active":
             raise ValueError("successful lease mutations require an active lease")
         return self
 
@@ -278,6 +312,7 @@ class LeasePricingContextRow(BaseModel):
     plan_id: UUID | None
     plan_key: str | None
     rate_card: str | None
+    operation: str
 
     @model_validator(mode="after")
     def validate_plan_identity(self) -> Self:
@@ -573,8 +608,10 @@ class TeamDeductionRow(BaseModel):
 
     @model_validator(mode="after")
     def validate_success(self) -> Self:
-        if self.error is None and (self.entry_id is None or self.team_balance_after is None):
-            raise ValueError("successful team deductions require entry and balance fields")
+        if self.error is None and (
+            (self.entry_id is None) != (Decimal(self.amount) == 0) or self.team_balance_after is None
+        ):
+            raise ValueError("successful team deductions require a matching entry and balance")
         if self.error is not None and (self.entry_id is not None or self.replayed):
             raise ValueError("failed team deductions cannot be replayed or committed")
         return self
@@ -676,6 +713,8 @@ class CatalogRevisionSummaryRow(BaseModel):
 
 class DeductParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    expected_plan_id: str | None = None
+    expected_revision_no: int | None = None
     user_id: str
     operation: str
     amount: str
@@ -690,6 +729,8 @@ class DeductParams(BaseModel):
 
 class CreateLeaseParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    expected_plan_id: str | None = None
+    expected_revision_no: int | None = None
     user_id: str
     amount: str
     operation_type: str
