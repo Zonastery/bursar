@@ -3,8 +3,8 @@
  * PostgreSQL 16/17 image with pg_partman 5 and pg_jsonschema 0.3
  * testcontainer when `DATABASE_URL` isn't already set, so `bun run test`
  * exercises the real PostgresStore integration/concurrency suite by default
- * (Docker permitting) instead of silently skipping it. CI requires this path
- * to succeed unless the job supplies an existing database explicitly.
+ * (Docker permitting) instead of silently skipping it. The full suite fails if
+ * this path cannot start unless an existing database is supplied.
  *
  * The connection string is handed to test files via Vitest's `provide`/
  * `inject` context (not `process.env`): globalSetup runs in the main
@@ -31,10 +31,6 @@ const POSTGRES_BUILD_CONTEXT = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../tests/postgres",
 );
-
-function postgresTestsAreRequired(): boolean {
-  return process.env.BURSAR_REQUIRE_POSTGRES_TESTS === "1";
-}
 
 function assertExternalDatabaseResetAllowed(): void {
   if (process.env.BURSAR_ALLOW_DATABASE_RESET !== "1") {
@@ -82,11 +78,7 @@ export async function setup(project: TestProject): Promise<void> {
     const message =
       `[global-setup] testcontainers could not start ${image} (${String(err)}). ` +
       "Set DATABASE_URL to point at an already-running Postgres instead.";
-    if (postgresTestsAreRequired()) {
-      throw new Error(`PostgreSQL integration tests are required. ${message}`, { cause: err });
-    }
-    console.warn(`${message} DB integration tests will skip.`);
-    project.provide("DATABASE_URL", undefined);
+    throw new Error(`PostgreSQL integration tests are required. ${message}`, { cause: err });
   }
 }
 

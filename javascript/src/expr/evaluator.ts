@@ -1,13 +1,14 @@
 import { Decimal } from "decimal.js";
+import { PricingDecimal, pricingDecimal } from "../pricing-decimal.js";
 
 import { ExpressionError } from "../errors.js";
 import type { Node } from "./ast.js";
 
-const ZERO = new Decimal(0);
-const ONE = new Decimal(1);
+const ZERO = new PricingDecimal(0);
+const ONE = new PricingDecimal(1);
 
 function asDecimal(value: number | Decimal): Decimal {
-  return value instanceof Decimal ? value : new Decimal(value);
+  return pricingDecimal(value);
 }
 
 function truthy(value: Decimal): boolean {
@@ -29,9 +30,9 @@ function evaluateCall(name: string, args: Decimal[]): Decimal {
     case "floor":
       return requiredArgument(name, args, 0).floor();
     case "min":
-      return Decimal.min(...args);
+      return PricingDecimal.min(...args);
     case "max":
-      return Decimal.max(...args);
+      return PricingDecimal.max(...args);
     case "round": {
       const digits = args.length === 2 ? requiredArgument(name, args, 1).toNumber() : 0;
       return requiredArgument(name, args, 0).toDecimalPlaces(digits, Decimal.ROUND_HALF_UP);
@@ -50,9 +51,9 @@ function evaluateCall(name: string, args: Decimal[]): Decimal {
       return requiredArgument(name, args, args.length - 1);
     }
     case "clamp":
-      return Decimal.max(
+      return PricingDecimal.max(
         requiredArgument(name, args, 1),
-        Decimal.min(requiredArgument(name, args, 0), requiredArgument(name, args, 2)),
+        PricingDecimal.min(requiredArgument(name, args, 0), requiredArgument(name, args, 2)),
       );
     case "percentile":
       return percentile(args);
@@ -82,7 +83,7 @@ function percentile(args: Decimal[]): Decimal {
 export function evaluateNode(node: Node, variables: Record<string, number | Decimal>): Decimal {
   switch (node.type) {
     case "number":
-      return new Decimal(node.value);
+      return new PricingDecimal(node.value);
     case "identifier": {
       const value = variables[node.name];
       return value === undefined ? ZERO : asDecimal(value);
@@ -141,12 +142,25 @@ function evaluateBinary(operator: string, left: Decimal, rightValue: () => Decim
       // Truncate toward zero to match Python's Decimal `//` (parity): e.g.
       // -7 // 2 == -3, not -4. decimal.js `.floor()` rounds toward -Infinity,
       // which would silently bill a different amount for negative operands.
+      requireBoundedIntegerQuotient(left, right);
       return left.divToInt(right);
     case "%":
       if (right.isZero()) throw new ExpressionError("modulo by zero");
+      requireBoundedIntegerQuotient(left, right);
       return left.modulo(right);
     default:
       throw new ExpressionError(`unknown operator: ${operator}`);
+  }
+}
+
+// Compare against the exact divisor scaled by 10^50 without rounding it to
+// the pricing context; divToInt itself rounds before it can expose overflow.
+function requireBoundedIntegerQuotient(left: Decimal, right: Decimal): void {
+  if (left.isZero()) return;
+  const [coefficient, exponent] = right.abs().toExponential().split("e");
+  const threshold = new PricingDecimal(`${coefficient}e${Number(exponent) + 50}`);
+  if (left.abs().greaterThanOrEqualTo(threshold)) {
+    throw new ExpressionError("integer quotient exceeds 50 digits");
   }
 }
 

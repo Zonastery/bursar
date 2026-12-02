@@ -1,5 +1,5 @@
+import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
-import { Decimal } from "decimal.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import {
   optionalRecordRow,
@@ -99,10 +99,14 @@ const TeamDeductionRowSchema = z
   })
   .strict()
   .superRefine((row, context) => {
-    if (row.error === null && (row.entry_id == null || row.team_balance_after === null)) {
+    if (
+      row.error === null &&
+      ((row.entry_id == null) !== new PricingDecimal(row.amount).isZero() ||
+        row.team_balance_after === null)
+    ) {
       context.addIssue({
         code: "custom",
-        message: "successful team deductions require entry and balance fields",
+        message: "successful team deductions require a matching entry and balance",
       });
     }
     if (row.error !== null && (row.entry_id !== null || row.replayed)) {
@@ -206,6 +210,8 @@ export class TeamRepository {
     idempotencyKey: string,
     operation: string,
     metadata: string,
+    expectedPlanId: string | null = null,
+    expectedRevisionNo: number | null = null,
   ): Promise<TeamDeductionRow> {
     const rows = await this.callproc("deduct_team", [
       teamId,
@@ -214,6 +220,8 @@ export class TeamRepository {
       idempotencyKey,
       operation,
       metadata,
+      expectedPlanId,
+      expectedRevisionNo,
     ]);
     const row = safeParse(
       TeamDeductionRpcRowSchema,
@@ -222,7 +230,7 @@ export class TeamRepository {
     );
     if (
       row.error_code === null &&
-      !new Decimal(row.amount).equals(quantizeMoney(new Decimal(amount)))
+      !new PricingDecimal(row.amount).equals(quantizeMoney(new PricingDecimal(amount)))
     ) {
       throw new StoreError("TeamRepository.deductTeam: committed amount differs from the request", {
         indeterminate: true,

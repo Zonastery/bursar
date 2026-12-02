@@ -658,20 +658,20 @@ func evaluateExpressionNode(node expressionNode, variables map[string]Amount) (A
 		}
 		switch value.op {
 		case "+":
-			return left.Add(right), nil
+			return decimalArithmetic(left, right, '+')
 		case "-":
-			return left.Sub(right), nil
+			return decimalArithmetic(left, right, '-')
 		case "*":
-			return left.Mul(right), nil
+			return decimalArithmetic(left, right, '*')
 		case "/":
 			return decimalDiv(left, right)
 		case "//":
 			return decimalTruncDiv(left, right)
 		case "%":
-			if right.IsZero() {
-				return decimal.Zero, newExpressionError("modulo by zero", nil)
+			if _, err := decimalTruncDiv(left, right); err != nil {
+				return decimal.Zero, err
 			}
-			return left.Mod(right), nil
+			return roundDecimalContext(left.Mod(right))
 		}
 	case comparisonExpressionNode:
 		left, err := evaluateExpressionNode(value.left, variables)
@@ -773,8 +773,18 @@ func evaluateExpressionCall(name string, args []Amount) (Amount, error) {
 		if err != nil {
 			return decimal.Zero, err
 		}
+		if err := checkDecimalContext(value); err != nil {
+			return decimal.Zero, err
+		}
 		places := int32(0)
 		if len(args) == 2 {
+			if err := checkDecimalContext(args[1]); err != nil {
+				return decimal.Zero, err
+			}
+			limit := decimal.NewFromInt(decimalContextMaxExponent)
+			if args[1].Abs().GreaterThan(limit) {
+				return decimal.Zero, newExpressionError("round precision is out of range", nil)
+			}
 			places = int32(args[1].IntPart())
 		}
 		return value.Round(places), nil
@@ -835,15 +845,33 @@ func evaluateExpressionCall(name string, args []Amount) (Amount, error) {
 		if err != nil {
 			return decimal.Zero, err
 		}
-		rank = rank.Mul(decimal.NewFromInt(int64(len(values) - 1)))
+		rank, err = decimalArithmetic(rank, decimal.NewFromInt(int64(len(values)-1)), '*')
+		if err != nil {
+			return decimal.Zero, err
+		}
 		lower := rank.Floor()
 		lowerIndex := int(lower.IntPart())
 		upperIndex := lowerIndex + 1
 		if upperIndex >= len(values) {
 			upperIndex = len(values) - 1
 		}
-		fraction := rank.Sub(lower)
-		return values[lowerIndex].Mul(decimal.NewFromInt(1).Sub(fraction)).Add(values[upperIndex].Mul(fraction)), nil
+		fraction, err := decimalArithmetic(rank, lower, '-')
+		if err != nil {
+			return decimal.Zero, err
+		}
+		weight, err := decimalArithmetic(decimal.NewFromInt(1), fraction, '-')
+		if err != nil {
+			return decimal.Zero, err
+		}
+		left, err := decimalArithmetic(values[lowerIndex], weight, '*')
+		if err != nil {
+			return decimal.Zero, err
+		}
+		right, err := decimalArithmetic(values[upperIndex], fraction, '*')
+		if err != nil {
+			return decimal.Zero, err
+		}
+		return decimalArithmetic(left, right, '+')
 	}
 	return decimal.Zero, newExpressionError(fmt.Sprintf("disallowed function: %s", name), nil)
 }

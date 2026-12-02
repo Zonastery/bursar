@@ -1,15 +1,19 @@
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { Decimal } from "decimal.js";
 import pg from "pg";
+import { randomUUID } from "node:crypto";
 import { CreditsService } from "../src/credits/service.js";
+import { Bursar } from "../src/bursar.js";
 import { CreditEventEmitter } from "../src/credits/events.js";
 import {
   FeatureNotEntitledError,
+  IdempotencyConflictError,
   CapReachedError,
   LeaseExpiredError,
   OperationNotAllowedError,
   QuotaExceededError,
   StoreError,
+  StaleQuoteError,
   InsufficientCreditsError,
 } from "../src/errors.js";
 import { PostgresStore } from "../src/credits/postgres/store.js";
@@ -65,11 +69,17 @@ const CONFIG = {
           },
           free_export: {
             rules: [],
-            unmatched: { action: "charge", charge: { type: "flat", amount: "0" } },
+            unmatched: {
+              action: "charge",
+              charge: { type: "flat", amount: "0" },
+            },
           },
           internal_free: {
             rules: [],
-            unmatched: { action: "charge", charge: { type: "flat", amount: "0" } },
+            unmatched: {
+              action: "charge",
+              charge: { type: "flat", amount: "0" },
+            },
           },
         },
       },
@@ -390,7 +400,11 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     await expect(
       service.deduct(
         USER_ID,
-        { operation: "internal_free", measures: { calls: 1 }, dimensions: {} },
+        {
+          operation: "internal_free",
+          measures: { calls: 1 },
+          dimensions: {},
+        },
         { idempotencyKey: "public-config-free-not-allowed" },
       ),
     ).rejects.toBeInstanceOf(OperationNotAllowedError);
@@ -404,8 +418,8 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       [result.entryId],
     );
     expect(persistedUsage.rows[0]?.measures).toEqual({
-      input_tokens: 2,
-      output_tokens: 4,
+      input_tokens: "2",
+      output_tokens: "4",
     });
     expect(persistedUsage.rows[0]?.dimensions).toMatchObject({
       model: "premium-x",
@@ -682,7 +696,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const end = new Date(Date.now() + 60_000);
     await expect(store.spendByUser(start, end)).resolves.toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ userId: REPORT_USER_ID, entryCount: expect.any(Number) }),
+        expect.objectContaining({
+          userId: REPORT_USER_ID,
+          entryCount: expect.any(Number),
+        }),
       ]),
     );
     await expect(store.spendByModel(start, end)).resolves.toEqual(
@@ -831,6 +848,629 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     expect(headroomAvailability.reserved.toString()).toBe("4");
   }, 60_000);
 
+  it("protects active lease holds from negative adjustments", async () => {
+    const userId = "00000000-0000-0000-0000-000000000953";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("10"), {
+      type: "purchase",
+      idempotencyKey: "adjustment-hold-funding",
+    });
+    const lease = await service.reserve(userId, new Decimal("8"), {
+      idempotencyKey: "adjustment-hold-reserve",
+      ttl: 60,
+    });
+
+    await expect(
+      service.deductCredits(userId, new Decimal("3"), {
+        idempotencyKey: "adjustment-hold-blocked",
+      }),
+    ).rejects.toBeInstanceOf(StoreError);
+    const adjustment = await service.deductCredits(userId, new Decimal("2"), {
+      idempotencyKey: "adjustment-hold-allowed",
+    });
+    expect(adjustment.newBalance.toString()).toBe("8");
+
+    const settlement = await service.settle(userId, lease.leaseId, new Decimal("8"), {
+      idempotencyKey: "adjustment-hold-settle",
+    });
+    expect(settlement.error).toBeNull();
+    expect(settlement.balanceAfter?.toString()).toBe("0");
+    const snapshot = await financialSnapshot(userId);
+    expect(new Decimal(snapshot.ledger_total).toString()).toBe("0");
+  });
+
+  it("conserves persisted credits through grants, charges, holds and concurrent retries", async () => {
+    const userId = "00000000-0000-0000-0000-000000000956";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    for (const [index, amount] of ["1.000001", "2.000002", "3.000003"].entries()) {
+      await service.addCredits(userId, new Decimal(amount), {
+        type: "purchase",
+        idempotencyKey: `conservation-grant-${index}`,
+      });
+    }
+    const attempts = await runWithConcurrentStores(6, (worker, index) =>
+      worker.deductWithAllowance(userId, new Decimal("0.500001"), {
+        operation: "completion",
+        idempotencyKey: index < 3 ? "conservation-shared" : `conservation-${index}`,
+      }),
+    );
+    expect(attempts.every((result) => result.error === null)).toBe(true);
+    expect(new Set(attempts.map((result) => result.entryId)).size).toBe(4);
+    expect(attempts.filter((result) => result.idempotent)).toHaveLength(2);
+    const lease = await service.reserve(userId, new Decimal("1"), {
+      idempotencyKey: "conservation-lease",
+      ttl: 60,
+    });
+    await service.settle(userId, lease.leaseId, new Decimal("0.333333"), {
+      idempotencyKey: "conservation-settlement",
+    });
+    const snapshot = await financialSnapshot(userId);
+    expect(new Decimal(snapshot.balance).toString()).toBe("3.666669");
+    expect(new Decimal(snapshot.ledger_total).toString()).toBe("3.666669");
+    expect(snapshot.usage_entries).toBe(5);
+    expect(snapshot.usage_keys).toBe(5);
+  }, 60_000);
+
+  it("pages ledger and usage rows within one millisecond without omissions", async () => {
+    const userId = "00000000-0000-0000-0000-000000000957";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.addCredits(userId, new Decimal("10"), {
+      type: "purchase",
+      idempotencyKey: "cursor-funding",
+    });
+    const client = await pool.connect();
+    try {
+      // now() is fixed for a transaction. Retry the exceptional case where it
+      // happens to land exactly on a millisecond, so the ledger test always
+      // exercises precision that a JavaScript Date would discard.
+      let precise = false;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await client.query("BEGIN");
+        const time = await client.query<{ precise: boolean }>(
+          "SELECT (extract(microseconds FROM now())::integer % 1000) <> 0 AS precise",
+        );
+        if (time.rows[0]!.precise) {
+          precise = true;
+          break;
+        }
+        await client.query("ROLLBACK");
+      }
+      if (!precise) throw new Error("could not obtain a microsecond transaction timestamp");
+      await client.query("SELECT bursar.bind_tenant_context($1::uuid, 'test')", [TEST_TENANT_ID]);
+      for (let index = 0; index < 3; index++) {
+        const charge = await client.query<{ error_code: string | null }>(
+          `SELECT error_code FROM bursar.charge_usage(
+            p_subject_id => $1::uuid,
+            p_operation => 'completion',
+            p_requested => 1,
+            p_idempotency_key => $2::text,
+            p_event_at => date_trunc('milliseconds', now()) + $3::integer * interval '1 microsecond'
+          )`,
+          [userId, `cursor-charge-${index}`, index + 1],
+        );
+        expect(charge.rows[0]!.error_code).toBeNull();
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    const ledgerIds = new Set<string>();
+    let ledgerCursor: { createdAt: string; entryId: string } | null = null;
+    for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+      const page = await store.listLedgerEntries(userId, {
+        limit: 1,
+        cursor: ledgerCursor,
+      });
+      expect(page.items).toHaveLength(1);
+      expect(ledgerIds.has(page.items[0]!.entryId)).toBe(false);
+      ledgerIds.add(page.items[0]!.entryId);
+      ledgerCursor = page.nextCursor;
+      expect(ledgerCursor === null).toBe(pageIndex === 3);
+    }
+    expect(ledgerIds.size).toBe(4);
+    const usageIds = new Set<string>();
+    let usageCursor: { eventAt: string; usageId: string } | null = null;
+    for (let pageIndex = 0; pageIndex < 3; pageIndex++) {
+      const page = await store.listUsageCharges(userId, {
+        limit: 1,
+        cursor: usageCursor,
+      });
+      expect(page.items).toHaveLength(1);
+      expect(usageIds.has(page.items[0]!.usageId)).toBe(false);
+      usageIds.add(page.items[0]!.usageId);
+      usageCursor = page.nextCursor;
+      expect(usageCursor === null).toBe(pageIndex === 2);
+    }
+    expect(usageIds.size).toBe(3);
+  });
+
+  it("rejects stale assigned and planless pricing before a charge and permits retry", async () => {
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    const assigned = "00000000-0000-0000-0000-000000000961";
+    const planless = "00000000-0000-0000-0000-000000000962";
+    for (const userId of [assigned, planless]) {
+      await service.addCredits(userId, new Decimal(20), {
+        type: "purchase",
+        idempotencyKey: `stale-fund-${userId}`,
+      });
+    }
+    await service.setUserPlan(assigned, "pro");
+    const oldPlan = await store.getUserPlan(assigned);
+    await service.setUserPlan(assigned, "basic");
+    await expect(
+      store.deductWithAllowance(assigned, new Decimal(1), {
+        operation: "completion",
+        idempotencyKey: "stale-assigned",
+        expectedPricing: {
+          planId: oldPlan.planId,
+          catalogVersion: oldPlan.catalogVersion!,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StaleQuoteError);
+    await expect(
+      store.createLease(assigned, new Decimal(1), "completion", {
+        idempotencyKey: "stale-lease",
+        expectedPricing: {
+          planId: oldPlan.planId,
+          catalogVersion: oldPlan.catalogVersion!,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StaleQuoteError);
+    await expect(
+      store.recordUsage(assigned, "completion", new Decimal(1), {
+        idempotencyKey: "stale-record",
+        expectedPricing: {
+          planId: oldPlan.planId,
+          catalogVersion: oldPlan.catalogVersion!,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StaleQuoteError);
+    expect((await service.getAvailable(assigned)).reserved.toString()).toBe("0");
+    expect((await service.getBalance(assigned)).balance.toString()).toBe("20");
+    const currentPlan = await store.getUserPlan(assigned);
+    const retry = await store.deductWithAllowance(assigned, new Decimal(1), {
+      operation: "completion",
+      idempotencyKey: "stale-assigned",
+      expectedPricing: {
+        planId: currentPlan.planId,
+        catalogVersion: currentPlan.catalogVersion!,
+      },
+    });
+    expect(retry.error).toBeNull();
+    const replay = await store.deductWithAllowance(assigned, new Decimal(1), {
+      operation: "completion",
+      idempotencyKey: "stale-assigned",
+      expectedPricing: { planId: oldPlan.planId, catalogVersion: oldPlan.catalogVersion! },
+    });
+    expect(replay.idempotent).toBe(true);
+    expect(replay.usageChargeId).toBe(retry.usageChargeId);
+    const conflict = await store.deductWithAllowance(assigned, new Decimal(2), {
+      operation: "completion",
+      idempotencyKey: "stale-assigned",
+      expectedPricing: { planId: oldPlan.planId, catalogVersion: oldPlan.catalogVersion! },
+    });
+    expect(conflict.error).toBe("idempotency_conflict");
+
+    const oldCatalog = await store.getActiveCatalog();
+    const nextConfig = structuredClone(CONFIG);
+    nextConfig.plans.pro.display_name = "Pro revised stale quote test";
+    await service.publishAndActivateCatalog(nextConfig);
+    await expect(
+      store.deductWithAllowance(planless, new Decimal(1), {
+        operation: "completion",
+        idempotencyKey: "stale-planless",
+        expectedPricing: {
+          planId: null,
+          catalogVersion: oldCatalog!.version,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StaleQuoteError);
+    expect((await service.getBalance(planless)).balance.toString()).toBe("20");
+    const newUser = "00000000-0000-0000-0000-000000000965";
+    await expect(
+      store.deductWithAllowance(newUser, new Decimal(1), {
+        operation: "completion",
+        idempotencyKey: "stale-new-account",
+        expectedPricing: {
+          planId: null,
+          catalogVersion: oldCatalog!.version,
+        },
+      }),
+    ).rejects.toBeInstanceOf(StaleQuoteError);
+    const accounts = await pool.query(
+      "SELECT count(*)::int AS count FROM bursar.credit_accounts WHERE tenant_id = $1 AND subject_id = $2",
+      [TEST_TENANT_ID, newUser],
+    );
+    expect(accounts.rows[0].count).toBe(0);
+    const currentCatalog = await store.getActiveCatalog();
+    const planlessRetry = await store.deductWithAllowance(planless, new Decimal(1), {
+      operation: "completion",
+      idempotencyKey: "stale-planless",
+      expectedPricing: {
+        planId: null,
+        catalogVersion: currentCatalog!.version,
+      },
+    });
+    expect(planlessRetry.error).toBeNull();
+    const recorded = await store.recordUsage(planless, "completion", new Decimal(2), {
+      idempotencyKey: "planless-record-provenance",
+      expectedPricing: { planId: null, catalogVersion: currentCatalog!.version },
+    });
+    expect(recorded.error).toBeNull();
+    const recordReplay = await store.recordUsage(planless, "completion", new Decimal(2), {
+      idempotencyKey: "planless-record-provenance",
+      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+    });
+    expect(recordReplay.idempotent).toBe(true);
+    const recordConflict = await store.recordUsage(planless, "completion", new Decimal(3), {
+      idempotencyKey: "planless-record-provenance",
+      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+    });
+    expect(recordConflict.error).toBe("idempotency_conflict");
+    const planlessReplay = await store.deductWithAllowance(planless, new Decimal(1), {
+      operation: "completion",
+      idempotencyKey: "stale-planless",
+      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+    });
+    expect(planlessReplay.idempotent).toBe(true);
+    const receipts = await pool.query(
+      "SELECT id, catalog_revision_id FROM bursar.credit_usage_charges WHERE id = ANY($1::uuid[])",
+      [[planlessRetry.usageChargeId, recorded.usageId]],
+    );
+    expect(receipts.rows).toHaveLength(2);
+    expect(receipts.rows.every((row) => row.catalog_revision_id === currentCatalog!.id)).toBe(true);
+    const planlessConflict = await store.deductWithAllowance(planless, new Decimal(2), {
+      operation: "completion",
+      idempotencyKey: "stale-planless",
+      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+    });
+    expect(planlessConflict.error).toBe("idempotency_conflict");
+    const unguarded = await store.recordUsage(planless, "completion", new Decimal(2), {
+      idempotencyKey: "planless-record-unguarded",
+    });
+    const rawReceipt = await pool.query(
+      "SELECT catalog_revision_id FROM bursar.credit_usage_charges WHERE id = $1::uuid",
+      [unguarded.usageId],
+    );
+    expect(rawReceipt.rows[0].catalog_revision_id).toBeNull();
+  });
+
+  it("retries a public deduction when its priced plan changes before admission", async () => {
+    const userId = "00000000-0000-0000-0000-000000000963";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal(20), {
+      type: "purchase",
+      idempotencyKey: "stale-public-fund",
+    });
+    await service.setUserPlan(userId, "pro");
+    const original = store.deductWithAllowance.bind(store);
+    let calls = 0;
+    store.deductWithAllowance = async (...args) => {
+      if (calls++ === 0) await service.setUserPlan(userId, "basic");
+      return original(...args);
+    };
+    const metrics = {
+      operation: "completion",
+      measures: { input_tokens: 1, output_tokens: 0 },
+      dimensions: {},
+    };
+    try {
+      const result = await service.deduct(userId, metrics, { idempotencyKey: "stale-public" });
+      expect(result.error).toBeNull();
+      expect(result.balanceAfter?.toString()).toBe("19");
+      expect(calls).toBe(2);
+    } finally {
+      store.deductWithAllowance = original;
+    }
+    expect((await service.getBalance(userId)).balance.toString()).toBe("19");
+  });
+
+  it("retries a public planless deduction when the active catalog changes", async () => {
+    const userId = "00000000-0000-0000-0000-000000000964";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal(20), {
+      type: "purchase",
+      idempotencyKey: "stale-public-planless-fund",
+    });
+    const revised = structuredClone(CONFIG);
+    revised.plans.pro.display_name = "Pro revised public planless test";
+    const original = store.deductWithAllowance.bind(store);
+    let calls = 0;
+    store.deductWithAllowance = async (...args) => {
+      if (calls++ === 0) await service.publishAndActivateCatalog(revised);
+      return original(...args);
+    };
+    const metrics = {
+      operation: "completion",
+      measures: { input_tokens: 1, output_tokens: 0 },
+      dimensions: {},
+    };
+    try {
+      const result = await service.deduct(userId, metrics, {
+        idempotencyKey: "stale-public-planless",
+      });
+      expect(result.error).toBeNull();
+      expect(result.balanceAfter?.toString()).toBe("19");
+      expect(calls).toBe(2);
+    } finally {
+      store.deductWithAllowance = original;
+    }
+    expect((await service.getBalance(userId)).balance.toString()).toBe("19");
+  });
+
+  it("pages quota events using exact returned timestamps", async () => {
+    const userId = "00000000-0000-0000-0000-000000000958";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("20"), {
+      type: "purchase",
+      idempotencyKey: "quota-cursor-funding",
+    });
+    await service.setUserPlan(userId, "pro");
+    await service.deduct(
+      userId,
+      {
+        operation: "completion",
+        measures: { input_tokens: 2, output_tokens: 0 },
+        dimensions: {},
+      },
+      { idempotencyKey: "quota-cursor-threshold" },
+    );
+    for (let index = 0; index < 2; index++) {
+      await expect(
+        service.deduct(
+          userId,
+          {
+            operation: "completion",
+            measures: { input_tokens: 2, output_tokens: 0 },
+            dimensions: {},
+          },
+          { idempotencyKey: `quota-cursor-block-${index}` },
+        ),
+      ).rejects.toBeInstanceOf(QuotaExceededError);
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('bursar.mutation_context', 'internal', true)");
+      await client.query(
+        `WITH ranked AS (
+        SELECT event.id, row_number() OVER (ORDER BY event.id) AS n
+        FROM bursar.quota_events event
+        JOIN bursar.quota_windows quota_window ON quota_window.id = event.quota_window_id
+        JOIN bursar.credit_accounts account ON account.id = quota_window.account_id
+        WHERE account.tenant_id = $1::uuid AND account.subject_id = $2::uuid
+      ) UPDATE bursar.quota_events event
+        SET created_at = date_trunc('milliseconds', now()) + ranked.n * interval '1 microsecond'
+        FROM ranked WHERE event.id = ranked.id`,
+        [TEST_TENANT_ID, userId],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    const seen = new Set<string>();
+    let after: string | undefined;
+    let afterId: string | undefined;
+    for (let index = 0; index < 3; index++) {
+      const page = await store.listQuotaEvents(userId, {
+        limit: 1,
+        after,
+        afterId,
+      });
+      expect(page).toHaveLength(1);
+      expect(seen.has(page[0]!.eventId)).toBe(false);
+      seen.add(page[0]!.eventId);
+      after = page[0]!.createdAt;
+      afterId = page[0]!.eventId;
+    }
+    expect(await store.listQuotaEvents(userId, { limit: 1, after, afterId })).toHaveLength(0);
+  });
+
+  it("returns committed rounded amounts on credits, debits and replay", async () => {
+    const userId = "00000000-0000-0000-0000-000000000959";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("1"), {
+      type: "purchase",
+      idempotencyKey: "receipt-rounding-funding",
+    });
+    const credit = () =>
+      service.addCredits(userId, new Decimal("0.0000005"), {
+        type: "purchase",
+        idempotencyKey: "receipt-rounding-credit",
+      });
+    const debit = () =>
+      service.deductCredits(userId, new Decimal("0.0000005"), {
+        idempotencyKey: "receipt-rounding-debit",
+      });
+    for (const [operation, amount, balance] of [
+      [credit, "0.000001", "1.000001"],
+      [debit, "-0.000001", "1"],
+    ] as const) {
+      const first = await operation();
+      const replay = await operation();
+      expect(first.amount.toString()).toBe(amount);
+      expect(replay.amount.toString()).toBe(amount);
+      expect(first.newBalance.toString()).toBe(balance);
+      expect(replay.newBalance.toString()).toBe(balance);
+      expect(replay.entryId).toBe(first.entryId);
+      expect(replay.idempotent).toBe(true);
+      const ledger = await pool.query<{
+        amount: string;
+        balance_after: string;
+      }>("SELECT amount, balance_after FROM bursar.credit_ledger_entries WHERE id = $1::uuid", [
+        first.entryId,
+      ]);
+      expect(new Decimal(ledger.rows[0]!.amount).toString()).toBe(amount);
+      expect(new Decimal(ledger.rows[0]!.balance_after).toString()).toBe(balance);
+    }
+  });
+
+  it("enforces one ledger debit per positive usage charge", async () => {
+    const userId = "00000000-0000-0000-0000-000000000960";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("5"), {
+      type: "purchase",
+      idempotencyKey: "usage-link-funding",
+    });
+    const charge = await store.deductWithAllowance(userId, new Decimal("1"), {
+      operation: "completion",
+      idempotencyKey: "usage-link-charge",
+    });
+    expect(charge.error).toBeNull();
+    const insert = (requested: string, charged: string, ledgerExpression: string, key: string) =>
+      pool.query(
+        `INSERT INTO bursar.credit_usage_charges (
+          tenant_id, account_id, operation, event_at, requested, charged,
+          allowance_requested, allowance_covered, billing_disposition,
+          ledger_entry_id, idempotency_key, request_digest
+        ) SELECT tenant_id, account_id, operation, event_at, $2::numeric, $3::numeric,
+          0, 0, 'billable', ${ledgerExpression}, $4, request_digest
+          FROM bursar.credit_usage_charges WHERE id = $1::uuid`,
+        [charge.usageChargeId, requested, charged, key],
+      );
+    await expect(insert("1", "1", "NULL", "usage-link-missing")).rejects.toMatchObject({
+      code: "23514",
+    });
+    await expect(insert("0", "0", "ledger_entry_id", "usage-link-zero")).rejects.toMatchObject({
+      code: "23514",
+    });
+    await expect(insert("1", "1", "ledger_entry_id", "usage-link-duplicate")).rejects.toMatchObject(
+      { code: "23505" },
+    );
+  });
+
+  it("checks targeted adjustments against global held headroom", async () => {
+    const userId = "00000000-0000-0000-0000-000000000954";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("10"), {
+      type: "purchase",
+      bucket: "grant",
+      idempotencyKey: "target-hold-grant",
+    });
+    await service.addCredits(userId, new Decimal("10"), {
+      type: "purchase",
+      bucket: "purchased",
+      idempotencyKey: "target-hold-purchase",
+    });
+    const lease = await service.reserve(userId, new Decimal("8"), {
+      idempotencyKey: "target-hold-reserve",
+      ttl: 60,
+    });
+    const adjustment = await service.deductCredits(userId, new Decimal("10"), {
+      bucket: "grant",
+      idempotencyKey: "target-hold-adjustment",
+    });
+    expect(adjustment.newBalance.toString()).toBe("10");
+    const settlement = await service.settle(userId, lease.leaseId, new Decimal("8"), {
+      idempotencyKey: "target-hold-settle",
+    });
+    expect(settlement.balanceAfter?.toString()).toBe("2");
+  });
+
+  it("preserves exact large numeric values in JSON bucket breakdowns", async () => {
+    const userId = "00000000-0000-0000-0000-000000000955";
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.addCredits(userId, new Decimal("90071992547409.123456"), {
+      type: "purchase",
+      bucket: "purchased",
+      idempotencyKey: "precision-funding",
+    });
+    const charged = await store.deductWithAllowance(userId, new Decimal("90071992547409.123456"), {
+      operation: "completion",
+      idempotencyKey: "precision-charge",
+    });
+    expect(charged.bucketBreakdown?.purchased?.toString()).toBe("90071992547409.123456");
+
+    const expiring = await service.addCredits(userId, new Decimal("90071992547409.123456"), {
+      type: "purchase",
+      bucket: "grant",
+      idempotencyKey: "precision-expiry-funding",
+    });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT set_config('bursar.mutation_context', 'internal', true)");
+      await client.query(
+        "UPDATE bursar.credit_lots SET expires_at = now() - interval '1 second' WHERE source_entry_id = $1::uuid",
+        [expiring.entryId],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    const preview = await store.sweepExpiredCredits(true, userId);
+    const swept = await store.sweepExpiredCredits(false, userId);
+    expect(preview.expiredByBucket?.grant?.toString()).toBe("90071992547409.123456");
+    expect(swept.expiredByBucket?.grant?.toString()).toBe("90071992547409.123456");
+  });
+
+  it("releases a failed billed operation without charging and allows a new operation", async () => {
+    const userId = randomUUID();
+    const bursar = new Bursar({ creditStore: store });
+    await bursar.catalog.publishAndActivate(structuredClone(CONFIG));
+    await bursar.credits.addCredits(userId, new Decimal("5"), {
+      type: "purchase",
+      idempotencyKey: "billed-failure-funding",
+    });
+    const failure = new Error("worker crashed");
+
+    await expect(
+      bursar.credits.runBilled(userId, {
+        estimate: new Decimal("5"),
+        operationKey: "billed-failure",
+        doWork: async () => {
+          const held = await bursar.credits.getAvailable(userId);
+          expect(held.available.toString()).toBe("0");
+          expect(held.reserved.toString()).toBe("5");
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+
+    const afterFailure = await financialSnapshot(userId);
+    expect(new Decimal(afterFailure.balance).toString()).toBe("5");
+    expect(new Decimal(afterFailure.ledger_total).toString()).toBe("5");
+    expect(afterFailure.usage_entries).toBe(0);
+    expect(afterFailure.usage_charges).toBe(0);
+    const released = await bursar.credits.getAvailable(userId);
+    expect(released.available.toString()).toBe("5");
+    expect(released.reserved.toString()).toBe("0");
+
+    const completed = await bursar.credits.runBilled(userId, {
+      estimate: new Decimal("5"),
+      operationKey: "billed-after-failure",
+      doWork: async () => ({ result: "done", actual: new Decimal("2") }),
+    });
+    expect(completed.result).toBe("done");
+    expect(completed.deduction.amount.toString()).toBe("2");
+    const final = await financialSnapshot(userId);
+    expect(new Decimal(final.balance).toString()).toBe("3");
+    expect(new Decimal(final.ledger_total).toString()).toBe("3");
+    expect(final.usage_entries).toBe(1);
+    expect(final.usage_charges).toBe(1);
+    expect((await bursar.credits.getAvailable(userId)).reserved.toString()).toBe("0");
+  });
+
   it("replays lease settlement and rejects changed payloads without extra accounting", async () => {
     const userId = "00000000-0000-0000-0000-000000000929";
     const service = new CreditsService(store);
@@ -929,7 +1569,19 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     } finally {
       expiryClient.release();
     }
-    await expect(store.expireLeases(25)).resolves.toBe(1);
+    const expiredReplay = await store.createLease(userId, new Decimal("3"), "usage", {
+      idempotencyKey: "lease-expiry-reserve",
+      ttlSeconds: 60,
+      floor: new Decimal(0),
+    });
+    expect(expiredReplay).toMatchObject({ leaseId: null, error: "expired_lease" });
+    await expect(
+      service.reserve(userId, new Decimal("3"), {
+        idempotencyKey: "lease-expiry-reserve",
+        ttl: 60,
+      }),
+    ).rejects.toBeInstanceOf(LeaseExpiredError);
+    await expect(store.expireLeases(25)).resolves.toBe(0);
 
     expect((await store.getAvailable(userId)).available.toString()).toBe("4");
     expect((await store.getAvailable(userId)).reserved.toString()).toBe("0");
@@ -962,7 +1614,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("settles actual overdraft usage above the estimate within the credit line", async () => {
     const userId = "00000000-0000-0000-0000-000000000931";
     const overdraftConfig: BursarConfigData = structuredClone(CONFIG);
-    overdraftConfig.credits.policies = {
+    overdraftConfig.credits!.policies = {
       line: { type: "credit_line", limit: "5" },
     };
     overdraftConfig.plans!.pro!.credit_policy = "line";
@@ -1148,6 +1800,37 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     });
   }, 60_000);
 
+  it("retries a changed team quote once and stops after a second change", async () => {
+    const service = new CreditsService(store);
+    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.setUserPlan(USER_ID, "pro");
+    const team = await store.createTeam(USER_ID, "Quote team", {
+      idempotencyKey: "team:quote:create",
+      initialBalance: new Decimal(10),
+    });
+    const original = store.deductTeam.bind(store);
+    let calls = 0;
+    store.deductTeam = async (...args) => {
+      calls++;
+      await service.setUserPlan(USER_ID, calls % 2 === 1 ? "basic" : "pro");
+      return original(...args);
+    };
+    try {
+      await expect(
+        service.deductTeam(
+          team.teamId,
+          USER_ID,
+          { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+          { idempotencyKey: "team:quote:twice" },
+        ),
+      ).rejects.toBeInstanceOf(StaleQuoteError);
+      expect(calls).toBe(2);
+    } finally {
+      store.deductTeam = original;
+    }
+    expect((await store.getTeamBalance(team.teamId))?.balance.toString()).toBe("10");
+  });
+
   it("applies team accounting policy through CreditsService", async () => {
     const service = new CreditsService(store);
     await service.publishAndActivateCatalog(CONFIG);
@@ -1166,8 +1849,36 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
       { idempotencyKey: "team-service-free" },
     );
-    expect(free).toMatchObject({ teamId: team.teamId, amount: new Decimal(0) });
+    expect(free.teamId).toBe(team.teamId);
+    expect(free.amount).toBeInstanceOf(Decimal);
+    expect(free.amount.toString()).toBe("0");
     expect(free.teamBalanceAfter?.toString()).toBe("10");
+    expect(free.entryId).toBeNull();
+    const replay = await service.deductTeam(
+      team.teamId,
+      REPLAY_USER_ID,
+      { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+      { idempotencyKey: "team-service-free" },
+    );
+    expect(replay.idempotent).toBe(true);
+    expect(replay.amount).toBeInstanceOf(Decimal);
+    expect(replay.amount.toString()).toBe("0");
+    await expect(
+      service.deductTeam(
+        team.teamId,
+        REPLAY_USER_ID,
+        { operation: "free_export", measures: { calls: 2 }, dimensions: {} },
+        { idempotencyKey: "team-service-free" },
+      ),
+    ).rejects.toBeInstanceOf(IdempotencyConflictError);
+    await expect(
+      service.deductTeam(
+        team.teamId,
+        "00000000-0000-4000-8000-000000000099",
+        { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+        { idempotencyKey: "team-service-nonmember" },
+      ),
+    ).rejects.toBeInstanceOf(OperationNotAllowedError);
 
     const charged = await service.deductTeam(
       team.teamId,
@@ -1194,10 +1905,29 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
         { idempotencyKey: "team-service-cap" },
       ),
     ).rejects.toBeInstanceOf(CapReachedError);
-    await expect(store.getTeamBalance(team.teamId)).resolves.toMatchObject({
-      teamId: team.teamId,
-      balance: new Decimal(8),
-    });
+    const teamBalance = await store.getTeamBalance(team.teamId);
+    expect(teamBalance?.teamId).toBe(team.teamId);
+    expect(teamBalance?.balance).toBeInstanceOf(Decimal);
+    expect(teamBalance?.balance.toString()).toBe("8");
+
+    await store.removeTeamMember(team.teamId, REPLAY_USER_ID);
+    await expect(
+      service.deductTeam(
+        team.teamId,
+        REPLAY_USER_ID,
+        { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+        { idempotencyKey: "team-service-revoked" },
+      ),
+    ).rejects.toThrow();
+    const revokedReplay = await service.deductTeam(
+      team.teamId,
+      REPLAY_USER_ID,
+      { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+      { idempotencyKey: "team-service-free" },
+    );
+    expect(revokedReplay.idempotent).toBe(true);
+    expect(revokedReplay.teamBalanceAfter).toBeInstanceOf(Decimal);
+    expect(revokedReplay.teamBalanceAfter?.toString()).toBe("10");
 
     await service.addCredits(USER_ID, new Decimal(5), {
       type: "purchase",
@@ -1205,7 +1935,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     });
     const usage = await service.deduct(
       USER_ID,
-      { operation: "completion", measures: { input_tokens: 1, output_tokens: 1 } },
+      {
+        operation: "completion",
+        measures: { input_tokens: 1, output_tokens: 1 },
+      },
       { idempotencyKey: "service-refund-source" },
     );
     if (!usage.entryId) throw new Error("expected a refundable usage entry");
@@ -1266,7 +1999,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     });
     const deduction = await service.deduct(
       USER_ID,
-      { operation: "completion", measures: { input_tokens: 1, output_tokens: 1 } },
+      {
+        operation: "completion",
+        measures: { input_tokens: 1, output_tokens: 1 },
+      },
       { idempotencyKey: "observable-deduction" },
     );
     expect(deduction.amount.toString()).toBe("2");
@@ -1288,9 +2024,37 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       service.deductTeam(
         emptyTeam.teamId,
         REPLAY_USER_ID,
-        { operation: "completion", measures: { input_tokens: 1, output_tokens: 1 } },
+        {
+          operation: "completion",
+          measures: { input_tokens: 1, output_tokens: 1 },
+        },
         { idempotencyKey: "team-service-insufficient" },
       ),
     ).rejects.toBeInstanceOf(InsufficientCreditsError);
+  });
+
+  it("enforces explicit none for deduction and leases and reports effective access", async () => {
+    const service = new CreditsService(store);
+    // SAFETY: CONFIG is the validated fixture used by this suite; cloning makes it mutable.
+    const config = structuredClone(CONFIG) as BursarConfigData;
+    config.plans!.pro!.allowed_operations = "none";
+    await service.publishAndActivateCatalog(config);
+    const user = "00000000-0000-0000-0000-000000000999";
+    await service.setUserPlan(user, "pro");
+    await service.addCredits(user, new Decimal(10), {
+      type: "purchase",
+      idempotencyKey: "access-none-grant",
+    });
+    expect((await service.getUserPlan(user)).operationAccess).toBe("none");
+    const usage = {
+      operation: "completion",
+      measures: { input_tokens: 1, output_tokens: 0 },
+    };
+    await expect(
+      service.deduct(user, usage, { idempotencyKey: "access-none-charge" }),
+    ).rejects.toBeInstanceOf(OperationNotAllowedError);
+    await expect(
+      service.reserve(user, usage, { idempotencyKey: "access-none-lease" }),
+    ).rejects.toBeInstanceOf(OperationNotAllowedError);
   });
 });

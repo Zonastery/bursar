@@ -55,6 +55,7 @@ DECLARE v_account uuid;
  v_dimensions jsonb;
 
 BEGIN
+    PERFORM bursar.current_usage_backend();
     p_allowance_requested:=COALESCE(p_allowance_requested,p_allowance);
     p_requested := round(p_requested, 6);
     p_allowance := round(p_allowance, 6);
@@ -365,7 +366,9 @@ CREATE FUNCTION bursar.record_usage(
     p_region text DEFAULT NULL,
     p_metadata jsonb DEFAULT '{}'::jsonb,
     p_measures jsonb DEFAULT '{}'::jsonb,
-    p_dimensions jsonb DEFAULT '{}'::jsonb
+    p_dimensions jsonb DEFAULT '{}'::jsonb,
+    p_expected_plan_id uuid DEFAULT NULL,
+    p_expected_revision_no bigint DEFAULT NULL
 )
 RETURNS TABLE (
     charge_id uuid,
@@ -393,6 +396,7 @@ DECLARE
     v_event_at timestamptz := now();
     v_dimensions jsonb;
 BEGIN
+    PERFORM bursar.current_usage_backend();
     p_requested := round(p_requested, 6);
     v_dimensions := COALESCE(p_dimensions, '{}'::jsonb)
         || jsonb_strip_nulls(
@@ -444,6 +448,11 @@ BEGIN
         RETURN;
     END IF;
 
+    IF p_expected_revision_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+        ));
+    END IF;
     v_account := bursar.account_for_subject(p_subject_id);
     v_digest := extensions.digest(
         convert_to(
@@ -501,6 +510,7 @@ BEGIN
         RETURN;
     END IF;
 
+    v_event_at := clock_timestamp();
     SELECT
         assignment.catalog_revision_id,
         assignment.plan_id,
@@ -515,7 +525,26 @@ BEGIN
       AND (
           assignment.ends_at IS NULL
           OR assignment.ends_at > v_event_at
-      );
+      )
+    FOR SHARE OF assignment;
+
+    IF p_expected_revision_no IS NOT NULL AND (
+        v_plan IS DISTINCT FROM p_expected_plan_id OR NOT EXISTS (
+            SELECT 1 FROM bursar.catalog_revisions AS revision
+            WHERE revision.revision_no = p_expected_revision_no
+              AND revision.id = COALESCE(v_revision,
+                  (SELECT active.id FROM bursar.catalog_revisions AS active WHERE active.status = 'active'))
+        )
+    ) THEN
+        RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
+    END IF;
+
+    IF p_expected_revision_no IS NOT NULL AND v_plan IS NULL THEN
+        SELECT revision.id INTO v_revision
+        FROM bursar.catalog_revisions AS revision
+        WHERE revision.revision_no = p_expected_revision_no
+          AND revision.status = 'active';
+    END IF;
 
     PERFORM set_config('bursar.mutation_context', 'internal', true);
 

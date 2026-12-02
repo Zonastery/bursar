@@ -41,7 +41,19 @@ export BURSAR_MIGRATION_DATABASE_URL=postgresql://bursar_migrator@db.example.com
 bursar migrate
 ```
 
-The Python-only CLI is intentional. Install the same Bursar release as the
+For local configuration authoring, run `npx bursar-config init bursar.yaml`, then `npx bursar-config validate bursar.yaml`. To load a validated publishable catalog in Node:
+
+```typescript
+import { loadConfigFile } from "@zonastery/bursar/node";
+const catalog = await loadConfigFile("bursar.yaml", "test");
+await bursar.catalog.publishAndActivate(catalog);
+```
+
+Mapped provider IDs remain in the tenant-wide catalog for all specified environments. Bare IDs are scoped to the explicit environment at loading or publication, so a test-only ID cannot be relabeled live. Publishing a single-environment catalog replaces the active catalog and leaves other environments without that offer.
+
+`bursar.catalog.publicView()` includes offers bound in the current environment and, when commerce is configured, to a registered provider. Use unscoped `projectPublicCatalog(config)` to inspect every configured offer.
+
+The Python operator CLI also handles migrations and publication. The Python migration CLI is intentional. Install the same Bursar release as the
 TypeScript SDK, run migrations with a dedicated migration principal, and use a
 separate least-privilege `DATABASE_URL` in the application.
 
@@ -200,6 +212,10 @@ try {
 }
 ```
 
+When supplying `operationType` for a reservation or affordability check, it
+must match the operation in the usage metrics. When settling a reservation, the metrics
+operation must also match the reserved operation.
+
 `StoreError.indeterminate` means a transport failure occurred when a mutation
 may have reached PostgreSQL. Retry only with the same idempotency key. A plain
 `StoreError` is deliberately non-retryable; custom stores should throw
@@ -235,7 +251,8 @@ for the full S3 and ClickHouse setup.
 cd javascript
 bun ci                        # Bun 1.4.4; installs the committed bun.lock
 bun run typecheck
-bun run test                  # integration tests use a disposable testcontainer by default
+bun run test                  # full suite; requires disposable PostgreSQL
+bun run test:unit             # database-free suites only
 bun run lint
 bun run build
 ```
@@ -243,7 +260,8 @@ bun run build
 Bun manages development dependencies and scripts; consumers of the published
 package do not need it. See
 [CONTRIBUTING.md](https://github.com/Zonastery/bursar/blob/main/CONTRIBUTING.md).
-An externally supplied `DATABASE_URL` also requires
+The full suite starts a disposable testcontainer by default and fails if it
+cannot start PostgreSQL. An externally supplied `DATABASE_URL` also requires
 `BURSAR_ALLOW_DATABASE_RESET=1`; the integration harness truncates Bursar data.
 
 ## License

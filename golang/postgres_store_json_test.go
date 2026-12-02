@@ -35,8 +35,8 @@ func TestParseAmountAcceptsJSONNumberWithoutFloatConversion(t *testing.T) {
 	}
 }
 
-func TestAmountMapAcceptsPgxDecodedJSONNumbers(t *testing.T) {
-	amounts, err := amountMap(map[string]any{"purchased": float64(1.230001)}, "bucket_breakdown")
+func TestAmountMapAcceptsExactlyDecodedJSONNumbers(t *testing.T) {
+	amounts, err := amountMap(map[string]any{"purchased": json.Number("1.230001")}, "bucket_breakdown")
 	if err != nil {
 		t.Fatalf("amountMap() error = %v", err)
 	}

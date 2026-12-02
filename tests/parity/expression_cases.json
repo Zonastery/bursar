@@ -302,12 +302,80 @@
       "expected": "0.000010"
     },
     {
+      "name": "fifty_digit_context_cancellation",
+      "expr": "(10000000000000000000000000000000000000000000000000000 + x) - 10000000000000000000000000000000000000000000000000000",
+      "vars": { "x": 1 },
+      "expected": "0.000000"
+    },
+    {
+      "name": "tiny_division_rescales",
+      "expr": "(x / 1000000000000000000000000000000000000) * 1000000000000000000000000000000000000",
+      "vars": { "x": 1 },
+      "expected": "1.000000"
+    },
+    {
+      "name": "microcredit_half_up_boundary",
+      "expr": "x * 0.0000005",
+      "vars": {
+        "x": 1
+      },
+      "expected": "0.000001"
+    },
+    {
       "name": "quantize_half_up",
       "expr": "input_tokens * 0.000050",
       "vars": {
         "input_tokens": 1
       },
       "expected": "0.000050"
+    },
+    {
+      "name": "context_cancellation_50_significant_digits",
+      "expr": "(10000000000000000000000000000000000000000000000000000 + x) - 10000000000000000000000000000000000000000000000000000",
+      "vars": {
+        "x": 1
+      },
+      "expected": "0.000000"
+    },
+    {
+      "name": "small_quotient_then_product",
+      "expr": "(x / 1000000000000000000000000000000000000) * 1000000000000000000000000000000000000",
+      "vars": {
+        "x": 1
+      },
+      "expected": "1.000000"
+    },
+    {
+      "name": "integer_quotient_50_digits_and_remainder",
+      "expr": "(10000000000000000000000000000000000000000000000001 // 1) % 3 + x * 0",
+      "vars": {
+        "x": 1
+      },
+      "expected": "2.000000"
+    },
+    {
+      "name": "negative_integer_quotient_50_digits_and_remainder",
+      "expr": "(-10000000000000000000000000000000000000000000000001 // 1) % 3 + x * 0",
+      "vars": {
+        "x": 1
+      },
+      "expected": "-2.000000"
+    },
+    {
+      "name": "integer_quotient_over_50_digits",
+      "expr": "100000000000000000000000000000000000000000000000001 // 1 + x * 0",
+      "vars": {
+        "x": 1
+      },
+      "expect_error": true
+    },
+    {
+      "name": "modulo_quotient_over_50_digits",
+      "expr": "100000000000000000000000000000000000000000000000001 % 1 + x * 0",
+      "vars": {
+        "x": 1
+      },
+      "expect_error": true
     }
   ],
   "pricing_cases": [

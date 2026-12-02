@@ -14,9 +14,10 @@ import pytest
 from psycopg2 import sql
 from psycopg2.extensions import make_dsn
 
+from bursar import Bursar, IdempotencyConflictError
 from bursar.credits.postgres.store import PostgresStore, run_migrations
 from bursar.credits.service import CreditsService
-from bursar.credits.service_types import ReserveOptions, SettleOptions
+from bursar.credits.service_types import ReserveOptions, RunBilledOptions, SettleOptions
 from bursar.credits.store import CreateLeaseOptions, StoreError
 from bursar.credits.types import CreditMetadata, DeductionResult, ExecuteGrantProgramRequest, LeaseResult
 from bursar.errors import LeaseExpiredError
@@ -631,6 +632,48 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
     )
 
 
+def test_run_billed_releases_failed_work_and_can_charge_afterward(store: PostgresStore) -> None:
+    user_id = "00000000-0000-0000-0000-000000000926"
+    bursar = Bursar(credit_store=store)
+    bursar.catalog.publish_and_activate(deepcopy(CONFIG))
+    service = bursar.credits
+    service.add_credits(user_id, Decimal("10"), entry_type="purchase", idempotency_key="billed-funding")
+
+    def fail_work() -> tuple[str, Decimal]:
+        available = service.get_available(user_id)
+        assert available.reserved == Decimal("7")
+        assert available.available == Decimal("3")
+        raise RuntimeError("provider timeout")
+
+    with pytest.raises(RuntimeError, match="provider timeout"):
+        service.run_billed(
+            user_id,
+            RunBilledOptions(estimate=Decimal("7"), do_work=fail_work, operation_key="billed-failure"),
+        )
+
+    available = service.get_available(user_id)
+    assert available.balance == Decimal("10")
+    assert available.reserved == Decimal("0")
+    assert available.available == Decimal("10")
+
+    result = service.run_billed(
+        user_id,
+        RunBilledOptions(
+            estimate=Decimal("7"),
+            do_work=lambda: ("completed", Decimal("2.123456")),
+            operation_key="billed-success",
+        ),
+    )
+    assert result.result == "completed"
+    assert result.deduction.amount == Decimal("2.123456")
+    available = service.get_available(user_id)
+    assert available.reserved == Decimal("0")
+    assert available.available == Decimal("7.876544")
+    balance, ledger_total, usage_entries, usage_charges, usage_keys = _financial_snapshot(store.database_url, user_id)
+    assert balance == ledger_total == Decimal("7.876544")
+    assert (usage_entries, usage_charges, usage_keys) == (1, 1, 1)
+
+
 def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
     store: PostgresStore,
 ) -> None:
@@ -768,6 +811,7 @@ def test_lease_settles_actual_overdraft_above_estimate_within_credit_line(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000927"
     config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
     config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
     config["plans"]["pro"]["credit_policy"] = "line"
     service = CreditsService(store=store)
@@ -819,6 +863,7 @@ def test_allowance_is_consumed_before_purchased_bucket_debit(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000928"
     config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
     config["plans"]["pro"]["credit_allowance"] = {
         "amount": "5",
         "priority": 5,
@@ -983,11 +1028,11 @@ def test_record_usage_appends_external_usage_without_debiting(store: PostgresSto
     assert recorded[0].allowance_requested == Decimal("0")
     assert recorded[0].allowance_covered == Decimal("0")
     assert recorded[0].metadata is not None
-    assert recorded[0].metadata["provider_request_id"] == "request-1"
+    assert recorded[0].metadata["providerRequestId"] == "request-1"
     now = datetime.now(UTC)
     assert service.spend_by_user(now - timedelta(minutes=5), now + timedelta(minutes=5)) == []
 
-    with pytest.raises(StoreError, match="idempotency_conflict"):
+    with pytest.raises(IdempotencyConflictError):
         service.record_usage(
             USER_ID,
             UsageMetrics(
@@ -1383,25 +1428,43 @@ def test_manual_grant_program_is_exposed_by_python_sdk(store: PostgresStore) -> 
     assert service.get_balance(USER_ID).balance == Decimal("4")
 
 
-def test_expire_leases_is_exposed_by_python_store(store: PostgresStore) -> None:
+def test_expire_leases_respects_batch_limit(store: PostgresStore) -> None:
     service = CreditsService(store=store)
     service.publish_and_activate_catalog(CONFIG)
     service.add_credits(USER_ID, Decimal("10"), idempotency_key="lease-expiry-credit")
-    lease = store.create_lease(
-        USER_ID,
-        Decimal("2"),
-        "completion",
-        CreateLeaseOptions(
-            idempotency_key="lease-expiry-reserve",
-            ttl_seconds=1,
-        ),
-    )
-    time.sleep(1.1)
-
-    assert store.expire_leases(25) == 1
+    leases = [
+        store.create_lease(
+            USER_ID,
+            Decimal("2"),
+            "completion",
+            CreateLeaseOptions(idempotency_key=f"lease-expiry-reserve-{index}", ttl_seconds=60),
+        )
+        for index in range(2)
+    ]
+    lease_ids = [lease.lease_id for lease in leases]
+    assert all(lease_ids)
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = %s", [lease.lease_id])
-        assert cursor.fetchone() == ("expired",)
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute(
+            """
+            UPDATE bursar.credit_leases
+            SET created_at = created_at - interval '2 minutes',
+                expires_at = now() - interval '1 second'
+            WHERE id = ANY(%s::uuid[])
+            """,
+            [lease_ids],
+        )
+        assert cursor.rowcount == 2
+
+    assert store.expire_leases(1) == 1
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = ANY(%s::uuid[])", [lease_ids])
+        assert sorted(row[0] for row in cursor.fetchall()) == ["active", "expired"]
+    assert store.expire_leases(1) == 1
+    assert store.expire_leases(1) == 0
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = ANY(%s::uuid[])", [lease_ids])
+        assert [row[0] for row in cursor.fetchall()] == ["expired", "expired"]
 
 
 def test_remove_team_member_is_exposed_by_python_store(store: PostgresStore) -> None:
@@ -1582,3 +1645,26 @@ def test_plan_policies_persist_as_typed_references(
         "duration": {"unit": "hour", "count": 1},
     }
     assert enforcement == "block"
+
+
+def test_credit_client_preserves_exact_json_numeric_values(store: PostgresStore) -> None:
+    rows = store._client.query("SELECT '{\"amount\": 9007199254740993.123456}'::jsonb AS value")
+    assert rows[0]["value"]["amount"] == Decimal("9007199254740993.123456")
+    assert isinstance(rows[0]["value"]["amount"], Decimal)
+
+
+def test_team_rpc_rejects_tiny_negative_before_rounding(store: PostgresStore) -> None:
+    team = store.create_team(USER_ID, "Negative team", idempotency_key="team:negative:create")
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s::uuid, 'test')", (TEST_TENANT_ID,))
+        cursor.execute(
+            "SELECT error_code FROM bursar.deduct_team(%s::uuid, %s::uuid, %s::numeric, %s, %s, %s::jsonb)",
+            (team.team_id, USER_ID, Decimal("-0.0000001"), "team:negative:charge", "completion", "{}"),
+        )
+        assert cursor.fetchone() == ("invalid_request",)
+        cursor.execute(
+            "SELECT count(*) FROM bursar.credit_team_usage_charges WHERE team_id = %s AND idempotency_key = %s",
+            (team.team_id, "team:negative:charge"),
+        )
+        assert cursor.fetchone() == (0,)
+    assert store.get_team_balance(team.team_id).balance == Decimal("0")
