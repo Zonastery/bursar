@@ -5,12 +5,14 @@ import { z } from "zod";
 
 import schema from "./generated/pricing-config.schema.json" with { type: "json" };
 import { ConfigError } from "./errors.js";
+import { normalizeValidatedConfig } from "./config/normalize.js";
+import type { ProviderEnvironment } from "./providers/environment.js";
 import { parseAdmission, parseEntitlements } from "./config/parse-access.js";
 import { parseCommerce } from "./config/parse-commerce.js";
 import { parseCredits } from "./config/parse-credits.js";
 import { parsePlans } from "./config/parse-plans.js";
 import { parsePricing } from "./config/parse-pricing.js";
-import { asObject, identifier, semanticError, type JsonObject } from "./config/parse-utils.js";
+import { asObject, semanticError, type JsonObject } from "./config/parse-utils.js";
 import type { JsonValue } from "./shared/json.js";
 import type {
   BursarConfigData,
@@ -30,39 +32,59 @@ const ajv = new Ajv2020({
   strictNumbers: true,
 });
 addFormats(ajv, { mode: "full" });
+// Compile the same standard JSON Schema that is published to consumers.
 const validateStructure = ajv.compile<BursarConfigData>(schema);
 
 function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
   if (!errors?.length) return "configuration does not match the Bursar schema";
-  return errors
-    .map((error) => `${error.instancePath || "$"} ${error.message ?? error.keyword}`)
-    .join("; ");
+  const useful = errors.filter((error) => !["oneOf", "anyOf"].includes(error.keyword));
+  const candidates = useful.length ? useful : errors;
+  return [
+    ...new Set(
+      candidates.map((error) => {
+        const path = error.instancePath || "$";
+        if (error.keyword === "additionalProperties")
+          return `${path} contains unknown field '${String(error.params.additionalProperty)}'`;
+        if (error.keyword === "required")
+          return `${path}.${String(error.params.missingProperty)} is required`;
+        if (error.keyword === "enum")
+          return `${path} must be one of ${JSON.stringify(error.params.allowedValues)}`;
+        if (error.keyword === "const")
+          return `${path} must equal ${JSON.stringify(error.params.allowedValue)}`;
+        return `${path} ${error.message ?? error.keyword}`;
+      }),
+    ),
+  ].join("; ");
 }
 
-export function loadConfigFromDict<T extends object>(data: T): ParsedBursarConfig {
+export function loadConfigFromDict<T extends object>(
+  data: T,
+  environment?: ProviderEnvironment,
+): ParsedBursarConfig {
   if (!validateStructure(data)) {
     throw new ConfigError(
       formatAjvErrors(validateStructure.errors),
       validateStructure.errors ?? [],
     );
   }
-
-  const raw = asObject(z.record(z.string(), z.json()).parse(data), "config");
+  // Zod checks JSON-only values and returns an owned deep copy. Normalization
+  // can modify that copy without mutating the caller or cloning it again.
+  const json = z.record(z.string(), z.json()).safeParse(data);
+  if (!json.success) throw new ConfigError("configuration must contain only JSON values");
+  const raw = normalizeValidatedConfig(json.data, environment);
   const pricing = raw.pricing == null ? undefined : parsePricing(raw.pricing);
   const credits = parseCredits(asObject(raw.credits, "credits"));
   const entitlements = parseEntitlements(raw.entitlements);
   const admission = parseAdmission(raw.admission);
 
-  if (pricing != null) {
-    for (const [policyKey, policy] of Object.entries(admission.policies)) {
-      const unknown = Object.keys(policy.operations).filter(
-        (operation) => !pricing.operations[operation],
+  for (const [policyKey, policy] of Object.entries(admission.policies)) {
+    const unknown = Object.keys(policy.operations).filter(
+      (operation) => !pricing?.operations[operation],
+    );
+    if (unknown.length) {
+      semanticError(
+        `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,
       );
-      if (unknown.length) {
-        semanticError(
-          `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,
-        );
-      }
     }
   }
 
@@ -94,6 +116,11 @@ export function loadConfigFromDict<T extends object>(data: T): ParsedBursarConfi
   if (Object.keys(plans).length > 0 && defaultPlan == null) {
     semanticError("catalog.default_plan is required when plans are configured");
   }
+  const subscriptionEndPlan =
+    catalogRaw.subscription_end_plan == null ? undefined : String(catalogRaw.subscription_end_plan);
+  if (subscriptionEndPlan != null && !plans[subscriptionEndPlan]) {
+    semanticError(`catalog.subscription_end_plan references unknown plan '${subscriptionEndPlan}'`);
+  }
   const result: ParsedBursarConfig = {
     version: 1,
     catalog: {},
@@ -104,6 +131,7 @@ export function loadConfigFromDict<T extends object>(data: T): ParsedBursarConfi
     commerce,
   };
   if (defaultPlan != null) result.catalog.defaultPlan = defaultPlan;
+  if (subscriptionEndPlan != null) result.catalog.subscriptionEndPlan = subscriptionEndPlan;
   if (pricing != null) result.pricing = pricing;
   return result;
 }
@@ -116,7 +144,7 @@ function isSnakeCaseObject(value: SnakeCaseValue): value is SnakeCaseObject {
 }
 
 function toSnakeCase(value: SnakeCaseValue): JsonValue {
-  if (value instanceof Decimal) return value.toFixed(6);
+  if (value instanceof Decimal) return value.toFixed();
   const primitive = z.union([z.string(), z.number(), z.boolean(), z.null()]).safeParse(value);
   if (primitive.success) return primitive.data;
   if (Array.isArray(value)) return value.map((child) => toSnakeCase(child));
@@ -141,8 +169,11 @@ function canonicalConfig(data: ParsedBursarConfig): BursarConfigData {
   return canonical;
 }
 
-export function canonicalBursarConfigDict<T extends object>(data: T): BursarConfigData {
-  return canonicalConfig(loadConfigFromDict(data));
+export function canonicalBursarConfigDict<T extends object>(
+  data: T,
+  environment?: ProviderEnvironment,
+): BursarConfigData {
+  return canonicalConfig(loadConfigFromDict(data, environment));
 }
 
 /** Serialize an already parsed configuration without re-validating camelCase fields as raw input. */
@@ -150,78 +181,52 @@ export function canonicalParsedBursarConfigDict(data: ParsedBursarConfig): Bursa
   return canonicalConfig(data);
 }
 
-const rolloutStrategySchema = z.enum(["immediate", "next_renewal", "new_assignments_only"]);
-
-function requirePlainObject(value: JsonValue | undefined, path: string): JsonObject {
-  if (value == null || Array.isArray(value)) {
-    throw new ConfigError(`${path} must be an object`);
-  }
-  const candidate = asObject(value, path);
-  return candidate;
-}
-
-function rejectUnknownKeys(value: JsonObject, allowed: readonly string[], path: string): void {
-  const unknown = Object.keys(value).filter((key) => !allowed.includes(key));
-  if (unknown.length > 0) {
-    throw new ConfigError(`${path} contains unknown field '${unknown[0]}'`);
-  }
-}
-
-const parsedCatalogRolloutSchema = z
+const rolloutPlanSchema = z
   .object({
-    plans: z.record(
-      z.string(),
-      z.object({
-        effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
-        includePinned: z.boolean(),
-      }),
-    ),
+    effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
+    include_pinned: z.boolean().nullable().optional(),
+    includePinned: z.boolean().nullable().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((plan, context) => {
+    if (plan.include_pinned !== undefined && plan.includePinned !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "must not set both include_pinned and includePinned",
+      });
+    }
+  })
+  .transform((plan) => ({
+    effective: plan.effective,
+    includePinned: plan.include_pinned ?? plan.includePinned ?? false,
+  }));
 
-/** Parse a one-release catalog rollout manifest. */
+const catalogRolloutSchema = z
+  .object({
+    plans: z
+      .record(
+        z.string().regex(/^[a-z][a-z0-9_]*$/, "must be a snake_case identifier"),
+        rolloutPlanSchema,
+      )
+      .nullable()
+      .optional(),
+  })
+  .strict()
+  .transform((rollout) => ({ plans: rollout.plans ?? {} }));
+
+/** Parse one strict rollout manifest, accepting wire and JavaScript field names. */
 export function loadCatalogRollout<T>(data?: T): CatalogRollout {
-  const candidate = data === undefined ? {} : data;
-  const parsed = parsedCatalogRolloutSchema.safeParse(candidate);
-  if (parsed.success) return parsed.data;
-  const jsonValue = z.json().safeParse(candidate);
-  if (!jsonValue.success) throw new ConfigError("rollout must be a JSON object");
-  const raw = requirePlainObject(jsonValue.data, "rollout");
-  rejectUnknownKeys(raw, ["plans"], "rollout");
-  const plansRaw = raw.plans == null ? {} : requirePlainObject(raw.plans, "rollout.plans");
-  const plans: CatalogRollout["plans"] = {};
-
-  for (const [planKey, value] of Object.entries(plansRaw)) {
-    identifier(planKey, `rollout.plans.${planKey}`);
-    const plan = requirePlainObject(value, `rollout.plans.${planKey}`);
-    rejectUnknownKeys(
-      plan,
-      ["effective", "include_pinned", "includePinned"],
-      `rollout.plans.${planKey}`,
-    );
-    const effective = rolloutStrategySchema.safeParse(plan.effective);
-    if (!effective.success) {
-      throw new ConfigError(
-        `rollout.plans.${planKey}.effective must be immediate, next_renewal, or new_assignments_only`,
-      );
-    }
-    if (plan.include_pinned != null && plan.includePinned != null) {
-      throw new ConfigError(
-        `rollout.plans.${planKey} must not set both include_pinned and includePinned`,
-      );
-    }
-    const includePinned = plan.include_pinned ?? plan.includePinned;
-    const parsedIncludePinned =
-      includePinned == null
-        ? { success: true as const, data: false }
-        : z.boolean().safeParse(includePinned);
-    if (!parsedIncludePinned.success) {
-      throw new ConfigError(`rollout.plans.${planKey}.include_pinned must be boolean`);
-    }
-    plans[planKey] = { effective: effective.data, includePinned: parsedIncludePinned.data };
+  const parsed = catalogRolloutSchema.safeParse(data === undefined ? {} : data);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => {
+      const path = ["rollout", ...issue.path].join(".");
+      if (issue.code === "unrecognized_keys")
+        return `${path} contains unknown field '${issue.keys[0]}'`;
+      return `${path} ${issue.message}`;
+    });
+    throw new ConfigError(issues.join("; "));
   }
-
-  return { plans };
+  return parsed.data;
 }
 
 /** Serialize a rollout manifest for the catalog activation RPC. */

@@ -50,6 +50,7 @@ export const BURSAR_ERROR_CODES = [
   "CREDIT_ERROR",
   "EXPRESSION_ERROR",
   "FEATURE_NOT_ENTITLED",
+  "IDEMPOTENCY_CONFLICT",
   "INSUFFICIENT_CREDITS",
   "LEASE_EXPIRED",
   "LEASE_NOT_FOUND",
@@ -59,6 +60,7 @@ export const BURSAR_ERROR_CODES = [
   "PROVIDER_RESPONSE_INVALID",
   "QUOTA_EXCEEDED",
   "REFUND_REJECTED",
+  "STALE_QUOTE",
   "STORE_CLOSED",
   "STORE_ERROR",
   "STORE_TIMEOUT",
@@ -211,6 +213,19 @@ export class InsufficientCreditsError extends CreditError {
   override readonly name = "InsufficientCreditsError";
   override readonly code = "INSUFFICIENT_CREDITS";
   override readonly category = "payment_required" as const;
+}
+
+export class StaleQuoteError extends CreditError {
+  override readonly name = "StaleQuoteError";
+  override readonly code = "STALE_QUOTE";
+  override readonly category = "conflict" as const;
+  override readonly retryable = true;
+}
+
+export class IdempotencyConflictError extends CreditError {
+  override readonly name = "IdempotencyConflictError";
+  override readonly code = "IDEMPOTENCY_CONFLICT";
+  override readonly category = "conflict" as const;
 }
 
 export class CatalogNotLoadedError extends CreditError {

@@ -6,7 +6,7 @@ subpackage.
 
 from __future__ import annotations
 
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
 from bursar.expr.evaluator import (
     ExpressionError,
@@ -24,7 +24,8 @@ _MONEY_QUANTUM = Decimal("1e-6")
 
 def quantize_money(value: Decimal) -> Decimal:
     """Quantize a Decimal credit amount to 6dp using ROUND_HALF_UP."""
-    return value.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    with localcontext(Context(prec=50, rounding=ROUND_HALF_UP)):
+        return value.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
 
 
 __all__ = [
