@@ -65,14 +65,14 @@ const userId = USER_ADA;
 
 ## 1. Signup
 
-Call the account-created boundary from the durable signup handler. It assigns the catalog's default plan and runs eligible `account_created` grant programs in one operation:
+Call the account-created boundary from the durable signup handler. In one PostgreSQL transaction it assigns the catalog's default plan to an unassigned account, then evaluates eligible welcome grants. Purchases and other credit operations can open an account before signup. The welcome grants run when the signup event arrives. Bursar records the original signup outcome per account, so retries with another event key do not apply grants added later or restore a subsequently removed plan. Replays must use the original region and metadata; changed values return an idempotency conflict.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
 result = bursar.accounts.on_account_created(
-    user_id, event_key="signup", region="us-east-1"
+    user_id, event_key="signup", region="US-NY"
 )
 print(result.plan_key, result.plan_assigned, result.grants)
 ```
@@ -84,7 +84,7 @@ print(result.plan_key, result.plan_assigned, result.grants)
 const result = await bursar.accounts.onAccountCreated({
   accountId: userId,
   eventKey: "signup",
-  region: "us-east-1",
+  region: "US-NY",
 });
 console.log(result.planKey, result.planAssigned, result.grants);
 ```
@@ -92,7 +92,7 @@ console.log(result.planKey, result.planAssigned, result.grants);
   </TabItem>
 </Tabs>
 
-The result reports the assigned plan and any grant-program awards. The call is idempotent: a second signup event with the same key does not re-anchor the plan or post the grant twice.
+The result reports the assigned plan and any grant-program awards. The call is idempotent per account: repeated signup events do not re-anchor the plan or post the grant twice.
 
 ## 2. Buying credits
 
@@ -134,7 +134,9 @@ the sweep in step 5. TypeScript amounts are `decimal.js` `Decimal` values.
 
 ## 3. Spending
 
-Call `deduct` when the final usage measurement is known. It selects the account's rate card, evaluates the metrics, applies plan policy, and posts the charge in one transaction:
+Call `deduct` when the final usage measurement is known. The SDK prices the usage against the account's rate card. PostgreSQL checks the quoted price against the current pricing context and posts the charge under the applicable plan policy.
+
+If a priced `deduct` or `reserve` call times out, first look up its receipt using the account ID, original idempotency key, and operation kind (`charge` or `lease`). Use `credits.getOperationReceipt` in JavaScript, `credits.get_operation_receipt` in Python, or `Credits.GetOperationReceipt` in Go. A retry prices the request again and can return a conflict if the plan or catalog has changed. The receipt gives you the recorded amount and status. Its allowance amount is the amount consumed by a charge or held by a lease. For an active lease, check the expiry time before using it.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">

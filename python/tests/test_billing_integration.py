@@ -3140,8 +3140,63 @@ class TestBillingServiceLifecycle:
         assert new_offer is not None
         assert new_offer.offer_key == "new_offer"
 
-    def test_cycle_grant_credits_granted(self, pg_database_url: str, pg_store: object) -> None:
+    def test_dodo_subscription_payment_without_product_uses_saved_offer(
+        self, pg_database_url: str, pg_store: object
+    ) -> None:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
+        config = deepcopy(PRICING_DICT)
+        config["commerce"]["offers"]["cycle_grant_monthly"]["providers"]["dodo"] = {
+            "type": "dodo_product",
+            "product_id": "dodo_cycle",
+        }
+        cm.publish_and_activate_catalog(config)
+        created = sink.ingest_billing_event(
+            BillingEvent(
+                provider="dodo",
+                event_id="ref-free-created",
+                event_type=BillingEventType.subscription_created,
+                occurred_at=_now(),
+                account_id=USER_ID3,
+                subscription=BillingSubscriptionInfo(
+                    provider_subscription_id="ref-free-sub",
+                    status=BillingSubscriptionStatus.active,
+                    refs=ProviderRef(product_id="dodo_cycle"),
+                ),
+            )
+        )
+        assert created.handled
+        for index in range(2):
+            paid = sink.ingest_billing_event(
+                BillingEvent(
+                    provider="dodo",
+                    event_id=f"ref-free-event-{index}",
+                    event_type=BillingEventType.payment_succeeded,
+                    occurred_at=_now(),
+                    account_id=USER_ID3,
+                    payment=BillingPaymentInfo(
+                        provider_payment_id=f"ref-free-payment-{index}",
+                        amount_minor=5000,
+                        tax_minor=0,
+                        currency="USD",
+                        purpose="subscription",
+                        status="succeeded",
+                    ),
+                    subscription=BillingSubscriptionInfo(
+                        provider_subscription_id="ref-free-sub", status=BillingSubscriptionStatus.active
+                    ),
+                )
+            )
+            assert paid.handled, paid.error
+        assert cm.get_balance(USER_ID3).balance == Decimal("5000")
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM bursar.billing_credit_grants WHERE subject_id=%s AND subscription_id IS NOT NULL",
+                [USER_ID3],
+            )
+            assert cursor.fetchone() == (2,)
+
+    def test_cycle_grant_credits_granted(self, pg_database_url: str, pg_store: object) -> None:
+        bs, cm, sink = _make_components(pg_database_url, pg_store)
 
         sink.ingest_billing_event(
             BillingEvent(
@@ -3157,7 +3212,14 @@ class TestBillingServiceLifecycle:
             BillingEvent(
                 provider=PROVIDER,
                 event_id="evt_sub_cg1",
-                event_type=BillingEventType.subscription_renewed,
+                event_type=BillingEventType.invoice_paid,
+                invoice=BillingInvoiceInfo(
+                    provider_invoice_id="invoice_evt_sub_cg1",
+                    status="paid",
+                    amount_paid_minor=5000,
+                    amount_due_minor=5000,
+                    currency="USD",
+                ),
                 occurred_at=_now(),
                 account_id=USER_ID3,
                 customer=BillingCustomerInfo(provider_customer_id=CUSTOMER_ID2),
@@ -3177,6 +3239,37 @@ class TestBillingServiceLifecycle:
         )
         balance = cm.get_balance(USER_ID3)
         assert balance.balance == Decimal("5000")
+        before = bs.get_billing_subscription(PROVIDER, "sub_cg_test")
+        result = sink.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id="evt_sub_noncycle_update",
+                event_type=BillingEventType.invoice_paid,
+                occurred_at="2026-08-02T00:00:00Z",
+                account_id=USER_ID3,
+                invoice=BillingInvoiceInfo(
+                    provider_invoice_id="invoice_noncycle_update",
+                    status="paid",
+                    amount_paid_minor=1000,
+                    amount_due_minor=1000,
+                    currency="USD",
+                ),
+                subscription=BillingSubscriptionInfo(
+                    provider_subscription_id="sub_cg_test",
+                    cycle_payment=False,
+                    status=BillingSubscriptionStatus.active,
+                    period_start="2026-08-01T00:00:00Z",
+                    period_end="2026-09-01T00:00:00Z",
+                    refs=ProviderRef(product_id="prod_cycle_grant", price_id="price_cycle_grant_5000"),
+                ),
+            )
+        )
+        assert result.handled
+        assert cm.get_balance(USER_ID3).balance == Decimal("5000")
+        assert bs.get_billing_subscription(PROVIDER, "sub_cg_test") == before
+        assert any(
+            invoice.provider_invoice_id == "invoice_noncycle_update" for invoice in bs.list_billing_invoices(USER_ID3)
+        )
 
     def test_cycle_grant_replace_prior(self, pg_database_url: str, pg_store: object) -> None:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
@@ -3195,7 +3288,14 @@ class TestBillingServiceLifecycle:
             BillingEvent(
                 provider=PROVIDER,
                 event_id="evt_sub_cg2a",
-                event_type=BillingEventType.subscription_renewed,
+                event_type=BillingEventType.invoice_paid,
+                invoice=BillingInvoiceInfo(
+                    provider_invoice_id="invoice_evt_sub_cg2a",
+                    status="paid",
+                    amount_paid_minor=5000,
+                    amount_due_minor=5000,
+                    currency="USD",
+                ),
                 occurred_at=_now(),
                 account_id=USER_ID4,
                 customer=BillingCustomerInfo(provider_customer_id="cus_cg_replace"),
@@ -3221,7 +3321,14 @@ class TestBillingServiceLifecycle:
             BillingEvent(
                 provider=PROVIDER,
                 event_id="evt_sub_cg2b",
-                event_type=BillingEventType.subscription_renewed,
+                event_type=BillingEventType.invoice_paid,
+                invoice=BillingInvoiceInfo(
+                    provider_invoice_id="invoice_evt_sub_cg2b",
+                    status="paid",
+                    amount_paid_minor=5000,
+                    amount_due_minor=5000,
+                    currency="USD",
+                ),
                 occurred_at=_now(),
                 account_id=USER_ID4,
                 customer=BillingCustomerInfo(provider_customer_id="cus_cg_replace"),

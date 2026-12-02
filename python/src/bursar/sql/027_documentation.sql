@@ -181,6 +181,8 @@ COMMENT ON FUNCTION bursar.revoke_subject_credits_by_operation(uuid, text) IS
 'Atomically revoke all remaining subject credits sourced by one operation key.';
 COMMENT ON FUNCTION bursar.execute_grant_program(text, text, uuid, text, uuid, text, jsonb)
 IS 'Execute an eligible catalog grant program with lifetime award limits and event- or subject-scoped idempotency.';
+COMMENT ON FUNCTION bursar.provision_subject_account(uuid, text, text, jsonb)
+IS 'Assign the active default plan if unassigned, then evaluate signup grants atomically using the event context.';
 COMMENT ON FUNCTION bursar.charge_usage_for_operation(
     uuid, text, numeric, text, text, text, text, jsonb, jsonb, jsonb, uuid, bigint
 )
@@ -412,6 +414,8 @@ COMMENT ON FUNCTION bursar.get_credit_state(uuid) IS
 'Read one subject account balance, lot state, and active reservation totals.';
 COMMENT ON FUNCTION bursar.get_credit_operation_details(uuid, uuid, text) IS
 'Resolve the latest matching usage charge by ledger identity or idempotency key, with empty context when unmatched.';
+COMMENT ON FUNCTION bursar.get_operation_receipt(uuid, text, text) IS
+'Read one tenant- and subject-owned charge or lease receipt by its idempotency key without repricing.';
 COMMENT ON FUNCTION bursar.get_credit_grant_details(uuid, uuid) IS
 'Read lot provenance created by one subject-owned credit grant.';
 COMMENT ON FUNCTION bursar.get_credit_lease(uuid, uuid) IS

@@ -14,6 +14,8 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { CreditsService } from "../src/credits/service.js";
+import { PostgresStore } from "../src/credits/postgres/store.js";
+import { PostgresBillingStore } from "../src/billing/postgres/store.js";
 import type { CreditStore } from "../src/credits/store.js";
 import { StoreTimeoutError } from "../src/errors.js";
 import { PostgresClient, type PostgresPool } from "../src/shared/postgres-client.js";
@@ -271,6 +273,27 @@ describe("OpenTelemetry API adapter", () => {
 });
 
 describe("instrumented Bursar boundaries", () => {
+  it("passes store-level instrumentation to credit and billing queries", async () => {
+    const instrumentation = new RecordingInstrumentation();
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    const options = {
+      postgres: {
+        query,
+        connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+        end: vi.fn(),
+      },
+      providerEnvironment: "test",
+      tenantId: "00000000-0000-0000-0000-000000000001",
+      instrumentation,
+    } as const;
+    await new PostgresStore(options).getActiveCatalog();
+    await new PostgresBillingStore(options).getActiveCatalogDocument();
+    expect(instrumentation.operations.map(({ operation }) => operation)).toEqual([
+      "postgres.rpc",
+      "postgres.rpc",
+    ]);
+  });
+
   it("distinguishes PostgreSQL query and RPC boundaries without SQL attributes", async () => {
     const instrumentation = new RecordingInstrumentation();
     // SAFETY: PostgresClient only uses the query, connect, and end methods implemented by this double.

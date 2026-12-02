@@ -367,13 +367,13 @@ def test_bursar_facade_onboards_an_account_exactly_once(pg_store: PostgresStore)
     created = bursar.accounts.on_account_created(
         ONBOARDING_USER_ID,
         "account-created-937",
-        region="us-east",
+        region="us-ny",
         metadata=signup_metadata,
     )
     replay = bursar.accounts.on_account_created(
         ONBOARDING_USER_ID,
         "account-created-937",
-        region="us-east",
+        region="us-ny",
         metadata=signup_metadata,
     )
 

@@ -509,3 +509,104 @@ async def test_normalizes_cadence_fields(sink):
     assert call is not None
     assert call[0][0].subscription.interval == "year"
     assert call[0][0].subscription.interval_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "markers,expected",
+    [
+        ({}, None),
+        ({"charge_type": "new"}, True),
+        ({"charge_type": "renewal"}, True),
+        ({"charge_type": "plan_change"}, False),
+        ({"charge_type": "on_demand"}, False),
+        ({"charge_type": None}, False),
+        ({"charge_type": "future"}, False),
+        ({"is_update_payment_method": False}, False),
+        ({"service_periods": [{"id": "period"}]}, False),
+        ({"charge_type": "renewal", "is_update_payment_method": True}, False),
+        ({"charge_type": "new", "service_periods": []}, False),
+        ({"charge_type": "renewal", "service_periods": None}, False),
+        ({"charge_type": "renewal", "service_periods": [{"subscription_id": "other"}]}, False),
+        (
+            {
+                "charge_type": "renewal",
+                "service_periods": [{"subscription_id": DODO_PAYMENT_SUCCEEDED["subscription_id"]}],
+            },
+            True,
+        ),
+    ],
+)
+async def test_payment_cycle_classification(sink, markers, expected):
+    await map_dodo_event("payment.succeeded", {**DODO_PAYMENT_SUCCEEDED, **markers}, "user_1", {}, sink)
+    assert sink.ingest_billing_event.call_args.args[0].subscription.cycle_payment is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscription_ids", [None, "sub_1", ["sub_1", "sub_2"]])
+async def test_rejects_ambiguous_payment_subscription_ids(sink, subscription_ids):
+    payload = {**DODO_PAYMENT_SUCCEEDED, "subscription_ids": subscription_ids}
+    with pytest.raises(ValueError, match="at most one subscription"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_payment_subscription_ids_select_one_and_reject_conflicts(sink):
+    payload = {**DODO_PAYMENT_SUCCEEDED, "subscription_ids": ["sub_listed"]}
+    payload.pop("subscription_id", None)
+    await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.payment.purpose == "subscription"
+    assert event.subscription.provider_subscription_id == "sub_listed"
+    sink.reset_mock()
+    payload["subscription_id"] = "sub_other"
+    with pytest.raises(ValueError, match="subscription IDs conflict"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_payment_method_setup_without_subscription_is_not_a_topup(sink):
+    payload = {**DODO_PAYMENT_SUCCEEDED, "is_update_payment_method": True}
+    payload.pop("subscription_id", None)
+    with pytest.raises(ValueError, match="subscription payment must identify a subscription"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_explicit_multi_subscription_flag_is_rejected(sink):
+    payload = {**DODO_PAYMENT_SUCCEEDED, "is_multi_subscription": True}
+    with pytest.raises(ValueError, match="at most one subscription"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "markers", [{"charge_type": "new"}, {"charge_type": "unknown"}, {"service_periods": [{"subscription_id": "sub_1"}]}]
+)
+async def test_subscription_markers_without_identity_are_not_topups(sink, markers):
+    payload = {**DODO_PAYMENT_SUCCEEDED, **markers}
+    payload.pop("subscription_id", None)
+    with pytest.raises(ValueError, match="subscription payment must identify a subscription"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_one_time_payment_with_empty_subscription_markers_is_topup(sink):
+    payload = {
+        **DODO_PAYMENT_SUCCEEDED,
+        "charge_type": None,
+        "subscription_ids": [],
+        "service_periods": [],
+        "is_update_payment_method": False,
+        "is_multi_subscription": False,
+    }
+    payload.pop("subscription_id", None)
+    await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.payment.purpose == "credit_topup"
+    assert event.subscription is None

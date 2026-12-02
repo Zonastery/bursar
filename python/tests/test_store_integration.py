@@ -716,6 +716,14 @@ def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
     assert replay.amount == Decimal("2")
     assert replay.balance_after == Decimal("8")
 
+    receipt = service.get_operation_receipt(user_id, "settlement-replay-reserve", "lease")
+    assert receipt is not None
+    assert receipt.receipt_id == lease.lease_id
+    assert receipt.status == "settled"
+    assert receipt.charged == Decimal("2")
+    assert receipt.usage_charge_id == first.usage_charge_id
+    assert service.get_operation_receipt(USER_ID, "settlement-replay-reserve", "lease") is None
+
     with pytest.raises(StoreError, match="settlement_conflict"):
         service.settle(
             user_id,
@@ -1375,6 +1383,9 @@ def test_account_created_grant_program_posts_every_award(
         idempotency_key="grant-program-trigger",
     )
 
+    assert service.get_balance(REPLAY_USER_ID).balance == Decimal("1")
+    result = Bursar(credit_store=store).accounts.on_account_created(REPLAY_USER_ID, "signup-event")
+    assert len(result.grants) == 2
     assert service.get_balance(REPLAY_USER_ID).balance == Decimal("6")
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(

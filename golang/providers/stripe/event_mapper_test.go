@@ -219,6 +219,36 @@ func TestInvoiceEventsInheritCheckoutMetadataFromSubscription(t *testing.T) {
 	}
 }
 
+func TestStripeInvoiceCycleClassification(t *testing.T) {
+	resources := &stripeWebhookResourcesStub{subscription: &stripego.Subscription{ID: "sub_1", Status: stripego.SubscriptionStatusActive}}
+	for _, tc := range []struct {
+		name, marker string
+		want         *bool
+	}{
+		{"absent", "", nil}, {"create", `,"billing_reason":"subscription_create"`, boolValue(true)},
+		{"cycle", `,"billing_reason":"subscription_cycle"`, boolValue(true)},
+		{"update", `,"billing_reason":"subscription_update"`, boolValue(false)},
+		{"manual", `,"billing_reason":"manual"`, boolValue(false)},
+		{"unknown", `,"billing_reason":"unknown"`, boolValue(false)},
+		{"null", `,"billing_reason":null`, boolValue(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"id":"in_1","currency":"usd","amount_paid":1,"amount_due":1,"parent":{"subscription_details":{"subscription":"sub_1"}}` + tc.marker + `}`
+			event := stripego.Event{ID: "evt", Created: 1, Type: "invoice.paid", Data: &stripego.EventData{Raw: json.RawMessage(payload)}}
+			mapped, err := mapStripeEvent(context.Background(), event, []byte(payload), resources)
+			if err != nil || mapped.Subscription == nil {
+				t.Fatalf("event = %+v, %v", mapped, err)
+			}
+			got := mapped.Subscription.CyclePayment
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Fatalf("cycle = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func boolValue(value bool) *bool { return &value }
+
 func TestInvoiceMappingRejectsInvalidSettlementData(t *testing.T) {
 	resources := &stripeWebhookResourcesStub{subscription: &stripego.Subscription{ID: "sub_1", Status: stripego.SubscriptionStatusActive}}
 	for _, tc := range []struct{ name, eventType, body string }{

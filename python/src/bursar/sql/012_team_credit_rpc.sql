@@ -432,7 +432,9 @@ BEGIN
  RETURNING e.id,e.balance_after INTO v_entry,v_balance;
 
  UPDATE bursar.credit_accounts
- SET balance=v_balance,version=version+1
+ SET balance=v_balance,
+     lifetime_purchased = lifetime_purchased + CASE WHEN p_kind = 'purchase' THEN p_amount ELSE 0 END,
+     version=version+1
  WHERE id=p_account_id;
 
     IF p_amount<0 THEN

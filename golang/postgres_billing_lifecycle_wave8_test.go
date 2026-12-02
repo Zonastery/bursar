@@ -425,7 +425,7 @@ func TestPostgresLifecycleFailsClosedAtPersistenceBoundaries(t *testing.T) {
 	}
 	orphanRefund := BillingEvent{Provider: "alpha", OccurredAt: now, Refund: &BillingRefund{ProviderRefundID: "refund-orphan-" + runID, ProviderPaymentID: "pay-orphan-topup-" + runID, AmountMinor: 100, Currency: "USD", Status: "succeeded"}}
 	orphanResult, err := withoutProvisioning.refund(ctx, orphanRefund, accountID)
-	if err != nil || orphanResult.Action != "refund_recorded" {
-		t.Fatalf("orphan top-up refund = %+v, payment = %s, error = %v", orphanResult, orphanPaymentID, err)
+	if err == nil {
+		t.Fatalf("orphan top-up refund should remain retryable: %+v, payment = %s", orphanResult, orphanPaymentID)
 	}
 }

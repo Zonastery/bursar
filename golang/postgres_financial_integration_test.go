@@ -247,6 +247,83 @@ func TestPostgresSubscriptionCycleGrantIsExactAndReplaySafe(t *testing.T) {
 	assertBalance("12.345678")
 }
 
+func TestPostgresNonCycleFinancialDocumentsPreserveSubscription(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	runID, accountID := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(30 * 24 * time.Hour)
+	subscription := &BillingSubscription{ProviderSubscriptionID: "sub-noncycle-" + runID, Status: "active", Interval: "month", IntervalCount: 1, PeriodStart: &now, PeriodEnd: &end, Refs: &ProviderRef{PriceID: "alpha-pro-month"}}
+	if _, err := sdk.IngestBillingEvent(ctx, BillingEvent{EventID: "create-" + runID, Provider: "alpha", Type: BillingEventSubscriptionCreated, OccurredAt: now, AccountID: accountID, Subscription: subscription}); err != nil {
+		t.Fatal(err)
+	}
+	paused := *subscription
+	if _, err := sdk.IngestBillingEvent(ctx, BillingEvent{EventID: "pause-" + runID, Provider: "alpha", Type: BillingEventSubscriptionPaused, OccurredAt: now.Add(time.Minute), AccountID: accountID, Subscription: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || before == nil || before.Status != "paused" {
+		t.Fatalf("before = %+v, %v", before, err)
+	}
+	balanceBefore, err := sdk.Credits.GetBalance(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planBefore, err := sdk.Credits.GetUserPlan(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycle := false
+	noncycle := *subscription
+	noncycle.CyclePayment = &cycle
+	invoiceID, paymentID := "invoice-noncycle-"+runID, "payment-noncycle-"+runID
+	invoice := BillingEvent{EventID: "invoice-" + runID, Provider: "alpha", Type: BillingEventInvoicePaid, OccurredAt: now.Add(2 * time.Minute), AccountID: accountID, Subscription: &noncycle, Invoice: &BillingInvoice{ProviderInvoiceID: invoiceID, Status: "paid", Currency: "USD", AmountPaidMinor: 100, AmountDueMinor: 100}}
+	if _, err := sdk.IngestBillingEvent(ctx, invoice); err != nil {
+		t.Fatalf("invoice: %v", err)
+	}
+	payment := BillingEvent{EventID: "payment-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(3 * time.Minute), AccountID: accountID, Subscription: &noncycle, Payment: &BillingPayment{ProviderPaymentID: paymentID, InvoiceID: invoiceID, Purpose: "subscription", Status: "succeeded", Currency: "USD", AmountMinor: 100}}
+	if _, err := sdk.IngestBillingEvent(ctx, payment); err != nil {
+		t.Fatalf("payment: %v", err)
+	}
+	syntheticID := "synthetic-payment-" + runID
+	synthetic := BillingEvent{EventID: "synthetic-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(4 * time.Minute), AccountID: accountID, Subscription: &noncycle, Payment: &BillingPayment{ProviderPaymentID: syntheticID, Purpose: "subscription", Status: "succeeded", Currency: "USD", AmountMinor: 100}}
+	if _, err := sdk.IngestBillingEvent(ctx, synthetic); err != nil {
+		t.Fatalf("synthetic payment: %v", err)
+	}
+	after, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || after == nil || after.Status != before.Status || !after.ProviderUpdatedAt.Equal(before.ProviderUpdatedAt) {
+		t.Fatalf("after = %+v, before = %+v, %v", after, before, err)
+	}
+	planAfter, err := sdk.Credits.GetUserPlan(ctx, accountID)
+	if err != nil || planAfter.PlanKey != planBefore.PlanKey {
+		t.Fatalf("plan after = %+v, %v", planAfter, err)
+	}
+	balanceAfter, err := sdk.Credits.GetBalance(ctx, accountID)
+	if err != nil || !balanceAfter.Balance.Equal(balanceBefore.Balance) {
+		t.Fatalf("balance after = %+v, %v", balanceAfter, err)
+	}
+	recorded, err := store.GetBillingPaymentByProvider(ctx, "alpha", paymentID)
+	if err != nil || recorded == nil || recorded.ProviderInvoiceID != invoiceID {
+		t.Fatalf("payment = %+v, %v", recorded, err)
+	}
+	syntheticPayment, err := store.GetBillingPaymentByProvider(ctx, "alpha", syntheticID)
+	if err != nil || syntheticPayment == nil || syntheticPayment.ProviderInvoiceID != syntheticID {
+		t.Fatalf("synthetic payment = %+v, %v", syntheticPayment, err)
+	}
+	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID)
+	if err != nil || len(invoices) != 2 {
+		t.Fatalf("invoices = %+v, %v", invoices, err)
+	}
+	seen := map[string]bool{}
+	for _, invoice := range invoices {
+		seen[invoice.canonicalProviderInvoiceID()] = true
+	}
+	if !seen[invoiceID] || !seen[syntheticID] {
+		t.Fatalf("missing linked invoices: %+v", invoices)
+	}
+}
+
 func TestPostgresCheckoutTopupRefundFinancialInvariants(t *testing.T) {
 	ctx, cancel, config := financialContext(t)
 	defer cancel()

@@ -87,6 +87,100 @@ describe("normalizeDate", () => {
 // ── Canonical event IDs ─────────────────────────────────────────────
 
 describe("canonical event IDs", () => {
+  it.each([
+    [{}, undefined],
+    [{ charge_type: "new" }, true],
+    [{ charge_type: "renewal" }, true],
+    [{ charge_type: "plan_change" }, false],
+    [{ charge_type: "on_demand" }, false],
+    [{ is_update_payment_method: false }, false],
+    [{ charge_type: null }, false],
+    [{ charge_type: "future" }, false],
+    [{ charge_type: "new", is_update_payment_method: true }, false],
+    [{ charge_type: "renewal", service_periods: [] }, false],
+    [{ charge_type: "renewal", service_periods: [{ subscription_id: "another" }] }, false],
+    [
+      {
+        charge_type: "renewal",
+        service_periods: [{ subscription_id: DODO_PAYMENT_SUCCEEDED.subscription_id }],
+      },
+      true,
+    ],
+  ] satisfies Array<[ExternalObject, boolean | undefined]>)(
+    "classifies Dodo payment markers %s",
+    async (markers, expected) => {
+      const sink = makeSink();
+      await mapDodoEvent(
+        "payment.succeeded",
+        { ...DODO_PAYMENT_SUCCEEDED, ...markers },
+        "user_1",
+        {},
+        sink,
+      );
+      expect(recordedEvent(sink).subscription?.cyclePayment).toBe(expected);
+      if (Object.keys(markers).length === 0)
+        expect(recordedEvent(sink).subscription).not.toHaveProperty("cyclePayment");
+    },
+  );
+
+  it.each([
+    { is_update_payment_method: true },
+    { charge_type: "new" },
+    { charge_type: "renewal" },
+    { service_periods: [{ subscription_id: "sub_missing" }] },
+    { is_multi_subscription: true },
+  ])("rejects subscription-only markers without a subscription ID: %s", async (markers) => {
+    const sink = makeSink();
+    await expect(
+      mapDodoEvent(
+        "payment.succeeded",
+        {
+          ...DODO_PAYMENT_SUCCEEDED,
+          subscription_id: null,
+          ...markers,
+        },
+        "user_1",
+        {},
+        sink,
+      ),
+    ).rejects.toThrow();
+    expect(sink.ingestBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it("keeps one-off payments with null charge type and empty lists", async () => {
+    const sink = makeSink();
+    await mapDodoEvent(
+      "payment.succeeded",
+      {
+        ...DODO_PAYMENT_SUCCEEDED,
+        subscription_id: null,
+        charge_type: null,
+        is_update_payment_method: false,
+        is_multi_subscription: false,
+        subscription_ids: [],
+        service_periods: [],
+      },
+      "user_1",
+      {},
+      sink,
+    );
+    expect(recordedEvent(sink).payment?.purpose).toBe("credit_topup");
+  });
+
+  it("rejects an explicit multi-subscription marker even with one legacy ID", async () => {
+    const sink = makeSink();
+    await expect(
+      mapDodoEvent(
+        "payment.succeeded",
+        { ...DODO_PAYMENT_SUCCEEDED, is_multi_subscription: true },
+        "user_1",
+        {},
+        sink,
+      ),
+    ).rejects.toThrow();
+    expect(sink.ingestBillingEvent).not.toHaveBeenCalled();
+  });
+
   it("includes provider type, object ID, and occurrence time for payment events", async () => {
     const sink = makeSink();
     await mapDodoEvent("payment.succeeded", DODO_PAYMENT_SUCCEEDED, "user_1", {}, sink);

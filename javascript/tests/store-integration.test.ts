@@ -175,6 +175,12 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     tenantId: TEST_TENANT_ID,
     providerEnvironment: "test",
   });
+  const receiptTenant = "00000000-0000-4000-8000-000000000946";
+  const receiptStore = new PostgresStore({
+    postgres: pool,
+    tenantId: receiptTenant,
+    providerEnvironment: "test",
+  });
 
   async function runWithConcurrentStores<T>(
     workerCount: number,
@@ -349,8 +355,85 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   beforeAll(async () => {
     await applyMigrations(pool);
     await truncateBursarTables(pool);
+    await pool.query(
+      "SELECT bursar.create_tenant($1::uuid, 'receipt-tests', 'Receipt tests', 'test')",
+      [receiptTenant],
+    );
   }, 60_000);
   afterAll(async () => pool.end());
+
+  it("finds charge and lease receipts by subject and key", async () => {
+    const service = new CreditsService(receiptStore);
+    await service.publishAndActivateCatalog(CONFIG);
+    const user = "00000000-0000-0000-0000-000000000944";
+    const other = "00000000-0000-0000-0000-000000000945";
+    await service.setUserPlan(user, "pro");
+    await service.addCredits(user, new Decimal(20), {
+      type: "purchase",
+      idempotencyKey: "receipt:fund",
+    });
+    const charge = await service.deduct(
+      user,
+      {
+        operation: "completion",
+        measures: { input_tokens: 1, output_tokens: 1 },
+        dimensions: { model: "receipt-model" },
+      },
+      { idempotencyKey: "receipt:charge" },
+    );
+    const lease = await service.reserve(
+      user,
+      {
+        operation: "completion",
+        measures: { input_tokens: 1, output_tokens: 1 },
+        dimensions: { model: "receipt-model" },
+      },
+      { idempotencyKey: "receipt:lease" },
+    );
+    await service.setUserPlan(user, "basic");
+    expect(await service.getOperationReceipt(user, "receipt:charge", "charge")).toMatchObject({
+      kind: "charge",
+      usageChargeId: charge.usageChargeId,
+      operation: "completion",
+      status: "recorded",
+    });
+    expect(await service.getOperationReceipt(user, "receipt:lease", "lease")).toMatchObject({
+      kind: "lease",
+      receiptId: lease.leaseId,
+      status: "active",
+    });
+    expect(await service.getOperationReceipt(other, "receipt:charge", "charge")).toBeNull();
+    expect(await store.getOperationReceipt(user, "receipt:charge", "charge")).toBeNull();
+    expect(await service.getOperationReceipt(user, "missing", "lease")).toBeNull();
+    expect(await service.getOperationReceipt(user, "receipt:charge", "lease")).toBeNull();
+  });
+
+  it("keeps lifetime purchases above the balance limit and replays the original snapshot", async () => {
+    const service = new CreditsService(receiptStore);
+    await service.publishAndActivateCatalog(CONFIG);
+    const user = "00000000-0000-0000-0000-000000000943";
+    const amount = new Decimal("99999999999999.999999");
+    const first = await service.addCredits(user, amount, {
+      type: "purchase",
+      idempotencyKey: "lifetime-limit:first",
+    });
+    await service.deductCredits(user, amount, { idempotencyKey: "lifetime-limit:spend" });
+    const later = await service.addCredits(user, new Decimal("0.000001"), {
+      type: "purchase",
+      idempotencyKey: "lifetime-limit:later",
+    });
+    expect(later.lifetimePurchased.toFixed(6)).toBe("100000000000000.000000");
+    const replay = await service.addCredits(user, amount, {
+      type: "purchase",
+      idempotencyKey: "lifetime-limit:first",
+    });
+    expect(replay.idempotent).toBe(true);
+    expect(replay.entryId).toBe(first.entryId);
+    expect(replay.lifetimePurchased.toString()).toBe(amount.toString());
+    const state = await service.getBalance(user);
+    expect(state.balance.toString()).toBe("0.000001");
+    expect(state.lifetimePurchased.toFixed(6)).toBe("100000000000000.000000");
+  });
 
   it("publishes the public config, charges a generic operation, and preserves bucket order", async () => {
     const startedAt = new Date(Date.now() - 1_000);
@@ -362,13 +445,20 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       type: "purchase",
       idempotencyKey: "integration:add-replay",
     });
+    await service.addCredits(REPLAY_USER_ID, new Decimal(7), {
+      type: "purchase",
+      idempotencyKey: "integration:add-later",
+    });
     const replay = await service.addCredits(REPLAY_USER_ID, new Decimal(25), {
       type: "purchase",
       idempotencyKey: "integration:add-replay",
     });
     expect(replay.entryId).toBe(first.entryId);
-    expect((await service.getBalance(REPLAY_USER_ID)).balance.toString()).toBe("25");
-    expect((await service.getBalance(REPLAY_USER_ID)).lifetimePurchased.toString()).toBe("25");
+    expect(replay.newBalance.toString()).toBe("25");
+    expect(replay.lifetimePurchased.toString()).toBe("25");
+    expect(replay.bucket).toBe(first.bucket);
+    expect((await service.getBalance(REPLAY_USER_ID)).balance.toString()).toBe("32");
+    expect((await service.getBalance(REPLAY_USER_ID)).lifetimePurchased.toString()).toBe("32");
 
     await service.addCredits(USER_ID, new Decimal(10), {
       type: "purchase",
@@ -657,10 +747,26 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     );
     const targetPlanId = targetPlanResult.rows[0]?.id;
     expect(targetPlanId).toBeDefined();
+    // A migrated assignment no longer belongs to its prior subscription.
+    await pool.query(
+      `UPDATE bursar.account_plan_assignments AS assignment
+       SET source_type = 'subscription', source_id = $1::uuid
+       FROM bursar.credit_accounts AS account
+       WHERE assignment.account_id = account.id AND account.subject_id = $2::uuid`,
+      ["11111111-1111-4111-8111-111111111111", USER_ID],
+    );
     const migration = await service.startPlanMigration(sourcePlanId, targetPlanId!);
     const batch = await service.migratePlanBatch(migration.migrationId);
     expect(batch.done).toBe(true);
     expect((await store.getUserPlan(USER_ID)).planId).toBe(targetPlanId);
+    const migratedSource = await pool.query(
+      `SELECT assignment.source_type, assignment.source_id
+       FROM bursar.account_plan_assignments AS assignment
+       JOIN bursar.credit_accounts AS account ON account.id = assignment.account_id
+       WHERE account.subject_id = $1::uuid`,
+      [USER_ID],
+    );
+    expect(migratedSource.rows[0]).toMatchObject({ source_type: "migration", source_id: null });
   });
 
   it("maps durable usage into financial reporting views", async () => {

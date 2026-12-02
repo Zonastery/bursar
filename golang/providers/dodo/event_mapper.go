@@ -225,6 +225,33 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	if err != nil {
 		return "", nil, nil, err
 	}
+	if succeeded {
+		if data["is_multi_subscription"] == true {
+			return "", nil, nil, dodoWebhookMappingError("Dodo multi-subscription payments are not supported")
+		}
+		if rawIDs, present := data["subscription_ids"]; present {
+			ids, ok := rawIDs.([]any)
+			if !ok || len(ids) > 1 {
+				return "", nil, nil, dodoWebhookMappingError("Dodo payment must identify at most one subscription")
+			}
+			if len(ids) == 1 {
+				id, idErr := dodoOptionalText(ids[0], "Dodo payment.subscription_ids")
+				if idErr != nil {
+					return "", nil, nil, idErr
+				}
+				if subscriptionID != "" && id != "" && subscriptionID != id {
+					return "", nil, nil, dodoWebhookMappingError("Dodo payment subscription IDs conflict")
+				}
+				if subscriptionID == "" {
+					subscriptionID = id
+				}
+			}
+		}
+		periods, _ := data["service_periods"].([]any)
+		if subscriptionID == "" && (data["is_update_payment_method"] == true || len(periods) > 0 || data["charge_type"] != nil) {
+			return "", nil, nil, dodoWebhookMappingError("Dodo subscription payment requires one subscription ID")
+		}
+	}
 	amountField, currencyField, taxField := "total_amount", "currency", "tax"
 	if succeeded {
 		amountField, currencyField, taxField = "settlement_amount", "settlement_currency", "settlement_tax"
@@ -285,6 +312,7 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 			Metadata:               metadataAny(metadata),
 		}
 		if succeeded {
+			subscription.CyclePayment = dodoCyclePayment(data, subscriptionID)
 			subscription.Refs = payment.Refs
 			subscription.Status = "active"
 			if value, exists := data["subscription_status"]; exists && value != nil {
@@ -306,6 +334,32 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 		}
 	}
 	return paymentID, payment, subscription, nil
+}
+
+func dodoCyclePayment(data map[string]any, subscriptionID string) *bool {
+	chargeType, hasChargeType := data["charge_type"]
+	update, hasUpdate := data["is_update_payment_method"]
+	periods, hasPeriods := data["service_periods"]
+	if !hasChargeType && !hasUpdate && !hasPeriods {
+		return nil
+	}
+	cycle := chargeType == "new" || chargeType == "renewal"
+	if update == true {
+		cycle = false
+	}
+	if hasPeriods {
+		matched := false
+		if list, ok := periods.([]any); ok {
+			for _, value := range list {
+				if period, ok := value.(map[string]any); ok && period["subscription_id"] == subscriptionID {
+					matched = true
+					break
+				}
+			}
+		}
+		cycle = cycle && matched
+	}
+	return &cycle
 }
 
 func dodoRefund(data map[string]any, metadata map[string]string, succeeded bool) (string, *bursar.BillingRefund, error) {

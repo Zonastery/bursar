@@ -77,7 +77,7 @@ LANGUAGE sql STABLE SET search_path TO '' AS $$
         WHERE attempt.subject_id = p_subject_id
           AND attempt.provider_environment = bursar.current_provider_environment()
           AND attempt.created_at >= period.window_start AND attempt.created_at < period.window_end
-          AND attempt.state IN ('submitted','processing','succeeded','action_required')
+          AND attempt.state IN ('submitted','processing','unknown','succeeded','action_required')
     )
     FROM bursar.policy_period_window(NULL, (p_policy).period_unit, (p_policy).period_count,
         (p_policy).period_anchor, (p_policy).period_timezone) AS period
@@ -189,7 +189,7 @@ BEGIN
      RETURN;
  END IF;
 
- IF NOT v_profile.enabled OR NOT v_profile.armed
+ IF NOT v_profile.enabled
  OR v_profile.state<>'active' OR v_profile.topup_id IS NULL
  THEN
   RETURN;
@@ -223,6 +223,11 @@ BEGIN
      END IF;
      RETURN;
  END IF;
+
+ -- Claiming disarms the profile. Allow an existing in-flight attempt to be
+ -- returned before applying the armed fence, so an uncertain provider outcome
+ -- can be retried with its original idempotency key.
+ IF NOT v_profile.armed THEN RETURN; END IF;
 
  IF v_profile.last_attempt_at IS NOT NULL
     AND v_profile.last_attempt_at

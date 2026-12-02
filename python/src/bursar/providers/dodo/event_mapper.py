@@ -525,6 +525,23 @@ async def _handle_payment_succeeded(
         data.get("subscription_id"),
         "Dodo payment.subscription_id",
     )
+    if data.get("is_multi_subscription") is True:
+        raise ValueError("Dodo payment must identify at most one subscription")
+    if "subscription_ids" in data:
+        subscription_ids = data["subscription_ids"]
+        if not isinstance(subscription_ids, list) or len(subscription_ids) > 1:
+            raise ValueError("Dodo payment must identify at most one subscription")
+        if subscription_ids:
+            listed_id = optional_provider_string(subscription_ids[0], "Dodo payment.subscription_ids")
+            if subscription_id and listed_id != subscription_id:
+                raise ValueError("Dodo payment subscription IDs conflict")
+            subscription_id = subscription_id or listed_id
+    if not subscription_id and (
+        data.get("is_update_payment_method") is True
+        or data.get("charge_type") is not None
+        or data.get("service_periods") not in (None, [])
+    ):
+        raise ValueError("Dodo subscription payment must identify a subscription")
     product_id = _product_id(data)
     refs = ProviderRef(product_id=product_id) if product_id else None
 
@@ -553,8 +570,20 @@ async def _handle_payment_succeeded(
         "payment": payment_info,
     }
     if subscription_id:
+        cycle_payment: bool | None = None
+        if any(key in data for key in ("charge_type", "is_update_payment_method", "service_periods")):
+            cycle_payment = data.get("charge_type") in ("new", "renewal")
+        if data.get("is_update_payment_method") is True:
+            cycle_payment = False
+        if "service_periods" in data:
+            periods = data["service_periods"]
+            if not isinstance(periods, list) or not any(
+                isinstance(period, dict) and period.get("subscription_id") == subscription_id for period in periods
+            ):
+                cycle_payment = False
         kw["subscription"] = BillingSubscriptionInfo(
             provider_subscription_id=subscription_id,
+            cycle_payment=cycle_payment,
             refs=refs,
             status=(
                 BillingSubscriptionStatus.active

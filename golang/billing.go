@@ -99,6 +99,7 @@ type BillingSubscription struct {
 	CancelAt               *time.Time     `json:"cancel_at,omitempty"`
 	EndedAt                *time.Time     `json:"ended_at,omitempty"`
 	CancelAtPeriodEnd      bool           `json:"cancel_at_period_end,omitempty"`
+	CyclePayment           *bool          `json:"cycle_payment,omitempty"`
 	CanceledAt             *time.Time     `json:"canceled_at,omitempty"`
 	Refs                   *ProviderRef   `json:"refs,omitempty"`
 	Metadata               map[string]any `json:"metadata,omitempty"`
@@ -338,6 +339,9 @@ func billingEventClaimEnvelope(event BillingEvent) map[string]any {
 			"cancelAtPeriodEnd":      event.Subscription.CancelAtPeriodEnd,
 		}
 		setBillingEnvelopeText(subscription, "status", event.Subscription.Status)
+		if event.Subscription.CyclePayment != nil {
+			subscription["cyclePayment"] = *event.Subscription.CyclePayment
+		}
 		periodStart := event.Subscription.PeriodStart
 		if periodStart == nil {
 			periodStart = event.Subscription.CurrentPeriodStart

@@ -134,8 +134,8 @@ describe("Bursar maintenance", () => {
 });
 
 describe("Bursar runtime diagnostics", () => {
-  it("keeps state local and forwards the active outbox bound", async () => {
-    const getOutboxStatus = vi.fn(async (_limit: number): Promise<OutboxStatusSnapshot> => ({
+  it("keeps state local and reports exact outbox counts", async () => {
+    const getOutboxStatus = vi.fn(async (): Promise<OutboxStatusSnapshot> => ({
       pendingCount: 2,
       processingCount: 1,
       deliveredCount: 5,
@@ -161,10 +161,11 @@ describe("Bursar runtime diagnostics", () => {
     expect(getOutboxStatus).not.toHaveBeenCalled();
 
     tracker.markWorkerStarted();
-    const diagnostics = await tracker.checkDependencies(
-      { started: true, closed: false, catalogLoaded: true },
-      { outboxLimit: 7 },
-    );
+    const diagnostics = await tracker.checkDependencies({
+      started: true,
+      closed: false,
+      catalogLoaded: true,
+    });
     expect(diagnostics).toMatchObject({
       ready: true,
       financialReady: true,
@@ -172,9 +173,9 @@ describe("Bursar runtime diagnostics", () => {
       degraded: false,
       postgres: { status: "ok" },
       catalog: { status: "ok", currentRevision: 4 },
-      outbox: { status: "ok", limit: 7, snapshot: { pendingCount: 2 } },
+      outbox: { status: "ok", snapshot: { pendingCount: 2 } },
     });
-    expect(getOutboxStatus).toHaveBeenCalledWith(7);
+    expect(getOutboxStatus).toHaveBeenCalledWith();
   });
 
   it("reports optional projection degradation without hiding financial readiness", async () => {
@@ -324,13 +325,12 @@ describe("Bursar runtime diagnostics", () => {
     expect(query).not.toHaveBeenCalled();
     expect(getActive).not.toHaveBeenCalled();
 
-    const diagnostics = await runtime.checkDependencies({ outboxLimit: 11 });
+    const diagnostics = await runtime.checkDependencies();
     expect(diagnostics.outbox).toMatchObject({
       status: "ok",
-      limit: 11,
       snapshot: { deadLetterCount: 1 },
     });
-    expect(stats).toHaveBeenCalledWith({ limit: 11 });
+    expect(stats).toHaveBeenCalledWith();
     await runtime.close();
     stats.mockRestore();
   });

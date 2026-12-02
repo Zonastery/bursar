@@ -63,6 +63,7 @@ from bursar.credits.types import (
     LedgerEntry,
     LedgerPage,
     ListQuotaEventsOptions,
+    OperationReceipt,
     PlanAdmissionPolicy,
     PlanAllowancePolicy,
     PlanCreditPolicy,
@@ -167,6 +168,22 @@ class PostgresStore(CreditStore):
         database_url: Postgres connection string
             (e.g. ``postgresql://user:pass@host:5432/db``).
     """
+
+    def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
+        if kind not in ("charge", "lease"):
+            raise ValueError("kind must be charge or lease")
+        rows = self._callproc("get_operation_receipt", [user_id, key, kind])
+        if not rows:
+            return None
+        if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("kind") != kind:
+            raise StoreError("get_operation_receipt returned a malformed result")
+        row = dict(rows[0])
+        for field in ("receipt_id", "ledger_entry_id", "usage_charge_id"):
+            if row.get(field) is not None:
+                row[field] = str(row[field])
+        if isinstance(row.get("expires_at"), datetime):
+            row["expires_at"] = row["expires_at"].isoformat()
+        return OperationReceipt.model_validate(row)
 
     def __init__(
         self,
@@ -1717,6 +1734,19 @@ class PostgresStore(CreditStore):
             request.region,
             json.dumps(metadata, cls=DecimalEncoder),
         )
+        return self._grant_award_results(rows)
+
+    def provision_subject_account(
+        self, subject_id: str, event_key: str, region: str | None, metadata: CreditMetadata | None
+    ) -> tuple[str, bool, list[GrantProgramAwardResult]]:
+        data = metadata.model_dump(mode="json", exclude_none=True) if metadata else {}
+        plan, assigned, rows = self._balance_repo.provision_subject_account(
+            subject_id, event_key, region, json.dumps(data, cls=DecimalEncoder)
+        )
+        return plan, assigned, self._grant_award_results(rows)
+
+    @staticmethod
+    def _grant_award_results(rows: list[Any]) -> list[GrantProgramAwardResult]:
         return [
             GrantProgramAwardResult(
                 grant_event_id=str(row.grant_event_id) if row.grant_event_id is not None else None,

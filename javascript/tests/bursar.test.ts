@@ -1,30 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  AccountService,
-  Bursar,
-  type BursarOptions,
-  type CatalogService,
-  type CreditsService,
-} from "../src/bursar.js";
+import { AccountService, Bursar, type BursarOptions } from "../src/bursar.js";
 import type { BillingStore } from "../src/billing/billing-store.js";
 import type { BillingEvent } from "../src/billing/types/index.js";
 import type { CreditStore } from "../src/credits/store.js";
+import { PostgresStore } from "../src/credits/postgres/store.js";
+import { PostgresBillingStore } from "../src/billing/postgres/store.js";
 import {
   CapabilityNotConfiguredError,
   CommerceNotConfiguredError,
-  ConfigError,
   CatalogNotLoadedError,
 } from "../src/index.js";
-
-function testCredits(value: Partial<CreditsService>): CreditsService {
-  // SAFETY: Each fixture implements the CreditsService methods used by its scenario.
-  return value as CreditsService;
-}
-
-function testCatalog(value: Partial<CatalogService>): CatalogService {
-  // SAFETY: Each fixture implements the CatalogService methods used by its scenario.
-  return value as CatalogService;
-}
 
 function testCreditStore(value: Partial<CreditStore>): CreditStore {
   // SAFETY: Each fixture implements the CreditStore methods used by its scenario.
@@ -37,50 +22,26 @@ function testBillingStore(value: Partial<BillingStore>): BillingStore {
 }
 
 describe("Bursar facade", () => {
-  it("initializes a default plan and all account-created grants idempotently", async () => {
-    const credits = {
-      getUserPlan: vi.fn().mockResolvedValue({ planKey: null }),
-      setUserPlan: vi.fn().mockResolvedValue(undefined),
-      executeGrantProgram: vi.fn().mockResolvedValue([{ replayed: false }]),
-    };
-    const catalog = {
-      getConfig: vi.fn().mockResolvedValue({
-        catalog: { defaultPlan: "free" },
-        plans: { free: { rank: 0 } },
-        credits: {
-          grantPrograms: {
-            referral: { trigger: "referral_completed" },
-            welcome: { trigger: "account_created" },
-          },
-        },
-      }),
-    };
-    const accounts = new AccountService(testCredits(credits), testCatalog(catalog));
-
-    const result = await accounts.onAccountCreated({
-      accountId: "user-1",
-      eventKey: "signup:user-1",
-    });
-
-    expect(result).toMatchObject({ planKey: "free", planAssigned: true });
-    expect(credits.setUserPlan).toHaveBeenCalledWith("user-1", "free");
-    expect(credits.executeGrantProgram).toHaveBeenCalledTimes(1);
-    expect(credits.executeGrantProgram).toHaveBeenCalledWith(
-      expect.objectContaining({
-        programKey: "welcome",
-        eventKey: "signup:user-1",
-      }),
-    );
+  it("passes the complete signup event to one store operation", async () => {
+    const result = { accountId: "user-1", planKey: "free", planAssigned: true, grants: [] };
+    const provisionAccount = vi.fn<CreditStore["provisionAccount"]>().mockResolvedValue(result);
+    const accounts = new AccountService({ provisionAccount });
+    const event = { accountId: "user-1", eventKey: "signup:user-1", region: "IN" };
+    await expect(accounts.onAccountCreated(event)).resolves.toEqual(result);
+    expect(provisionAccount).toHaveBeenCalledExactlyOnceWith(event);
   });
 
-  it("validates account lifecycle identity before catalog access", async () => {
-    const catalog = { getConfig: vi.fn() };
-    const accounts = new AccountService(testCredits({}), testCatalog(catalog));
+  it("validates signup identity before writing to the store", async () => {
+    const provisionAccount = vi.fn<CreditStore["provisionAccount"]>();
+    const accounts = new AccountService({ provisionAccount });
 
     await expect(
       accounts.onAccountCreated({ accountId: " ", eventKey: "signup:1" }),
     ).rejects.toThrow(/accountId/);
-    expect(catalog.getConfig).not.toHaveBeenCalled();
+    await expect(accounts.onAccountCreated({ accountId: "user-1", eventKey: "" })).rejects.toThrow(
+      /eventKey/,
+    );
+    expect(provisionAccount).not.toHaveBeenCalled();
   });
 
   it("owns one credit service and exposes catalog operations", async () => {
@@ -230,6 +191,27 @@ describe("Bursar facade", () => {
     ).toThrow(/must match/);
   });
 
+  it("rejects stores and commerce configured for different tenants before opening a connection", () => {
+    const options = { postgres: "postgres://unused", providerEnvironment: "test" } as const;
+    const tenantId = "00000000-0000-0000-0000-00000000000a";
+    const otherId = "00000000-0000-0000-0000-00000000000b";
+    const creditStore = new PostgresStore({ ...options, tenantId });
+    const otherStore = new PostgresBillingStore({ ...options, tenantId: otherId });
+    expect(() => new Bursar({ creditStore, billingStore: otherStore })).toThrow(
+      /tenant IDs must match/,
+    );
+    const billingStore = new PostgresBillingStore({ ...options, tenantId: tenantId.toUpperCase() });
+    expect(() => new Bursar({ creditStore, billingStore })).not.toThrow();
+    expect(
+      () =>
+        new Bursar({
+          creditStore,
+          billingStore,
+          commerceOptions: { tenantId: otherId, providerEnvironment: "test", providers: {} },
+        }),
+    ).toThrow(/tenant IDs must match/);
+  });
+
   it("routes provider events through the facade-owned billing service", async () => {
     const bursar = new Bursar({
       creditStore: testCreditStore({}),
@@ -269,26 +251,5 @@ describe("Bursar facade", () => {
     ).rejects.toBeInstanceOf(CapabilityNotConfiguredError);
     expect(() => bursar.requireBilling()).toThrow(CapabilityNotConfiguredError);
     expect(() => bursar.requireCommerce()).toThrow(CommerceNotConfiguredError);
-
-    const accounts = new AccountService(
-      testCredits({
-        getUserPlan: vi.fn(),
-        setUserPlan: vi.fn(),
-        executeGrantProgram: vi.fn(),
-      }),
-      testCatalog({
-        getConfig: vi.fn().mockResolvedValue({
-          catalog: {},
-          plans: { free: { rank: 0 } },
-          credits: { grantPrograms: {} },
-        }),
-      }),
-    );
-    await expect(
-      accounts.onAccountCreated({
-        accountId: "user-1",
-        eventKey: "signup:user-1",
-      }),
-    ).rejects.toBeInstanceOf(ConfigError);
   });
 });

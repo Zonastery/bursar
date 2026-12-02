@@ -5,7 +5,7 @@ from __future__ import annotations
 import psycopg2
 import pytest
 
-from bursar.billing.contracts import AutoRechargeProviderPaymentUpdate
+from bursar.billing.contracts import AutoRechargeAttemptUpdate, AutoRechargeProviderPaymentUpdate
 from bursar.billing.postgres.store import PostgresBillingStore
 from bursar.bursar import Bursar
 from bursar.commerce import AutoRechargeInput, CommerceOptions
@@ -70,7 +70,7 @@ async def test_provider_timeout_is_unknown_then_retry_resumes_same_attempt(
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT state, idempotency_key, failure_code, provider_attempt_id
+                SELECT state, idempotency_key, failure_code, provider_attempt_id, id
                 FROM bursar.billing_auto_recharge_attempts
                 WHERE subject_id = %s::uuid
                 """,
@@ -100,6 +100,18 @@ async def test_provider_timeout_is_unknown_then_retry_resumes_same_attempt(
             resumed = cursor.fetchone()
         assert resumed == ("processing", first[1], "auto-retry-payment")
         assert provider.fail_next_charge is False
+
+        # A repeated state update can carry newly learned provider details.
+        attempt_id = str(first[4])
+        billing_store.update_auto_recharge_attempt(
+            AutoRechargeAttemptUpdate(id=attempt_id, state="processing", failure_code="reconciled")
+        )
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT failure_code FROM bursar.billing_auto_recharge_attempts WHERE id = %s::uuid",
+                (attempt_id,),
+            )
+            assert cursor.fetchone() == ("reconciled",)
 
         billing_store.update_auto_recharge_attempt_by_provider_payment(
             AutoRechargeProviderPaymentUpdate(
@@ -246,7 +258,6 @@ def test_unknown_attempt_keeps_its_key_across_catalog_changes(
         original = billing_store.claim_auto_recharge_attempt(claim)
         assert original is not None
         billing_store.update_auto_recharge_attempt(AutoRechargeAttemptUpdate(id=original.id, state="unknown"))
-        billing_store.upsert_auto_recharge_profile(profile, reset_cooldown=True)
         updated = deepcopy(CONFIG)
         if changed_terms:
             updated["commerce"]["offers"]["standard_topup"]["price"]["amount_minor"] = 600

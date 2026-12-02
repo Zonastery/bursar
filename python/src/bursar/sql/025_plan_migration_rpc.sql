@@ -1685,6 +1685,7 @@ BEGIN
             plan_key = v_target.plan_key,
             catalog_revision_pinned = false,
             source_type = 'migration',
+            source_id = NULL,
             starts_at = now(),
             ends_at = NULL
         WHERE account_id = assignment_row.account_id;

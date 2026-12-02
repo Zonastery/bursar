@@ -87,6 +87,11 @@ type CreditStore interface {
 	DeductTeam(ctx context.Context, teamID, userID string, amount Amount, options TeamDeductionOptions) (TeamDeductionResult, error)
 }
 
+// OperationReceiptStore is the optional durable receipt lookup capability.
+type OperationReceiptStore interface {
+	GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (*OperationReceipt, error)
+}
+
 func requireText(value, field string) (string, error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {

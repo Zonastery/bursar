@@ -255,6 +255,7 @@ def test_tenant_aware_host_trigger_assigns_default_plan_and_signup_grants(
     config["credits"]["grant_programs"] = {
         "welcome": {
             "trigger": "account_created",
+            "eligibility": {"plans": ["pro"]},
             "awards": [
                 {
                     "recipient": "subject",

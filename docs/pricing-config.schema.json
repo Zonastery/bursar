@@ -1210,6 +1210,16 @@
     },
     "GrantProgram": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "trigger": {
+            "const": "account_created"
+          }
+        },
+        "required": [
+          "trigger"
+        ]
+      },
       "properties": {
         "trigger": {
           "enum": [
@@ -1245,6 +1255,7 @@
         },
         "max_awards_per_subject": {
           "default": 1,
+          "description": "Account-created programs must award at most once per subject.",
           "maximum": 9007199254740991,
           "minimum": 1,
           "title": "Max Awards Per Subject",
@@ -1252,6 +1263,7 @@
         },
         "idempotency_scope": {
           "default": "subject",
+          "description": "Account-created programs must use subject scope.",
           "enum": [
             "subject",
             "event"
@@ -1264,6 +1276,16 @@
         "trigger",
         "awards"
       ],
+      "then": {
+        "properties": {
+          "idempotency_scope": {
+            "const": "subject"
+          },
+          "max_awards_per_subject": {
+            "const": 1
+          }
+        }
+      },
       "title": "GrantProgram",
       "type": "object"
     },

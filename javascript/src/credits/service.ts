@@ -51,6 +51,7 @@ import type {
   TopUserRow,
   UsageChargePage,
   UsageRecordResult,
+  OperationReceipt,
 } from "./types/index.js";
 import type { CreditStore } from "./store.js";
 import type { CreditEventEmitter, CreditEventType } from "./events.js";
@@ -140,6 +141,14 @@ import { type NormalizedLogger, normalizeLogger } from "../shared/logger.js";
  * low_balance).
  */
 export class CreditsService {
+  /** Look up a durable charge or lease after an ambiguous outcome. */
+  async getOperationReceipt(
+    userId: string,
+    key: string,
+    kind: "charge" | "lease",
+  ): Promise<OperationReceipt | null> {
+    return this.store.getOperationReceipt(userId, requireStableKey(key), kind);
+  }
   private readonly store: CreditStore;
 
   get providerEnvironment() {
@@ -585,17 +594,15 @@ export class CreditsService {
    * payment-provider webhook handler (Stripe, etc. — bursar stays
    * provider-agnostic) to call even on webhook redelivery.
    *
-   * 1. At most one of ``expiresAt``/``ttlDays`` may be given (throws
-   *    ``ConfigError`` otherwise).
-   * 2. When ``ttlDays`` is given, ``expiresAt = now + ttlDays`` days.
-   * 3. The new cycle is granted via a direct ``store.addCredits`` call
+   * 1. Supply a stable absolute ``expiresAt`` across retries, if the grant expires.
+   * 2. The new cycle is granted via a direct ``store.addCredits`` call
    *    (bypassing {@link addCredits} so only ``credits.cycle_renewed`` fires,
    *    not a duplicate ``credits.added``), threading ``idempotencyKey`` so a
    *    redelivered webhook replays the prior grant instead of double-crediting.
-   * 4. Existing bucket credits are never removed here. Subscription renewal
+   * 3. Existing bucket credits are never removed here. Subscription renewal
    *    policies that replace prior lots run atomically through BillingService.
-   * 5. When ``planKey`` is given, assigns it via {@link setUserPlan}.
-   * 6. Emits ``credits.cycle_renewed`` and returns the grant result.
+   * 4. Emits ``credits.cycle_renewed`` and returns the grant result. Plan
+   *    assignment is a separate operation managed by the caller.
    */
   async grantSubscriptionCycle(
     userId: string,
@@ -616,18 +623,17 @@ export class CreditsService {
     this.logger.info("[CreditsService] grantSubscriptionCycle", {
       amount,
       bucket: options.bucket,
-      planKey: options.planKey,
     });
-    if (options.expiresAt != null && options.ttlDays != null) {
+    if ("ttlDays" in options) {
       throw new ConfigError(
-        "grantSubscriptionCycle: specify at most one of 'expiresAt' or 'ttlDays', not both",
+        "grantSubscriptionCycle: use a stable absolute expiresAt instead of ttlDays",
       );
     }
+    if ("planKey" in options) {
+      throw new ConfigError("grantSubscriptionCycle: assign plans separately with setUserPlan");
+    }
     const bucket = options.bucket ?? "subscription";
-    const expiresAt: Date | undefined =
-      options.ttlDays != null
-        ? new Date(Date.now() + options.ttlDays * 86_400_000)
-        : options.expiresAt;
+    const expiresAt = options.expiresAt;
     const amountDec = positiveAmount(amount, "grantSubscriptionCycle");
 
     const result = await this.store.addCredits(userId, amountDec, {
@@ -638,24 +644,11 @@ export class CreditsService {
       idempotencyKey,
     });
 
-    // The store contract exposes the mutation's replay result directly, avoiding
-    // a racy lifetime-balance comparison and an extra database round trip.
-    const isFreshGrant = !result.idempotent;
-    if (options.planKey) {
-      // A fresh cycle intentionally re-anchors plan-assignment windows. On a
-      // webhook replay, repair a previously interrupted grant->assignment saga
-      // without re-anchoring an assignment that already succeeded.
-      if (isFreshGrant || (await this.getUserPlan(userId)).planKey !== options.planKey) {
-        await this.setUserPlan(userId, options.planKey);
-      }
-    }
-
     this.emit("credits.cycle_renewed", userId, {
       entryId: result.entryId,
       amount: amountDec,
       newBalance: result.newBalance,
       bucket,
-      planKey: options.planKey ?? null,
       idempotencyKey,
       idempotent: result.idempotent,
     });

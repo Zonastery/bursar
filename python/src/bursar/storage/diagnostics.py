@@ -76,7 +76,6 @@ class OutboxStatusSnapshot(_DiagnosticsModel):
 
 class OutboxDependencyCheck(DependencyCheck):
     snapshot: OutboxStatusSnapshot | None
-    limit: int = Field(ge=1, le=1_000)
 
 
 class BursarRuntimeDiagnostics(_DiagnosticsModel):
@@ -89,10 +88,6 @@ class BursarRuntimeDiagnostics(_DiagnosticsModel):
     postgres: DependencyCheck
     catalog: CatalogDependencyCheck
     outbox: OutboxDependencyCheck
-
-
-class CheckDependenciesOptions(_DiagnosticsModel):
-    outbox_limit: int = Field(default=100, strict=True, ge=1, le=1_000)
 
 
 class CatalogRevisionSnapshot(_DiagnosticsModel):
@@ -111,7 +106,7 @@ class RuntimeDiagnosticsOperations(_DiagnosticsModel):
 
     check_postgres: Callable[[], None]
     get_catalog_revision: Callable[[], CatalogRevisionSnapshot | None]
-    get_outbox_status: Callable[[int], OutboxStatusSnapshot] | None = None
+    get_outbox_status: Callable[[], OutboxStatusSnapshot] | None = None
 
 
 class RuntimeDiagnosticsTracker:
@@ -192,9 +187,7 @@ class RuntimeDiagnosticsTracker:
     def check_dependencies(
         self,
         input: RuntimeStateInput,
-        options: CheckDependenciesOptions | None = None,
     ) -> BursarRuntimeDiagnostics:
-        effective = options or CheckDependenciesOptions()
         state = self.state(input)
         if input.closed:
             skipped = DependencyCheck(status="skipped", reason="runtime is closed")
@@ -215,13 +208,12 @@ class RuntimeDiagnosticsTracker:
                 outbox=OutboxDependencyCheck(
                     **skipped.model_dump(),
                     snapshot=None,
-                    limit=effective.outbox_limit,
                 ),
             )
 
         postgres = _check_dependency(self._operations.check_postgres, "postgres_check_failed")
         catalog = self._check_catalog(input.catalog_loaded)
-        outbox = self._check_outbox(effective.outbox_limit)
+        outbox = self._check_outbox()
         financial_ready = state.financial_ready and postgres.status == "ok" and catalog.status == "ok"
         projection_ready = state.projection_ready and (
             not self._worker_configured
@@ -270,29 +262,26 @@ class RuntimeDiagnosticsTracker:
                 error=persisted_diagnostic_summary(error, "catalog_check_failed"),
             )
 
-    def _check_outbox(self, limit: int) -> OutboxDependencyCheck:
+    def _check_outbox(self) -> OutboxDependencyCheck:
         if self._operations.get_outbox_status is None:
             return OutboxDependencyCheck(
                 status="unsupported",
-                reason="the configured outbox store does not expose bounded status",
+                reason="the configured outbox store does not expose status",
                 snapshot=None,
-                limit=limit,
             )
         started = perf_counter()
         try:
-            snapshot = self._operations.get_outbox_status(limit)
+            snapshot = self._operations.get_outbox_status()
             return OutboxDependencyCheck(
                 status="ok",
                 latency_ms=_elapsed_ms(started),
                 snapshot=snapshot,
-                limit=limit,
             )
         except Exception as error:
             return OutboxDependencyCheck(
                 status="error",
                 latency_ms=_elapsed_ms(started),
                 snapshot=None,
-                limit=limit,
                 error=persisted_diagnostic_summary(error, "outbox_check_failed"),
             )
 

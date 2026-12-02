@@ -857,33 +857,13 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 		if err != nil {
 			return err
 		}
-		if optionalRowText(row, "error_code") != "" {
-			result, err = addCreditsResultFromRows(userID, amount, row, nil, nil)
-			return err
-		}
-		state, err := s.creditState(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		var grant map[string]any
-		if amount.GreaterThan(DecimalZero) {
-			entryID, err := requiredRowText(row, "entry_id", "post_credit")
-			if err != nil {
-				return err
-			}
-			grantRows, err := tx.Call(ctx, "get_credit_grant_details", userID, entryID)
-			if err != nil {
-				return err
-			}
-			grant = rowOptional(grantRows)
-		}
-		result, err = addCreditsResultFromRows(userID, amount, row, state, grant)
+		result, err = addCreditsResultFromRow(userID, amount, row)
 		return err
 	})
 	return result, err
 }
 
-func addCreditsResultFromRows(userID string, amount Amount, row, state, grant map[string]any) (AddCreditsResult, error) {
+func addCreditsResultFromRow(userID string, amount Amount, row map[string]any) (AddCreditsResult, error) {
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
 		return AddCreditsResult{}, NewStoreError("post_credit failed: "+errorCode, ErrorOptions{Details: map[string]any{"error_code": errorCode}})
 	}
@@ -895,24 +875,19 @@ func addCreditsResultFromRows(userID string, amount Amount, row, state, grant ma
 	if err != nil {
 		return AddCreditsResult{}, err
 	}
+	lifetime, err := rowAmount(row, "lifetime_purchased", "post_credit")
+	if err != nil {
+		return AddCreditsResult{}, err
+	}
 	idempotent, err := rowBool(row, "replayed", "post_credit")
 	if err != nil {
 		return AddCreditsResult{}, err
 	}
-	balance, err := balanceFromState(userID, state, "get_credit_state")
-	if err != nil {
-		return AddCreditsResult{}, err
+	bucket := optionalRowText(row, "resolved_bucket_key")
+	if amount.GreaterThan(DecimalZero) && bucket == "" {
+		return AddCreditsResult{}, NewStoreError("post_credit returned no destination bucket", ErrorOptions{})
 	}
-	bucket := ""
-	if grant != nil {
-		bucket = optionalRowText(grant, "bucket_key")
-		if bucket == "" {
-			if scalar, scalarErr := firstScalar(grant, "get_credit_grant_details"); scalarErr == nil {
-				bucket, _ = textValue(scalar)
-			}
-		}
-	}
-	return AddCreditsResult{EntryID: entryID, UserID: userID, Amount: QuantizeMoney(amount), NewBalance: newBalance, LifetimePurchased: balance.LifetimePurchased, Bucket: bucket, Idempotent: idempotent}, nil
+	return AddCreditsResult{EntryID: entryID, UserID: userID, Amount: QuantizeMoney(amount), NewBalance: newBalance, LifetimePurchased: lifetime, Bucket: bucket, Idempotent: idempotent}, nil
 }
 
 // DeductWithAllowance atomically consumes allowance and debits the remaining
@@ -1583,6 +1558,64 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 		}
 		result, err = grantProgramAwardsFromRows(rows)
 		return err
+	})
+	return result, err
+}
+
+// ProvisionSubjectAccount applies the active signup policy in one transaction.
+func (s *PostgresStore) ProvisionSubjectAccount(ctx context.Context, input AccountCreatedInput) (result AccountCreatedResult, err error) {
+	metadata, err := marshalMetadata(input.Metadata)
+	if err != nil {
+		return result, err
+	}
+	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Call(ctx, "provision_subject_account", input.AccountID, input.EventKey, nullableText(input.Region), metadata)
+		if err != nil {
+			return err
+		}
+		row, err := rowRequired(rows, "provision_subject_account")
+		if err != nil {
+			return err
+		}
+		switch code := optionalRowText(row, "error_code"); code {
+		case "missing_active_catalog":
+			return NewError("no active Bursar catalog is available", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
+		case "missing_default_plan":
+			return NewError("active catalog has no default account plan", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+		case "":
+		default:
+			return NewStoreError("account provisioning failed: "+code, ErrorOptions{})
+		}
+		plan, err := requiredRowText(row, "plan_key", "provision_subject_account")
+		if err != nil {
+			return err
+		}
+		assigned, err := rowBool(row, "plan_assigned", "provision_subject_account")
+		if err != nil {
+			return err
+		}
+		var raw []byte
+		switch value := rowValue(row, "grants").(type) {
+		case []byte:
+			raw = value
+		case string:
+			raw = []byte(value)
+		default:
+			raw, err = json.Marshal(value)
+		}
+		if err != nil {
+			return err
+		}
+		var grantRows []map[string]any
+		if err = json.Unmarshal(raw, &grantRows); err != nil || grantRows == nil {
+			return NewStoreError("account provisioning returned malformed grants", ErrorOptions{Cause: err})
+		}
+		grants, err := grantProgramAwardsFromRows(grantRows)
+		if err != nil {
+			return err
+		}
+		result = AccountCreatedResult{AccountID: input.AccountID, PlanKey: plan, PlanAssigned: assigned, Grants: grants}
+		return nil
 	})
 	return result, err
 }
@@ -2977,6 +3010,82 @@ func (s *PostgresStore) ListUsageCharges(ctx context.Context, userID string, opt
 		return nil
 	})
 	return result, err
+}
+
+// GetOperationReceipt reads the subject-owned durable charge or lease receipt.
+func (s *PostgresStore) GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (result *OperationReceipt, err error) {
+	userID, err = requireText(userID, "user ID")
+	if err != nil {
+		return nil, err
+	}
+	key, err = requireStableKey(key, "idempotency key")
+	if err != nil {
+		return nil, err
+	}
+	if kind != OperationReceiptCharge && kind != OperationReceiptLease {
+		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "receipt kind must be charge or lease")
+	}
+	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Call(ctx, "get_operation_receipt", userID, key, string(kind))
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		if len(rows) != 1 {
+			return NewStoreError("get_operation_receipt returned multiple rows", ErrorOptions{})
+		}
+		receipt, err := operationReceiptFromRow(rows[0], kind)
+		if err != nil {
+			return err
+		}
+		result = &receipt
+		return nil
+	})
+	return result, err
+}
+
+func operationReceiptFromRow(row map[string]any, kind OperationReceiptKind) (OperationReceipt, error) {
+	const operation = "get_operation_receipt"
+	actualKind, err := requiredRowText(row, "kind", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	if actualKind != string(kind) {
+		return OperationReceipt{}, NewStoreError(operation+" returned an invalid kind", ErrorOptions{})
+	}
+	id, err := requiredRowText(row, "receipt_id", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	name, err := requiredRowText(row, "operation", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	requested, err := rowAmount(row, "requested", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	charged, err := optionalRowAmount(row, "charged", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	allowance, err := rowAmount(row, "allowance_amount", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	status, err := requiredRowText(row, "status", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	expires, err := optionalRowTime(row, "expires_at", operation)
+	if err != nil {
+		return OperationReceipt{}, err
+	}
+	return OperationReceipt{Kind: kind, ReceiptID: id, Operation: name, Requested: requested,
+		Charged: charged, AllowanceAmount: allowance, Status: status, ExpiresAt: expires,
+		LedgerEntryID: optionalRowText(row, "ledger_entry_id"), UsageChargeID: optionalRowText(row, "usage_charge_id")}, nil
 }
 
 // GetLedgerEntry returns a ledger entry only when it belongs to userID.

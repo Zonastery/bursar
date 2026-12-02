@@ -170,6 +170,14 @@ already-priced operations: `AddCredits`, `Deduct`, `Reserve`, `Settle`,
 `Release`, `Renew`, refunds, grants, plans, entitlements, quotas, teams,
 ledger pages, usage receipts, and spend aggregates.
 
+After an ambiguous charge or reservation, call
+`sdk.Credits.GetOperationReceipt(ctx, userID, key, bursar.OperationReceiptCharge)`
+or use `bursar.OperationReceiptLease` for a reservation key. It returns the
+subject-owned durable receipt, or `nil` if none exists. This reads the recorded
+outcome without validating a new request. `AllowanceAmount` is consumed for a
+charge and reserved for a lease; check `ExpiresAt` alongside the stored lease
+status.
+
 ## Billing management and provider events
 
 `BillingService` owns durable event claim/complete/fail processing and the

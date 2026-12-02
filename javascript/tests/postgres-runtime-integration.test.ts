@@ -94,10 +94,10 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
         closed: false,
         catalogLoaded: false,
       });
-      await expect(runtime.checkDependencies({ outboxLimit: 1 })).resolves.toMatchObject({
+      await expect(runtime.checkDependencies()).resolves.toMatchObject({
         postgres: { status: "ok" },
         catalog: { status: "ok", loaded: false },
-        outbox: { status: "ok", limit: 1 },
+        outbox: { status: "ok" },
       });
       await expect(
         runtime.bursar.credits.getLedgerEntry(UNKNOWN_SUBJECT_ID, UNKNOWN_SUBJECT_ID),

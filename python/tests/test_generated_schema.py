@@ -17,6 +17,8 @@ def _compact_shape_schema(value: object) -> object:
         "const",
         "enum",
         "items",
+        "if",
+        "then",
         "minProperties",
         "oneOf",
         "propertyNames",

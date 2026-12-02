@@ -469,6 +469,30 @@ type ListLedgerEntriesOptions struct {
 	Cursor     *LedgerCursor
 }
 
+// OperationReceiptKind selects the durable journal to query by idempotency key.
+type OperationReceiptKind string
+
+const (
+	OperationReceiptCharge OperationReceiptKind = "charge"
+	OperationReceiptLease  OperationReceiptKind = "lease"
+)
+
+// OperationReceipt is a durable charge or lease outcome for reconciliation.
+// AllowanceAmount is consumed for charges and reserved for leases. Lease status
+// is persisted state; also check ExpiresAt before treating an active lease as usable.
+type OperationReceipt struct {
+	Kind            OperationReceiptKind
+	ReceiptID       string
+	Operation       string
+	Requested       Amount
+	Charged         *Amount
+	AllowanceAmount Amount
+	Status          string
+	ExpiresAt       *time.Time
+	LedgerEntryID   string
+	UsageChargeID   string
+}
+
 // UsageCharge is the canonical priced usage receipt, including allowance-only
 // and record-only charges.
 type UsageCharge struct {

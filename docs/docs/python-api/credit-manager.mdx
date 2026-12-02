@@ -91,6 +91,14 @@ removes all remaining lots sourced by one matching ledger operation; it is a
 broad cohort operation, not a single-transaction refund.
 `sweep_expired_credits(dry_run=False)` expires eligible credit lots.
 
+Cycle grants only add credits; manage plan assignments separately. For expiring
+grants, pass the same absolute `expires_at` on every retry of an idempotency key.
+
+Use `get_operation_receipt(user_id, key, "charge" | "lease")` to reconcile a
+charge or reservation after an ambiguous outcome. It returns an
+`OperationReceipt` or `None` when no matching subject-owned record exists.
+The lookup reads the recorded outcome; it does not validate a new request.
+
 | Method                         | Parameters                                                                                          | Returns               |
 | ------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------- |
 | `deduct`                       | `user_id: str`, `metrics: UsageMetrics`, `idempotency_key: str`, `metadata=None`, `*, feature=None` | `DeductionResult`     |

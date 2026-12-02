@@ -342,10 +342,21 @@ A subscription-created, activated, or plan-changed event in a positive state
 assigns the offer's plan. Cancellation, expiry, pause, and customer deletion
 remove that assignment or move the account to the configured terminal plan.
 
-A renewal or successful subscription invoice grants the offer's cycle credits.
-The provider event identifier makes the grant replay-safe. A
-`replace_previous` renewal expires the previous cycle's remainder before the
-new grant lands.
+For an eligible subscription cycle, Dodo's `payment.succeeded` supplies the
+payment ID and Stripe's `invoice.paid` supplies the invoice ID. Bursar records
+that ID with the grant so a second notification for the same payment or invoice
+returns the original grant. A lifecycle event such as `subscription.renewed`
+updates the subscription. The financial event posts the credits.
+A `replace_previous` grant expires the previous cycle's unspent credits.
+
+The adapters use Stripe's invoice billing reason and Dodo's charge type and
+service periods to distinguish a new billing cycle from a plan-change charge,
+payment-method update, or usage-only renewal. Bursar records these other
+financial events against the existing subscription. Older payloads that omit
+all classification fields follow the original cycle behavior. Dodo payments
+covering multiple subscriptions, and subscription charges or payment-method
+updates with no identifiable subscription, are rejected. Custom adapters can
+mark a noncycle financial event with `subscription.cyclePayment` set to `false`.
 
 ## Auto-recharge after deduction
 

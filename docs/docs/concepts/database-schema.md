@@ -140,6 +140,7 @@ erDiagram
         jsonb expiry_policy_snapshot
         uuid ledger_entry_id FK
         uuid billing_event_id FK
+        text cycle_reference
         timestamp_with_time_zone created_at
     }
     billing_customers {
@@ -195,6 +196,7 @@ erDiagram
         text provider_environment
         text provider_event_id
         text event_type
+        text cycle_reference
         bytea envelope_digest
         timestamp_with_time_zone payload_received_at
         timestamp_with_time_zone payload_archived_at
@@ -581,6 +583,8 @@ erDiagram
         uuid subject_id FK
         text account_kind
         bursar_credit_numeric balance
+        bursar_credit_total lifetime_purchased
+        jsonb signup_receipt
         bigint version
         timestamp_with_time_zone updated_at
         timestamp_with_time_zone created_at
@@ -639,6 +643,8 @@ erDiagram
         bursar_ledger_entry_kind kind
         bursar_credit_numeric amount
         bursar_credit_numeric balance_after
+        bursar_credit_total lifetime_purchased_after
+        text resolved_bucket_key
         uuid reference_entry_id FK
         uuid catalog_revision_id FK
         text idempotency_key

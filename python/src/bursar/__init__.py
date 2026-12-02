@@ -107,7 +107,7 @@ from bursar.credits.store import (
     RefundError,
     StoreError,
 )
-from bursar.credits.types import CreditMetadata, RefundResult
+from bursar.credits.types import CreditMetadata, OperationReceipt, RefundResult
 from bursar.engine import PricingEngine
 from bursar.errors import (
     AutoRechargeDisabledError,
@@ -178,6 +178,7 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
+    "OperationReceipt",
     "AUTO_RECHARGE_STATES",
     "AccountCreatedResult",
     "AccountService",

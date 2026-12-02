@@ -102,6 +102,133 @@ describe("CatalogRuntime lease pricing", () => {
     expect(runtime.currentEngine).toBe(original);
   });
 
+  it.each(["publish", "activate"] as const)(
+    "does not retain stale pricing when %s succeeds but reload fails",
+    async (action) => {
+      const runtime = new CatalogRuntime(
+        testStore({
+          publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-2"),
+          activateCatalogRevision: vi.fn().mockResolvedValue("revision-2"),
+          getActiveCatalog: vi.fn().mockRejectedValue(new Error("read failed")),
+        }),
+        PricingEngine.fromDict(CONFIG),
+        noopLogger,
+        0,
+      );
+      await expect(
+        action === "publish" ? runtime.publishAndActivate(CONFIG) : runtime.activateRevision(2),
+      ).rejects.toThrow("read failed");
+      expect(runtime.currentEngine).toBeNull();
+      await expect(
+        runtime.costOf({ operation: "completion", measures: { tokens: 1 } }),
+      ).rejects.toThrow(/Catalog is not loaded/);
+    },
+  );
+
+  it("does not install an in-flight refresh after a successful activation", async () => {
+    const oldRead = Promise.withResolvers<{
+      id: string;
+      version: number;
+      config: typeof CONFIG;
+    }>();
+    const getActiveCatalog = vi
+      .fn()
+      .mockImplementationOnce(() => oldRead.promise)
+      .mockResolvedValueOnce({ id: "revision-2", version: 2, config: CONFIG });
+    const runtime = new CatalogRuntime(
+      testStore({
+        getActiveCatalog,
+        activateCatalogRevision: vi.fn().mockResolvedValue("revision-2"),
+      }),
+      PricingEngine.fromDict(CONFIG),
+      noopLogger,
+      1,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const refresh = runtime.refreshIfStale();
+    await Promise.resolve();
+    await runtime.activateRevision(2);
+    const active = runtime.currentEngine;
+    oldRead.resolve({ id: "revision-1", version: 1, config: CONFIG });
+    await expect(refresh).rejects.toThrow();
+    expect(runtime.currentEngine).toBe(active);
+  });
+
+  it.each(["load", "publish", "activate"] as const)(
+    "does not let an older explicit load replace a later %s at TTL zero",
+    async (laterAction) => {
+      const oldRead = Promise.withResolvers<{
+        id: string;
+        version: number;
+        config: typeof CONFIG;
+      }>();
+      const getActiveCatalog = vi
+        .fn()
+        .mockImplementationOnce(() => oldRead.promise)
+        .mockResolvedValueOnce({ id: "revision-2", version: 2, config: CONFIG });
+      const runtime = new CatalogRuntime(
+        testStore({
+          getActiveCatalog,
+          publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-2"),
+          activateCatalogRevision: vi.fn().mockResolvedValue("revision-2"),
+        }),
+        PricingEngine.fromDict(CONFIG),
+        noopLogger,
+        0,
+      );
+      const oldLoad = runtime.loadFromStore();
+      if (laterAction === "load") await runtime.loadFromStore();
+      else if (laterAction === "publish") await runtime.publishAndActivate(CONFIG);
+      else await runtime.activateRevision(2);
+      const current = runtime.currentEngine;
+      expect(current).not.toBeNull();
+      expect(runtime.pricingVersion(current!)).toBe(2);
+      oldRead.resolve({ id: "revision-1", version: 1, config: CONFIG });
+      await expect(oldLoad).rejects.toThrow(/Catalog changed while loading/);
+      expect(runtime.currentEngine).toBe(current);
+    },
+  );
+
+  it.each(["publish", "activate"] as const)(
+    "does not let an older %s reload replace a newer activation",
+    async (earlierAction) => {
+      const oldRead = Promise.withResolvers<{
+        id: string;
+        version: number;
+        config: typeof CONFIG;
+      }>();
+      const entered = Promise.withResolvers<void>();
+      const getActiveCatalog = vi
+        .fn()
+        .mockImplementationOnce(() => {
+          entered.resolve();
+          return oldRead.promise;
+        })
+        .mockResolvedValueOnce({ id: "revision-3", version: 3, config: CONFIG });
+      const runtime = new CatalogRuntime(
+        testStore({
+          getActiveCatalog,
+          publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-2"),
+          activateCatalogRevision: vi.fn().mockResolvedValue("revision-3"),
+        }),
+        PricingEngine.fromDict(CONFIG),
+        noopLogger,
+        0,
+      );
+      const oldAction =
+        earlierAction === "publish"
+          ? runtime.publishAndActivate(CONFIG)
+          : runtime.activateRevision(2);
+      await entered.promise;
+      await runtime.activateRevision(3);
+      const current = runtime.currentEngine;
+      oldRead.resolve({ id: "revision-2", version: 2, config: CONFIG });
+      await expect(oldAction).rejects.toThrow(/Catalog changed while loading/);
+      expect(runtime.currentEngine).toBe(current);
+      expect(runtime.pricingVersion(current!)).toBe(3);
+    },
+  );
+
   it("blocks stale callers until the shared catalog refresh completes", async () => {
     const response = Promise.withResolvers<{
       id: string;

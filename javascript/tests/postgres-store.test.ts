@@ -216,6 +216,29 @@ describe("PostgresStore", () => {
     expect(store).toBeInstanceOf(PostgresStore);
   });
 
+  it("constructs both stores without opening a connection pool", () => {
+    let poolsCreated = 0;
+    class Pool {
+      constructor() {
+        poolsCreated++;
+      }
+    }
+    const poolConstructor = testPoolConstructor(Pool);
+    new BasePostgresStore({
+      postgres: "postgresql://localhost/db",
+      tenantId: TEST_TENANT_ID,
+      providerEnvironment: "test",
+      poolConstructor,
+    });
+    new BasePostgresBillingStore({
+      postgres: "postgresql://localhost/db",
+      tenantId: TEST_TENANT_ID,
+      providerEnvironment: "test",
+      poolConstructor,
+    });
+    expect(poolsCreated).toBe(0);
+  });
+
   it("getBalance returns zero Decimal for empty results", async () => {
     const store = new PostgresStore("postgresql://localhost/db", makeMockPool([]));
     const result = await store.getBalance("user-1");
@@ -336,7 +359,7 @@ describe("PostgresStore", () => {
         user_id: "user-1",
         balance_after: "200",
         lifetime_purchased: "100.5",
-        bucket_key: "purchased",
+        resolved_bucket_key: "purchased",
         replayed: false,
         error_code: null,
       },
@@ -351,6 +374,9 @@ describe("PostgresStore", () => {
     // amount param serialized as a decimal string (no binary float).
     expect(calls[0]!.text).toContain("post_credit");
     expect(calls[0]!.params[2]!).toBe("100.5");
+    expect(calls).toHaveLength(1);
+    expect(result.lifetimePurchased.toString()).toBe("100.5");
+    expect(result.bucket).toBe("purchased");
   });
 
   it("executes application-driven grant programs and maps every award", async () => {
@@ -466,7 +492,7 @@ describe("PostgresStore", () => {
           user_id: "user-1",
           balance_after: "10",
           lifetime_purchased: "10",
-          bucket_key: "default",
+          resolved_bucket_key: "default",
           replayed: false,
           error_code: null,
         },
@@ -1223,7 +1249,7 @@ describe("PostgresStore", () => {
         amount: "0.0001",
         balance_after: "0.0001",
         lifetime_purchased: "0.0001",
-        bucket_key: "purchased",
+        resolved_bucket_key: "purchased",
         replayed: false,
         error_code: null,
       },
@@ -1247,7 +1273,7 @@ describe("PostgresStore", () => {
         amount: "50",
         balance_after: "150",
         lifetime_purchased: "150",
-        bucket_key: "purchased",
+        resolved_bucket_key: "purchased",
         replayed: false,
         error_code: null,
       },
@@ -1332,7 +1358,7 @@ describe("PostgresStore", () => {
           replayed: false,
           error_code: null,
           lifetime_purchased: "100.123457",
-          bucket_key: "purchased",
+          resolved_bucket_key: "purchased",
         },
       ]),
     );

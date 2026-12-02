@@ -144,8 +144,6 @@ export interface CanAffordOptions {
 export interface GrantSubscriptionCycleOptions {
   bucket?: string;
   expiresAt?: Date;
-  ttlDays?: number;
-  planKey?: string;
   idempotencyKey: string;
   metadata?: CreditMetadata | null;
 }

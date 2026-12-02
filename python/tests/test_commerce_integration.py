@@ -984,7 +984,7 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
                 return_url="https://app.example/auto-recharge/action",
             )
         )
-        assert blocked_by_cooldown.outcome == "limit_reached"
+        assert blocked_by_cooldown.outcome == "already_processing"
 
         provider.charges[:] = [
             SavedPaymentChargeResult(

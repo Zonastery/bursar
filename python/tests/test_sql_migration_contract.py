@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import psycopg2
@@ -593,6 +594,15 @@ def test_exact_credit_and_finite_temporal_table_boundaries(
         assert credit_columns is not None
         assert credit_columns[0] > 0
 
+        cursor.execute("SELECT %s::numeric::bursar.credit_total", ("100000000000000.000001",))
+        assert cursor.fetchone() == (Decimal("100000000000000.000001"),)
+        for value in ("-0.000001", "1.0000001", "NaN", "Infinity", "-Infinity"):
+            cursor.execute("SAVEPOINT invalid_credit_total")
+            with pytest.raises(psycopg2.errors.CheckViolation):
+                cursor.execute("SELECT %s::numeric::bursar.credit_total", (value,))
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_credit_total")
+            cursor.execute("RELEASE SAVEPOINT invalid_credit_total")
+
         for value in (
             "1.0000001",
             "100000000000000",
@@ -783,3 +793,105 @@ def test_raw_catalog_publication_defaults_omitted_flat_measures(pg_database_url:
         revision_id = row[0]
         cursor.execute("SELECT measures FROM bursar.catalog_operations WHERE catalog_revision_id = %s", (revision_id,))
         assert cursor.fetchone() == ({},)
+
+
+def test_claim_keeps_the_financial_document_that_can_fund_a_cycle(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    invoice = {"invoice": {"providerInvoiceId": "invoice-98"}}
+    payment = {"payment": {"providerPaymentId": "payment-34", "purpose": "subscription"}}
+    noncycle = {"subscription": {"cyclePayment": False}}
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s::uuid, 'test')", (TEST_TENANT_ID,))
+        for index, (provider, event_type, envelope, expected) in enumerate(
+            [
+                ("stripe", "invoice.paid", invoice, "invoice:invoice-98"),
+                ("stripe", "invoice.paid", invoice | noncycle, None),
+                ("stripe", "payment.succeeded", payment, None),
+                ("dodo", "payment.succeeded", payment, "payment:payment-34"),
+                ("dodo", "payment.succeeded", payment | noncycle, None),
+                ("dodo", "invoice.paid", invoice, None),
+                ("dodo", "subscription.renewed", {}, None),
+                ("custom", "subscription.renewed", {}, "event:cycle-evidence-7"),
+            ]
+        ):
+            cursor.execute(
+                "SELECT result, event_id FROM bursar.claim_billing_event(%s, %s, %s, %s)",
+                (provider, f"cycle-evidence-{index}", event_type, Json(envelope)),
+            )
+            claim = cursor.fetchone()
+            assert claim is not None and claim[0] == "claimed"
+            cursor.execute("SELECT cycle_reference FROM bursar.billing_events WHERE id = %s", (claim[1],))
+            assert cursor.fetchone() == (expected,)
+        connection.rollback()
+
+
+def test_signup_grant_policy_is_enforced_by_catalog_table(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from bursar.config import canonical_bursar_config_dict
+    from tests.conftest import TEST_TENANT_ID
+
+    document = canonical_bursar_config_dict(
+        {
+            "version": 1,
+            "credits": {
+                "default_bucket": "default",
+                "buckets": {"default": {"priority": 1}},
+                "grant_programs": {
+                    "signup": {
+                        "trigger": "account_created",
+                        "awards": [{"amount": "5", "bucket": "default"}],
+                    }
+                },
+            },
+        }
+    )
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+        cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
+        for scope, maximum in (("event", 1), ("subject", 2)):
+            program = document["credits"]["grant_programs"]["signup"]
+            program["idempotency_scope"] = scope
+            program["max_awards_per_subject"] = maximum
+            cursor.execute("SAVEPOINT invalid_signup")
+            with pytest.raises(psycopg2.errors.InvalidParameterValue, match="invalid_catalog"):
+                cursor.execute(
+                    "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, NULL, false)",
+                    (Json(document),),
+                )
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_signup")
+        program["idempotency_scope"] = "subject"
+        program["max_awards_per_subject"] = 1
+        cursor.execute(
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, NULL, false)",
+            (Json(document),),
+        )
+        revision = cursor.fetchone()
+        assert revision is not None
+        revision_id = revision[0]
+        for scope, maximum in (("event", 1), ("subject", 2)):
+            cursor.execute("SAVEPOINT invalid_signup_columns")
+            with pytest.raises(psycopg2.errors.CheckViolation) as error:
+                cursor.execute(
+                    "INSERT INTO bursar.catalog_grant_programs "
+                    "(catalog_revision_id, program_key, trigger_type, availability, eligibility, "
+                    "max_awards_per_subject, idempotency_scope, definition) "
+                    "SELECT catalog_revision_id, 'constraint_probe', trigger_type, availability, eligibility, "
+                    "%s, %s, definition FROM bursar.catalog_grant_programs "
+                    "WHERE catalog_revision_id = %s AND program_key = 'signup'",
+                    (maximum, scope, revision_id),
+                )
+            assert error.value.diag.constraint_name == "catalog_grant_programs_signup_policy_check"
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_signup_columns")
+        program["trigger"] = "referral_completed"
+        program["idempotency_scope"] = "event"
+        program["max_awards_per_subject"] = 2
+        cursor.execute(
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, NULL, false)",
+            (Json(document),),
+        )
+        assert cursor.fetchone() is not None
+        connection.rollback()

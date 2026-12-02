@@ -29,6 +29,8 @@ export const SUBSCRIPTION_STATUS = {
 
 export interface BillingSubscriptionInfo {
   providerSubscriptionId: string;
+  /** Whether this financial event pays for a subscription cycle. */
+  cyclePayment?: boolean;
   status?: BillingSubscriptionStatus | null;
   cancelAtPeriodEnd?: boolean | null;
   periodStart?: string | null;
@@ -42,6 +44,7 @@ export interface BillingSubscriptionInfo {
 }
 
 export interface BillingSubscriptionState {
+  cycleGrantCredits?: import("decimal.js").Decimal | null;
   subscriptionId?: string | null;
   userId: string;
   provider: string;

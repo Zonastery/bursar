@@ -62,6 +62,7 @@ class CatalogOfferContextRow(_BillingRow):
     plan_key: str = Field(min_length=1)
     billing_unit: Literal["day", "week", "month", "year"]
     billing_count: int = Field(gt=0)
+    cycle_grant_amount: Decimal | None = None
 
 
 class PersistedSubscriptionRow(_BillingRow):
@@ -112,6 +113,7 @@ class PersistedSubscriptionRow(_BillingRow):
 
 
 class SubscriptionRow(_BillingRow):
+    cycle_grant_amount: Decimal | None = None
     id: UUID
     user_id: UUID
     provider: str = Field(min_length=1)

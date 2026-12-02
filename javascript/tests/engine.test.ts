@@ -20,7 +20,11 @@ describe("typed pricing engine", () => {
     completionPricing(config).rules = [];
     completionPricing(config).unmatched = {
       action: "charge",
-      charge: { type: "per_unit", measure: "input_tokens", rate: "1.000000000000000000001" },
+      charge: {
+        type: "per_unit",
+        measure: "input_tokens",
+        rate: "1.000000000000000000001",
+      },
     };
     const engine = PricingEngine.fromDict(config);
     const input = new Decimal("99999999999999.999999");
@@ -69,7 +73,10 @@ describe("typed pricing engine", () => {
     completionPricing(config).rules = [];
     completionPricing(config).unmatched = {
       action: "charge",
-      charge: { type: "expression", formula: "input_tokens * 0.00000049999999999999999999" },
+      charge: {
+        type: "expression",
+        formula: "input_tokens * 0.00000049999999999999999999",
+      },
     };
     const engine = PricingEngine.fromDict(config);
     const precision = Decimal.precision;
@@ -95,7 +102,11 @@ describe("typed pricing engine", () => {
     completionPricing(config).rules = [];
     completionPricing(config).unmatched = {
       action: "charge",
-      charge: { type: "per_unit", measure: "input_tokens", rate: "0.00000049999999999999999999" },
+      charge: {
+        type: "per_unit",
+        measure: "input_tokens",
+        rate: "0.00000049999999999999999999",
+      },
     };
     const engine = PricingEngine.fromDict(config);
     expect(
@@ -184,6 +195,57 @@ describe("typed pricing engine", () => {
     );
   });
 
+  it("rejects inherited names as unknown measures, dimensions, operations, and rate cards", () => {
+    const engine = PricingEngine.fromDict(baseConfig());
+    expect(() => engine.calculate({ operation: "constructor" })).toThrow(/unknown usage operation/);
+    expect(() =>
+      engine.calculate({
+        operation: "completion",
+        measures: { input_tokens: 1, constructor: 2 },
+        dimensions: { model: "other" },
+      }),
+    ).toThrow(/undeclared measures constructor/);
+    expect(() =>
+      engine.calculate({
+        operation: "completion",
+        measures: { input_tokens: 1 },
+        dimensions: { model: "other", constructor: "x" },
+      }),
+    ).toThrow(/undeclared dimensions constructor/);
+    expect(() =>
+      engine.calculate(
+        {
+          operation: "completion",
+          measures: { input_tokens: 1 },
+          dimensions: { model: "other" },
+        },
+        { rateCard: "constructor" },
+      ),
+    ).toThrow(/unknown rate card/);
+  });
+
+  it("handles an explicitly declared constructor measure", () => {
+    const config = mutableConfig();
+    Object.assign(config.pricing!.operations.completion!.measures!, {
+      constructor: { unit: "token", required: false },
+    });
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "per_unit", measure: "constructor", rate: "2" },
+    };
+    const engine = PricingEngine.fromDict(config);
+    expect(
+      engine
+        .calculate({
+          operation: "completion",
+          measures: { input_tokens: 1, constructor: 3 },
+          dimensions: { model: "other" },
+        })
+        .total.toString(),
+    ).toBe("6");
+  });
+
   it("uses a matching typed rule", () => {
     const engine = PricingEngine.fromDict(baseConfig());
     const result = engine.calculate({
@@ -270,7 +332,10 @@ describe("typed pricing engine", () => {
       weight: { type: "number", required: true },
     };
     completionPricing(config).rules = [
-      { when: { weight: { op: "eq", value: "0.000002" } }, charge: { type: "flat", amount: "10" } },
+      {
+        when: { weight: { op: "eq", value: "0.000002" } },
+        charge: { type: "flat", amount: "10" },
+      },
     ];
     completionPricing(config).unmatched = {
       action: "charge",

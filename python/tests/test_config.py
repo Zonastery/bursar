@@ -455,6 +455,8 @@ def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
     data = base_config()
     data["catalog"] = {"default_plan": "pro"}
     data["credits"]["display"] = {"currency": "USD", "units_per_major": "1000"}
+    data["entitlements"]["features"]["support"] = {"type": "boolean", "default": True}
+    data["plans"]["pro"]["tier"] = 3
     data["commerce"] = {
         "providers": {"stripe": {"type": "stripe"}},
         "offers": {
@@ -474,6 +476,8 @@ def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
                 },
                 "plan": "pro",
                 "billing_interval": {"unit": "month"},
+                "trial": {"unit": "day", "count": 7},
+                "availability": {"starts_at": "2030-01-01T00:00:00Z", "regions": ["US"]},
             }
         },
     }
@@ -485,7 +489,12 @@ def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
     allowance = public["plans"][0].get("allowance")
     assert allowance is not None
     assert allowance["priority"] == 15
-    assert public["plans"][0]["offers"][0]["price"]["amount_minor"] == 1200
+    assert public["plans"][0]["tier"] == 3
+    assert public["plans"][0]["features"]["support"] is True
+    offer = public["plans"][0]["offers"][0]
+    assert offer["price"]["amount_minor"] == 1200
+    assert offer.get("trial") == {"unit": "day", "count": 7}
+    assert offer.get("availability") == {"starts_at": "2030-01-01T00:00:00+00:00", "regions": ["US"]}
     assert "price_secret_pro_monthly" not in str(public)
 
 
@@ -526,3 +535,19 @@ def test_inline_charge_conflicts_with_root_card() -> None:
     }
     with pytest.raises(ConfigError, match=r"pricing.operations.report.charge conflicts"):
         normalize_config(data)
+
+
+@pytest.mark.parametrize("scope,maximum", [("event", 1), ("subject", 2)])
+def test_account_created_grants_are_once_per_subject(scope: str, maximum: int) -> None:
+    data = base_config()
+    program = {
+        "trigger": "account_created",
+        "awards": [{"amount": "5", "bucket": "gifted"}],
+        "idempotency_scope": scope,
+        "max_awards_per_subject": maximum,
+    }
+    data["credits"]["grant_programs"] = {"signup": program}
+    with pytest.raises(ConfigError, match="account_created requires subject scope"):
+        load_config_from_dict(data)
+    program["trigger"] = "referral_completed"
+    load_config_from_dict(data)

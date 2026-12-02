@@ -269,6 +269,7 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
       subscription,
       [
         "providerSubscriptionId",
+        "cyclePayment",
         "status",
         "cancelAtPeriodEnd",
         "periodStart",
@@ -293,6 +294,9 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
       subscription.cancelAtPeriodEnd,
       `${eventName} subscription.cancelAtPeriodEnd`,
     );
+    if (subscription.cyclePayment !== undefined && typeof subscription.cyclePayment !== "boolean") {
+      throw new TypeError(`${eventName} subscription.cyclePayment must be a boolean`);
+    }
     for (const [field, value] of [
       ["periodStart", subscription.periodStart],
       ["periodEnd", subscription.periodEnd],

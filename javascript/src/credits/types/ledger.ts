@@ -1,6 +1,20 @@
 import type { Decimal } from "decimal.js";
 import type { JsonObject } from "../../shared/json.js";
 
+/** Durable core receipt for reconciling an ambiguous charge or reservation. */
+export interface OperationReceipt {
+  kind: "charge" | "lease";
+  receiptId: string;
+  operation: string;
+  requested: Decimal;
+  charged: Decimal | null;
+  allowanceAmount: Decimal;
+  status: string;
+  expiresAt: string | null;
+  ledgerEntryId: string | null;
+  usageChargeId: string | null;
+}
+
 // ── Canonical ledger history ─────────────────────────────────────────
 
 /** One immutable monetary entry on a canonical credit account. */

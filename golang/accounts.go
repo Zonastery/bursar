@@ -3,10 +3,7 @@
 
 package bursar
 
-import (
-	"context"
-	"sort"
-)
+import "context"
 
 // AccountCreatedInput contains the stable application event identity for a
 // newly created account. EventKey must remain the same across retries so grant
@@ -27,26 +24,29 @@ type AccountCreatedResult struct {
 	Grants       []GrantProgramAwardResult
 }
 
-// AccountService performs financial account lifecycle actions which compose
-// the active catalog and atomic CreditStore methods.
+// AccountService applies the account-created lifecycle through the store.
 type AccountService struct {
-	credits *CreditsService
-	catalog *CatalogService
+	store CreditStore
+}
+
+// AccountProvisioningStore performs signup assignment and grants atomically.
+type AccountProvisioningStore interface {
+	ProvisionSubjectAccount(context.Context, AccountCreatedInput) (AccountCreatedResult, error)
 }
 
 // NewAccountService constructs the account lifecycle capability.
-func NewAccountService(credits *CreditsService, catalog *CatalogService) (*AccountService, error) {
-	if credits == nil || catalog == nil {
-		return nil, NewError("accounts require credits and catalog services", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+func NewAccountService(store CreditStore) (*AccountService, error) {
+	if store == nil {
+		return nil, NewError("accounts require a credit store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
-	return &AccountService{credits: credits, catalog: catalog}, nil
+	return &AccountService{store: store}, nil
 }
 
 // OnAccountCreated assigns the active catalog's default plan only when the
 // account has no plan, then runs each account_created grant program in stable
 // key order. All grants carry the caller's durable event key.
 func (s *AccountService) OnAccountCreated(ctx context.Context, input AccountCreatedInput) (AccountCreatedResult, error) {
-	if s == nil || s.credits == nil || s.catalog == nil {
+	if s == nil || s.store == nil {
 		return AccountCreatedResult{}, NewError("account service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
 	accountID, err := requireText(input.AccountID, "account ID")
@@ -57,59 +57,12 @@ func (s *AccountService) OnAccountCreated(ctx context.Context, input AccountCrea
 	if err != nil {
 		return AccountCreatedResult{}, err
 	}
-	config, err := RetryBursarOperation(ctx, func(ctx context.Context) (*BursarConfig, error) {
-		return s.catalog.GetConfig(ctx)
+	store, ok := s.store.(AccountProvisioningStore)
+	if !ok {
+		return AccountCreatedResult{}, NewError("account provisioning is not supported by this store", ErrorOptions{Code: ErrorCodeCapabilityNotSupported, Category: ErrorCategoryInvalidRequest})
+	}
+	input.AccountID, input.EventKey, input.Metadata = accountID, eventKey, input.Metadata.Clone()
+	return RetryBursarOperation(ctx, func(ctx context.Context) (AccountCreatedResult, error) {
+		return store.ProvisionSubjectAccount(ctx, input)
 	})
-	if err != nil {
-		return AccountCreatedResult{}, err
-	}
-	if config.Catalog.DefaultPlan == nil || *config.Catalog.DefaultPlan == "" {
-		return AccountCreatedResult{}, NewError("active catalog has no default account plan", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-	}
-
-	store := s.credits.Store()
-	current, err := RetryBursarOperation(ctx, func(ctx context.Context) (GetUserPlanResult, error) {
-		return store.GetUserPlan(ctx, accountID)
-	})
-	if err != nil {
-		return AccountCreatedResult{}, err
-	}
-	planKey := current.PlanKey
-	planAssigned := planKey == ""
-	if planAssigned {
-		if _, err := RetryBursarOperation(ctx, func(ctx context.Context) (SetUserPlanResult, error) {
-			return s.credits.SetUserPlan(ctx, accountID, *config.Catalog.DefaultPlan, SetUserPlanOptions{})
-		}); err != nil {
-			return AccountCreatedResult{}, err
-		}
-		planKey = *config.Catalog.DefaultPlan
-	}
-
-	programKeys := make([]string, 0, len(config.Credits.GrantPrograms))
-	for key := range config.Credits.GrantPrograms {
-		programKeys = append(programKeys, key)
-	}
-	sort.Strings(programKeys)
-	grants := make([]GrantProgramAwardResult, 0)
-	for _, programKey := range programKeys {
-		program := config.Credits.GrantPrograms[programKey]
-		if program.Trigger != "account_created" {
-			continue
-		}
-		awards, err := RetryBursarOperation(ctx, func(ctx context.Context) ([]GrantProgramAwardResult, error) {
-			return s.credits.ExecuteGrantProgram(ctx, ExecuteGrantProgramRequest{
-				Trigger:    "account_created",
-				ProgramKey: programKey,
-				SubjectID:  accountID,
-				EventKey:   eventKey,
-				Region:     input.Region,
-				Metadata:   input.Metadata.Clone(),
-			})
-		})
-		if err != nil {
-			return AccountCreatedResult{}, err
-		}
-		grants = append(grants, awards...)
-	}
-	return AccountCreatedResult{AccountID: accountID, PlanKey: planKey, PlanAssigned: planAssigned, Grants: grants}, nil
 }

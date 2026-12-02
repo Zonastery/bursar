@@ -254,6 +254,10 @@ CREATE TABLE bursar.billing_events (
     CHECK (bursar.is_nonempty_bounded_text(provider_event_id, 255)),
     event_type text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(event_type, 255)),
+    cycle_reference text CHECK (
+        cycle_reference IS NULL
+        OR bursar.is_nonempty_bounded_text(cycle_reference, 512)
+    ),
     envelope_digest bytea NOT NULL CHECK (octet_length(envelope_digest) = 32),
     payload_received_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(payload_received_at)),
@@ -396,15 +400,35 @@ CREATE TABLE bursar.billing_credit_grants (
     ),
     ledger_entry_id uuid,
     billing_event_id uuid,
+    cycle_reference text CHECK (
+        cycle_reference IS NULL
+        OR bursar.is_nonempty_bounded_text(cycle_reference, 512)
+    ),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(created_at)),
     CHECK (
-        (payment_id IS NOT NULL AND topup_id IS NOT NULL AND subscription_id IS NULL)
+        (
+            payment_id IS NOT NULL
+            AND topup_id IS NOT NULL
+            AND subscription_id IS NULL
+            AND cycle_reference IS NULL
+        )
         OR
-        (topup_id IS NULL AND subscription_id IS NOT NULL)
+        (
+            topup_id IS NULL
+            AND subscription_id IS NOT NULL
+            AND cycle_reference IS NOT NULL
+        )
     ),
     UNIQUE NULLS NOT DISTINCT (payment_id, topup_id, billing_event_id, grant_key)
 );
+
+CREATE UNIQUE INDEX billing_credit_grants_subscription_cycle_idx
+ON bursar.billing_credit_grants (tenant_id, subscription_id, cycle_reference)
+WHERE subscription_id IS NOT NULL AND cycle_reference IS NOT NULL;
+CREATE UNIQUE INDEX billing_credit_grants_subscription_payment_idx
+ON bursar.billing_credit_grants (tenant_id, payment_id)
+WHERE subscription_id IS NOT NULL AND payment_id IS NOT NULL;
 
 -- Store provider refund state in exact minor units with provider ordering data;
 -- later bounds ensure succeeded refunds never exceed their payment.

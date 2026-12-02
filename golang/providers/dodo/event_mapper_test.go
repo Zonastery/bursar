@@ -17,6 +17,97 @@ import (
 
 const dodoTestWebhookKey = "whsec_c2VjcmV0Cg=="
 
+func TestDodoPaymentCycleClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		marker string
+		want   *bool
+	}{
+		{"absent", "", nil}, {"new", `,"charge_type":"new"`, boolPointer(true)},
+		{"renewal", `,"charge_type":"renewal"`, boolPointer(true)},
+		{"plan change", `,"charge_type":"plan_change"`, boolPointer(false)},
+		{"on demand", `,"charge_type":"on_demand"`, boolPointer(false)},
+		{"unknown", `,"charge_type":"unknown"`, boolPointer(false)},
+		{"null", `,"charge_type":null`, boolPointer(false)},
+		{"payment method", `,"charge_type":"renewal","is_update_payment_method":true`, boolPointer(false)},
+		{"empty periods", `,"charge_type":"renewal","service_periods":[]`, boolPointer(false)},
+		{"matching period", `,"charge_type":"renewal","service_periods":[{"subscription_id":"sub"}]`, boolPointer(true)},
+		{"different period", `,"charge_type":"renewal","service_periods":[{"subscription_id":"other"}]`, boolPointer(false)},
+		{"null periods", `,"charge_type":"renewal","service_periods":null`, boolPointer(false)},
+		{"marker only", `,"service_periods":[{}]`, boolPointer(false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data map[string]any
+			payload := `{"payment_id":"pay","subscription_id":"sub","settlement_amount":1,"settlement_currency":"usd"` + tc.marker + `}`
+			decoder := json.NewDecoder(strings.NewReader(payload))
+			decoder.UseNumber()
+			if err := decoder.Decode(&data); err != nil {
+				t.Fatal(err)
+			}
+			event, err := mapDodoEvent("payment.succeeded", time.Now(), []byte(payload), data)
+			if err != nil || event.Subscription == nil {
+				t.Fatalf("event = %+v, %v", event, err)
+			}
+			got := event.Subscription.CyclePayment
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Fatalf("cycle = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDodoPaymentSubscriptionIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, marker, expected string
+		fails                  bool
+	}{
+		{"single listed", `,"subscription_ids":["sub"]`, "sub", false},
+		{"multiple listed", `,"subscription_ids":["a","b"]`, "", true},
+		{"conflicting", `,"subscription_id":"a","subscription_ids":["b"]`, "", true},
+		{"unbound setup", `,"is_update_payment_method":true`, "", true},
+		{"unbound renewal", `,"charge_type":"renewal"`, "", true},
+		{"unbound on demand", `,"charge_type":"on_demand"`, "", true},
+		{"unbound unknown", `,"charge_type":"unknown"`, "", true},
+		{"multi flag", `,"is_multi_subscription":true`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := `{"payment_id":"pay","settlement_amount":1,"settlement_currency":"usd"` + tc.marker + `}`
+			var data map[string]any
+			decoder := json.NewDecoder(strings.NewReader(payload))
+			decoder.UseNumber()
+			if err := decoder.Decode(&data); err != nil {
+				t.Fatal(err)
+			}
+			event, err := mapDodoEvent("payment.succeeded", time.Now(), []byte(payload), data)
+			if tc.fails {
+				if err == nil {
+					t.Fatal("expected mapping error")
+				}
+				return
+			}
+			if err != nil || event.Subscription == nil || event.Subscription.ProviderSubscriptionID != tc.expected || event.Payment.Purpose != "subscription" {
+				t.Fatalf("event = %+v, error = %v", event, err)
+			}
+		})
+	}
+}
+
+func TestDodoOneTimePaymentWithoutSubscriptionMarkers(t *testing.T) {
+	payload := `{"payment_id":"pay","settlement_amount":1,"settlement_currency":"usd","charge_type":null,"subscription_ids":[],"service_periods":[]}`
+	var data map[string]any
+	decoder := json.NewDecoder(strings.NewReader(payload))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
+		t.Fatal(err)
+	}
+	event, err := mapDodoEvent("payment.succeeded", time.Now(), []byte(payload), data)
+	if err != nil || event.Subscription != nil || event.Payment.Purpose != "credit_topup" {
+		t.Fatalf("event = %+v, error = %v", event, err)
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
+
 func TestHandleWebhookVerifiesAndMapsCanonicalPayment(t *testing.T) {
 	p, err := New(Options{APIKey: "test", WebhookKey: dodoTestWebhookKey, Environment: bursar.ProviderEnvironmentTest})
 	if err != nil {

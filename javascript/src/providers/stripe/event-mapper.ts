@@ -441,6 +441,12 @@ export async function handleStripeWebhook(
         const metadata = { ...(subscription.metadata ?? {}), ...invoiceMetadata(invoice) };
         const periodEnd = buildEnd(subscription) ?? buildEndFromInvoice(invoice);
         const periodStart = buildStart(subscription) ?? buildStartFromInvoice(invoice);
+        const subscriptionEvent = { ...subscriptionInfo(subscription), periodEnd, periodStart };
+        if (invoice.billing_reason !== undefined) {
+          subscriptionEvent.cyclePayment =
+            invoice.billing_reason === "subscription_create" ||
+            invoice.billing_reason === "subscription_cycle";
+        }
 
         await callBillingEventSink(sink, {
           provider: "stripe",
@@ -451,11 +457,7 @@ export async function handleStripeWebhook(
           customer: {
             providerCustomerId: customerId(invoice.customer),
           },
-          subscription: {
-            ...subscriptionInfo(subscription),
-            periodEnd,
-            periodStart,
-          },
+          subscription: subscriptionEvent,
           invoice: {
             providerInvoiceId: invoice.id,
             status: "paid",

@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
 from functools import partial
-from inspect import Parameter, signature
 from typing import Any, Literal, Protocol, TypeGuard
 from uuid import UUID
 
@@ -36,7 +34,6 @@ from bursar.storage.diagnostics import (
     BursarRuntimeDiagnostics,
     BursarRuntimeState,
     CatalogRevisionSnapshot,
-    CheckDependenciesOptions,
     OutboxStatusSnapshot,
     RuntimeDiagnosticsOperations,
     RuntimeDiagnosticsTracker,
@@ -524,7 +521,6 @@ class BursarRuntime:
 
     def check_dependencies(
         self,
-        options: CheckDependenciesOptions | None = None,
     ) -> BursarRuntimeDiagnostics:
         with self._lifecycle_lock:
             state_input = RuntimeStateInput(
@@ -532,7 +528,7 @@ class BursarRuntime:
                 closed=self._closed,
                 catalog_loaded=self.bursar.catalog.is_loaded,
             )
-        return self._diagnostics.check_dependencies(state_input, options)
+        return self._diagnostics.check_dependencies(state_input)
 
     def health(self) -> BursarRuntimeHealth:
         state = self.state()
@@ -709,90 +705,11 @@ class BursarRuntime:
 
 def _outbox_status_provider(
     repository: PostgresStorageRepository,
-) -> Callable[[int], OutboxStatusSnapshot] | None:
-    stats = getattr(repository, "stats", None)
-    if not callable(stats):
-        return None
-
-    def get_status(limit: int) -> OutboxStatusSnapshot:
-        raw = _invoke_outbox_stats(stats, limit)
-        values = _stats_mapping(raw)
-        return OutboxStatusSnapshot(
-            pending_count=_stats_count(values, "pending_count", "pendingCount", "pending"),
-            processing_count=_stats_count(values, "processing_count", "processingCount", "processing"),
-            delivered_count=_stats_count(values, "delivered_count", "deliveredCount", "delivered"),
-            dead_letter_count=_stats_count(values, "dead_letter_count", "deadLetterCount", "dead_letter"),
-            oldest_pending_at=_stats_timestamp(values, "oldest_pending_at", "oldestPendingAt"),
-        )
+) -> Callable[[], OutboxStatusSnapshot]:
+    def get_status() -> OutboxStatusSnapshot:
+        return OutboxStatusSnapshot(**repository.stats().model_dump())
 
     return get_status
-
-
-def _invoke_outbox_stats(stats: Callable[..., object], limit: int) -> object:
-    try:
-        parameters = list(signature(stats).parameters.values())
-    except (TypeError, ValueError):
-        parameters = []
-    if not parameters:
-        return stats()
-    if any(parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters):
-        return stats(outbox_limit=limit)
-    first = parameters[0]
-    if first.kind == Parameter.POSITIONAL_ONLY:
-        return stats(limit)
-    if first.name in {"limit", "outbox_limit"}:
-        return stats(**{first.name: limit})
-    return stats({"limit": limit, "outbox_limit": limit})
-
-
-def _stats_mapping(raw: object) -> Mapping[str, object]:
-    if isinstance(raw, BaseModel):
-        return raw.model_dump()
-    if isinstance(raw, Mapping):
-        return raw
-    values = {
-        name: getattr(raw, name)
-        for name in (
-            "pending_count",
-            "pendingCount",
-            "pending",
-            "processing_count",
-            "processingCount",
-            "processing",
-            "delivered_count",
-            "deliveredCount",
-            "delivered",
-            "dead_letter_count",
-            "deadLetterCount",
-            "dead_letter",
-            "oldest_pending_at",
-            "oldestPendingAt",
-        )
-        if hasattr(raw, name)
-    }
-    if not values:
-        raise TypeError("outbox stats returned a malformed result")
-    return values
-
-
-def _stats_count(values: Mapping[str, object], *keys: str) -> int:
-    value = next((values[key] for key in keys if key in values), None)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise TypeError(f"outbox stats field {keys[0]} must be a non-negative integer")
-    return value
-
-
-def _stats_timestamp(values: Mapping[str, object], *keys: str) -> str | None:
-    value = next((values[key] for key in keys if key in values), None)
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise TypeError(f"outbox stats field {keys[0]} must include a timezone")
-        return value.isoformat()
-    if isinstance(value, str):
-        return value
-    raise TypeError(f"outbox stats field {keys[0]} must be a timestamp string or null")
 
 
 def create_bursar_runtime(options: BursarRuntimeOptions) -> BursarRuntime:

@@ -36,7 +36,6 @@ import {
   RuntimeDiagnosticsTracker,
   type BursarRuntimeDiagnostics,
   type BursarRuntimeState,
-  type CheckDependenciesOptions,
   type OutboxStatusSnapshot,
 } from "./diagnostics.js";
 import { BursarMaintenance, BursarOperatorMaintenance } from "./maintenance.js";
@@ -331,16 +330,16 @@ export class BursarRuntime {
       : null;
 
     this.creditStore = new PostgresStore({
+      ...options.postgresOptions,
       postgres: pool,
       tenantId: this.tenantId,
-      ...(options.postgresOptions ?? {}),
       providerEnvironment: this.providerEnvironment,
       usageBackend: this.clickhouse ? "clickhouse" : "postgres",
     });
     this.billingStore = new PostgresBillingStore({
+      ...options.postgresOptions,
       postgres: pool,
       tenantId: this.tenantId,
-      ...(options.postgresOptions ?? {}),
       providerEnvironment: this.providerEnvironment,
       billingPayloadBackend: this.s3 ? "s3" : "postgres",
     });
@@ -505,15 +504,12 @@ export class BursarRuntime {
     });
   }
 
-  checkDependencies(options: CheckDependenciesOptions = {}): Promise<BursarRuntimeDiagnostics> {
-    return this.diagnosticsTracker.checkDependencies(
-      {
-        started: this.started,
-        closed: this.closed,
-        catalogLoaded: this.bursar.catalog.isLoaded,
-      },
-      options,
-    );
+  checkDependencies(): Promise<BursarRuntimeDiagnostics> {
+    return this.diagnosticsTracker.checkDependencies({
+      started: this.started,
+      closed: this.closed,
+      catalogLoaded: this.bursar.catalog.isLoaded,
+    });
   }
 
   health(): BursarRuntimeHealth {
@@ -681,8 +677,8 @@ export async function createBursarRuntime(options: BursarRuntimeOptions): Promis
 
 function outboxStatusProvider(
   repository: PostgresStorageRepository,
-): (limit: number) => Promise<OutboxStatusSnapshot> {
-  return async (limit) => repository.stats({ limit });
+): () => Promise<OutboxStatusSnapshot> {
+  return async () => repository.stats();
 }
 
 type PostgresConnectionInput = string | PostgresPool;

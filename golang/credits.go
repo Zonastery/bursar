@@ -1154,6 +1154,25 @@ func (s *CreditsService) ListUsageCharges(ctx context.Context, userID string, op
 	return s.usageStore.ListUsageCharges(ctx, userID, options)
 }
 
+// GetOperationReceipt looks up a subject-owned charge or lease after an ambiguous outcome.
+func (s *CreditsService) GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (*OperationReceipt, error) {
+	if s == nil || s.store == nil {
+		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	key, err := requireStableKey(key, "idempotency key")
+	if err != nil {
+		return nil, err
+	}
+	if kind != OperationReceiptCharge && kind != OperationReceiptLease {
+		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "receipt kind must be charge or lease")
+	}
+	store, ok := s.store.(OperationReceiptStore)
+	if !ok {
+		return nil, NewError("operation receipt lookup is not supported by this store", ErrorOptions{Code: ErrorCodeCapabilityNotSupported, Category: ErrorCategoryInvalidRequest})
+	}
+	return store.GetOperationReceipt(ctx, userID, key, kind)
+}
+
 // GetLedgerEntry returns one subject-owned ledger row.
 func (s *CreditsService) GetLedgerEntry(ctx context.Context, userID, entryID string) (*LedgerEntry, error) {
 	if s == nil || s.store == nil {

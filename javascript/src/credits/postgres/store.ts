@@ -2,7 +2,13 @@ import { PricingDecimal } from "../../pricing-decimal.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 
-import { StaleQuoteError, StoreClosedError, StoreError } from "../../errors.js";
+import {
+  CatalogNotLoadedError,
+  ConfigError,
+  StaleQuoteError,
+  StoreClosedError,
+  StoreError,
+} from "../../errors.js";
 import {
   canonicalBursarConfigDict,
   canonicalCatalogRolloutDict,
@@ -14,12 +20,16 @@ import {
 } from "../../config.js";
 import {
   PostgresClient,
+  normalizeTenantId,
   type PostgresConnectionOptions,
   type PostgresPool,
   type PostgresPoolConstructor,
 } from "../../shared/postgres-client.js";
+import { normalizeProviderEnvironment } from "../../providers/environment.js";
 import type { JsonObject, PostgresParams, PostgresValue } from "../../shared/json.js";
 import type {
+  AccountCreatedInput,
+  AccountCreatedResult,
   AddCreditsResult,
   AddTeamMemberResult,
   AggregateStats,
@@ -76,7 +86,7 @@ import type {
   DeductTeamStoreOptions,
   SettleLeaseOptions,
 } from "../store.js";
-import { BalanceRepository } from "./repositories/balance.js";
+import { BalanceRepository, type GrantProgramAwardRow } from "./repositories/balance.js";
 import { DeductionRepository } from "./repositories/deduction.js";
 import { LeaseRepository } from "./repositories/lease.js";
 import { CatalogRepository } from "./repositories/catalog.js";
@@ -132,73 +142,56 @@ function mapStaleQuote(error: unknown): never {
 }
 
 export class PostgresStore extends CreditStore {
+  async getOperationReceipt(userId: string, key: string, kind: "charge" | "lease") {
+    if (kind !== "charge" && kind !== "lease") throw new TypeError("kind must be charge or lease");
+    const rows = await this.callproc("get_operation_receipt", [
+      userId,
+      requireStableKey(key),
+      kind,
+    ]);
+    if (rows.length === 0) return null;
+    const schema = z.object({
+      kind: z.enum(["charge", "lease"]),
+      receipt_id: z.string(),
+      operation: z.string(),
+      requested: z.string(),
+      charged: z.string().nullable(),
+      allowance_amount: z.string(),
+      status: z.string(),
+      expires_at: z.union([z.string(), z.date()]).nullable(),
+      ledger_entry_id: z.string().nullable(),
+      usage_charge_id: z.string().nullable(),
+    });
+    const parsed = schema.safeParse(rows[0]);
+    if (rows.length !== 1 || !parsed.success || parsed.data.kind !== kind) {
+      throw new StoreError("get_operation_receipt returned a malformed result");
+    }
+    const row = parsed.data;
+    return {
+      kind: row.kind,
+      receiptId: row.receipt_id,
+      operation: row.operation,
+      requested: dec(row.requested),
+      charged: row.charged === null ? null : dec(row.charged),
+      allowanceAmount: dec(row.allowance_amount),
+      status: row.status,
+      expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at,
+      ledgerEntryId: row.ledger_entry_id,
+      usageChargeId: row.usage_charge_id,
+    };
+  }
+  readonly tenantId: string;
   readonly providerEnvironment: NonNullable<PostgresConnectionOptions["providerEnvironment"]>;
   private readonly postgres: PostgresClient;
 
-  private _balanceRepo: BalanceRepository | null = null;
-  private _deductionRepo: DeductionRepository | null = null;
-  private _leaseRepo: LeaseRepository | null = null;
-  private _catalogRepo: CatalogRepository | null = null;
-  private _planRepo: PlanRepository | null = null;
-  private _analyticsRepo: AnalyticsRepository | null = null;
-  private _teamRepo: TeamRepository | null = null;
-  private _bucketRepo: BucketRepository | null = null;
-
-  private get balanceRepo(): BalanceRepository {
-    if (!this._balanceRepo) {
-      this._balanceRepo = new BalanceRepository(this.callproc.bind(this));
-    }
-    return this._balanceRepo;
-  }
-
-  private get deductionRepo(): DeductionRepository {
-    if (!this._deductionRepo) {
-      this._deductionRepo = new DeductionRepository(this.callproc.bind(this));
-    }
-    return this._deductionRepo;
-  }
-
-  private get leaseRepo(): LeaseRepository {
-    if (!this._leaseRepo) {
-      this._leaseRepo = new LeaseRepository(this.callproc.bind(this));
-    }
-    return this._leaseRepo;
-  }
-
-  private get catalogRepo(): CatalogRepository {
-    if (!this._catalogRepo) {
-      this._catalogRepo = new CatalogRepository(this.callproc.bind(this));
-    }
-    return this._catalogRepo;
-  }
-
-  private get planRepo(): PlanRepository {
-    if (!this._planRepo) {
-      this._planRepo = new PlanRepository(this.callproc.bind(this));
-    }
-    return this._planRepo;
-  }
-
-  private get analyticsRepo(): AnalyticsRepository {
-    if (!this._analyticsRepo) {
-      this._analyticsRepo = new AnalyticsRepository(this.callproc.bind(this));
-    }
-    return this._analyticsRepo;
-  }
-
-  private get teamRepo(): TeamRepository {
-    if (!this._teamRepo) {
-      this._teamRepo = new TeamRepository(this.callproc.bind(this));
-    }
-    return this._teamRepo;
-  }
-
-  private get bucketRepo(): BucketRepository {
-    if (!this._bucketRepo) {
-      this._bucketRepo = new BucketRepository(this.callproc.bind(this));
-    }
-    return this._bucketRepo;
-  }
+  private readonly balanceRepo: BalanceRepository;
+  private readonly deductionRepo: DeductionRepository;
+  private readonly leaseRepo: LeaseRepository;
+  private readonly catalogRepo: CatalogRepository;
+  private readonly planRepo: PlanRepository;
+  private readonly analyticsRepo: AnalyticsRepository;
+  private readonly teamRepo: TeamRepository;
+  private readonly bucketRepo: BucketRepository;
 
   constructor(options: PostgresStoreOptions) {
     super();
@@ -208,10 +201,11 @@ export class PostgresStore extends CreditStore {
     if (options.poolConstructor !== undefined && !z.string().safeParse(options.postgres).success) {
       throw new TypeError("poolConstructor cannot be used with an existing PostgreSQL pool");
     }
-    this.providerEnvironment = options.providerEnvironment;
+    this.tenantId = normalizeTenantId(options.tenantId);
+    this.providerEnvironment = normalizeProviderEnvironment(options.providerEnvironment);
     this.postgres = new PostgresClient(options.postgres, {
-      tenantId: options.tenantId,
-      providerEnvironment: options.providerEnvironment,
+      tenantId: this.tenantId,
+      providerEnvironment: this.providerEnvironment,
       usageBackend: options.usageBackend,
       poolConstructor: options.poolConstructor,
       connectionTimeoutMs: options.connectionTimeoutMs,
@@ -221,8 +215,18 @@ export class PostgresStore extends CreditStore {
       maxConnections: options.maxConnections,
       applicationName: options.applicationName,
       onPoolError: options.onPoolError,
+      instrumentation: options.instrumentation,
       closedError: () => new StoreClosedError("Credit store has been closed"),
     });
+    const callproc = this.callproc.bind(this);
+    this.balanceRepo = new BalanceRepository(callproc);
+    this.deductionRepo = new DeductionRepository(callproc);
+    this.leaseRepo = new LeaseRepository(callproc);
+    this.catalogRepo = new CatalogRepository(callproc);
+    this.planRepo = new PlanRepository(callproc);
+    this.analyticsRepo = new AnalyticsRepository(callproc);
+    this.teamRepo = new TeamRepository(callproc);
+    this.bucketRepo = new BucketRepository(callproc);
   }
 
   private async query(text: string, params?: PostgresParams) {
@@ -1212,27 +1216,45 @@ export class PostgresStore extends CreditStore {
       region: request.region ?? null,
       metadata: JSON.stringify(request.metadata ?? {}),
     });
-    return rows.map((row) => {
-      if (row.error_code !== null) {
-        return {
-          grantEventId: null,
-          grantAwardId: null,
-          recipientSubjectId: null,
-          ledgerEntryId: null,
-          amount: null,
-          replayed: false,
-          error: row.error_code,
-        };
-      }
-      return {
-        grantEventId: requireText(row.grant_event_id, "execute_grant_program"),
-        grantAwardId: requireText(row.grant_award_id, "execute_grant_program"),
-        recipientSubjectId: requireText(row.recipient_subject_id, "execute_grant_program"),
-        ledgerEntryId: requireText(row.ledger_entry_id, "execute_grant_program"),
-        amount: dec(row.amount),
-        replayed: row.replayed,
-        error: null,
-      };
-    });
+    return rows.map(grantProgramAward);
   }
+
+  async provisionAccount(input: AccountCreatedInput): Promise<AccountCreatedResult> {
+    const row = await this.balanceRepo.provisionAccount(input);
+    if (row.error_code !== null) {
+      if (row.error_code === "missing_active_catalog") {
+        throw new CatalogNotLoadedError("No active Bursar catalog is available");
+      }
+      throw new ConfigError("The active catalog has no default account plan");
+    }
+    return {
+      accountId: input.accountId,
+      planKey: row.plan_key,
+      planAssigned: row.plan_assigned,
+      grants: row.grants.map(grantProgramAward),
+    };
+  }
+}
+
+function grantProgramAward(row: GrantProgramAwardRow): GrantProgramAwardResult {
+  if (row.error_code !== null) {
+    return {
+      grantEventId: null,
+      grantAwardId: null,
+      recipientSubjectId: null,
+      ledgerEntryId: null,
+      amount: null,
+      replayed: false,
+      error: row.error_code,
+    };
+  }
+  return {
+    grantEventId: requireText(row.grant_event_id, "execute_grant_program"),
+    grantAwardId: requireText(row.grant_award_id, "execute_grant_program"),
+    recipientSubjectId: requireText(row.recipient_subject_id, "execute_grant_program"),
+    ledgerEntryId: requireText(row.ledger_entry_id, "execute_grant_program"),
+    amount: dec(row.amount),
+    replayed: row.replayed,
+    error: null,
+  };
 }

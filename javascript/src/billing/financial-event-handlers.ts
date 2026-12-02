@@ -29,11 +29,11 @@ export class BillingFinancialEventHandlers {
       invoiceId: event.invoice?.providerInvoiceId,
     });
     if (!event.invoice) return { handled: false, error: "no_invoice_data" };
-    const renewalResult = event.subscription
-      ? await this.handleSubscriptionRenewed(event)
-      : { handled: true, action: "invoice_paid" };
+    const renewalResult =
+      event.subscription && event.subscription.cyclePayment !== false
+        ? await this.handleSubscriptionRenewed(event)
+        : { handled: true, action: "invoice_paid" };
     if (!renewalResult.handled) return renewalResult;
-    if (renewalResult.action === "stale_subscription_event") return renewalResult;
     const uid = await this.resolveAccountId(event);
     if (uid) {
       await this.store.upsertBillingInvoice({
@@ -89,6 +89,10 @@ export class BillingFinancialEventHandlers {
 
     let paymentId: string | null = null;
     if (uid) {
+      const subscriptionInvoiceId =
+        event.payment.purpose === "subscription" && event.subscription
+          ? (event.invoice?.providerInvoiceId ?? event.payment.providerPaymentId)
+          : null;
       const paymentMetadata: JsonObject | null =
         topupConfig && event.payment.purpose === "credit_topup"
           ? { credits_per_unit: topupConfig.creditsPerUnit.toString() }
@@ -96,6 +100,7 @@ export class BillingFinancialEventHandlers {
       paymentId = await this.store.upsertBillingPayment({
         provider: event.provider,
         providerPaymentId: event.payment.providerPaymentId,
+        providerInvoiceId: subscriptionInvoiceId,
         userId: uid,
         amountMinor: event.payment.amountMinor,
         taxMinor: event.payment.taxMinor,
@@ -110,13 +115,14 @@ export class BillingFinancialEventHandlers {
       // Dodo represents subscription receipts as payment.succeeded events,
       // while Stripe emits invoice.paid. Materialize the Dodo payment as a
       // paid invoice so invoice history is provider-agnostic.
-      if (event.payment.purpose === "subscription" && event.subscription) {
-        const renewalResult = await this.handleSubscriptionRenewed(event);
-        if (!renewalResult.handled) return renewalResult;
-        if (renewalResult.action === "stale_subscription_event") return renewalResult;
+      if (subscriptionInvoiceId && event.subscription) {
+        if (event.subscription.cyclePayment !== false) {
+          const renewalResult = await this.handleSubscriptionRenewed(event);
+          if (!renewalResult.handled) return renewalResult;
+        }
         await this.store.upsertBillingInvoice({
           provider: event.provider,
-          providerInvoiceId: event.payment.providerPaymentId,
+          providerInvoiceId: subscriptionInvoiceId,
           providerSubscriptionId: event.subscription.providerSubscriptionId,
           userId: uid,
           status: "paid",
@@ -172,7 +178,9 @@ export class BillingFinancialEventHandlers {
       });
     }
 
-    await this.updateCheckoutIntentFromEvent(event, "completed");
+    if (event.subscription?.cyclePayment !== false) {
+      await this.updateCheckoutIntentFromEvent(event, "completed");
+    }
 
     return { handled: true, action: "payment_succeeded" };
   }
@@ -221,6 +229,7 @@ export class BillingFinancialEventHandlers {
   async handleRefundCreated(event: BillingEvent): Promise<BillingEventResult> {
     if (!event.refund) return { handled: false, error: "no_refund_data" };
     const uid = await this.resolveAccountId(event);
+    if (!uid) return { handled: false, error: "account_not_found" };
     if (uid) {
       const refundId = await this.store.upsertBillingRefund({
         provider: event.provider,
@@ -250,6 +259,14 @@ export class BillingFinancialEventHandlers {
               `billing:${event.eventId}:refund`,
             );
             if (!result.errorCode) return { handled: true, action: "refund_clawback" };
+            if (
+              result.errorCode !== "refund_not_succeeded" &&
+              result.errorCode !== "refund_credit_rounds_to_zero"
+            ) {
+              return { handled: false, error: result.errorCode };
+            }
+          } else {
+            return { handled: false, error: "refund_grant_not_found" };
           }
         }
       }

@@ -52,7 +52,7 @@ export function parseCredits(value: JsonValue): CreditsConfig {
     semanticError("credits bucket priorities must be unique");
   }
   const defaultBucket = raw.default_bucket == null ? undefined : asString(raw.default_bucket);
-  if (defaultBucket != null && !buckets[defaultBucket]) {
+  if (defaultBucket != null && !Object.hasOwn(buckets, defaultBucket)) {
     semanticError("credits.default_bucket references an unknown bucket");
   }
 
@@ -75,7 +75,7 @@ export function parseCredits(value: JsonValue): CreditsConfig {
       (awardInput, index) => {
         const award = asObject(awardInput);
         const bucket = asString(award.bucket);
-        if (!buckets[bucket]) {
+        if (!Object.hasOwn(buckets, bucket)) {
           semanticError(`grant program '${key}' references unknown bucket '${bucket}'`);
         }
         const parsedExpiry =

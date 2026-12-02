@@ -2,6 +2,8 @@ import type { Decimal } from "decimal.js";
 import type { JsonObject } from "../shared/json.js";
 import { CapabilityNotSupportedError } from "../errors.js";
 import type {
+  AccountCreatedInput,
+  AccountCreatedResult,
   AddCreditsResult,
   AddTeamMemberResult,
   AggregateStats,
@@ -49,6 +51,7 @@ import type {
   TeamRole,
   TopUserRow,
   LedgerEntry,
+  OperationReceipt,
 } from "./types/index.js";
 import type { BursarConfigData, CatalogRollout } from "../config.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
@@ -114,6 +117,15 @@ export interface SettleLeaseOptions extends OperationUsageOptions {
  *    throws {@link CapabilityNotSupportedError} instead of forcing a stub.
  */
 export abstract class CreditStore {
+  async getOperationReceipt(
+    _userId: string,
+    _key: string,
+    _kind: "charge" | "lease",
+  ): Promise<OperationReceipt | null> {
+    throw new CapabilityNotSupportedError("getOperationReceipt is not supported by this store");
+  }
+  /** Tenant bound to this store, when the backend partitions data by tenant. */
+  readonly tenantId?: string;
   /** Optional provider namespace exposed by environment-aware stores. */
   readonly providerEnvironment?: ProviderEnvironment;
   constructor() {}
@@ -285,6 +297,11 @@ export abstract class CreditStore {
    * uniform either way.
    */
   abstract getBucketBalances(userId: string): Promise<BucketBalancesResult>;
+
+  /** Assign an unassigned account and apply signup grants in one transaction. */
+  async provisionAccount(_request: AccountCreatedInput): Promise<AccountCreatedResult> {
+    throw new CapabilityNotSupportedError("provisionAccount is not supported by this store");
+  }
 
   /** Execute one configured grant-program event. */
   async executeGrantProgram(

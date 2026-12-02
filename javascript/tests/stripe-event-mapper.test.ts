@@ -94,6 +94,32 @@ function event(type: string, object: JsonObject): Stripe.Event {
 }
 
 describe("Stripe webhook mapper", () => {
+  it.each([
+    [undefined, undefined],
+    ["subscription_create", true],
+    ["subscription_cycle", true],
+    ["subscription_update", false],
+    ["subscription_threshold", false],
+    ["manual", false],
+    [null, false],
+    ["future_reason", false],
+  ])("classifies invoice billing reason %s", async (reason, expected) => {
+    const target = sink();
+    const invoice: JsonObject = {
+      id: "in_classify",
+      customer: "cus_1",
+      amount_paid: 1000,
+      amount_due: 1000,
+      currency: "usd",
+      parent: { type: "subscription_details", subscription_details: { subscription: "sub_1" } },
+    };
+    if (reason !== undefined) invoice.billing_reason = reason;
+    await handleStripeWebhook(event("invoice.paid", invoice), target, fakeStripe());
+    expect(target.events[0]?.subscription?.cyclePayment).toBe(expected);
+    if (reason === undefined)
+      expect(target.events[0]?.subscription).not.toHaveProperty("cyclePayment");
+  });
+
   it("maps the official subscription lifecycle event set", async () => {
     const target = sink();
     const stripe = fakeStripe();

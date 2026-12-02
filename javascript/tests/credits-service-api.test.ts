@@ -142,6 +142,19 @@ describe("CreditsService public amount validation", () => {
 });
 
 describe("grantSubscriptionCycle replay", () => {
+  it("rejects relative expiry before writing a grant", async () => {
+    const addCredits = vi.fn();
+    const credits = service({ addCredits });
+    await expect(
+      credits.grantSubscriptionCycle("user-1", "10", {
+        idempotencyKey: "invoice-1",
+        // @ts-expect-error legacy option must fail at runtime too
+        ttlDays: 30,
+      }),
+    ).rejects.toThrow(/stable absolute expiresAt/);
+    expect(addCredits).not.toHaveBeenCalled();
+  });
+
   const replay = {
     entryId: "entry-1",
     userId: "user-1",
@@ -152,36 +165,17 @@ describe("grantSubscriptionCycle replay", () => {
     idempotent: true,
   };
 
-  it("does not re-anchor an already assigned plan", async () => {
-    const setUserPlan = vi.fn();
-    const credits = service({
-      addCredits: vi.fn().mockResolvedValue(replay),
-      getUserPlan: vi.fn().mockResolvedValue({ planKey: "pro" }),
-      setUserPlan,
-    });
-
-    await credits.grantSubscriptionCycle("user-1", "10", {
-      planKey: "pro",
-      idempotencyKey: "invoice-1",
-    });
-
-    expect(setUserPlan).not.toHaveBeenCalled();
-  });
-
-  it("repairs an interrupted grant-to-plan assignment", async () => {
-    const setUserPlan = vi.fn().mockResolvedValue({});
-    const credits = service({
-      addCredits: vi.fn().mockResolvedValue(replay),
-      getUserPlan: vi.fn().mockResolvedValue({ planKey: "free" }),
-      setUserPlan,
-    });
-
-    await credits.grantSubscriptionCycle("user-1", "10", {
-      planKey: "pro",
-      idempotencyKey: "invoice-1",
-    });
-
-    expect(setUserPlan).toHaveBeenCalledWith("user-1", "pro", undefined);
+  it("rejects the legacy plan option before writing a grant", async () => {
+    const addCredits = vi.fn().mockResolvedValue(replay);
+    const credits = service({ addCredits });
+    await expect(
+      credits.grantSubscriptionCycle("user-1", "10", {
+        idempotencyKey: "invoice-1",
+        // @ts-expect-error plan assignment is a separate operation
+        planKey: "pro",
+      }),
+    ).rejects.toThrow(/assign plans separately/);
+    expect(addCredits).not.toHaveBeenCalled();
   });
 });
 

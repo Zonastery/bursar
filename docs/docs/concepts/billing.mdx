@@ -11,7 +11,7 @@ offer catalog and the normalized event state machine; the provider only
 executes payments. The `commerce` section of the canonical config declares
 providers, offers, and auto-recharge guardrails.
 
-The optional `catalog.subscription_end_plan` selects the plan after a subscription ends; `catalog.default_plan` selects the signup plan. A signup grant is a one-time ledger credit, a plan allowance is a windowed entitlement, and a cycle grant is issued on subscription renewal. Subscription intervals include both unit and count, so a quarterly offer differs from a monthly offer.
+The optional `catalog.subscription_end_plan` selects the plan after a subscription ends; `catalog.default_plan` selects the signup plan. A signup grant is a one-time ledger credit, a plan allowance is a windowed entitlement, and a cycle grant is issued for a paid subscription cycle. Subscription intervals include both unit and count, so a quarterly offer differs from a monthly offer.
 
 Stripe and Dodo checkout trials accept day or week durations in the catalog; the adapters send a day count. Stripe permits up to 730 days and Dodo up to 10,000. Region-restricted offers require a trusted region at checkout. Provider IDs can vary by deployment, while secrets remain in runtime adapters.
 
@@ -109,9 +109,9 @@ arrives as a `checkout.completed` event and completes the intent, which is
 what grants credits or assigns the plan. Because the webhook is the only
 settlement path, a payment that never touches your checkout endpoint still
 settles credits through `ingest_billing_event`: on `payment.succeeded` for a
-topup, the offer's credits are granted to the configured bucket; on
-`checkout.completed` for a subscription, the cycle grant posts and the plan
-is assigned. The walkthrough in
+topup, the offer's credits are granted to the configured bucket. A subscription
+checkout can assign the plan; its cycle grant posts when the provider reports
+the successful payment. The walkthrough in
 [Subscription integration](../guides/subscription-integration.mdx) shows the
 full flow end to end.
 

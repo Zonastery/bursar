@@ -61,6 +61,7 @@ func TestSharedFacadeContract(t *testing.T) {
 			"deductCredits":        "DeductCredits",
 			"deduct":               "Deduct",
 			"recordUsage":          "RecordUsage",
+			"getOperationReceipt":  "GetOperationReceipt",
 			"reserve":              "Reserve",
 			"settle":               "Settle",
 			"release":              "Release",

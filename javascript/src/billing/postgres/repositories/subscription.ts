@@ -68,6 +68,7 @@ const OfferContextSchema = z
     plan_key: z.string().min(1),
     billing_unit: z.enum(["day", "week", "month", "year"]),
     billing_count: z.number().int().positive(),
+    cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
   })
   .strict();
 
@@ -94,6 +95,7 @@ const SubscriptionRowSchema = z
     cancel_at_period_end: pgBoolean,
     interval: z.enum(["day", "week", "month", "year"]),
     interval_count: z.number().int().positive(),
+    cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
     metadata: z.record(z.string(), z.json()),
   })
   .strict();
@@ -106,6 +108,7 @@ type EnrichedSubscriptionRow = PersistedSubscriptionRow & {
   plan_key: string;
   billing_unit: "day" | "week" | "month" | "year";
   billing_count: number;
+  cycle_grant_amount?: string | number | null;
   plan: string;
   interval: "day" | "week" | "month" | "year";
   interval_count: number;
@@ -247,6 +250,7 @@ export class BillingSubscriptionRepository {
         cancel_at_period_end: r.cancel_at_period_end,
         interval: r.interval,
         interval_count: r.interval_count,
+        cycle_grant_amount: r.cycle_grant_amount,
         metadata: r.metadata,
       },
       "BillingSubscriptionRepository",
@@ -285,6 +289,7 @@ export class BillingSubscriptionRepository {
         plan_key: rawContext.plan_key,
         billing_unit: rawContext.billing_unit,
         billing_count: rawContext.billing_count,
+        cycle_grant_amount: rawContext.cycle_grant_amount ?? null,
       },
       "BillingSubscriptionRepository.withOfferContext.context",
     );

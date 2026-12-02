@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -81,6 +82,7 @@ from bursar.credits.types import (
     LedgerEntry,
     LedgerPage,
     ListQuotaEventsOptions,
+    OperationReceipt,
     PlanMigrationBatchResult,
     PlanMigrationStartResult,
     QuotaEvent,
@@ -153,6 +155,10 @@ class CreditsCapability(Protocol):
     ) -> list[GrantProgramAwardResult]: ...
 
     def get_ledger_entry(self, user_id: str, entry_id: str) -> LedgerEntry | None: ...
+
+    def get_operation_receipt(
+        self, user_id: str, key: str, kind: Literal["charge", "lease"]
+    ) -> OperationReceipt | None: ...
 
     def get_available(self, user_id: str) -> AvailableResult: ...
 
@@ -564,9 +570,8 @@ class CatalogService:
 class AccountService:
     """Generic financial lifecycle operations for SaaS accounts."""
 
-    def __init__(self, credits: CreditsServiceImpl, catalog: CatalogService) -> None:
-        self._credits = credits
-        self._catalog = catalog
+    def __init__(self, store: CreditStore) -> None:
+        self._store = store
 
     def on_account_created(
         self,
@@ -576,38 +581,16 @@ class AccountService:
         region: str | None = None,
         metadata: CreditMetadata | None = None,
     ) -> AccountCreatedResult:
-        from bursar.credits.types import ExecuteGrantProgramRequest
-
+        if not account_id.strip():
+            raise ConfigError("account_id must not be empty")
         if not event_key.strip():
             raise ConfigError("event_key must not be empty")
-        config = retry_bursar_operation(self._catalog.get_config)
-        plan_key = config.catalog.default_plan
-        if plan_key is None:
-            raise ConfigError("The active catalog has no default account plan")
-        current = retry_bursar_operation(self._credits.get_user_plan, account_id)
-        plan_assigned = current.plan_key is None
-        if plan_assigned:
-            retry_bursar_operation(self._credits.set_user_plan, account_id, plan_key)
-        grants = []
-        for program_key, program in sorted(config.credits.grant_programs.items()):
-            if program.trigger != "account_created":
-                continue
-            grants.extend(
-                retry_bursar_operation(
-                    self._credits.execute_grant_program,
-                    ExecuteGrantProgramRequest(
-                        trigger="account_created",
-                        program_key=program_key,
-                        subject_id=account_id,
-                        event_key=event_key,
-                        region=region,
-                        metadata=metadata,
-                    ),
-                )
-            )
+        plan_key, plan_assigned, grants = retry_bursar_operation(
+            self._store.provision_subject_account, account_id, event_key, region, metadata
+        )
         return AccountCreatedResult(
             account_id=account_id,
-            plan_key=current.plan_key or plan_key,
+            plan_key=plan_key,
             plan_assigned=plan_assigned,
             grants=grants,
         )
@@ -651,21 +634,19 @@ class Bursar:
             raise ConfigError("billing_options requires billing_store")
         if billing_store is None and commerce_options is not None:
             raise ConfigError("commerce_options requires billing_store")
-        environments = {
-            name: environment
-            for name, environment in (
-                ("credit_store", getattr(credit_store, "provider_environment", None)),
-                ("billing_store", getattr(billing_store, "provider_environment", None)),
-                (
-                    "commerce_options",
-                    commerce_options.provider_environment if commerce_options is not None else None,
-                ),
-            )
-            if environment is not None
+        scopes = (credit_store, billing_store, commerce_options)
+        tenants = {
+            str(UUID(str(value))) for scope in scopes if (value := getattr(scope, "tenant_id", None)) is not None
         }
-        if len(set(environments.values())) > 1:
-            configured = ", ".join(f"{name}={environment}" for name, environment in environments.items())
-            raise ConfigError(f"Bursar provider environments must match: {configured}")
+        if len(tenants) > 1:
+            raise ConfigError("Bursar store and commerce tenant IDs must match")
+        if commerce_options is not None and tenants:
+            commerce_options = commerce_options.model_copy(update={"tenant_id": next(iter(tenants))})
+        environments = {
+            value for scope in scopes if (value := getattr(scope, "provider_environment", None)) is not None
+        }
+        if len(environments) > 1:
+            raise ConfigError("Bursar provider environments must match")
         credits = CreditsServiceImpl(
             store=credit_store,
             emitter=emitter,
@@ -679,7 +660,7 @@ class Bursar:
             else getattr(credit_store, "provider_environment", None),
             set(commerce_options.providers) if commerce_options is not None else None,
         )
-        self.accounts = AccountService(credits, self.catalog)
+        self.accounts = AccountService(credit_store)
         self.billing = (
             BillingEventService(
                 billing_store,

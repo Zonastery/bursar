@@ -122,8 +122,6 @@ class CanAffordOptions(_CreditsServiceModel):
 class GrantSubscriptionCycleOptions(_CreditsServiceModel):
     bucket: str = "subscription"
     expires_at: datetime | None = None
-    ttl_days: int | None = Field(default=None, strict=True, ge=1)
-    plan_key: str | None = None
     idempotency_key: ReplayKey
     metadata: CreditMetadata | None = None
 

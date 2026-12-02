@@ -176,7 +176,13 @@ export type EndsAt = string | null;
 export type Regions = string[];
 export type Plans = string[];
 export type Regions1 = string[];
+/**
+ * Account-created programs must award at most once per subject.
+ */
 export type MaxAwardsPerSubject = number;
+/**
+ * Account-created programs must use subject scope.
+ */
 export type IdempotencyScope = "subject" | "event";
 export type Currency = string;
 export type UnitsPerMajor = string;
