@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 import math
-from decimal import Decimal, DivisionByZero, InvalidOperation, localcontext
+from decimal import ROUND_HALF_UP, Context, Decimal, DivisionByZero, InvalidOperation, localcontext
 from typing import Any
 
 from bursar.expr.language import ALLOWED_FUNCTIONS
@@ -159,7 +159,7 @@ def evaluate(expr: str, variables: dict[str, Any]) -> Decimal:
     namespace = _build_namespace(variables)
     code = compile(tree, "<expr>", "eval")
     try:
-        with localcontext() as ctx:
+        with localcontext(Context(prec=50, rounding=ROUND_HALF_UP)) as ctx:
             ctx.traps[DivisionByZero] = True
             ctx.traps[InvalidOperation] = True
             # Parsing, AST validation, rewriting, and the locked namespace above are the evaluator's security boundary.

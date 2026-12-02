@@ -1,5 +1,5 @@
+import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
-import { Decimal } from "decimal.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import { postgresUuid, requireRow, safeParse } from "../../../shared/postgres-validation.js";
 
@@ -45,7 +45,7 @@ export class BucketRepository {
       safeParse(BucketRowSchema, row, "BucketRepository.getBucketBalances"),
     );
     const totalBalance = buckets
-      .reduce((total, row) => total.plus(row.balance), new Decimal(0))
+      .reduce((total, row) => total.plus(row.balance), new PricingDecimal(0))
       .toString();
     return safeParse(
       BucketEnvelopeRowSchema,

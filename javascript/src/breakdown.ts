@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 import { quantizeMoney } from "./expr.js";
+import { PricingDecimal, pricingDecimal } from "./pricing-decimal.js";
 import type { StructuredObject } from "./shared/json.js";
 
 /**
@@ -39,13 +40,13 @@ export function makeCostBreakdown(partial?: {
 
   // Single source of truth for the total: sum of components, clamped at 0,
   // quantized to 6dp HALF_UP.
-  const rawTotal = modelCredits
+  const rawTotal = pricingDecimal(modelCredits)
     .plus(toolCredits)
     .plus(searchCredits)
     .plus(fixedCredits)
     .plus(operationCredits)
     .plus(cacheSavings);
-  const total = quantizeMoney(Decimal.max(new Decimal(0), rawTotal));
+  const total = quantizeMoney(PricingDecimal.max(new PricingDecimal(0), rawTotal));
 
   return {
     modelCredits,

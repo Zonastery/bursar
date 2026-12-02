@@ -6,6 +6,7 @@ import { evaluateNode } from "./expr/evaluator.js";
 import { ALLOWED_FUNCTIONS, collectVariables, validateCalls } from "./expr/language.js";
 import { ExpressionParser } from "./expr/parser.js";
 import { z } from "zod";
+import { pricingDecimal } from "./pricing-decimal.js";
 
 export type * from "./expr/ast.js";
 
@@ -13,7 +14,7 @@ const MONEY_DECIMAL_PLACES = 6;
 
 /** Quantize a Decimal credit amount to 6dp using ROUND_HALF_UP. */
 export function quantizeMoney(value: Decimal): Decimal {
-  return value.toDecimalPlaces(MONEY_DECIMAL_PLACES, Decimal.ROUND_HALF_UP);
+  return pricingDecimal(value).toDecimalPlaces(MONEY_DECIMAL_PLACES, Decimal.ROUND_HALF_UP);
 }
 
 function parseExpression(source: string, trailingTokenMessage: string): Node {

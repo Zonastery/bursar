@@ -14,6 +14,7 @@ from bursar.credits.postgres.repositories._utils import (
 from bursar.credits.postgres.repositories.schemas import (
     CreateLeaseParams,
     DeductionRow,
+    LeaseAcquireRpcRow,
     LeaseMutationRpcRow,
     LeasePricingContextRow,
     LeaseRow,
@@ -49,17 +50,22 @@ class LeaseRepository:
                     params.dimensions,
                     params.minimum_balance,
                     params.max_concurrent,
+                    *(
+                        [params.expected_plan_id, params.expected_revision_no]
+                        if params.expected_revision_no is not None
+                        else []
+                    ),
                 ],
             )
             or []
         )
         row = validate_row(
-            LeaseMutationRpcRow,
+            LeaseAcquireRpcRow,
             require_mapping_row(rows, "LeaseRepository.create_lease"),
             "LeaseRepository.create_lease",
             indeterminate=True,
         )
-        if row.error_code is not None:
+        if row.error_code is not None or row.status != "active":
             return validate_row(
                 LeaseRow,
                 {
@@ -68,14 +74,19 @@ class LeaseRepository:
                     "amount": None,
                     "expires_at": None,
                     "minimum_balance": None,
-                    "error": row.error_code,
+                    "error": row.error_code or f"{row.status}_lease",
                 },
                 "LeaseRepository.create_lease",
             )
-        lease = optional_mapping_row(
-            self._callproc("get_credit_lease", [params.user_id, row.lease_id]),
-            "LeaseRepository.create_lease.details",
-        )
+        try:
+            lease = require_mapping_row(
+                self._callproc("get_credit_lease", [params.user_id, row.lease_id]),
+                "LeaseRepository.create_lease.details",
+            )
+        except Exception as error:
+            raise StoreError(
+                "lease committed but its details could not be read", cause=error, indeterminate=True
+            ) from error
         return validate_row(
             LeaseRow,
             {
@@ -87,6 +98,7 @@ class LeaseRepository:
                 "error": None,
             },
             "LeaseRepository.create_lease",
+            indeterminate=True,
         )
 
     def settle_lease(self, params: SettleLeaseParams) -> DeductionRow:
@@ -122,17 +134,22 @@ class LeaseRepository:
                 "LeaseRepository.settle_lease: committed amount differs from the request",
                 indeterminate=True,
             )
-        details = (
-            optional_mapping_row(
-                self._callproc(
-                    "get_credit_operation_details",
-                    [params.user_id, row.ledger_entry_id, params.idempotency_key],
-                ),
-                "LeaseRepository.settle_lease.details",
+        try:
+            details = (
+                require_mapping_row(
+                    self._callproc(
+                        "get_credit_operation_details",
+                        [params.user_id, row.ledger_entry_id, params.idempotency_key],
+                    ),
+                    "LeaseRepository.settle_lease.details",
+                )
+                if row.error_code is None
+                else None
             )
-            if row.error_code is None
-            else None
-        )
+        except Exception as error:
+            raise StoreError(
+                "settlement committed but its details could not be read", cause=error, indeterminate=True
+            ) from error
         return validate_row(
             DeductionRow,
             {
@@ -153,6 +170,7 @@ class LeaseRepository:
                 "error": row.error_code,
             },
             "LeaseRepository.settle_lease",
+            indeterminate=row.error_code is None,
         )
 
     def get_pricing_context(self, user_id: str, lease_id: str) -> LeasePricingContextRow | None:

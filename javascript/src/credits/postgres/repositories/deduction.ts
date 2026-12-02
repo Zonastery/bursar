@@ -56,7 +56,10 @@ const ChargeRpcRowSchema = z
   .strict()
   .superRefine((row, context) => {
     if (row.error_code === null && row.charge_id === null) {
-      context.addIssue({ code: "custom", message: "successful usage charges require a receipt" });
+      context.addIssue({
+        code: "custom",
+        message: "successful usage charges require a receipt",
+      });
     }
     if (
       row.error_code !== null &&
@@ -182,6 +185,8 @@ export interface DeductParams {
   measures: string;
   dimensions: string;
   metadata: string;
+  expectedPlanId?: string | null;
+  expectedRevisionNo?: number | null;
 }
 
 /** Repository for credit deduction operations. */
@@ -201,6 +206,8 @@ export class DeductionRepository {
       params.metadata,
       params.measures,
       params.dimensions,
+      params.expectedPlanId ?? null,
+      params.expectedRevisionNo ?? null,
     ]);
     const row = safeParse(
       ChargeRpcRowSchema,
@@ -248,6 +255,8 @@ export class DeductionRepository {
       params.metadata,
       params.measures,
       params.dimensions,
+      params.expectedPlanId ?? null,
+      params.expectedRevisionNo ?? null,
     ]);
     const row = safeParse(
       UsageRecordRpcRowSchema,

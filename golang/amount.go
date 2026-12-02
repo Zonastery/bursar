@@ -69,19 +69,97 @@ func requireNonNegativeAmount(value decimal.Decimal, operation string) (decimal.
 	return value, nil
 }
 
+// Arithmetic uses the same 50-significant-digit HALF_UP context as the
+// JavaScript and Python pricing engines. Bound decimal exponents before
+// rescaling so malformed caller input cannot trigger integer overflow or an
+// unbounded allocation inside shopspring/decimal.
+const decimalContextPrecision int64 = 50
+const decimalContextMaxExponent int64 = 999999
+
+func checkDecimalContext(value Amount) error {
+	if int64(value.Exponent()) > decimalContextMaxExponent || int64(value.Exponent()) < -decimalContextMaxExponent || len(value.Coefficient().String()) > int(decimalContextMaxExponent) {
+		return newExpressionError("decimal exponent or coefficient is out of range", nil)
+	}
+	return nil
+}
+
+func roundDecimalContext(value Amount) (Amount, error) {
+	if err := checkDecimalContext(value); err != nil {
+		return DecimalZero, err
+	}
+	if value.IsZero() {
+		return DecimalZero, nil
+	}
+	digits := int64(len(value.Abs().Coefficient().String()))
+	if digits <= decimalContextPrecision {
+		return value, nil
+	}
+	places := decimalContextPrecision - digits - int64(value.Exponent())
+	// The context bounds the coefficient and exponent to 999999, so this
+	// derived scale is strictly within int32.
+	return value.Round(int32(places)), nil
+}
+
+func decimalArithmetic(left, right Amount, op byte) (Amount, error) {
+	if err := checkDecimalContext(left); err != nil {
+		return DecimalZero, err
+	}
+	if err := checkDecimalContext(right); err != nil {
+		return DecimalZero, err
+	}
+	var result Amount
+	switch op {
+	case '+':
+		result = left.Add(right)
+	case '-':
+		result = left.Sub(right)
+	case '*':
+		if sum := int64(left.Exponent()) + int64(right.Exponent()); sum > decimalContextMaxExponent || sum < -decimalContextMaxExponent {
+			return DecimalZero, newExpressionError("decimal exponent is out of range", nil)
+		}
+		result = left.Mul(right)
+	default:
+		return DecimalZero, newExpressionError("invalid arithmetic operation", nil)
+	}
+	return roundDecimalContext(result)
+}
+
 func decimalDiv(left, right decimal.Decimal) (decimal.Decimal, error) {
+	if err := checkDecimalContext(left); err != nil {
+		return DecimalZero, err
+	}
+	if err := checkDecimalContext(right); err != nil {
+		return DecimalZero, err
+	}
 	if right.IsZero() {
 		return decimal.Zero, newExpressionError("division by zero", nil)
 	}
-	// Retain far more precision than Bursar's final 6dp contract so chained
-	// pricing operations do not lose an intermediate fractional credit.
-	return left.DivRound(right, 32), nil
+	// Preserve 50 significant digits even for very small quotients.
+	leftMagnitude := int64(len(left.Abs().Coefficient().String())) + int64(left.Exponent())
+	rightMagnitude := int64(len(right.Abs().Coefficient().String())) + int64(right.Exponent())
+	precision := int64(51) - (leftMagnitude - rightMagnitude)
+	approx := left.DivRound(right, int32(precision))
+	if approx.IsZero() {
+		return approx, nil
+	}
+	magnitude := int64(len(approx.Abs().Coefficient().String())) + int64(approx.Exponent())
+	precision = 50 - magnitude
+	return left.DivRound(right, int32(precision)), nil
 }
 
 func decimalTruncDiv(left, right decimal.Decimal) (decimal.Decimal, error) {
-	quotient, err := decimalDiv(left, right)
-	if err != nil {
-		return decimal.Zero, err
+	if err := checkDecimalContext(left); err != nil {
+		return DecimalZero, err
 	}
-	return quotient.Truncate(0), nil
+	if err := checkDecimalContext(right); err != nil {
+		return DecimalZero, err
+	}
+	if right.IsZero() {
+		return decimal.Zero, newExpressionError("division by zero", nil)
+	}
+	if !left.IsZero() && left.Abs().GreaterThanOrEqual(right.Abs().Shift(50)) {
+		return DecimalZero, newExpressionError("integer quotient exceeds 50 digits", nil)
+	}
+	quotient, _ := left.QuoRem(right, 0)
+	return quotient, nil
 }

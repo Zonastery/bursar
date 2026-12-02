@@ -1,0 +1,156 @@
+[
+  {
+    "name": "quoted_amount",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"0.12345678901234567890123456789\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "0.12345678901234567890123456789"
+  },
+  {
+    "name": "typed_string",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: !!str 0.12345678901234567890123456789\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "0.12345678901234567890123456789"
+  },
+  {
+    "name": "numeric_amount",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: 0.12345678901234567890123456789\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "typed_float_amount",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: !!float 0.12345678901234567890123456789\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "explicit_int",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: !!int 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "2"
+  },
+  {
+    "name": "explicit_timestamp",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: !!timestamp 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "nested_duplicate",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    rank: 13\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "nested_numeric_key",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    2: value\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "huge_integer",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 9007199254740993\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "nan",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: .nan\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "second_document",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n\n---\nversion: 1\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "alias",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on: &plan\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n  duplicate: *plan\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "json_quoted_amount",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"charge\":{\"type\":\"flat\",\"amount\":\"0.12345678901234567890123456789\"}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": true,
+    "amount": "0.12345678901234567890123456789",
+    "format": "json"
+  },
+  {
+    "name": "json_numeric_amount",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"charge\":{\"type\":\"flat\",\"amount\":0.12345678901234567890123456789}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": false,
+    "amount": "0.12345678901234567890123456789",
+    "format": "json"
+  },
+  {
+    "name": "json_nested_duplicate",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"charge\":{\"type\":\"flat\",\"amount\":\"0.12345678901234567890123456789\"}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"rank\":13,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": false,
+    "amount": "0.12345678901234567890123456789",
+    "format": "json"
+  },
+  {
+    "name": "json_overflow",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"charge\":{\"type\":\"flat\",\"amount\":\"0.12345678901234567890123456789\"}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":1e999,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": false,
+    "amount": "0.12345678901234567890123456789",
+    "format": "json"
+  },
+  {
+    "name": "yaml_quoted_rate",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      measures:\n        calls: {unit: call}\n      charge:\n        type: per_unit\n        measure: calls\n        rate: \"0.12345678901234567890123456789\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "0.12345678901234567890123456789",
+    "field": "rate"
+  },
+  {
+    "name": "yaml_numeric_rate",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      measures:\n        calls: {unit: call}\n      charge:\n        type: per_unit\n        measure: calls\n        rate: 0.12345678901234567890123456789\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "0.12345678901234567890123456789",
+    "field": "rate"
+  },
+  {
+    "name": "json_quoted_rate",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"measures\":{\"calls\":{\"unit\":\"call\"}},\"charge\":{\"type\":\"per_unit\",\"measure\":\"calls\",\"rate\":\"0.12345678901234567890123456789\"}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": true,
+    "amount": "0.12345678901234567890123456789",
+    "field": "rate",
+    "format": "json"
+  },
+  {
+    "name": "json_numeric_rate",
+    "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"measures\":{\"calls\":{\"unit\":\"call\"}},\"charge\":{\"type\":\"per_unit\",\"measure\":\"calls\",\"rate\":0.12345678901234567890123456789}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"allowed_operations\":[\"export_report\"]}}}",
+    "accepted": false,
+    "amount": "0.12345678901234567890123456789",
+    "field": "rate",
+    "format": "json"
+  },
+  {
+    "name": "yaml_version_1.1",
+    "content": "%YAML 1.1\n---\n# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "yaml_version_1.2",
+    "content": "%YAML 1.2\n---\n# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": false,
+    "amount": "2"
+  },
+  {
+    "name": "yaml_quoted_directive_text",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: \"%YAML 1.2\"\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "2"
+  },
+  {
+    "name": "yaml_block_directive_text",
+    "content": "# yaml-language-server: $schema=https://zonastery.github.io/bursar/pricing-config.schema.json\n# Start with a small credit grant and a single priced operation.\nversion: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge:\n        type: flat\n        amount: \"2\"\nplans:\n  on:\n    display_name: |-\n      %YAML 1.2\n    rank: 012\n    allowed_operations: [export_report]\n",
+    "accepted": true,
+    "amount": "2"
+  }
+]
