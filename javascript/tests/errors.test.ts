@@ -18,7 +18,9 @@ import {
   ExpressionError,
   FeatureNotEntitledError,
   ImportError as BursarImportError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
+  StaleQuoteError,
   InvalidOfferQuantityError,
   LeaseExpiredError,
   LeaseNotFoundError,
@@ -52,6 +54,19 @@ interface ErrorCase {
 }
 
 const ERROR_CASES: ErrorCase[] = [
+  {
+    error: new IdempotencyConflictError("failure"),
+    code: "IDEMPOTENCY_CONFLICT",
+    category: "conflict",
+    status: 409,
+  },
+  {
+    error: new StaleQuoteError("failure"),
+    code: "STALE_QUOTE",
+    category: "conflict",
+    status: 409,
+    retryable: true,
+  },
   { error: new BursarError("failure"), code: "BURSAR_ERROR", category: "internal", status: 500 },
   { error: new CreditError("failure"), code: "CREDIT_ERROR", category: "internal", status: 500 },
   { error: new ConfigError("failure"), code: "CONFIG_ERROR", category: "internal", status: 500 },
@@ -264,6 +279,18 @@ describe("Bursar error taxonomy", () => {
       expect(isRetryableBursarError(error)).toBe(retryable ?? false);
     },
   );
+
+  it("serializes and registers priced-operation conflict codes", async () => {
+    const { isBursarErrorCode } = await import("../src/errors.js");
+    for (const error of [new IdempotencyConflictError("conflict"), new StaleQuoteError("stale")]) {
+      expect(isBursarErrorCode(error.code)).toBe(true);
+      expect(error.toJSON()).toMatchObject({
+        code: error.code,
+        category: "conflict",
+        retryable: error.retryable,
+      });
+    }
+  });
 
   it("preserves causes and emits a stable JSON-safe shape", () => {
     const cause = new Error("socket closed");

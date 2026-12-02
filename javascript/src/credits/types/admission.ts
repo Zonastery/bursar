@@ -28,6 +28,7 @@ export type LeaseResult = LeaseSuccess | LeaseFailure;
 
 /** Immutable pricing references captured when an operation lease is admitted. */
 export interface LeasePricingContext {
+  operationType: string;
   catalogVersion: number;
   planId: string | null;
   planKey: string | null;

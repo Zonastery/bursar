@@ -58,8 +58,18 @@ below.
 `deduct(user_id, metrics, idempotency_key, metadata=None, *, feature=None)`
 prices a `UsageMetrics` event with the active pricing engine and charges the
 cost in one atomic, idempotency-keyed transaction. The idempotency key is
-**the** replay guard for metered usage: the same key returns the same
-`DeductionResult` instead of double-charging.
+**the** replay guard for metered usage. Reusing a key with the same request
+returns the original committed receipt and balance, even if the balance has since
+changed. Reusing it for different usage or metadata raises
+`IdempotencyConflictError`. A replay uses its original priced amount if the
+catalog or plan has changed.
+
+The PostgreSQL store checks that the plan and catalog revision used to price a
+new request still match at commit time. If they change, the SDK refreshes the
+quote and retries once; a second change raises retryable `StaleQuoteError`.
+Custom `CreditStore` implementations must accept and enforce the
+`expected_plan_id` and `expected_revision_no` arguments on priced writes (and
+the corresponding fields in `CreateLeaseOptions`) to provide this guarantee.
 
 ```python
 result = bursar.credits.deduct(
@@ -220,7 +230,11 @@ that omit them raise `CapabilityNotSupportedError`.
 Team management is a store-level capability: `create_team`, `get_team_balance`,
 `add_team_member`, `remove_team_member`, and `list_team_members` live on the
 `CreditStore` (call them on your store object), while `bursar.credits.deduct_team`
-charges the shared pool through the facade.
+charges the shared pool through the facade. New charges, including zero-cost
+usage, require active team membership. A matching idempotent replay returns the
+original amount and balance even after membership or the balance changes; a
+changed request under the same key raises `IdempotencyConflictError`. Zero-cost
+usage creates a replay receipt without a debit ledger entry.
 
 ```python
 store.create_team(team_id, display_name="Acme")

@@ -551,7 +551,7 @@ BEGIN
                 (
                     SELECT jsonb_object_agg(
                         bucket_key,
-                        amount
+                        amount::text
                         ORDER BY bucket_key
                     )
                     FROM bucket_totals
@@ -616,12 +616,12 @@ BEGIN
         v_by_bucket := jsonb_set(
             v_by_bucket,
             ARRAY[lot_row.bucket_key],
-            to_jsonb(
+            to_jsonb((
                 COALESCE(
                     (v_by_bucket->>lot_row.bucket_key)::numeric,
                     0
                 ) + v_expiry_amount
-            ),
+            )::text),
             true
         );
     END LOOP;

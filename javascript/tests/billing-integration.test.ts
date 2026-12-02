@@ -7,6 +7,9 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, inject, vi } from "vitest";
 import { Decimal } from "decimal.js";
 import pg from "pg";
+import { createHmac } from "node:crypto";
+import DodoPayments from "dodopayments";
+import { DodoProvider } from "../src/providers/dodo/provider.js";
 import { PostgresStore } from "../src/credits/postgres/store.js";
 import { CreditsService } from "../src/credits/service.js";
 import { PostgresBillingStore, BillingService, BillingEventType } from "../src/billing/index.js";
@@ -18,7 +21,7 @@ import type {
 } from "../src/billing/index.js";
 import type { PaymentProvider } from "../src/providers/types.js";
 import { TEST_TENANT_ID, applyMigrations, truncateBursarTables } from "./helpers/bootstrap.js";
-import { mapDodoEvent } from "./helpers/dodo-fixtures.js";
+import { dodoEventId, mapDodoEvent } from "./helpers/dodo-fixtures.js";
 
 const DATABASE_URL = inject("DATABASE_URL");
 
@@ -774,7 +777,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         timestamp,
         null,
         true,
-        null,
         "subscription_active",
       ),
     ).resolves.toBe("applied");
@@ -951,7 +953,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { productId: PRODUCT_ID, priceId: PRICE_ID },
       },
     });
-    expect(first).toMatchObject({ handled: true, action: "subscription_created" });
+    expect(first).toMatchObject({
+      handled: true,
+      action: "subscription_created",
+    });
     expect(second).toEqual({ handled: false, error: "subscription_conflict" });
     expect(await bs.getBillingSubscription(PROVIDER, "sub_conflict_second")).toBeNull();
     const conflicts = await pool.query(
@@ -1210,23 +1215,53 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       customer: { providerCustomerId: "cus_dodo_lifecycle" },
     });
 
-    // Step 2: subscription.active → subscription.created via Dodo mapper
-    // Payload has no data.id and JS toString dates — realistic Dodo payload
-    await mapDodoEvent(
-      "subscription.active",
-      {
+    // Exercise the official local signature verifier and the real event mapper.
+    // The subscription payload intentionally has no data.id and uses JS dates.
+    const secret = Buffer.from("bursar-test-webhook-secret");
+    const webhookKey = `whsec_${secret.toString("base64")}`;
+    const rawBody = JSON.stringify({
+      type: "subscription.active",
+      timestamp: "2026-07-18T05:15:24.000Z",
+      data: {
         subscription_id: "sub_dodo_lifecycle",
         status: "active",
         product_id: dodoProductId,
         payment_frequency_interval: "Month",
         payment_frequency_count: 1,
-        previous_billing_date: new Date().toString(),
-        next_billing_date: new Date(Date.now() + 86400000 * 30).toString(),
+        previous_billing_date: new Date("2026-07-18T05:15:24.000Z").toString(),
+        next_billing_date: new Date("2026-08-18T05:15:24.000Z").toString(),
+        metadata: { bursar_account_id: USER_ID5 },
       },
-      USER_ID5,
-      {},
-      bm,
-    );
+    });
+    const webhookId = "msg_dodo_lifecycle";
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac("sha256", secret)
+      .update(`${webhookId}.${timestamp}.${rawBody}`)
+      .digest("base64");
+    const request = {
+      rawBody,
+      headers: {
+        "webhook-id": webhookId,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": `v1,${signature}`,
+      },
+    };
+    const client = new DodoPayments({ bearerToken: "test-token" });
+    const provider = new DodoProvider({ getClient: () => client, webhookKey, eventSink: bm });
+    const ingest = vi.spyOn(bm, "ingestBillingEvent");
+    const invalidRequest = {
+      ...request,
+      headers: { ...request.headers, "webhook-signature": "v1,invalid" },
+    };
+    expect((await provider.handleWebhook(invalidRequest)).received).toBe(false);
+    expect(ingest).not.toHaveBeenCalled();
+    expect((await provider.handleWebhook(request)).received).toBe(true);
+    expect((await provider.handleWebhook(request)).received).toBe(true);
+    expect(ingest).toHaveBeenCalledTimes(2);
+    await expect(ingest.mock.results[1]!.value).resolves.toMatchObject({
+      handled: true,
+      action: "duplicate",
+    });
 
     // Verify subscription was created
     const stored = await bs.getBillingSubscription("dodo", "sub_dodo_lifecycle");
@@ -1234,9 +1269,8 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(stored!.status).toBe("active");
     expect(stored!.interval).toBe("month");
     expect(stored!.intervalCount).toBe(1);
-    // Dates should be valid ISO 8601 (not raw JS toString)
-    expect(stored!.currentPeriodStart).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(stored!.currentPeriodEnd).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(stored!.currentPeriodStart).toBe("2026-07-18T05:15:24.000Z");
+    expect(stored!.currentPeriodEnd).toBe("2026-08-18T05:15:24.000Z");
 
     // Verify plan was provisioned
     const plan = await cm.getUserPlan(USER_ID5);
@@ -1268,40 +1302,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect((await cm.getUserPlan(USER_ID5)).planId).not.toBeNull();
   });
 
-  it("dodo: duplicate event ID returns duplicate via event mapper (regression: no rawId collision)", async () => {
-    const { bs, bm } = await makePgComponents(pool);
-
-    // First call — should succeed
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_dup",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-    expect((await bs.getBillingSubscription("dodo", "sub_dodo_dup"))?.status).toBe("active");
-
-    // Second call with same payload — should be handled as duplicate (not error)
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_dup",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    // Subscription should still be active (not overwritten by duplicate)
-    expect((await bs.getBillingSubscription("dodo", "sub_dodo_dup"))?.status).toBe("active");
-  });
-
   it("dodo: multiple subscription events with distinct IDs all succeed (regression: original Bug 1)", async () => {
     const { bs, bm } = await makePgComponents(pool);
 
@@ -1315,80 +1315,43 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       customer: { providerCustomerId: "cus_dodo_multi" },
     });
 
-    // Three different subscription events — each should produce a unique event ID
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_multi_1",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
+    const events = [
+      ["subscription.active", "subscription.created"],
+      ["subscription.renewed", "subscription.renewed"],
+      ["subscription.updated", "subscription.updated"],
+    ] as const;
+    for (const [providerType] of events) {
+      await mapDodoEvent(
+        providerType,
+        { subscription_id: "sub_dodo_multi_1", status: "active", product_id: dodoProductId },
+        USER_ID5,
+        {},
+        bm,
+      );
+    }
+
+    const eventIds = events.map(([providerType]) => dodoEventId(providerType, "sub_dodo_multi_1"));
+    const persisted = await pool.query<{
+      provider_event_id: string;
+      event_type: string;
+      status: string;
+    }>(
+      `SELECT provider_event_id, event_type, status FROM bursar.billing_events
+       WHERE tenant_id = $1::uuid AND provider = 'dodo' AND provider_environment = 'test'
+         AND provider_event_id = ANY($2::text[])`,
+      [TEST_TENANT_ID, eventIds],
     );
-    await mapDodoEvent(
-      "subscription.renewed",
-      {
-        subscription_id: "sub_dodo_multi_1",
-        status: "active",
-        product_id: dodoProductId,
-      },
-      USER_ID5,
-      {},
-      bm,
+    expect(persisted.rows).toHaveLength(3);
+    expect(persisted.rows).toEqual(
+      expect.arrayContaining(
+        events.map(([providerType, eventType]) => ({
+          provider_event_id: dodoEventId(providerType, "sub_dodo_multi_1"),
+          event_type: eventType,
+          status: "completed",
+        })),
+      ),
     );
-    await mapDodoEvent(
-      "subscription.updated",
-      { subscription_id: "sub_dodo_multi_1", status: "active" },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    // All three should have created billing_events entries without collisions
-    const sub = await bs.getBillingSubscription("dodo", "sub_dodo_multi_1");
-    expect(sub).not.toBeNull();
-  });
-
-  it("dodo: dates in JS toString() format stored as valid timestamptz (regression: Bug 2)", async () => {
-    const { bs, bm } = await makePgComponents(pool);
-
-    await bm.ingestBillingEvent({
-      provider: "dodo",
-      eventId: "evt_dodo_date_cus",
-      eventType: "customer.created",
-      occurredAt: new Date().toISOString(),
-      accountId: USER_ID5,
-      customer: { providerCustomerId: "cus_dodo_date" },
-    });
-
-    // Use JS toString() dates — the exact format Dodo sends
-    const jsDate = new Date().toString();
-    const jsDateFuture = new Date(Date.now() + 86400000 * 30).toString();
-
-    await mapDodoEvent(
-      "subscription.active",
-      {
-        subscription_id: "sub_dodo_date",
-        status: "active",
-        product_id: dodoProductId,
-        previous_billing_date: jsDate,
-        next_billing_date: jsDateFuture,
-      },
-      USER_ID5,
-      {},
-      bm,
-    );
-
-    const sub = await bs.getBillingSubscription("dodo", "sub_dodo_date");
-    expect(sub).not.toBeNull();
-    // Must be valid ISO 8601, not the raw JS toString format
-    expect(sub!.currentPeriodStart).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(sub!.currentPeriodEnd).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    // Verify stored timestamps are parseable by Postgres (would error if not)
-    expect(() => new Date(sub!.currentPeriodStart!).toISOString()).not.toThrow();
-    expect(() => new Date(sub!.currentPeriodEnd!).toISOString()).not.toThrow();
+    expect(await bs.getBillingSubscription("dodo", "sub_dodo_multi_1")).not.toBeNull();
   });
 
   it("sync offers adds new", async () => {
@@ -2213,10 +2176,13 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     });
     expect((await cm.getUserPlan(USER_ID)).planId).toBeNull();
 
+    await cm.publishAndActivateCatalog({
+      ...PRICING_DICT,
+      catalog: { ...PRICING_DICT.catalog, subscription_end_plan: "free" },
+    });
     await cm.setUserPlan(USER_ID, "pro");
     const terminalPlanBilling = new BillingService(bs, {
       provisioning: cm,
-      terminalPlanKey: "free",
     });
     await terminalPlanBilling.ingestBillingEvent({
       provider: PROVIDER,
@@ -2288,7 +2254,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       },
     });
 
-    expect(result).toMatchObject({ handled: true, action: "payment_succeeded" });
+    expect(result).toMatchObject({
+      handled: true,
+      action: "payment_succeeded",
+    });
     expect(await bm.listBillingInvoices(USER_ID)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -2560,12 +2529,24 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       provider,
       balance: new Decimal(2000),
     });
-    expect(enabled).toMatchObject({ enabled: true, state: "active", quoteAmountMinor: 1000 });
+    expect(enabled).toMatchObject({
+      enabled: true,
+      state: "active",
+      quoteAmountMinor: 1000,
+    });
     await expect(
-      bm.autoRecharge.processIfNeeded({ userId: USER_ID, provider, balance: new Decimal(0) }),
+      bm.autoRecharge.processIfNeeded({
+        userId: USER_ID,
+        provider,
+        balance: new Decimal(0),
+      }),
     ).resolves.toMatchObject({ outcome: "submitted" });
     await expect(
-      bm.autoRecharge.retry({ userId: USER_ID, provider, balance: new Decimal(0) }),
+      bm.autoRecharge.retry({
+        userId: USER_ID,
+        provider,
+        balance: new Decimal(0),
+      }),
     ).resolves.toMatchObject({ outcome: "already_processing" });
     await expect(
       bm.ingestBillingEvent({
@@ -2587,12 +2568,20 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     ).resolves.toMatchObject({ handled: true, action: "payment_succeeded" });
     expect((await cm.getBalance(USER_ID)).balance.toString()).toBe("1000");
     await expect(
-      bm.autoRecharge.processIfNeeded({ userId: USER_ID, provider, balance: new Decimal(2000) }),
+      bm.autoRecharge.processIfNeeded({
+        userId: USER_ID,
+        provider,
+        balance: new Decimal(2000),
+      }),
     ).resolves.toEqual({ outcome: "above_threshold" });
 
     await bm.autoRecharge.disable(USER_ID);
     await expect(
-      bm.autoRecharge.retry({ userId: USER_ID, provider, balance: new Decimal(0) }),
+      bm.autoRecharge.retry({
+        userId: USER_ID,
+        provider,
+        balance: new Decimal(0),
+      }),
     ).rejects.toThrow("disabled");
   });
 
@@ -2648,7 +2637,11 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     await bs.upsertBillingCustomer(PROVIDER, "cus_auto_retry", USER_ID2, "retry@example.com");
 
     await expect(
-      bm.autoRecharge.enable({ userId: USER_ID2, provider, balance: new Decimal(0) }),
+      bm.autoRecharge.enable({
+        userId: USER_ID2,
+        provider,
+        balance: new Decimal(0),
+      }),
     ).resolves.toMatchObject({ enabled: true, state: "active" });
     await expect(
       pool.query(
@@ -2663,7 +2656,11 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     });
 
     await expect(
-      bm.autoRecharge.retry({ userId: USER_ID2, provider, balance: new Decimal(0) }),
+      bm.autoRecharge.retry({
+        userId: USER_ID2,
+        provider,
+        balance: new Decimal(0),
+      }),
     ).resolves.toMatchObject({ outcome: "submitted" });
     const attempts = await pool.query(
       `SELECT state, provider_attempt_id
@@ -3359,7 +3356,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { priceId: PRICE_ID },
       },
     });
-    expect(created).toMatchObject({ handled: true, action: "subscription_created" });
+    expect(created).toMatchObject({
+      handled: true,
+      action: "subscription_created",
+    });
 
     const paused = await bm.ingestBillingEvent({
       provider: PROVIDER,
@@ -3368,7 +3368,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       occurredAt: new Date().toISOString(),
       subscription: { providerSubscriptionId: "sub_identity" },
     });
-    expect(paused).toMatchObject({ handled: true, action: "subscription_paused" });
+    expect(paused).toMatchObject({
+      handled: true,
+      action: "subscription_paused",
+    });
     expect((await bs.getBillingSubscription(PROVIDER, "sub_identity"))?.status).toBe("paused");
 
     const resumed = await bm.ingestBillingEvent({
@@ -3381,7 +3384,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { priceId: PRICE_ID },
       },
     });
-    expect(resumed).toMatchObject({ handled: true, action: "subscription_resumed" });
+    expect(resumed).toMatchObject({
+      handled: true,
+      action: "subscription_resumed",
+    });
     expect((await bs.getBillingSubscription(PROVIDER, "sub_identity"))?.status).toBe("active");
 
     await bs.upsertBillingPayment({
@@ -3409,7 +3415,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         status: "failed",
       },
     });
-    expect(failed).toMatchObject({ handled: true, action: "payment_failed_recorded" });
+    expect(failed).toMatchObject({
+      handled: true,
+      action: "payment_failed_recorded",
+    });
   });
 
   it("rejects subscription events without a resolvable account", async () => {
@@ -3428,7 +3437,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         occurredAt: new Date().toISOString(),
         subscription: { providerSubscriptionId: "sub-missing-account" },
       });
-      expect(withoutAccount).toMatchObject({ handled: false, error: "account_not_found" });
+      expect(withoutAccount).toMatchObject({
+        handled: false,
+        error: "account_not_found",
+      });
     }
   });
 
@@ -3460,7 +3472,9 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         if (persisted.rowCount) break;
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      throw Object.assign(new Error("simulated unique constraint race"), { code: "23505" });
+      throw Object.assign(new Error("simulated unique constraint race"), {
+        code: "23505",
+      });
     };
     vi.spyOn(firstStore, "upsertBillingSubscription").mockImplementation((state) =>
       pauseBeforeUpsert(state),
@@ -3524,7 +3538,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { priceId: PRICE_ID },
       },
     });
-    expect(created).toMatchObject({ handled: true, action: "subscription_created" });
+    expect(created).toMatchObject({
+      handled: true,
+      action: "subscription_created",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBe("pro");
 
     const refreshed = await bm.ingestBillingEvent({
@@ -3533,9 +3550,15 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       eventType: "subscription.updated",
       occurredAt: "2026-08-19T13:00:01.000Z",
       accountId: USER_ID,
-      subscription: { providerSubscriptionId: subscriptionId, status: "active" },
+      subscription: {
+        providerSubscriptionId: subscriptionId,
+        status: "active",
+      },
     });
-    expect(refreshed).toMatchObject({ handled: true, action: "subscription_updated" });
+    expect(refreshed).toMatchObject({
+      handled: true,
+      action: "subscription_updated",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBe("pro");
 
     const grace = await bm.ingestBillingEvent({
@@ -3550,7 +3573,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { priceId: PRICE_ID },
       },
     });
-    expect(grace).toMatchObject({ handled: true, action: "subscription_updated" });
+    expect(grace).toMatchObject({
+      handled: true,
+      action: "subscription_updated",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBe("pro");
 
     const unmappedGrace = await bm.ingestBillingEvent({
@@ -3565,7 +3591,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         refs: { lookupKey: "provider-plan-slug-not-yet-catalogued" },
       },
     });
-    expect(unmappedGrace).toMatchObject({ handled: true, action: "subscription_updated" });
+    expect(unmappedGrace).toMatchObject({
+      handled: true,
+      action: "subscription_updated",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBe("pro");
 
     const storedGrace = await bs.getBillingSubscription(PROVIDER, subscriptionId);
@@ -3589,7 +3618,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         status: "past_due",
       },
     });
-    expect(expiredGrace).toMatchObject({ handled: true, action: "subscription_updated" });
+    expect(expiredGrace).toMatchObject({
+      handled: true,
+      action: "subscription_updated",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBeNull();
 
     const canceled = await bm.ingestBillingEvent({
@@ -3598,12 +3630,111 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       eventType: "subscription.updated",
       occurredAt: "2026-08-19T13:00:06.000Z",
       accountId: USER_ID,
-      subscription: { providerSubscriptionId: subscriptionId, status: "canceled" },
+      subscription: {
+        providerSubscriptionId: subscriptionId,
+        status: "canceled",
+      },
     });
-    expect(canceled).toMatchObject({ handled: true, action: "subscription_updated" });
+    expect(canceled).toMatchObject({
+      handled: true,
+      action: "subscription_updated",
+    });
     expect((await cm.getUserPlan(USER_ID)).planKey).toBeNull();
     await expect(bs.getBillingSubscription(PROVIDER, subscriptionId)).resolves.toMatchObject({
       status: "canceled",
     });
   });
+});
+
+describe.runIf(DATABASE_URL)("top-up grant purchase identity", () => {
+  it("does not grant the same payment again after catalog activation", async () => {
+    const pool = new pg.Pool({ connectionString: DATABASE_URL!, max: 1 });
+    try {
+      await applyMigrations(pool);
+      await truncateBursarTables(pool);
+      const { cm, bm } = await makePgComponents(pool);
+      const event = {
+        provider: PROVIDER,
+        eventId: "review-1",
+        eventType: "payment.succeeded",
+        occurredAt: new Date().toISOString(),
+        accountId: USER_ID2,
+        payment: {
+          providerPaymentId: "review-payment",
+          amountMinor: 1000,
+          taxMinor: 0,
+          currency: "USD",
+          refs: { priceId: PRICE_ID_TOPUP },
+          purpose: "credit_topup",
+          status: "succeeded",
+        },
+      } satisfies BillingEvent;
+      const one = await bm.ingestBillingEvent(event);
+      const control = await bm.ingestBillingEvent({
+        ...event,
+        eventId: "review-2",
+      });
+      const before = await cm.getBalance(USER_ID2);
+      const next = structuredClone(PRICING_DICT);
+      next.commerce.offers.standard_topup.display_name = "Revised topup";
+      next.commerce.offers.standard_topup.credits_per_unit = "2000";
+      await cm.publishAndActivateCatalog(next);
+      const afterEvent = await bm.ingestBillingEvent({
+        ...event,
+        eventId: "review-3",
+      });
+      const after = await cm.getBalance(USER_ID2);
+      const grants = await pool.query("SELECT count(*) AS n FROM bursar.billing_credit_grants");
+      expect(one.handled).toBe(true);
+      expect(control.handled).toBe(true);
+      expect(afterEvent.handled).toBe(true);
+      expect(before.balance.toString()).toBe("1000");
+      expect(after.balance.toString()).toBe("1000");
+      expect(grants.rows[0]?.n).toBe("1");
+    } finally {
+      await pool.end();
+    }
+  }, 120000);
+});
+
+describe.runIf(DATABASE_URL)("provider-only payment recovery", () => {
+  it("retains original terms when a grant insertion fails before catalog activation", async () => {
+    const pool = new pg.Pool({ connectionString: DATABASE_URL!, max: 1 });
+    try {
+      await applyMigrations(pool);
+      await truncateBursarTables(pool);
+      const { cm, bm, bs } = await makePgComponents(pool);
+      const original = bs.createBillingCreditGrant.bind(bs);
+      const fail = vi
+        .spyOn(bs, "createBillingCreditGrant")
+        .mockRejectedValueOnce(new Error("temporary failure"));
+      const event = {
+        provider: PROVIDER,
+        eventId: "recover-purchase",
+        eventType: "payment.succeeded",
+        occurredAt: new Date().toISOString(),
+        accountId: USER_ID2,
+        payment: {
+          providerPaymentId: "recover-payment",
+          amountMinor: 1000,
+          taxMinor: 0,
+          currency: "USD",
+          refs: { priceId: PRICE_ID_TOPUP },
+          purpose: "credit_topup",
+          status: "succeeded",
+        },
+      } satisfies BillingEvent;
+      expect((await bm.ingestBillingEvent(event)).handled).toBe(false);
+      fail.mockImplementation(original);
+      const next = structuredClone(PRICING_DICT);
+      next.commerce.offers.standard_topup.credits_per_unit = "2000";
+      await cm.publishAndActivateCatalog(next);
+      expect((await bm.ingestBillingEvent(event)).handled).toBe(true);
+      expect((await cm.getBalance(USER_ID2)).balance.toString()).toBe("1000");
+      const rows = await pool.query("SELECT count(*) AS n FROM bursar.billing_credit_grants");
+      expect(rows.rows[0]?.n).toBe("1");
+    } finally {
+      await pool.end();
+    }
+  }, 120000);
 });

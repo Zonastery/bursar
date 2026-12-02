@@ -131,12 +131,18 @@ type RevokeCreditsResult struct {
 // OperationUsageOptions is shared by usage, lease, and settlement operations.
 // Measures are exact credit-related quantities. Dimensions are untyped labels
 // evaluated by catalog policy and retained on usage receipts.
+type ExpectedPricing struct {
+	PlanID         string
+	CatalogVersion int
+}
+
 type OperationUsageOptions struct {
-	Feature    string
-	Model      string
-	Region     string
-	Measures   map[string]Amount
-	Dimensions map[string]any
+	ExpectedPricing *ExpectedPricing
+	Feature         string
+	Model           string
+	Region          string
+	Measures        map[string]Amount
+	Dimensions      map[string]any
 }
 
 // DeductWithAllowanceOptions controls a plan-aware immediate usage charge.
@@ -200,6 +206,7 @@ type LeaseResult struct {
 // LeasePricingContext is the immutable catalog/plan snapshot captured at
 // admission. Metered settlement must price from this context, not a later plan.
 type LeasePricingContext struct {
+	OperationType  string
 	CatalogVersion int
 	PlanID         string
 	PlanKey        string
@@ -309,6 +316,7 @@ type GetUserPlanResult struct {
 	CreditPolicy          *PlanCreditPolicy
 	Admission             *PlanAdmissionPolicy
 	AllowedOperations     []string
+	OperationAccess       string
 	PlanAssignedAt        *time.Time
 	PlanAssignmentEndsAt  *time.Time
 	AssignmentSourceType  string
@@ -591,9 +599,10 @@ type TeamMember struct {
 
 // TeamDeductionOptions controls a shared-balance usage debit.
 type TeamDeductionOptions struct {
-	IdempotencyKey string
-	Operation      string
-	Metadata       CreditMetadata
+	ExpectedPricing *ExpectedPricing
+	IdempotencyKey  string
+	Operation       string
+	Metadata        CreditMetadata
 }
 
 // TeamDeductionResult is a shared-balance debit result.

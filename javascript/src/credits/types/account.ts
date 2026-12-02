@@ -86,7 +86,12 @@ export interface DeductionFailure extends DeductionResultBase {
 
 export type DeductionResult = DeductionSuccess | DeductionFailure;
 
-export interface DeductWithAllowanceOptions {
+/** Quote identity checked atomically at admission when supplied. */
+export interface ExpectedPricingContext {
+  expectedPricing?: { planId: string | null; catalogVersion: number } | null;
+}
+
+export interface DeductWithAllowanceOptions extends ExpectedPricingContext {
   idempotencyKey: string;
   operation?: string | null;
   feature?: string | null;

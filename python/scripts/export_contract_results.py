@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
-from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from bursar.config import load_config_from_dict
-from bursar.expr import ExpressionError, evaluate_expression
+from bursar.expr import ExpressionError, evaluate_expression, quantize_money
 
 ROOT = Path(__file__).parents[2]
 
@@ -20,7 +19,7 @@ def main(output: str) -> None:
     for case in expression_cases:
         try:
             value = evaluate_expression(case["expr"], case.get("vars", {}))
-            expressions[case["name"]] = f"{value.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}"
+            expressions[case["name"]] = f"{quantize_money(value):.6f}"
         except ExpressionError:
             expressions[case["name"]] = "error"
 

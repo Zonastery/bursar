@@ -1,5 +1,6 @@
+import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
-import { Decimal } from "decimal.js";
+import { quantizeMoney } from "../../../expr.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import {
   pgBoolean,
@@ -41,7 +42,7 @@ const AddCreditsRowSchema = z
         message: "successful credit postings require entry and balance fields",
       });
     }
-    const amount = new Decimal(row.amount);
+    const amount = new PricingDecimal(row.amount);
     if (row.error === null && amount.isPositive() && row.bucket === null) {
       context.addIssue({
         code: "custom",
@@ -151,7 +152,7 @@ export class BalanceRepository {
     bucket: string | null,
     idempotencyKey: string | null,
   ): Promise<AddCreditsRow> {
-    const decimalAmount = new Decimal(amount);
+    const decimalAmount = new PricingDecimal(amount);
     const rows = await this.callproc("post_credit", [
       userId,
       decimalAmount.isNegative() ? "adjustment" : type === "purchase" ? "purchase" : "grant",
@@ -184,7 +185,7 @@ export class BalanceRepository {
       {
         entry_id: row.entry_id ?? null,
         user_id: userId,
-        amount,
+        amount: row.error_code == null ? quantizeMoney(decimalAmount).toString() : amount,
         new_balance: row.balance_after ?? null,
         lifetime_purchased: state?.lifetime_purchased ?? null,
         bucket: decimalAmount.isPositive() ? (grant?.bucket_key ?? null) : null,

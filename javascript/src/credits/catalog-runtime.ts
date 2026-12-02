@@ -8,9 +8,10 @@ import {
 } from "../config.js";
 import type { PricingEngine } from "../engine.js";
 import { PricingEngine as PricingEngineClass } from "../engine.js";
-import { LeaseNotFoundError, CatalogNotLoadedError } from "../errors.js";
+import { LeaseNotFoundError, CatalogNotLoadedError, StaleQuoteError } from "../errors.js";
 import type { NormalizedLogger } from "../shared/logger.js";
 import type { CreditStore } from "./store.js";
+import type { GetUserPlanResult } from "./types/index.js";
 import type { ExactAmount, MetricsOrAmount } from "./service-types.js";
 import { isAmount, rejectNativeCreditAmount, toDecimal } from "./amount.js";
 
@@ -27,6 +28,7 @@ export class CatalogRuntime {
   private engine: PricingEngine | null;
   private readonly cache: LRUCache<string, PricingEngine>;
   private readonly versionEngines = new Map<number, PricingEngine>();
+  private readonly engineVersions = new WeakMap<PricingEngine, number>();
 
   constructor(
     private readonly store: CreditStore,
@@ -70,7 +72,9 @@ export class CatalogRuntime {
       this.logger.warn("[CatalogService] no active catalog revision in store");
       throw new CatalogNotLoadedError("No active catalog revision is available");
     }
-    return PricingEngineClass.fromDict(active.config);
+    const engine = PricingEngineClass.fromDict(active.config, this.store.providerEnvironment);
+    this.engineVersions.set(engine, active.version);
+    return engine;
   }
 
   async refreshIfStale(): Promise<void> {
@@ -87,16 +91,28 @@ export class CatalogRuntime {
     label?: string | null,
     rollout?: CatalogRollout | null,
   ): Promise<string> {
-    this.logger.info("[CatalogService] publishing and activating catalog", { label });
-    const canonical = canonicalBursarConfigDict(config);
-    const nextEngine = PricingEngineClass.fromDict(canonical);
+    this.logger.info("[CatalogService] publishing and activating catalog", {
+      label,
+    });
+    const canonical = canonicalBursarConfigDict(config, this.store.providerEnvironment);
+    const nextEngine = PricingEngineClass.fromDict(canonical, this.store.providerEnvironment);
     const revisionId = await this.store.publishAndActivateCatalog(canonical, label, rollout);
-    this.setEngine(nextEngine);
+    const active = await this.store.getActiveCatalog();
+    if (!active) throw new CatalogNotLoadedError("No active catalog revision is available");
+    const engine =
+      active.id === revisionId
+        ? nextEngine
+        : PricingEngineClass.fromDict(active.config, this.store.providerEnvironment);
+    this.engineVersions.set(engine, active.version);
+    this.setEngine(engine);
     return revisionId;
   }
 
   async publishDraft(config: BursarConfigData, label?: string | null): Promise<string> {
-    return this.store.publishCatalogDraft(canonicalBursarConfigDict(config), label);
+    return this.store.publishCatalogDraft(
+      canonicalBursarConfigDict(config, this.store.providerEnvironment),
+      label,
+    );
   }
 
   async activateRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
@@ -109,22 +125,37 @@ export class CatalogRuntime {
     metricsOrAmount: MetricsOrAmount,
     userId?: string | null,
     leaseId?: string | null,
-  ): Promise<{ amount: Decimal; model: string | null }> {
+    planSnapshot?: GetUserPlanResult,
+  ): Promise<{
+    amount: Decimal;
+    model: string | null;
+    catalogVersion: number | null;
+  }> {
     rejectNativeCreditAmount(metricsOrAmount);
     if (isAmount(metricsOrAmount)) {
-      return { amount: toNonNegativeAmount(metricsOrAmount), model: null };
+      return {
+        amount: toNonNegativeAmount(metricsOrAmount),
+        model: null,
+        catalogVersion: null,
+      };
     }
     let engine: PricingEngine;
     let rateCard: string | undefined;
+    let catalogVersion: number | null = null;
     if (leaseId != null) {
       if (userId == null) throw new TypeError("userId is required when pricing a lease");
       const context = await this.store.getLeasePricingContext(userId, leaseId);
       if (!context) throw new LeaseNotFoundError(`Lease not found. User=${userId}`);
+      if (metricsOrAmount.operation !== context.operationType) {
+        throw new TypeError("usage metrics operation must match the reserved operation");
+      }
       engine = await this.engineForCatalogVersion(context.catalogVersion);
+      catalogVersion = context.catalogVersion;
       rateCard = context.rateCard ?? engine.getRateCardForPlan(context.planKey);
     } else {
-      engine = await this.engineForUser(userId ?? null);
-      const plan = userId == null ? null : await this.store.getUserPlan(userId);
+      const plan = userId == null ? null : (planSnapshot ?? (await this.store.getUserPlan(userId)));
+      engine = await this.engineForPlan(plan);
+      catalogVersion = plan?.catalogVersion ?? this.pricingVersion(engine);
       rateCard = plan?.rateCard ?? undefined;
     }
     const breakdown = engine.calculate(metricsOrAmount, {
@@ -132,8 +163,27 @@ export class CatalogRuntime {
     });
     return {
       amount: breakdown.total,
+      catalogVersion,
       model: z.string().safeParse(metricsOrAmount.dimensions?.model).data ?? null,
     };
+  }
+
+  expectedPricing(plan: GetUserPlanResult, version: number | null) {
+    return version == null ? null : { planId: plan.planId, catalogVersion: version };
+  }
+
+  async withFreshQuote<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action();
+    } catch (error) {
+      if (!(error instanceof StaleQuoteError)) throw error;
+      await this.loadFromStore();
+      return action();
+    }
+  }
+
+  pricingVersion(engine: PricingEngine): number | null {
+    return this.engineVersions.get(engine) ?? null;
   }
 
   private setEngine(engine: PricingEngine): void {
@@ -142,10 +192,9 @@ export class CatalogRuntime {
     this.cache.set("catalog", engine);
   }
 
-  async engineForUser(userId: string | null): Promise<PricingEngine> {
-    if (userId == null) return this.requireEngine();
+  async engineForPlan(plan: GetUserPlanResult | null): Promise<PricingEngine> {
+    if (plan == null) return this.requireEngine();
 
-    const plan = await this.store.getUserPlan(userId);
     const catalogVersion = plan.catalogVersion ?? null;
     if (catalogVersion == null) {
       await this.refreshIfStale();
@@ -166,7 +215,7 @@ export class CatalogRuntime {
       );
     }
 
-    const engine = PricingEngineClass.fromDict(config.config);
+    const engine = PricingEngineClass.fromDict(config.config, this.store.providerEnvironment);
     this.versionEngines.set(catalogVersion, engine);
     return engine;
   }

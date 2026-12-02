@@ -7,12 +7,16 @@ import {
   safeParse,
 } from "../../../shared/postgres-validation.js";
 import { StoreError } from "../../../errors.js";
+import { utcTimestamp } from "../../../shared/timestamp.js";
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
 const timestamp = z.union([z.string().min(1), z.date()] as const).transform((value, context) => {
   const parsed = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(parsed.getTime())) {
-    context.addIssue({ code: "custom", message: "expected a valid timestamp" });
+    context.addIssue({
+      code: "custom",
+      message: "expected a valid timestamp",
+    });
     return z.NEVER;
   }
   return parsed;
@@ -39,6 +43,7 @@ const UserPlanRowSchema = z
     plan_label: z.string().min(1),
     rate_card: z.string().min(1).nullable(),
     allowed_operations: z.array(z.string().min(1)),
+    operation_access: z.enum(["all", "none", "listed"]),
     credit_allowance_amount: decimal.nullable(),
     credit_allowance_priority: z.number().int().nonnegative().nullable(),
     credit_allowance_reset_unit: z
@@ -76,7 +81,10 @@ const UserPlanRowSchema = z
       (row.credit_policy_type === "prepaid" && row.credit_limit !== null) ||
       (row.credit_policy_type === "credit_line" && row.credit_limit === null)
     ) {
-      context.addIssue({ code: "custom", message: "credit policy fields are inconsistent" });
+      context.addIssue({
+        code: "custom",
+        message: "credit policy fields are inconsistent",
+      });
     }
   });
 
@@ -151,7 +159,9 @@ const QuotaEventRowSchema = z
     threshold_percent: z.number().finite().min(0).max(100).nullable(),
     idempotency_key: z.string().min(1),
     usage_charge_id: postgresUuid.nullable(),
-    created_at: timestamp.transform((value) => value.toISOString()),
+    created_at: z
+      .union([z.string().min(1), z.date()])
+      .transform((value) => (value instanceof Date ? value.toISOString() : utcTimestamp(value))),
   })
   .strict();
 

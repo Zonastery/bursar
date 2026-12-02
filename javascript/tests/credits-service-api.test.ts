@@ -210,12 +210,13 @@ describe("administrative credit mutations", () => {
       idempotencyKey: "refund-clawback-1",
     });
 
-    expect(addCredits).toHaveBeenCalledWith("user-1", new Decimal("-12.345678"), {
+    expect(addCredits).toHaveBeenCalledWith("user-1", expect.any(Decimal), {
       type: "refund_clawback",
       metadata: { providerRefundId: "refund-1" },
       bucket: "purchased",
       idempotencyKey: "refund-clawback-1",
     });
+    expect(addCredits.mock.calls[0]?.[1].toString()).toBe("-12.345678");
     expect(result.amount.toString()).toBe("-12.345678");
     expect(events).toEqual([{ type: "credits.deducted", amount: result.amount }]);
   });
@@ -248,11 +249,12 @@ describe("administrative credit mutations", () => {
     });
 
     expect(refundCredits).toHaveBeenCalledWith("usage-entry-1", {
-      amount: new Decimal("2.345678"),
+      amount: expect.any(Decimal),
       reason: "provider partial refund",
       metadata: { providerRefundId: "provider-refund-1" },
       idempotencyKey: "refund-operation-1",
     });
+    expect(refundCredits.mock.calls[0]?.[1].amount.toString()).toBe("2.345678");
     expect(result.amount.toString()).toBe("2.345678");
     expect(events).toEqual(["credits.refunded"]);
   });
