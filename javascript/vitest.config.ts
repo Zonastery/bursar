@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["tests/**/*.test.ts", "../tests/parity/run_parity.ts"],
+    include: ["tests/**/*.test.ts"],
     globalSetup: ["tests/global-setup.ts"],
     testTimeout: 30000,
     // store-integration.test.ts and security-rls.test.ts each open their own
@@ -22,9 +22,6 @@ export default defineConfig({
     fileParallelism: false,
     pool: "forks",
     maxWorkers: 1,
-    // config-parity.test.ts imports a fixture from config.test.ts; keep each
-    // test file's module graph isolated so the fixture file is still
-    // collected as a test suite when Vitest loads it separately.
     isolate: true,
     coverage: {
       provider: "v8",
@@ -35,8 +32,14 @@ export default defineConfig({
       exclude: [
         "src/index.ts",
         "src/node.ts",
+        // The browser entrypoint is only a public re-export, and the CLI is
+        // exercised as a packaged child process by cli-package.test.ts, which
+        // Vitest's in-process coverage cannot instrument.
+        "src/browser.ts",
+        "src/cli.ts",
         "src/metrics.ts",
-        "src/providers",
+        // Vitest 5 uses picomatch matching, so directory exclusions need a glob.
+        "src/providers/**",
         // Abstract capability surface; concrete stores are covered instead.
         "src/credits/store.ts",
       ],

@@ -1,3 +1,4 @@
+import { ratedMeasures, ratedDimensions, callerMetadata } from "./rated-wire.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { retryBursarOperation } from "../retry.js";
@@ -30,6 +31,7 @@ import type {
   DeductionSuccess,
   LeaseSuccess,
   ReleaseResult,
+  GetUserPlanResult,
 } from "./types/index.js";
 
 export class CreditLeaseWorkflow {
@@ -52,12 +54,13 @@ export class CreditLeaseWorkflow {
     userId: string,
     operationType: string,
     billingModeOverride?: BillingMode | null,
+    planSnapshot?: GetUserPlanResult,
   ): Promise<{
     billingMode: BillingMode;
     floor: Decimal;
     maxConcurrent: number | null;
   }> {
-    const plan = await this.store.getUserPlan(userId);
+    const plan = planSnapshot ?? (await this.store.getUserPlan(userId));
     const creditPolicy = plan.planId == null ? null : plan.creditPolicy;
     const planMode: BillingMode =
       plan.planId == null
@@ -94,8 +97,13 @@ export class CreditLeaseWorkflow {
     metricsOrAmount: MetricsOrAmount,
     userId?: string | null,
     leaseId?: string | null,
-  ): Promise<{ amount: Decimal; model: string | null }> {
-    return this.catalogRuntime.costOf(metricsOrAmount, userId, leaseId);
+    planSnapshot?: GetUserPlanResult,
+  ): Promise<{
+    amount: Decimal;
+    model: string | null;
+    catalogVersion: number | null;
+  }> {
+    return this.catalogRuntime.costOf(metricsOrAmount, userId, leaseId, planSnapshot);
   }
 
   /**
@@ -109,6 +117,16 @@ export class CreditLeaseWorkflow {
     metricsOrAmount: MetricsOrAmount,
     options: ReserveOptions,
   ): Promise<LeaseSuccess> {
+    return this.catalogRuntime.withFreshQuote(() =>
+      this.reserveOnce(userId, metricsOrAmount, options),
+    );
+  }
+
+  private async reserveOnce(
+    userId: string,
+    metricsOrAmount: MetricsOrAmount,
+    options: ReserveOptions,
+  ): Promise<LeaseSuccess> {
     rejectNativeCreditAmount(metricsOrAmount);
     const leaseIdempotencyKey = requireStableKey(options?.idempotencyKey);
     await this.maybeLazyExpire(userId);
@@ -118,28 +136,34 @@ export class CreditLeaseWorkflow {
     });
     const operationType =
       options.operationType ?? (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation);
+    if (!isAmount(metricsOrAmount) && operationType !== metricsOrAmount.operation) {
+      throw new TypeError("operationType must match the usage metrics operation");
+    }
+    const plan = await this.store.getUserPlan(userId);
     const expectedPolicy = await this.expectedAdmissionPolicy(
       userId,
       operationType,
       options.billingMode,
+      plan,
     );
-    const priced = await this.costOf(metricsOrAmount, userId);
+    const priced = await this.costOf(metricsOrAmount, userId, null, plan);
     const amount = priced.amount;
     const model = priced.model ?? options.model ?? null;
     const ttlSeconds = options.ttl != null ? options.ttl : this.defaultTtl;
     const feature = options.feature ?? null;
-    const measures = isAmount(metricsOrAmount) ? {} : { ...(metricsOrAmount.measures ?? {}) };
-    const dimensions = isAmount(metricsOrAmount) ? {} : { ...(metricsOrAmount.dimensions ?? {}) };
+    const measures = isAmount(metricsOrAmount) ? {} : ratedMeasures(metricsOrAmount.measures);
+    const dimensions = isAmount(metricsOrAmount) ? {} : ratedDimensions(metricsOrAmount.dimensions);
     const region = z.string().safeParse(dimensions.region).data ?? null;
 
     const result = await this.store.createLease(userId, amount, operationType, {
       idempotencyKey: leaseIdempotencyKey,
+      expectedPricing: this.catalogRuntime.expectedPricing(plan, priced.catalogVersion),
       billingMode: expectedPolicy.billingMode,
       floor: expectedPolicy.floor,
       maxConcurrent: expectedPolicy.maxConcurrent,
       ttlSeconds,
       model,
-      metadata: options.metadata,
+      metadata: callerMetadata(options.metadata),
       feature,
       region,
       measures,
@@ -198,31 +222,19 @@ export class CreditLeaseWorkflow {
         : requireStableKey(options.idempotencyKey);
     const feature = options?.feature ?? null;
     const { amount, model } = await this.costOf(metricsOrAmount, userId, leaseId);
-    const measures = isAmount(metricsOrAmount) ? {} : { ...(metricsOrAmount.measures ?? {}) };
-    const dimensions = isAmount(metricsOrAmount) ? {} : { ...(metricsOrAmount.dimensions ?? {}) };
+    const measures = isAmount(metricsOrAmount) ? {} : ratedMeasures(metricsOrAmount.measures);
+    const dimensions = isAmount(metricsOrAmount) ? {} : ratedDimensions(metricsOrAmount.dimensions);
     const region = z.string().safeParse(dimensions.region).data ?? null;
 
     // Build ledger metadata with caller fields first and protected system fields last.
-    const txMeta: CreditMetadata = {};
-    if (isAmount(metricsOrAmount)) {
-      if (options?.metadata) {
-        for (const [k, v] of Object.entries(options.metadata)) {
-          if (v != null) txMeta[k] = v;
-        }
-      }
-      if (idempotencyKey) txMeta["idempotencyKey"] = idempotencyKey;
-    } else {
-      if (options?.metadata) {
-        for (const [k, v] of Object.entries(options.metadata)) {
-          if (v != null) txMeta[k] = v;
-        }
-      }
+    const txMeta: CreditMetadata = callerMetadata(options?.metadata, !isAmount(metricsOrAmount));
+    if (!isAmount(metricsOrAmount)) {
       txMeta["operation"] = metricsOrAmount.operation;
-      txMeta["measures"] = { ...(metricsOrAmount.measures ?? {}) };
-      txMeta["dimensions"] = { ...(metricsOrAmount.dimensions ?? {}) };
-      txMeta["breakdownTotal"] = amount.toString();
-      if (idempotencyKey) txMeta["idempotencyKey"] = idempotencyKey;
+      txMeta["measures"] = measures;
+      txMeta["dimensions"] = dimensions;
+      txMeta["breakdownTotal"] = amount.toFixed(6);
     }
+    txMeta["idempotency_key"] = idempotencyKey;
 
     const result = await this.store.settleLease(userId, leaseId, amount, {
       idempotencyKey,
@@ -276,7 +288,10 @@ export class CreditLeaseWorkflow {
     this.logger.debug("[CreditsService] release", { leaseId });
     const result = await this.store.releaseLease(userId, leaseId);
     if (result.released) {
-      this.logger.info("[CreditsService] lease released", { leaseId, reason: result.reason });
+      this.logger.info("[CreditsService] lease released", {
+        leaseId,
+        reason: result.reason,
+      });
       this.emit("credits.reservation_released", userId, {
         leaseId,
         reason: result.reason,
@@ -310,6 +325,13 @@ export class CreditLeaseWorkflow {
     options?: CanAffordOptions,
   ): Promise<CanAffordResult> {
     rejectNativeCreditAmount(metricsOrAmount);
+    if (
+      !isAmount(metricsOrAmount) &&
+      options?.operationType != null &&
+      options.operationType !== metricsOrAmount.operation
+    ) {
+      throw new TypeError("operationType must match the usage metrics operation");
+    }
     await this.maybeLazyExpire(userId);
     const feature = options?.feature ?? null;
     const { amount: worstCase } = await this.costOf(metricsOrAmount, userId);
@@ -318,7 +340,7 @@ export class CreditLeaseWorkflow {
     try {
       expectedPolicy = await this.expectedAdmissionPolicy(
         userId,
-        options?.operationType ?? "usage",
+        options?.operationType ?? (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation),
         options?.billingMode,
       );
     } catch {
@@ -406,7 +428,14 @@ export class CreditLeaseWorkflow {
     try {
       ({ result: workResult, actual } = await options.doWork());
     } catch (err) {
-      await operation.release();
+      try {
+        await operation.release();
+      } catch (releaseError) {
+        this.logger.error("[CreditsService] failed to release lease after work failed", {
+          leaseId: operation.leaseId,
+          error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+        });
+      }
       throw err;
     }
 
@@ -422,7 +451,8 @@ export class CreditLeaseWorkflow {
    * Begin a replay-safe billable operation that can span framework callbacks.
    *
    * The operation key is namespaced into distinct reserve and settle keys, so
-   * replaying the whole lifecycle cannot acquire a second hold.
+   * replaying acquisition cannot acquire a second hold. These keys do not
+   * deduplicate the caller's work or its external effects.
    */
   async beginBilledOperation(
     userId: string,

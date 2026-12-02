@@ -1,4 +1,5 @@
 import { Decimal } from "decimal.js";
+import { PricingDecimal } from "../src/pricing-decimal.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { makeCostBreakdown } from "../src/breakdown.js";
@@ -101,7 +102,7 @@ describe("CreditsService mirror regressions", () => {
 
     expect(createLease).toHaveBeenCalledWith(
       "user-1",
-      new Decimal(10),
+      new PricingDecimal(10),
       "usage",
       expect.objectContaining({
         idempotencyKey: "job:42:reserve",
@@ -111,7 +112,7 @@ describe("CreditsService mirror regressions", () => {
     expect(settleLease).toHaveBeenCalledWith(
       "user-1",
       "lease-1",
-      new Decimal(8),
+      new PricingDecimal(8),
       expect.objectContaining({
         idempotencyKey: "job:42:settle",
       }),
@@ -136,6 +137,7 @@ describe("CreditsService mirror regressions", () => {
         catalogVersion: null,
         rateCard: null,
       }),
+      getActiveCatalog: vi.fn().mockResolvedValue(null),
       deductWithAllowance,
       listQuotaEvents: vi.fn().mockResolvedValue([]),
     });
@@ -160,7 +162,7 @@ describe("CreditsService mirror regressions", () => {
 
     expect(deductWithAllowance).toHaveBeenCalledWith(
       "user-1",
-      new Decimal(0),
+      new PricingDecimal(0),
       expect.objectContaining({ operation: "free_operation" }),
     );
     if (result.error !== null) throw new Error(result.error);
@@ -168,4 +170,66 @@ describe("CreditsService mirror regressions", () => {
     expect(result.balanceAfter.eq(25)).toBe(true);
     expect(events).toEqual([expect.objectContaining({ amount: new Decimal(0) })]);
   });
+});
+
+describe("flat job convenience", () => {
+  it.each([false, true])(
+    "uses the pinned revision's declared jobs measure: %s",
+    async (declared) => {
+      const { PricingEngine } = await import("../src/engine.js");
+      const operation = declared
+        ? { measures: { jobs: { unit: "job" } }, charge: { type: "flat", amount: "2" } }
+        : { charge: { type: "flat", amount: "2" } };
+      const config = {
+        version: 1,
+        catalog: { default_plan: "free" },
+        pricing: {
+          operations: {
+            job: operation,
+          },
+        },
+        plans: { free: { display_name: "Free", allowed_operations: ["job"] } },
+      };
+      const deductWithAllowance = vi.fn().mockResolvedValue({
+        error: null,
+        amount: new Decimal(2),
+        allowanceConsumed: new Decimal(0),
+        balanceAfter: new Decimal(8),
+        idempotent: false,
+        bucketBreakdown: null,
+      });
+      const store = testStore({
+        getUserPlan: vi
+          .fn()
+          .mockResolvedValue({ planId: "plan-1", catalogVersion: 7, rateCard: "standard" }),
+        getCatalogRevision: vi.fn().mockResolvedValue({ config }),
+        listQuotaEvents: vi.fn().mockResolvedValue([]),
+        deductWithAllowance,
+      });
+      const credits = new CreditsService(
+        store,
+        PricingEngine.fromDict({
+          ...config,
+          pricing: {
+            operations: {
+              job: { measures: { jobs: { unit: "job" } }, charge: { type: "flat", amount: "2" } },
+            },
+          },
+        }),
+      );
+      await credits.deductFlatJob("user-1", "job", { idempotencyKey: "job-1" });
+      expect(deductWithAllowance).toHaveBeenCalledWith(
+        "user-1",
+        new PricingDecimal(2),
+        expect.objectContaining({ measures: declared ? { jobs: "1" } : {} }),
+      );
+      await expect(
+        credits.deduct(
+          "user-1",
+          { operation: "job", measures: { arbitrary: 1 } },
+          { idempotencyKey: "job-2" },
+        ),
+      ).rejects.toThrow(/undeclared measures/);
+    },
+  );
 });

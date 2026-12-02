@@ -15,6 +15,7 @@ from bursar.credits.postgres.repositories.schemas import (
     BalanceRow,
     GrantProgramAwardRow,
 )
+from bursar.expr import quantize_money
 
 
 class BalanceRepository:
@@ -97,7 +98,7 @@ class BalanceRepository:
             {
                 "entry_id": row.get("entry_id"),
                 "user_id": user_id,
-                "amount": amount,
+                "amount": str(quantize_money(amount_dec)) if error_code is None else amount,
                 "new_balance": row.get("balance_after"),
                 "lifetime_purchased": lifetime_purchased,
                 "bucket": resolved_bucket if amount_dec > 0 else None,

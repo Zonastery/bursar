@@ -21,7 +21,10 @@ type CatalogServiceOptions struct {
 // the database-authoritative catalog revision. Catalog writes remain atomic
 // database RPCs exposed through CreditStore.
 type CatalogService struct {
-	store CreditStore
+	store                         CreditStore
+	storefrontProviders           []string
+	storefrontProvidersConfigured bool
+	storefrontEnvironment         ProviderEnvironment
 
 	mu             sync.RWMutex
 	refreshMu      sync.Mutex
@@ -48,10 +51,12 @@ func NewCatalogServiceWithOptions(store CreditStore, options CatalogServiceOptio
 	if options.CacheTTL < 0 {
 		return nil, NewError("catalog cache TTL must not be negative", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
-	return &CatalogService{
+	service := &CatalogService{
 		store: store, versionEngines: make(map[int]*PricingEngine),
 		cacheTTL: options.CacheTTL, now: time.Now,
-	}, nil
+	}
+	service.storefrontEnvironment = ProviderEnvironment(service.providerEnvironment())
+	return service, nil
 }
 
 // GetActive returns the currently active persisted catalog revision, if any.
@@ -158,16 +163,26 @@ func (s *CatalogService) GetConfig(ctx context.Context) (*BursarConfig, error) {
 	if revision == nil {
 		return nil, NewError("no active Bursar catalog is available", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
 	}
-	return LoadConfigFromMap(revision.Config)
+	return LoadConfigFromMapWithEnvironment(revision.Config, s.providerEnvironment())
 }
 
 // PublicView projects the active catalog into a provider-safe product surface.
-func (s *CatalogService) PublicView(ctx context.Context) (PublicCatalog, error) {
+func (s *CatalogService) PublicView(ctx context.Context, options ...PublicCatalogOptions) (PublicCatalog, error) {
+	if len(options) > 1 {
+		return PublicCatalog{}, newConfigError("public view accepts at most one options value", nil)
+	}
 	config, err := s.GetConfig(ctx)
 	if err != nil {
 		return PublicCatalog{}, err
 	}
-	return ProjectPublicCatalog(config), nil
+	scope := PublicCatalogOptions{At: time.Now()}
+	if len(options) > 0 {
+		scope = options[0]
+		if scope.At.IsZero() {
+			scope.At = time.Now()
+		}
+	}
+	return projectPublicCatalog(config, &scope, s.storefrontEnvironment, s.storefrontProviders, s.storefrontProvidersConfigured), nil
 }
 
 // Engine returns the current exact pricing engine after Load or Refresh.
@@ -191,29 +206,72 @@ func (s *CatalogService) CalculateForUser(ctx context.Context, userID string, me
 	if s == nil || s.store == nil {
 		return CostBreakdown{}, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
+	breakdown, _, err := s.quoteForUser(ctx, userID, metrics)
+	return breakdown, err
+}
+
+func (s *CatalogService) quoteForUser(ctx context.Context, userID string, metrics UsageMetrics) (CostBreakdown, *ExpectedPricing, error) {
+	_, breakdown, expected, err := s.quoteForUserWithMetrics(ctx, userID, func(*PricingEngine) UsageMetrics { return metrics })
+	return breakdown, expected, err
+}
+
+// quoteForUserWithMetrics chooses metrics and prices them against the same
+// captured plan and catalog. Flat jobs need the catalog to determine whether
+// their operation declares the jobs measure.
+func (s *CatalogService) quoteForUserWithMetrics(ctx context.Context, userID string, buildMetrics func(*PricingEngine) UsageMetrics) (UsageMetrics, CostBreakdown, *ExpectedPricing, error) {
 	plan, err := s.store.GetUserPlan(ctx, userID)
 	if err != nil {
-		return CostBreakdown{}, err
+		return UsageMetrics{}, CostBreakdown{}, nil, err
 	}
 	if plan.CatalogVersion == nil {
 		if err := s.RefreshIfStale(ctx); err != nil {
-			return CostBreakdown{}, err
+			return UsageMetrics{}, CostBreakdown{}, nil, err
 		}
 	}
-	engine, err := s.engineForVersion(ctx, plan.CatalogVersion)
-	if err != nil {
-		return CostBreakdown{}, err
+	var engine *PricingEngine
+	var version int
+	if plan.CatalogVersion == nil {
+		// Read the active engine and its revision together; a concurrent refresh
+		// must never pair an old price with a new revision number.
+		s.mu.RLock()
+		engine = s.engine
+		if s.revision != nil {
+			version = s.revision.Version
+		}
+		s.mu.RUnlock()
+		if engine == nil || version == 0 {
+			return UsageMetrics{}, CostBreakdown{}, nil, NewError("catalog is not loaded", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
+		}
+	} else {
+		version = *plan.CatalogVersion
+		engine, err = s.engineForVersion(ctx, plan.CatalogVersion)
+		if err != nil {
+			return UsageMetrics{}, CostBreakdown{}, nil, err
+		}
 	}
+	metrics := buildMetrics(engine)
+	if err := validateRatedWire(metrics); err != nil {
+		return UsageMetrics{}, CostBreakdown{}, nil, err
+	}
+	var breakdown CostBreakdown
 	if plan.RateCard == "" {
-		return engine.Calculate(metrics)
+		breakdown, err = engine.Calculate(metrics)
+	} else {
+		breakdown, err = engine.Calculate(metrics, PricingOptions{RateCard: plan.RateCard})
 	}
-	return engine.Calculate(metrics, PricingOptions{RateCard: plan.RateCard})
+	if err != nil {
+		return UsageMetrics{}, CostBreakdown{}, nil, err
+	}
+	return metrics, breakdown, &ExpectedPricing{PlanID: plan.PlanID, CatalogVersion: version}, nil
 }
 
 // CalculateForLease prices settlement metrics from the catalog/plan snapshot
 // captured when the lease was admitted. This prevents a mid-flight catalog or
 // plan change from changing the final price.
 func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID string, metrics UsageMetrics) (CostBreakdown, error) {
+	if err := validateRatedWire(metrics); err != nil {
+		return CostBreakdown{}, err
+	}
 	if s == nil || s.store == nil {
 		return CostBreakdown{}, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
@@ -223,6 +281,9 @@ func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID 
 	}
 	if pricingContext == nil {
 		return CostBreakdown{}, NewError("lease pricing context was not found", ErrorOptions{Code: ErrorCodeLeaseNotFound, Category: ErrorCategoryNotFound})
+	}
+	if pricingContext.OperationType != "" && metrics.Operation != pricingContext.OperationType {
+		return CostBreakdown{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "usage operation must match reserved operation")
 	}
 	version := pricingContext.CatalogVersion
 	engine, err := s.engineForVersion(ctx, &version)
@@ -260,7 +321,7 @@ func (s *CatalogService) engineForVersion(ctx context.Context, version *int) (*P
 			Details:  map[string]any{"catalog_version": *version},
 		})
 	}
-	config, err := LoadConfigFromMap(revision.Config)
+	config, err := LoadConfigFromMapWithEnvironment(revision.Config, s.providerEnvironment())
 	if err != nil {
 		return nil, err
 	}
@@ -284,11 +345,11 @@ func (s *CatalogService) PublishDraft(ctx context.Context, config map[string]any
 	if s == nil || s.store == nil {
 		return "", NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
-	parsed, err := LoadConfigFromMap(config)
+	parsed, err := LoadConfigFromMapWithEnvironment(config, s.providerEnvironment())
 	if err != nil {
 		return "", err
 	}
-	return s.store.PublishCatalogDraft(ctx, CanonicalParsedBursarConfigDict(parsed), label)
+	return s.store.PublishCatalogDraft(ctx, scopeScalarProviderBindings(CanonicalParsedBursarConfigDict(parsed), s.providerEnvironment()), label)
 }
 
 // Activate makes one existing revision active with the catalog-defined rollout
@@ -315,11 +376,11 @@ func (s *CatalogService) PublishAndActivate(ctx context.Context, config map[stri
 	if s == nil || s.store == nil {
 		return "", NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
-	parsed, err := LoadConfigFromMap(config)
+	parsed, err := LoadConfigFromMapWithEnvironment(config, s.providerEnvironment())
 	if err != nil {
 		return "", err
 	}
-	result, err := s.store.PublishAndActivateCatalog(ctx, CanonicalParsedBursarConfigDict(parsed), label, rollout)
+	result, err := s.store.PublishAndActivateCatalog(ctx, scopeScalarProviderBindings(CanonicalParsedBursarConfigDict(parsed), s.providerEnvironment()), label, rollout)
 	if err != nil {
 		return result, err
 	}
@@ -351,7 +412,7 @@ func (s *CatalogService) ApplyDueChanges(ctx context.Context, limit int) (int, e
 }
 
 func (s *CatalogService) install(revision *CatalogRevision) error {
-	config, err := LoadConfigFromMap(revision.Config)
+	config, err := LoadConfigFromMapWithEnvironment(revision.Config, s.providerEnvironment())
 	if err != nil {
 		return err
 	}
@@ -368,4 +429,12 @@ func (s *CatalogService) install(revision *CatalogRevision) error {
 	s.loadedAt = s.now().UTC()
 	s.mu.Unlock()
 	return nil
+}
+
+// providerEnvironment returns the store's bound namespace for publication.
+func (s *CatalogService) providerEnvironment() string {
+	if bound, ok := s.store.(interface{ ProviderEnvironment() ProviderEnvironment }); ok {
+		return string(bound.ProviderEnvironment())
+	}
+	return ""
 }

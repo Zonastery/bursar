@@ -148,6 +148,8 @@ class TeamRepository:
         idempotency_key: str,
         operation: str,
         metadata: str,
+        expected_plan_id: str | None = None,
+        expected_revision_no: int | None = None,
     ) -> TeamDeductionRow:
         """Deduct credits from a team's balance on behalf of a member.
 
@@ -169,7 +171,8 @@ class TeamRepository:
         validate_non_empty(operation, "operation")
         rows = self._callproc(
             "deduct_team",
-            [team_id, user_id, amount, idempotency_key, operation, metadata],
+            [team_id, user_id, amount, idempotency_key, operation, metadata]
+            + ([expected_plan_id, expected_revision_no] if expected_revision_no is not None else []),
         )
         row = validate_row(
             TeamDeductionRpcRow,
@@ -194,4 +197,5 @@ class TeamRepository:
                 "error": row.error_code,
             },
             "TeamRepository.deduct_team",
+            indeterminate=row.error_code is None,
         )

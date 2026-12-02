@@ -152,6 +152,11 @@ export interface GrantSubscriptionCycleOptions {
 
 export interface RunBilledOptions<T> {
   estimate: MetricsOrAmount;
+  /**
+   * Performs the billable work. A repeated invocation of runBilled can call
+   * this again even with the same operationKey; make external effects
+   * idempotent separately.
+   */
   doWork: () => Promise<{ result: T; actual: MetricsOrAmount }>;
   operationType?: string;
   billingMode?: BillingMode | null;

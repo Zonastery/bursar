@@ -4,16 +4,17 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-from bursar.config import BursarConfig
+from bursar.config.types import public_config_json_schema
 
 _ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _ROOT.parent
+_SQL_DIR = _ROOT / "src" / "bursar" / "sql"
 OUTPUT = _REPO_ROOT / "docs" / "pricing-config.schema.json"
 JAVASCRIPT_OUTPUT = _REPO_ROOT / "javascript" / "src" / "generated" / "pricing-config.schema.json"
 GO_OUTPUT = _REPO_ROOT / "golang" / "internal" / "config" / "pricing-config.schema.json"
-SQL_OUTPUT = _ROOT / "src" / "bursar" / "sql" / "001_schema_and_types.sql"
 SQL_SCHEMA_BEGIN = "-- BEGIN GENERATED CATALOG SHAPE SCHEMA"
 SQL_SCHEMA_END = "-- END GENERATED CATALOG SHAPE SCHEMA"
 
@@ -24,7 +25,9 @@ _SHAPE_KEYS = {
     "const",
     "enum",
     "items",
+    "minProperties",
     "oneOf",
+    "propertyNames",
     "required",
     "type",
 }
@@ -65,22 +68,8 @@ $function$;
 {SQL_SCHEMA_END}"""
 
 
-def replace_sql_shape_schema(schema: dict[str, object]) -> None:
-    source = SQL_OUTPUT.read_text(encoding="utf-8")
-    start = source.index(SQL_SCHEMA_BEGIN)
-    end = source.index(SQL_SCHEMA_END, start) + len(SQL_SCHEMA_END)
-    rendered = source[:start] + render_sql_shape_schema(schema) + source[end:]
-    SQL_OUTPUT.write_text(rendered, encoding="utf-8")
-
-
 def main() -> None:
-    schema = BursarConfig.model_json_schema()
-    schema.setdefault("$schema", "https://json-schema.org/draft/2020-12/schema")
-    schema.setdefault("$id", "https://zonastery.github.io/bursar/pricing-config.schema.json")
-    schema.setdefault(
-        "$comment",
-        "Structural schema. Run `bursar config validate` for cross-reference and pricing semantics.",
-    )
+    schema = public_config_json_schema()
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     rendered = json.dumps(schema, indent=2) + "\n"
     OUTPUT.write_text(rendered, encoding="utf-8")
@@ -88,8 +77,14 @@ def main() -> None:
     JAVASCRIPT_OUTPUT.write_text(rendered, encoding="utf-8")
     GO_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     GO_OUTPUT.write_text(rendered, encoding="utf-8")
-    replace_sql_shape_schema(schema)
-    print(f"Wrote {OUTPUT}")
+
+    migration = _SQL_DIR / "001_schema_and_types.sql"
+    sql = migration.read_text(encoding="utf-8")
+    start = sql.index(SQL_SCHEMA_BEGIN)
+    end = sql.index(SQL_SCHEMA_END, start) + len(SQL_SCHEMA_END)
+    migration.write_text(sql[:start] + render_sql_shape_schema(schema) + sql[end:], encoding="utf-8")
+
+    sys.stdout.write(f"Wrote {OUTPUT}, {JAVASCRIPT_OUTPUT}, and {GO_OUTPUT}\n")
 
 
 if __name__ == "__main__":

@@ -283,10 +283,17 @@ describe("instrumented Bursar boundaries", () => {
 
     await client.query("SELECT 1");
     await client.query("SELECT * FROM bursar.post_credit($1)", ["private-id"]);
+    await client.query(
+      "SELECT entry_id, created_at::text AS created_at FROM bursar.list_ledger($1)",
+      ["private-id"],
+    );
+    await client.query("SELECT * FROM bursar.credit_ledger_entries");
 
     expect(instrumentation.operations).toEqual([
       { operation: "postgres.query", attributes: { "bursar.backend": "postgres" } },
       { operation: "postgres.rpc", attributes: { "bursar.backend": "postgres" } },
+      { operation: "postgres.rpc", attributes: { "bursar.backend": "postgres" } },
+      { operation: "postgres.query", attributes: { "bursar.backend": "postgres" } },
     ]);
     expect(
       expectedOperations.filter((operation) => operation.startsWith("postgres.")).sort(),

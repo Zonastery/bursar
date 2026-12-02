@@ -28,6 +28,7 @@ export { projectPublicCatalog } from "./catalog.js";
 export type {
   PublicCatalog,
   PublicCatalogOffer,
+  PublicCatalogScope,
   PublicCatalogPlan,
   PublicCatalogWindow,
 } from "./catalog.js";
@@ -45,6 +46,7 @@ export {
   ExpressionError,
   FeatureNotEntitledError,
   ImportError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
   LeaseExpiredError,
   LeaseNotFoundError,
@@ -53,6 +55,7 @@ export {
   ProviderCapabilityNotSupportedError,
   ProviderResponseError,
   CatalogNotLoadedError,
+  StaleQuoteError,
   RefundError,
   QuotaExceededError,
   StoreError,
@@ -177,7 +180,12 @@ export type {
 } from "./credits/types/index.js";
 
 // Store options
-export type { CreateLeaseOptions, CreateTeamOptions, SettleLeaseOptions } from "./credits/store.js";
+export type {
+  CreateLeaseOptions,
+  CreateTeamOptions,
+  DeductTeamStoreOptions,
+  SettleLeaseOptions,
+} from "./credits/store.js";
 export type {
   AddCreditsOptions,
   BeginBilledOperationOptions,
@@ -204,6 +212,7 @@ export { CreditStore } from "./credits/store.js";
 export { PostgresStore } from "./credits/postgres/store.js";
 export type { PostgresStoreOptions } from "./credits/postgres/store.js";
 export type { PostgresConnectionOptions } from "./shared/postgres-client.js";
+export { resolveProviderId } from "./config/parse-commerce.js";
 export { PROVIDER_ENVIRONMENTS } from "./providers/environment.js";
 export type { ProviderEnvironment } from "./providers/environment.js";
 
