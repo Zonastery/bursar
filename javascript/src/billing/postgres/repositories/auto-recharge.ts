@@ -142,7 +142,7 @@ const ATTEMPT_TRANSITION_PATHS = new Map<
   [
     "submitted",
     attemptTransitions([
-      ["submitted", []],
+      ["submitted", ["submitted"]],
       ["processing", ["processing"]],
       ["succeeded", ["processing", "succeeded"]],
       ["failed", ["processing", "failed"]],
@@ -153,7 +153,7 @@ const ATTEMPT_TRANSITION_PATHS = new Map<
   [
     "processing",
     attemptTransitions([
-      ["processing", []],
+      ["processing", ["processing"]],
       ["succeeded", ["succeeded"]],
       ["failed", ["failed"]],
       ["unknown", ["unknown"]],
@@ -163,7 +163,7 @@ const ATTEMPT_TRANSITION_PATHS = new Map<
   [
     "unknown",
     attemptTransitions([
-      ["unknown", []],
+      ["unknown", ["unknown"]],
       ["processing", ["processing"]],
       ["succeeded", ["succeeded"]],
       ["failed", ["failed"]],
@@ -173,12 +173,14 @@ const ATTEMPT_TRANSITION_PATHS = new Map<
   [
     "action_required",
     attemptTransitions([
-      ["action_required", []],
+      ["action_required", ["action_required"]],
       ["processing", ["processing"]],
       ["succeeded", ["succeeded"]],
       ["failed", ["failed"]],
     ]),
   ],
+  ["succeeded", attemptTransitions([["succeeded", ["succeeded"]]])],
+  ["failed", attemptTransitions([["failed", ["failed"]]])],
 ]);
 
 function projectProfile(row: PostgresRow) {

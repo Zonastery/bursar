@@ -26,6 +26,7 @@ from bursar.billing.types import (
     BillingEventType,
     BillingInvoiceInfo,
     BillingOfferResult,
+    BillingPaymentInfo,
     BillingSubscriptionChangeInput,
     BillingSubscriptionInfo,
     BillingSubscriptionState,
@@ -966,3 +967,52 @@ def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() 
         None,
     ]
     assert all("active_catalog_revision" not in call.args[0] for call in execute.call_args_list)
+
+
+@pytest.mark.parametrize("provider", ["stripe", "dodo"])
+def test_noncycle_financial_document_is_recorded_without_subscription_mutation(provider: str) -> None:
+    store = MagicMock()
+    service = BillingService(store)
+    service._handle_subscription_renewed = MagicMock()
+    common = {
+        "provider": provider,
+        "event_id": "evt_noncycle",
+        "occurred_at": "2026-07-29T00:00:00Z",
+        "account_id": "00000000-0000-0000-0000-000000000001",
+        "subscription": BillingSubscriptionInfo(provider_subscription_id="sub_1", cycle_payment=False),
+    }
+    if provider == "stripe":
+        event = BillingEvent(
+            **common,
+            event_type=BillingEventType.invoice_paid,
+            invoice=BillingInvoiceInfo(
+                provider_invoice_id="in_1",
+                status="paid",
+                amount_paid_minor=100,
+                amount_due_minor=100,
+                currency="USD",
+            ),
+        )
+        result = service._handle_invoice_paid(event)
+        store.upsert_billing_payment.assert_not_called()
+    else:
+        event = BillingEvent(
+            **common,
+            event_type=BillingEventType.payment_succeeded,
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_1",
+                amount_minor=100,
+                tax_minor=0,
+                currency="USD",
+                purpose="subscription",
+                status="succeeded",
+            ),
+        )
+        result = service._handle_payment_succeeded(event)
+        store.upsert_billing_payment.assert_called_once()
+    assert result.handled
+    store.upsert_billing_invoice.assert_called_once()
+    service._handle_subscription_renewed.assert_not_called()
+    store.create_billing_credit_grant.assert_not_called()
+    store.grant_billing_credit.assert_not_called()
+    store.upsert_billing_subscription.assert_not_called()

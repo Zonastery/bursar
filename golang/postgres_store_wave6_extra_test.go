@@ -14,6 +14,17 @@ import (
 )
 
 func TestPostgresStoreScalarAndProjectionHelpers(t *testing.T) {
+	uuidBytes := [16]byte{0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe}
+	if got, ok := textValue(pgtype.UUID{Bytes: uuidBytes, Valid: true}); !ok || got != "12345678-90ab-cdef-1032-547698badcfe" {
+		t.Fatalf("textValue(valid UUID) = %q, %v", got, ok)
+	}
+	if _, ok := textValue(pgtype.UUID{}); ok {
+		t.Fatal("textValue(invalid UUID) returned a value")
+	}
+	if got, ok := textValue(MustAmount("1.25")); !ok || got != "1.25" {
+		t.Fatalf("textValue(Amount) = %q, %v", got, ok)
+	}
+
 	if row, err := rowRequired([]map[string]any{{"value": 1}}, "required"); err != nil || row["value"] != 1 {
 		t.Fatalf("rowRequired() = %#v, %v", row, err)
 	}
@@ -101,6 +112,7 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 		want  string
 	}{
 		{"string", "1.000001", "1.000001"},
+		{"amount", MustAmount("1.5"), "1.500000"},
 		{"json number", jsonNumber, "1.230000"},
 		{"bytes", []byte("3.25"), "3.250000"},
 		{"int", int64(4), "4.000000"},
@@ -124,6 +136,7 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 		want     string
 	}{
 		{"123", 2, "12300"},
+		{"-123", 2, "-12300"},
 		{"123", -2, "1.23"},
 		{"123", -5, "0.00123"},
 		{"-123", -2, "-1.23"},
@@ -200,9 +213,12 @@ func TestPostgresStoreListAndPayloadHelpers(t *testing.T) {
 			t.Errorf("stringSlice(%#v) accepted", value)
 		}
 	}
-	for _, value := range []any{[]float64{1, 2}, []any{float64(1), float32(2), int(3), int64(4), "5", []byte("6")}} {
+	if values, err := floatSlice(nil, "values"); err != nil || values != nil {
+		t.Fatalf("floatSlice(nil) = %#v, %v", values, err)
+	}
+	for _, value := range []any{[]float64{1, 2}, []any{float64(1), float32(2), int8(3), int16(4), int(5), int64(6), "7", []byte("8")}} {
 		got, err := floatSlice(value, "values")
-		if err != nil || len(got) != 2 && len(got) != 6 {
+		if err != nil || len(got) != 2 && len(got) != 8 {
 			t.Errorf("floatSlice(%#v) = %#v, %v", value, got, err)
 		}
 	}
@@ -313,6 +329,32 @@ func TestPostgresStoreProjectionAndPaginationBoundaries(t *testing.T) {
 func ptrTime(value time.Time) *time.Time { return &value }
 
 func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
+	ctx := context.Background()
+	validOptions := PostgresStoreOptions{TenantID: storageTestTenant, ProviderEnvironment: ProviderEnvironmentTest}
+	if _, err := NewPostgresStore(ctx, "postgres://unused", PostgresStoreOptions{TenantID: "invalid", ProviderEnvironment: ProviderEnvironmentTest}); err == nil {
+		t.Fatal("NewPostgresStore accepted invalid options")
+	}
+	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, PostgresStoreOptions{TenantID: "invalid", ProviderEnvironment: ProviderEnvironmentTest}); err == nil {
+		t.Fatal("NewPostgresStoreFromPool accepted invalid options")
+	}
+	poolAndURL := validOptions
+	poolAndURL.Pool = &pgxpool.Pool{}
+	if _, err := NewPostgresStore(ctx, "postgres://unused", poolAndURL); err == nil {
+		t.Fatal("NewPostgresStore accepted both a URL and a pool")
+	}
+	invalidRole := validOptions
+	invalidRole.Pool = &pgxpool.Pool{}
+	invalidRole.AccessRole = PostgresAccessRole("invalid")
+	if _, err := NewPostgresStore(ctx, "", invalidRole); err == nil {
+		t.Fatal("NewPostgresStore accepted an invalid access role")
+	}
+	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidRole); err == nil {
+		t.Fatal("NewPostgresStoreFromPool accepted an invalid access role")
+	}
+	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: storageTestTenant, ProviderEnvironment: ProviderEnvironment("invalid")}); err == nil {
+		t.Fatal("postgresStoreClientOptions accepted an invalid provider environment")
+	}
+
 	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: "bad", ProviderEnvironment: ProviderEnvironmentTest}); err == nil {
 		t.Fatal("invalid tenant accepted")
 	}

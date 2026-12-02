@@ -233,6 +233,18 @@ func TestPostgresCreditPersistenceSurface(t *testing.T) {
 	if charged.EntryID == "" || charged.UsageChargeID == "" {
 		t.Fatalf("deduction = %+v", charged)
 	}
+	receipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, "persist-deduct-"+userID, OperationReceiptCharge)
+	if err != nil || receipt == nil || receipt.UsageChargeID != charged.UsageChargeID || receipt.Charged == nil || !receipt.Charged.Equal(charged.Amount) {
+		t.Fatalf("charge receipt = %+v, error = %v", receipt, err)
+	}
+	missingReceipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, "unknown", OperationReceiptCharge)
+	if err != nil || missingReceipt != nil {
+		t.Fatalf("missing receipt = %+v, error = %v", missingReceipt, err)
+	}
+	otherReceipt, err := sdk.Credits.GetOperationReceipt(ctx, uuid.NewString(), "persist-deduct-"+userID, OperationReceiptCharge)
+	if err != nil || otherReceipt != nil {
+		t.Fatalf("other subject receipt = %+v, error = %v", otherReceipt, err)
+	}
 
 	ledger, err := sdk.Credits.ListLedgerEntries(ctx, userID, ListLedgerEntriesOptions{Limit: 10})
 	if err != nil || len(ledger.Items) < 2 {
@@ -250,6 +262,10 @@ func TestPostgresCreditPersistenceSurface(t *testing.T) {
 	lease, err := sdk.Credits.Reserve(ctx, userID, MustAmount("3"), ReserveOptions{OperationType: "completion", IdempotencyKey: "persist-lease-" + userID, TTL: time.Minute})
 	if err != nil || lease.LeaseID == "" {
 		t.Fatalf("reserve = %+v, error = %v", lease, err)
+	}
+	leaseReceipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, "persist-lease-"+userID, OperationReceiptLease)
+	if err != nil || leaseReceipt == nil || leaseReceipt.ReceiptID != lease.LeaseID || leaseReceipt.Status != "active" {
+		t.Fatalf("lease receipt = %+v, error = %v", leaseReceipt, err)
 	}
 	if _, err := sdk.Credits.Renew(ctx, userID, lease.LeaseID, 2*time.Minute); err != nil {
 		t.Fatalf("renew lease: %v", err)

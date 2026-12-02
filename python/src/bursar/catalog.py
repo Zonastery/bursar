@@ -34,6 +34,12 @@ class PublicCatalogQuantity(TypedDict):
     default: int
 
 
+class PublicCatalogAvailability(TypedDict):
+    starts_at: NotRequired[str]
+    ends_at: NotRequired[str]
+    regions: list[str]
+
+
 class PublicCatalogOffer(TypedDict):
     key: str
     type: Literal["subscription", "topup"]
@@ -42,6 +48,8 @@ class PublicCatalogOffer(TypedDict):
     sort_order: int
     price: PublicCatalogPrice
     billing_interval: NotRequired[PublicCatalogInterval]
+    trial: NotRequired[PublicCatalogInterval]
+    availability: NotRequired[PublicCatalogAvailability]
     credits_per_unit: NotRequired[str]
     quantity: NotRequired[PublicCatalogQuantity]
 
@@ -65,6 +73,7 @@ class PublicCatalogPlan(TypedDict):
     display_name: str
     description: NotRequired[str]
     rank: int
+    tier: int
     features: dict[str, FeatureValue]
     allowance: NotRequired[PublicCatalogAllowance]
     quotas: dict[str, PublicCatalogQuota]
@@ -120,7 +129,16 @@ def _offer(key: str, value: SubscriptionOffer | TopupOffer) -> PublicCatalogOffe
     }
     if value.description:
         result["description"] = value.description
+    if value.availability is not None:
+        availability: PublicCatalogAvailability = {"regions": list(value.availability.regions)}
+        if value.availability.starts_at is not None:
+            availability["starts_at"] = value.availability.starts_at.isoformat()
+        if value.availability.ends_at is not None:
+            availability["ends_at"] = value.availability.ends_at.isoformat()
+        result["availability"] = availability
     if isinstance(value, SubscriptionOffer):
+        if value.trial is not None:
+            result["trial"] = {"unit": value.trial.unit, "count": value.trial.count}
         result["billing_interval"] = {
             "unit": value.billing_interval.unit,
             "count": value.billing_interval.count,
@@ -177,7 +195,11 @@ def project_public_catalog(
             "key": key,
             "display_name": plan.display_name,
             "rank": plan.rank,
-            "features": dict(plan.features),
+            "tier": plan.tier,
+            "features": {
+                **{feature_key: feature.default for feature_key, feature in config.entitlements.features.items()},
+                **plan.features,
+            },
             "quotas": {
                 quota_key: {
                     "operation": quota.operation,

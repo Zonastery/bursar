@@ -447,6 +447,11 @@ async def _handle_invoice_paid(
     period_start = _build_start(sub) or _build_start_from_invoice(data)
     period_end = _build_end(sub) or _build_end_from_invoice(data)
     customer_id = _expandable_id(_value(data, "customer"))
+    missing = object()
+    billing_reason = _value(data, "billing_reason", missing)
+    cycle_payment = (
+        None if billing_reason is missing else billing_reason in ("subscription_create", "subscription_cycle")
+    )
     call_billing_event_sink(
         sink,
         BillingEvent(
@@ -459,7 +464,7 @@ async def _handle_invoice_paid(
             or _metadata(_value(sub, "metadata")).get("bursar_account_id"),
             customer=(BillingCustomerInfo(provider_customer_id=customer_id) if customer_id else None),
             subscription=_subscription_info(sub).model_copy(
-                update={"period_start": period_start, "period_end": period_end}
+                update={"period_start": period_start, "period_end": period_end, "cycle_payment": cycle_payment}
             ),
             invoice=BillingInvoiceInfo(
                 provider_invoice_id=require_provider_string(_value(data, "id"), "Stripe invoice.id"),

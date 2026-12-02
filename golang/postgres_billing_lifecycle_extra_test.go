@@ -207,6 +207,17 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	if paymentFailedWithSubscription.Action != "payment_failed_recorded" {
 		t.Fatalf("payment failed subscription result = %+v", paymentFailedWithSubscription)
 	}
+	staleFailedSubscription := *subscription
+	staleFailedSubscription.Refs = nil
+	stalePayment := process(BillingEvent{
+		EventID: "evt-" + runID + "-stale-payment-failed", Provider: "alpha", Type: BillingEventPaymentFailed,
+		OccurredAt: now.Add(time.Minute), AccountID: accountID,
+		Payment:      &BillingPayment{ProviderPaymentID: "pay-stale-failed-" + runID, Status: "failed", Currency: "USD", AmountMinor: 500, Purpose: "subscription"},
+		Subscription: &staleFailedSubscription,
+	})
+	if !stalePayment.Ignored {
+		t.Fatalf("stale payment failure result = %+v, want ignored", stalePayment)
+	}
 	outOfBounds := process(BillingEvent{EventID: "evt-" + runID + "-topup-out-of-bounds", Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(31 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-topup-out-of-bounds-" + runID, AmountMinor: 501, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}})
 	if outOfBounds.Action != "payment_succeeded_out_of_bounds" {
 		t.Fatalf("out-of-bounds top-up result = %+v", outOfBounds)
@@ -228,6 +239,53 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 
 	if _, err := store.ProcessBillingEvent(ctx, BillingEvent{EventID: "evt-" + runID + "-unsupported", Provider: "alpha", Type: BillingEventType("provider.private"), OccurredAt: now}, accountID); err == nil {
 		t.Fatal("unsupported lifecycle event was accepted")
+	}
+}
+
+func TestPostgresBillingLifecycleNoPersistenceBranches(t *testing.T) {
+	ctx := context.Background()
+	processor := postgresBillingLifecycle{store: &PostgresStore{}}
+
+	upcoming, err := processor.process(ctx, BillingEvent{Provider: "stripe", Type: BillingEventInvoiceUpcoming}, "")
+	if err != nil || !upcoming.Handled || !upcoming.Ignored {
+		t.Fatalf("invoice upcoming = %+v, %v", upcoming, err)
+	}
+
+	created, err := processor.process(ctx, BillingEvent{Provider: "stripe", Type: BillingEventInvoiceCreated}, "")
+	if err != nil || !created.Handled {
+		t.Fatalf("unassociated invoice created = %+v, %v", created, err)
+	}
+
+	nonCycle := false
+	paidWithoutCycle, err := processor.process(ctx, BillingEvent{
+		Provider: "stripe", Type: BillingEventInvoicePaid,
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-non-cycle", CyclePayment: &nonCycle},
+	}, "account-1")
+	if err != nil || !paidWithoutCycle.Handled {
+		t.Fatalf("non-cycle invoice paid = %+v, %v", paidWithoutCycle, err)
+	}
+
+	cycle := true
+	_, err = processor.process(ctx, BillingEvent{
+		Provider: "stripe", Type: BillingEventInvoicePaid,
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-cycle", CyclePayment: &cycle},
+	}, "account-1")
+	if err == nil {
+		t.Fatal("cycle invoice paid succeeded without a PostgreSQL client")
+	}
+
+	if _, err := processor.applySubscription(ctx, BillingEvent{}, "", "subscription_updated"); err == nil {
+		t.Fatal("subscription without an account was accepted")
+	}
+	if offer, err := processor.offerForEvent(ctx, BillingEvent{}, "", false); err != nil || offer != nil {
+		t.Fatalf("offer without subscription refs = %+v, %v", offer, err)
+	}
+	if _, err := processor.offerForEvent(ctx, BillingEvent{
+		Provider:     "stripe",
+		Subscription: &BillingSubscription{Refs: &ProviderRef{PriceID: "price-1"}},
+		Metadata:     map[string]any{"checkout_intent_id": 42},
+	}, "account-1", true); err == nil {
+		t.Fatal("offer resolution accepted a non-string checkout intent ID")
 	}
 }
 
@@ -358,6 +416,18 @@ func TestPostgresBillingLifecycleReturnsAccountResolutionError(t *testing.T) {
 	}, "account-1")
 	if err == nil || !strings.Contains(err.Error(), "invalid checkout intent") {
 		t.Fatalf("paymentSucceeded() invalid checkout-intent metadata error = %v", err)
+	}
+	_, err = processor.paymentSucceeded(context.Background(), BillingEvent{
+		Provider: "stripe",
+		Payment: &BillingPayment{
+			ProviderPaymentID: "pay-invalid-attempt",
+			Purpose:           "credit_topup",
+			Refs:              &ProviderRef{PriceID: "price-1"},
+		},
+		Metadata: map[string]any{"auto_recharge_attempt_id": 42},
+	}, "account-1")
+	if err == nil || !strings.Contains(err.Error(), "invalid recharge attempt") {
+		t.Fatalf("paymentSucceeded() invalid recharge-attempt metadata error = %v", err)
 	}
 	if err := processor.updateCheckoutFromEvent(context.Background(), BillingEvent{
 		Metadata: map[string]any{"checkout_intent_id": "not-a-uuid"},

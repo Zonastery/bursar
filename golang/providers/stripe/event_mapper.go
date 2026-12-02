@@ -284,6 +284,16 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		}
 		customer := stripeCustomerInfo(stripeCustomerID(invoice.Customer), "", accountID, metadata)
 		if string(event.Type) == "invoice.paid" {
+			var rawInvoice map[string]json.RawMessage
+			if err := json.Unmarshal(event.Data.Raw, &rawInvoice); err != nil {
+				return nil, stripeWebhookMappingCause("invalid Stripe invoice object", err)
+			}
+			if reason, present := rawInvoice["billing_reason"]; present {
+				var value string
+				_ = json.Unmarshal(reason, &value)
+				cycle := value == "subscription_create" || value == "subscription_cycle"
+				subscription.CyclePayment = &cycle
+			}
 			invoiceID, err := stripeRequiredWebhookText(invoice.ID, "Stripe invoice.id")
 			if err != nil {
 				return nil, err

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
+import schema from "../src/generated/pricing-config.schema.json" with { type: "json" };
 
 import {
   canonicalBursarConfigDict,
@@ -13,6 +16,13 @@ import type { JsonObject } from "../src/shared/json.js";
 import { baseConfig } from "./helpers/config-fixture.js";
 
 type BaseConfig = ReturnType<typeof baseConfig>;
+
+interface SchemaTestSignup {
+  trigger: string;
+  awards: { amount: string; bucket: string }[];
+  idempotency_scope?: string;
+  max_awards_per_subject?: number;
+}
 
 interface TestFeatureDefinition {
   type: string;
@@ -54,6 +64,68 @@ describe("typed v1 config", () => {
       expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
     },
   );
+
+  it.each(["__proto__", "toString"])("rejects invalid operation key %s", (key) => {
+    const config = baseConfig();
+    Object.defineProperty(config.pricing.operations, key, {
+      value: {},
+      enumerable: true,
+      configurable: true,
+    });
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+  });
+
+  it("rejects inherited object properties as catalog references", () => {
+    const config = baseConfig();
+    config.catalog.default_plan = "constructor";
+    expect(() => loadConfigFromDict(config)).toThrow(/unknown plan/);
+    config.catalog.default_plan = "pro";
+    config.plans.pro.allowed_operations = ["constructor"];
+    expect(() => loadConfigFromDict(config)).toThrow(/unknown operation/);
+    config.plans.pro.allowed_operations = ["completion"];
+    Object.assign(config.pricing.rate_cards.standard, {
+      extends: "constructor",
+    });
+    expect(() => loadConfigFromDict(config)).toThrow(/unknown rate card/);
+  });
+
+  it.each([
+    { idempotency_scope: "event", max_awards_per_subject: 1 },
+    { idempotency_scope: "subject", max_awards_per_subject: 2 },
+  ])("rejects repeatable account-created grants", (policy) => {
+    const config = baseConfig();
+    const program = {
+      trigger: "account_created",
+      awards: [{ amount: "5", bucket: "gifted" }],
+      ...policy,
+    };
+    Object.assign(config.credits, { grant_programs: { signup: program } });
+    expect(() => loadConfigFromDict(config)).toThrow(
+      /grant_programs\/signup\/(idempotency_scope|max_awards_per_subject)/,
+    );
+    program.trigger = "referral_completed";
+    expect(() => loadConfigFromDict(config)).not.toThrow();
+  });
+
+  it("enforces signup constraints directly in the published JSON Schema", () => {
+    const validator = new Ajv2020({ strict: false });
+    addFormats(validator);
+    const validate = validator.compile(schema);
+    const makeConfig = (trigger: string, scope?: string, maximum?: number) => {
+      const signup: SchemaTestSignup = {
+        trigger,
+        awards: [{ amount: "5", bucket: "gifted" }],
+      };
+      if (scope !== undefined) signup.idempotency_scope = scope;
+      if (maximum !== undefined) signup.max_awards_per_subject = maximum;
+      return { version: 1, credits: { grant_programs: { signup } } };
+    };
+    expect(validate(makeConfig("account_created"))).toBe(true);
+    expect(validate(makeConfig("account_created", "subject", 1))).toBe(true);
+    expect(validate(makeConfig("account_created", "event", 1))).toBe(false);
+    expect(validate(makeConfig("account_created", "subject", 2))).toBe(false);
+    expect(validate(makeConfig("referral_completed", "event", 2))).toBe(true);
+  });
 
   it("rejects the removed catalog activation field", () => {
     const config = {
@@ -106,7 +178,9 @@ describe("typed v1 config", () => {
   });
 
   it("strictly validates both rollout field spellings before publishing", () => {
-    const expected = { plans: { pro: { effective: "immediate", include_pinned: true } } };
+    const expected = {
+      plans: { pro: { effective: "immediate", include_pinned: true } },
+    };
     expect(
       canonicalCatalogRolloutDict({
         plans: { pro: { effective: "immediate", includePinned: true } },
@@ -125,7 +199,9 @@ describe("typed v1 config", () => {
       expect(() => canonicalCatalogRolloutDict({ plans: { pro: plan } })).toThrow(ConfigError);
     }
     expect(() =>
-      loadCatalogRollout({ plans: { Pro: { effective: "immediate", includePinned: true } } }),
+      loadCatalogRollout({
+        plans: { Pro: { effective: "immediate", includePinned: true } },
+      }),
     ).toThrow(ConfigError);
   });
 

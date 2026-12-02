@@ -16,13 +16,15 @@ import { CommerceNotConfiguredError } from "./commerce/errors.js";
 import type { CommerceOptions } from "./commerce/types.js";
 import { loadConfigFromDict } from "./config.js";
 import type { BursarConfigData, CatalogRollout, ParsedBursarConfig } from "./config/types.js";
-import { CapabilityNotConfiguredError, ConfigError, CatalogNotLoadedError } from "./errors.js";
+import { CapabilityNotConfiguredError, CatalogNotLoadedError } from "./errors.js";
 import { projectPublicCatalog, type PublicCatalog, type PublicCatalogScope } from "./catalog.js";
-import type { CreditMetadata, GrantProgramAwardResult } from "./credits/types/index.js";
+import type { AccountCreatedInput, AccountCreatedResult } from "./credits/types/index.js";
 import { retryBursarOperation } from "./retry.js";
+import { normalizeTenantId } from "./shared/postgres-client.js";
 import { z } from "zod";
 export type { BillingCapability, BillingEventSink } from "./billing/contracts.js";
 export type { CommerceOptions } from "./commerce/types.js";
+export type { AccountCreatedInput, AccountCreatedResult } from "./credits/types/index.js";
 
 /**
  * Stable public credit capability exposed by {@link Bursar}.
@@ -41,6 +43,7 @@ export type CreditsService = Pick<
   | "revokeCreditsByEntryType"
   | "executeGrantProgram"
   | "getLedgerEntry"
+  | "getOperationReceipt"
   | "getAvailable"
   | "aggregateStats"
   | "spendByUser"
@@ -180,26 +183,9 @@ export class CatalogService {
   }
 }
 
-export interface AccountCreatedInput {
-  accountId: string;
-  eventKey: string;
-  region?: string | null;
-  metadata?: CreditMetadata | null;
-}
-
-export interface AccountCreatedResult {
-  accountId: string;
-  planKey: string;
-  planAssigned: boolean;
-  grants: GrantProgramAwardResult[];
-}
-
 /** Generic financial lifecycle operations for SaaS accounts. */
 export class AccountService {
-  constructor(
-    private readonly credits: CreditsService,
-    private readonly catalog: CatalogService,
-  ) {}
+  constructor(private readonly store: Pick<CreditStore, "provisionAccount">) {}
 
   async onAccountCreated(input: AccountCreatedInput): Promise<AccountCreatedResult> {
     if (!z.string().trim().min(1).safeParse(input.accountId).success) {
@@ -208,40 +194,7 @@ export class AccountService {
     if (!z.string().trim().min(1).safeParse(input.eventKey).success) {
       throw new TypeError("eventKey must be a non-empty string");
     }
-    const config = await retryBursarOperation(() => this.catalog.getConfig());
-    const planKey = config.catalog.defaultPlan;
-    if (!planKey) throw new ConfigError("The active catalog has no default account plan");
-
-    const current = await retryBursarOperation(() => this.credits.getUserPlan(input.accountId));
-    const planAssigned = current.planKey == null;
-    if (planAssigned) {
-      await retryBursarOperation(() => this.credits.setUserPlan(input.accountId, planKey));
-    }
-
-    const grants: GrantProgramAwardResult[] = [];
-    for (const [programKey, program] of Object.entries(config.credits.grantPrograms).sort(
-      ([a], [b]) => a.localeCompare(b),
-    )) {
-      if (program.trigger !== "account_created") continue;
-      grants.push(
-        ...(await retryBursarOperation(() =>
-          this.credits.executeGrantProgram({
-            trigger: "account_created",
-            programKey,
-            subjectId: input.accountId,
-            eventKey: input.eventKey,
-            region: input.region,
-            metadata: input.metadata,
-          }),
-        )),
-      );
-    }
-    return {
-      accountId: input.accountId,
-      planKey: current.planKey ?? planKey,
-      planAssigned,
-      grants,
-    };
+    return retryBursarOperation(() => this.store.provisionAccount(input));
   }
 }
 
@@ -286,17 +239,22 @@ export class Bursar implements BillingEventSink {
     if (options.billingOptions && "provisioning" in options.billingOptions) {
       throw new TypeError("billingOptions.provisioning is owned by Bursar");
     }
+    const tenants = [
+      options.creditStore.tenantId,
+      options.billingStore?.tenantId,
+      options.commerceOptions?.tenantId,
+    ]
+      .filter((tenant) => tenant !== undefined)
+      .map(normalizeTenantId);
+    if (new Set(tenants).size > 1)
+      throw new TypeError("Bursar store and commerce tenant IDs must match");
     const environments = [
-      ["creditStore", options.creditStore.providerEnvironment],
-      ["billingStore", options.billingStore?.providerEnvironment],
-      ["commerceOptions", options.commerceOptions?.providerEnvironment],
-    ].filter((entry): entry is [string, NonNullable<(typeof entry)[1]>] => entry[1] !== undefined);
-    if (new Set(environments.map(([, environment]) => environment)).size > 1) {
-      throw new TypeError(
-        `Bursar provider environments must match: ${environments
-          .map(([name, environment]) => `${name}=${environment}`)
-          .join(", ")}`,
-      );
+      options.creditStore.providerEnvironment,
+      options.billingStore?.providerEnvironment,
+      options.commerceOptions?.providerEnvironment,
+    ].filter((environment) => environment !== undefined);
+    if (new Set(environments).size > 1) {
+      throw new TypeError("Bursar provider environments must match");
     }
     const credits = new CreditsServiceImpl(
       options.creditStore,
@@ -315,7 +273,7 @@ export class Bursar implements BillingEventSink {
       }
     }
     this.catalog = new CatalogService(credits, storefrontScope);
-    this.accounts = new AccountService(credits, this.catalog);
+    this.accounts = new AccountService(options.creditStore);
 
     this.billing = options.billingStore
       ? new BillingEventService(options.billingStore, {
@@ -325,7 +283,10 @@ export class Bursar implements BillingEventSink {
       : null;
     this.commerce =
       this.billing && options.commerceOptions
-        ? new CommerceServiceImpl(this.billing, credits, this, options.commerceOptions)
+        ? new CommerceServiceImpl(this.billing, credits, this, {
+            ...options.commerceOptions,
+            tenantId: tenants[0],
+          })
         : null;
     if (this.commerce) {
       credits.addPostDeductionHook(async ({ userId }) => {

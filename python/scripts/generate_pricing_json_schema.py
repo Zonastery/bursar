@@ -25,6 +25,8 @@ _SHAPE_KEYS = {
     "const",
     "enum",
     "items",
+    "if",
+    "then",
     "minProperties",
     "oneOf",
     "propertyNames",

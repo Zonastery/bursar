@@ -938,7 +938,7 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH account AS (
-        SELECT id, balance
+        SELECT id, balance, lifetime_purchased
         FROM bursar.credit_accounts
         WHERE subject_id = p_subject_id
           AND account_kind = 'personal'
@@ -959,23 +959,15 @@ AS $$
         JOIN bursar.credit_leases AS lease ON lease.account_id = account.id
         WHERE lease.status = 'active'
           AND lease.expires_at > now()
-    ),
-    lifetime AS (
-        SELECT COALESCE(sum(entry.amount), 0) AS purchased
-        FROM account
-        JOIN bursar.credit_ledger_entries AS entry
-          ON entry.account_id = account.id
-        WHERE entry.kind = 'purchase'
     )
     SELECT
         account.balance - expired.amount,
         holds.amount,
         account.balance - expired.amount - holds.amount,
-        lifetime.purchased
+        account.lifetime_purchased::numeric
     FROM account
     CROSS JOIN expired
     CROSS JOIN holds
-    CROSS JOIN lifetime
 $$;
 
 -- Resolve the latest matching usage charge by ledger ID or key; an unmatched
@@ -1070,6 +1062,34 @@ AS $$
     WHERE account.subject_id = p_subject_id
       AND account.account_kind = 'personal'
       AND lot.source_entry_id = p_ledger_entry_id
+$$;
+
+-- Reconcile an admission or charge without repricing or scanning history. The
+-- durable core journal remains available when optional usage payloads are external.
+CREATE FUNCTION bursar.get_operation_receipt(p_subject_id uuid, p_key text, p_kind text)
+RETURNS TABLE (
+    kind text, receipt_id uuid, operation text, requested numeric, charged numeric,
+    allowance_amount numeric, status text, expires_at timestamptz, ledger_entry_id uuid,
+    usage_charge_id uuid
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+    SELECT 'charge'::text, charge.id, charge.operation, charge.requested::numeric,
+           charge.charged::numeric, charge.allowance_covered::numeric, 'recorded'::text,
+           NULL::timestamptz, charge.ledger_entry_id, charge.id
+    FROM bursar.credit_usage_charges AS charge
+    JOIN bursar.credit_accounts AS account ON account.id = charge.account_id
+    WHERE p_kind = 'charge' AND account.subject_id = p_subject_id
+      AND account.account_kind = 'personal' AND charge.idempotency_key = p_key
+      AND bursar.is_nonempty_bounded_text(p_key, 255)
+    UNION ALL
+    SELECT 'lease'::text, lease.id, lease.operation, lease.reserved_amount::numeric,
+           lease.settled_amount::numeric, lease.reserved_allowance::numeric,
+           lease.status::text, lease.expires_at, lease.ledger_entry_id, lease.usage_charge_id
+    FROM bursar.credit_leases AS lease
+    JOIN bursar.credit_accounts AS account ON account.id = lease.account_id
+    WHERE p_kind = 'lease' AND account.subject_id = p_subject_id
+      AND account.account_kind = 'personal' AND lease.idempotency_key = p_key
+      AND bursar.is_nonempty_bounded_text(p_key, 255)
 $$;
 
 -- Fetch one exact lease only when it belongs to the supplied tenant-scoped subject.
@@ -1656,7 +1676,8 @@ RETURNS TABLE (
     plan_id uuid,
     plan_key text,
     billing_unit text,
-    billing_count integer
+    billing_count integer,
+    cycle_grant_amount numeric
 )
 LANGUAGE sql
 STABLE
@@ -1668,7 +1689,8 @@ AS $$
         plan.id,
         offer.plan_key,
         offer.billing_unit,
-        offer.billing_count
+        offer.billing_count,
+        offer.cycle_grant_amount
     FROM bursar.catalog_offers AS offer
     LEFT JOIN bursar.catalog_plans AS plan
       ON plan.catalog_revision_id = offer.catalog_revision_id

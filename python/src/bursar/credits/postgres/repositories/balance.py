@@ -15,12 +15,39 @@ from bursar.credits.postgres.repositories.schemas import (
     BalanceRow,
     GrantProgramAwardRow,
 )
+from bursar.errors import CatalogNotLoadedError, ConfigError, StoreError
 from bursar.expr import quantize_money
 
 
 class BalanceRepository:
     def __init__(self, callproc: DbQuery) -> None:
         self._callproc = callproc
+
+    def provision_subject_account(
+        self, subject_id: str, event_key: str, region: str | None, metadata: str
+    ) -> tuple[str, bool, list[GrantProgramAwardRow]]:
+        row = require_mapping_row(
+            self._callproc("provision_subject_account", [subject_id, event_key, region, metadata]) or [],
+            "BalanceRepository.provision_subject_account",
+        )
+        error = row.get("error_code")
+        if error == "missing_active_catalog":
+            raise CatalogNotLoadedError("no active Bursar catalog is available")
+        if error == "missing_default_plan":
+            raise ConfigError("The active catalog has no default account plan")
+        if error is not None:
+            raise StoreError(f"account provisioning failed: {error}")
+        plan, assigned, grants = row.get("plan_key"), row.get("plan_assigned"), row.get("grants")
+        if not isinstance(plan, str) or not plan or not isinstance(assigned, bool) or not isinstance(grants, list):
+            raise StoreError("account provisioning returned a malformed result")
+        return (
+            plan,
+            assigned,
+            [
+                validate_row(GrantProgramAwardRow, grant, "BalanceRepository.provision_subject_account")
+                for grant in grants
+            ],
+        )
 
     def get_balance(self, user_id: str) -> BalanceRow | None:
         validate_non_empty(user_id, "user_id")
@@ -75,33 +102,15 @@ class BalanceRepository:
         )
         row = require_mapping_row(rows, "BalanceRepository.add_credits")
         error_code = row.get("error_code")
-        lifetime_purchased = None
-        resolved_bucket = None
-        if error_code is None:
-            # Mirror the JS store: post_credit's result carries neither the new
-            # lifetime_purchased nor the bucket the grant actually landed in, so
-            # fetch both — otherwise results carry placeholders (0 / "default").
-            state = self._callproc("get_credit_state", [user_id]) or []
-            if state and isinstance(state[0], dict):
-                lifetime_purchased = state[0].get("lifetime_purchased")
-            entry_id = row.get("entry_id")
-            if amount_dec > 0 and entry_id is not None:
-                grant = self._callproc("get_credit_grant_details", [user_id, entry_id]) or []
-                if grant:
-                    grant_row = grant[0]
-                    if isinstance(grant_row, str):
-                        resolved_bucket = grant_row
-                    elif isinstance(grant_row, dict):
-                        resolved_bucket = grant_row.get("bucket_key")
         return validate_row(
             AddCreditsRow,
             {
                 "entry_id": row.get("entry_id"),
                 "user_id": user_id,
                 "amount": str(quantize_money(amount_dec)) if error_code is None else amount,
-                "new_balance": row.get("balance_after"),
-                "lifetime_purchased": lifetime_purchased,
-                "bucket": resolved_bucket if amount_dec > 0 else None,
+                "new_balance": row.get("balance_after") if error_code is None else None,
+                "lifetime_purchased": row.get("lifetime_purchased"),
+                "bucket": row.get("resolved_bucket_key"),
                 "idempotent": row.get("replayed"),
                 "error": error_code,
             },

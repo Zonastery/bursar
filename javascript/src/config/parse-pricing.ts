@@ -191,7 +191,9 @@ function validateCharge(
   definition: OperationDefinition,
   operationKey: string,
 ): void {
-  const unknownMeasures = [...chargeMeasures(parsed)].filter((name) => !definition.measures[name]);
+  const unknownMeasures = [...chargeMeasures(parsed)].filter(
+    (name) => !Object.hasOwn(definition.measures, name),
+  );
   if (unknownMeasures.length) {
     semanticError(
       `pricing for operation '${operationKey}' references undeclared measures ${unknownMeasures.join(", ")}`,
@@ -208,7 +210,7 @@ function validateRateCardInheritance(rateCards: Record<string, RateCard>): void 
   const visit = (key: string): void => {
     if (visiting.has(key)) semanticError(`pricing rate-card inheritance cycle includes '${key}'`);
     if (visited.has(key)) return;
-    const card = rateCards[key];
+    const card = Object.hasOwn(rateCards, key) ? rateCards[key] : undefined;
     if (!card) semanticError(`unknown rate card '${key}'`);
     visiting.add(key);
     if (card.extends) visit(card.extends);
@@ -275,7 +277,9 @@ export function parsePricing(value: JsonValue): PricingConfig {
     const operationPricesRaw = asObject(rawCard.operations ?? {});
     const operationPrices: Record<string, OperationPricing> = {};
     for (const [operationKey, operationInput] of Object.entries(operationPricesRaw)) {
-      const definition = operations[operationKey];
+      const definition = Object.hasOwn(operations, operationKey)
+        ? operations[operationKey]
+        : undefined;
       if (!definition) {
         semanticError(`rate card '${cardKey}' references unknown operation '${operationKey}'`);
       }
@@ -285,7 +289,7 @@ export function parsePricing(value: JsonValue): PricingConfig {
           const ruleRaw = asObject(ruleInput);
           const whenRaw = asObject(ruleRaw.when);
           const unknownDimensions = Object.keys(whenRaw).filter(
-            (name) => !definition.dimensions[name],
+            (name) => !Object.hasOwn(definition.dimensions, name),
           );
           if (unknownDimensions.length) {
             semanticError(
@@ -353,7 +357,7 @@ export function resolvesOperation(
   cardKey: string,
   operation: string,
 ): boolean {
-  const card = pricing.rateCards[cardKey];
+  const card = Object.hasOwn(pricing.rateCards, cardKey) ? pricing.rateCards[cardKey] : undefined;
   if (!card) return false;
   return (
     Object.prototype.hasOwnProperty.call(card.operations, operation) ||

@@ -416,10 +416,36 @@ export async function handleDodoBillingEvent<TData>(
 
     case "payment.succeeded": {
       const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
-      const subscriptionId = optionalProviderString(
+      if (data.is_multi_subscription === true) {
+        throw new TypeError("Dodo payment must identify at most one subscription");
+      }
+      let subscriptionId = optionalProviderString(
         data.subscription_id,
         "Dodo payment.subscription_id",
       );
+      if (data.subscription_ids !== undefined) {
+        if (!Array.isArray(data.subscription_ids) || data.subscription_ids.length > 1) {
+          throw new TypeError("Dodo payment must identify at most one subscription");
+        }
+        const listed = data.subscription_ids[0];
+        if (listed !== undefined) {
+          const id = optionalProviderString(listed, "Dodo payment.subscription_ids");
+          if (subscriptionId && id !== subscriptionId)
+            throw new TypeError("Dodo payment subscription IDs conflict");
+          subscriptionId ??= id;
+        }
+      }
+      if (data.service_periods != null && !Array.isArray(data.service_periods)) {
+        throw new TypeError("Dodo payment.service_periods must be an array");
+      }
+      if (
+        !subscriptionId &&
+        (data.is_update_payment_method === true ||
+          data.charge_type != null ||
+          (Array.isArray(data.service_periods) && data.service_periods.length > 0))
+      ) {
+        throw new TypeError("Dodo subscription payment requires a subscription ID");
+      }
       const providerProductId = productId(data);
       const payment: BillingPaymentInfo = {
         providerPaymentId: paymentId,
@@ -445,6 +471,20 @@ export async function handleDodoBillingEvent<TData>(
           ),
           periodEnd: optionalDate(data.next_billing_date, "Dodo payment.next_billing_date"),
         };
+        if (
+          data.charge_type !== undefined ||
+          data.is_update_payment_method !== undefined ||
+          data.service_periods !== undefined
+        ) {
+          event.subscription.cyclePayment =
+            data.is_update_payment_method !== true &&
+            (data.charge_type === "new" || data.charge_type === "renewal") &&
+            (data.service_periods === undefined ||
+              (Array.isArray(data.service_periods) &&
+                data.service_periods.some(
+                  (period) => objectValue(period)?.subscription_id === subscriptionId,
+                )));
+        }
         if (providerProductId) event.subscription.refs = { productId: providerProductId };
       }
       event.payment = payment;

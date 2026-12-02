@@ -33,6 +33,7 @@ DECLARE
     v_configured_credits numeric;
     v_provider text;
     v_provider_environment text;
+    v_cycle_reference text;
 
 BEGIN
     v_configured_credits := round(p_configured_credits, 6);
@@ -155,11 +156,16 @@ BEGIN
         FOR UPDATE;
 
     ELSE
+        -- Serialize grants per subscription and identify a paid cycle by its
+        -- immutable payment or invoice, never the mutable subscription period.
+        PERFORM 1 FROM bursar.billing_subscriptions
+        WHERE id = p_subscription_id FOR UPDATE;
         SELECT
             subscription.subject_id,
             subscription.catalog_revision_id,
-            offer.cycle_grant_amount
-        INTO v_subject, v_revision, v_expected_credits
+            offer.cycle_grant_amount,
+            billing_event.cycle_reference
+        INTO v_subject, v_revision, v_expected_credits, v_cycle_reference
         FROM bursar.billing_subscriptions AS subscription
         JOIN bursar.catalog_offers AS offer
           ON offer.id = subscription.offer_id
@@ -180,6 +186,8 @@ BEGIN
            OR p_topup_id IS NOT NULL
            OR p_billing_event_id IS NULL
            OR v_expected_credits IS NULL
+           OR v_cycle_reference IS NULL
+           OR (v_cycle_reference LIKE 'payment:%') <> (p_payment_id IS NOT NULL)
            OR v_configured_credits <> v_expected_credits
            OR p_quantity <> 1
         THEN
@@ -200,6 +208,7 @@ BEGIN
                WHERE payment.id = p_payment_id
                  AND payment.purpose = 'subscription'
                  AND payment.status = 'succeeded'
+                 AND v_cycle_reference = 'payment:' || payment.provider_payment_id
            )
         THEN
             RAISE EXCEPTION 'invalid subscription payment grant'
@@ -208,7 +217,7 @@ BEGIN
 
         SELECT * INTO v_existing
         FROM bursar.billing_credit_grants
-        WHERE billing_event_id=p_billing_event_id
+        WHERE subscription_id=p_subscription_id AND cycle_reference=v_cycle_reference
         FOR UPDATE;
 
     END IF;
@@ -238,11 +247,11 @@ BEGIN
 
     INSERT INTO bursar.billing_credit_grants(
         payment_id,subject_id,topup_id,subscription_id,catalog_revision_id,
-        configured_credits,quantity,billing_event_id
+        configured_credits,quantity,billing_event_id,cycle_reference
     )
     VALUES (
         p_payment_id,v_subject,p_topup_id,p_subscription_id,v_revision,
-        v_configured_credits,p_quantity,p_billing_event_id
+        v_configured_credits,p_quantity,p_billing_event_id,v_cycle_reference
     )
     RETURNING id INTO v_id;
 

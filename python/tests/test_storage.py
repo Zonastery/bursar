@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -270,6 +271,34 @@ def test_outbox_worker_claims_registered_topics_and_acknowledges() -> None:
     assert handled == [OUTBOX_EVENT]
     assert store.completed == [OUTBOX_EVENT]
     assert store.failed == []
+
+
+def test_concurrent_outbox_stops_wait_for_active_dispatch() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    completed = [threading.Event(), threading.Event()]
+    store = FakeOutboxStore([OUTBOX_EVENT])
+
+    def handle(_event: OutboxEvent) -> None:
+        entered.set()
+        assert release.wait(5)
+
+    worker = OutboxWorker(store, [FakeHandler(("usage.charge_recorded",), handle)])
+    run = threading.Thread(target=worker.run_once)
+    run.start()
+    assert entered.wait(5)
+    stops = [threading.Thread(target=lambda done=done: (worker.stop(), done.set())) for done in completed]
+    for stop in stops:
+        stop.start()
+    try:
+        assert not completed[0].wait(0.05)
+        assert not completed[1].wait(0.05)
+    finally:
+        release.set()
+        run.join(5)
+        for stop in stops:
+            stop.join(5)
+    assert all(done.is_set() for done in completed)
 
 
 def test_runtime_and_worker_options_reject_coerced_or_non_finite_values() -> None:

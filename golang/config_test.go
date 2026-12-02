@@ -112,3 +112,29 @@ func TestConfigAcceptsTypedGoContainersWithoutFloatCoercion(t *testing.T) {
 		t.Fatalf("parsed plan = %#v", config.Plans["free"])
 	}
 }
+
+func TestSignupGrantMustBeOncePerSubject(t *testing.T) {
+	for _, tc := range []struct {
+		trigger, scope string
+		maximum        int
+		valid          bool
+	}{
+		{"account_created", "subject", 1, true},
+		{"account_created", "event", 1, false},
+		{"account_created", "subject", 2, false},
+		{"referral_completed", "event", 2, true},
+	} {
+		config := map[string]any{"version": 1, "credits": map[string]any{
+			"buckets":        map[string]any{"default": map[string]any{"priority": 1}},
+			"default_bucket": "default",
+			"grant_programs": map[string]any{"signup": map[string]any{
+				"trigger": tc.trigger, "idempotency_scope": tc.scope, "max_awards_per_subject": tc.maximum,
+				"awards": []any{map[string]any{"amount": "5", "bucket": "default"}},
+			}},
+		}}
+		_, err := LoadConfigFromMap(config)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s/%s/%d: error = %v", tc.trigger, tc.scope, tc.maximum, err)
+		}
+	}
+}

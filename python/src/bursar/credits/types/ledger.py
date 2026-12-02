@@ -9,6 +9,21 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, model_validator
 
 
+class OperationReceipt(BaseModel):
+    """Durable charge or lease receipt for reconciling an ambiguous outcome."""
+
+    kind: Literal["charge", "lease"]
+    receipt_id: str
+    operation: str
+    requested: Decimal
+    charged: Decimal | None
+    allowance_amount: Decimal
+    status: str
+    expires_at: str | None
+    ledger_entry_id: str | None
+    usage_charge_id: str | None
+
+
 class LedgerEntry(BaseModel):
     entry_id: str
     account_id: str

@@ -220,7 +220,7 @@ _TRANSITIONS: dict[str, dict[str, list[str]]] = {
         "action_required": ["submitted", "action_required"],
     },
     "submitted": {
-        "submitted": [],
+        "submitted": ["submitted"],
         "processing": ["processing"],
         "succeeded": ["processing", "succeeded"],
         "failed": ["processing", "failed"],
@@ -228,25 +228,27 @@ _TRANSITIONS: dict[str, dict[str, list[str]]] = {
         "action_required": ["action_required"],
     },
     "processing": {
-        "processing": [],
+        "processing": ["processing"],
         "succeeded": ["succeeded"],
         "failed": ["failed"],
         "unknown": ["unknown"],
         "action_required": ["action_required"],
     },
     "unknown": {
-        "unknown": [],
+        "unknown": ["unknown"],
         "processing": ["processing"],
         "succeeded": ["succeeded"],
         "failed": ["failed"],
         "action_required": ["action_required"],
     },
     "action_required": {
-        "action_required": [],
+        "action_required": ["action_required"],
         "processing": ["processing"],
         "succeeded": ["succeeded"],
         "failed": ["failed"],
     },
+    "succeeded": {"succeeded": ["succeeded"]},
+    "failed": {"failed": ["failed"]},
 }
 
 

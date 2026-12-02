@@ -159,8 +159,6 @@ class OutboxWorker:
         self._thread.start()
 
     def stop(self) -> None:
-        if self._stopped:
-            return
         self._stopped = True
         self._stop_event.set()
         if self._thread is not None and self._thread is not threading.current_thread():

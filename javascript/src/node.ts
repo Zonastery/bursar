@@ -25,7 +25,6 @@ export type {
   BursarRuntimeDiagnostics,
   BursarRuntimeState,
   CatalogDependencyCheck,
-  CheckDependenciesOptions,
   DependencyCheck,
   DependencyStatus,
   OutboxDependencyCheck,

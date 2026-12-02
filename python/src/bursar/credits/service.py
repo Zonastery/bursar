@@ -45,9 +45,9 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -99,6 +99,7 @@ from bursar.credits.types import (
     LedgerPage,
     ListQuotaEventsOptions,
     OperationPolicy,
+    OperationReceipt,
     PlanMigrationBatchResult,
     PlanMigrationStartResult,
     QuotaEvent,
@@ -258,6 +259,12 @@ class CreditsService:
             post-deduction configuration. ``catalog_cache_ttl_ms`` is expressed in
             milliseconds and defaults to five minutes.
     """
+
+    def get_operation_receipt(
+        self, user_id: str, key: str, kind: Literal["charge", "lease"]
+    ) -> OperationReceipt | None:
+        """Find a durable receipt after an ambiguous charge or reservation."""
+        return self._store.get_operation_receipt(user_id, require_stable_key(key, "idempotency_key"), kind)
 
     def __init__(
         self,
@@ -554,19 +561,20 @@ class CreditsService:
 
         canonical = canonical_bursar_config_dict(config, getattr(self._store, "provider_environment", None))
         next_engine = PricingEngine.from_dict(canonical, getattr(self._store, "provider_environment", None))
-        revision_id = (
-            self._store.publish_and_activate_catalog(canonical, label)
-            if rollout is None
-            else self._store.publish_and_activate_catalog(canonical, label, rollout)
-        )
-        self._engine = next_engine
-        self._active_pricing = (
-            None if callable(getattr(self._store, "get_active_catalog", None)) else (next_engine, None)
-        )
-        with self._version_engines_lock:
-            self._version_engines.clear()
-        self._catalog_loaded_at = time.monotonic()
-        return revision_id
+        with self._catalog_refresh_lock:
+            revision_id = (
+                self._store.publish_and_activate_catalog(canonical, label)
+                if rollout is None
+                else self._store.publish_and_activate_catalog(canonical, label, rollout)
+            )
+            self._engine = next_engine
+            self._active_pricing = (
+                None if callable(getattr(self._store, "get_active_catalog", None)) else (next_engine, None)
+            )
+            with self._version_engines_lock:
+                self._version_engines.clear()
+            self._catalog_loaded_at = time.monotonic()
+            return revision_id
 
     def publish_catalog_draft(
         self,
@@ -585,13 +593,19 @@ class CreditsService:
         rollout: dict[str, Any] | None = None,
     ) -> str:
         """Activate a previously published catalog version and reload it."""
-        result = (
-            self._store.activate_catalog_revision(version)
-            if rollout is None
-            else self._store.activate_catalog_revision(version, rollout)
-        )
-        self.load_catalog_from_store()
-        return result
+        with self._catalog_refresh_lock:
+            result = (
+                self._store.activate_catalog_revision(version)
+                if rollout is None
+                else self._store.activate_catalog_revision(version, rollout)
+            )
+            self._engine = None
+            self._active_pricing = None
+            self._catalog_loaded_at = 0.0
+            with self._version_engines_lock:
+                self._version_engines.clear()
+            self.load_catalog_from_store()
+            return result
 
     def refresh_catalog_if_stale(self) -> None:
         """If the cached ``PricingEngine`` is stale (TTL expired), reload it
@@ -818,15 +832,11 @@ class CreditsService:
                 (see :meth:`get_bucket_balances`) — this is deliberate: buckets are
                 what let a subscription grant coexist with, and not clobber,
                 credits from other sources (purchases, gifts, ...).
-                ``expires_at`` is mutually exclusive
-                with ``ttl_days``.
+                Use the same absolute ``expires_at`` across retries.
                 Existing bucket credits are never removed here. Subscription
                 renewal policies that replace prior lots run atomically through
                 the billing service.
-                When ``plan_key`` is given, the service also calls
-                :meth:`set_user_plan`; this
-                intentionally re-anchors the allowance window, which is correct
-                for a new subscription cycle.
+                Plan assignment is a separate operation managed by the caller.
                 ``idempotency_key`` should be the provider event id and is passed to the
                 store's replay-safe ``add_credits`` so a redelivered webhook
                 does not double-grant.
@@ -834,14 +844,8 @@ class CreditsService:
         Returns:
             The ``AddCreditsResult`` for the new cycle's grant.
 
-        Raises:
-            ValueError: If both ``expires_at`` and ``ttl_days`` are given.
         """
         expires_at = options.expires_at
-        if expires_at is not None and options.ttl_days is not None:
-            raise ValueError("grant_subscription_cycle: expires_at and ttl_days are mutually exclusive")
-        if options.ttl_days is not None:
-            expires_at = datetime.now(UTC) + timedelta(days=options.ttl_days)
 
         amount_dec = self._positive_amount(amount, "grant_subscription_cycle")
 
@@ -855,15 +859,6 @@ class CreditsService:
             idempotency_key=options.idempotency_key,
         )
 
-        is_fresh_grant = not result.idempotent
-        # Fresh renewals intentionally re-anchor assignment windows. A replay
-        # only repairs an interrupted grant->assignment saga; it must not move
-        # an already-committed window anchor again.
-        if options.plan_key is not None and (
-            is_fresh_grant or self.get_user_plan(user_id).plan_key != options.plan_key
-        ):
-            self.set_user_plan(user_id, options.plan_key)
-
         self._emit(
             "credits.cycle_renewed",
             user_id,
@@ -872,7 +867,6 @@ class CreditsService:
                 "amount": amount_dec,
                 "new_balance": result.new_balance,
                 "bucket": options.bucket,
-                "plan_key": options.plan_key,
                 "idempotency_key": options.idempotency_key,
                 "idempotent": result.idempotent,
             },

@@ -137,7 +137,6 @@ export class OutboxWorker {
   }
 
   async stop(): Promise<void> {
-    if (this.stopped) return;
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
@@ -219,7 +218,11 @@ export class OutboxWorker {
     try {
       const handlers = this.handlers.get(event.topic);
       if (!handlers?.length) throw new Error(`No handler for outbox topic ${event.topic}`);
-      await Promise.all(handlers.map((handler) => handler.handle(event)));
+      const outcomes = await Promise.allSettled(
+        handlers.map((handler) => Promise.resolve().then(() => handler.handle(event))),
+      );
+      const failure = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
     } catch (cause) {
       deliveryFailure = { cause };
     }

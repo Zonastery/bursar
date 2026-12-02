@@ -41,6 +41,8 @@ import type { JsonObject } from "../shared/json.js";
  * Mirrors Python bursar/billing/store.py.
  */
 export abstract class BillingStore {
+  /** Tenant bound to this store, when the backend partitions data by tenant. */
+  readonly tenantId?: string;
   /** Exposed by environment-partitioned stores so composition can reject drift. */
   readonly providerEnvironment?: ProviderEnvironment;
 

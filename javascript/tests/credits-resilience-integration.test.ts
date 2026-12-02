@@ -125,25 +125,26 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     expect(events).toEqual(["expired"]);
   });
 
-  it("makes renewal webhook replay safe while rejecting conflicting expiry options", async () => {
+  it("makes renewal webhook replay safe while rejecting relative expiry", async () => {
     const bursar = new Bursar({ creditStore: store });
     await bursar.catalog.publishAndActivate(CONFIG);
 
     await expect(
       bursar.credits.grantSubscriptionCycle(RENEWING_USER_ID, new Decimal(10), {
         idempotencyKey: "renewal-conflicting-expiry",
-        expiresAt: new Date(),
+        // Runtime guard for callers compiled against an older SDK.
+        // @ts-expect-error relative expiry is not replay-safe
         ttlDays: 30,
       }),
-    ).rejects.toThrow(/at most one/);
+    ).rejects.toThrow(/stable absolute expiresAt/);
 
     const renewalOptions = {
       idempotencyKey: "renewal-replay-safe",
       expiresAt: new Date(Date.now() + 30 * 86_400_000),
-      planKey: "pro",
       bucket: "subscription",
       metadata: { providerEvent: "invoice.paid" },
     };
+    await bursar.credits.setUserPlan(RENEWING_USER_ID, "pro");
     const first = await bursar.credits.grantSubscriptionCycle(
       RENEWING_USER_ID,
       new Decimal(10),

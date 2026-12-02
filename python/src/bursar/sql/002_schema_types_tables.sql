@@ -710,6 +710,8 @@ CREATE TABLE bursar.catalog_grant_programs (
     CHECK (max_awards_per_subject > 0),
     idempotency_scope text NOT NULL DEFAULT 'subject'
     CHECK (idempotency_scope IN ('subject', 'event')),
+    CONSTRAINT catalog_grant_programs_signup_policy_check
+    CHECK (trigger_type <> 'account_created' OR (idempotency_scope = 'subject' AND max_awards_per_subject = 1)),
     definition jsonb NOT NULL
     CHECK (
         bursar.is_bounded_json_object(definition, 262144)
@@ -961,6 +963,8 @@ CREATE TABLE bursar.credit_accounts (
     subject_id uuid NOT NULL,
     account_kind text NOT NULL CHECK (account_kind IN ('personal', 'team')),
     balance bursar.credit_numeric NOT NULL DEFAULT 0,
+    lifetime_purchased bursar.credit_total NOT NULL DEFAULT 0,
+    signup_receipt jsonb CHECK (signup_receipt IS null OR jsonb_typeof(signup_receipt) = 'object'),
     version bigint NOT NULL DEFAULT 0 CHECK (version >= 0),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(updated_at)),

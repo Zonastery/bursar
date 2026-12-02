@@ -198,7 +198,7 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
     );
   }
 
-  async stats(_options?: { limit?: number }): Promise<OutboxStats> {
+  async stats(): Promise<OutboxStats> {
     const rows = await this.query("SELECT * FROM bursar.get_outbox_stats($1::uuid)", [
       this.tenantId,
     ]);

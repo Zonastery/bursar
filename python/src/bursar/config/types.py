@@ -435,15 +435,35 @@ class GrantAward(StrictModel):
 
 
 class GrantProgram(StrictModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {"properties": {"trigger": {"const": "account_created"}}, "required": ["trigger"]},
+            "then": {
+                "properties": {
+                    "idempotency_scope": {"const": "subject"},
+                    "max_awards_per_subject": {"const": 1},
+                }
+            },
+        }
+    )
+
     trigger: Literal["account_created", "referral_completed", "promo_code_redeemed", "manual"]
     awards: list[GrantAward] = Field(min_length=1)
     availability: Availability | None = None
     eligibility: GrantEligibility = Field(default_factory=GrantEligibility)
-    max_awards_per_subject: PositiveSafeInteger = 1
-    idempotency_scope: Literal["subject", "event"] = "subject"
+    max_awards_per_subject: PositiveSafeInteger = Field(
+        default=1, description="Account-created programs must award at most once per subject."
+    )
+    idempotency_scope: Literal["subject", "event"] = Field(
+        default="subject", description="Account-created programs must use subject scope."
+    )
 
     @model_validator(mode="after")
     def validate_recipients(self) -> GrantProgram:
+        if self.trigger == "account_created" and (
+            self.idempotency_scope != "subject" or self.max_awards_per_subject != 1
+        ):
+            raise ValueError("account_created requires subject scope and one award per subject")
         if self.trigger != "referral_completed" and any(award.recipient == "referrer" for award in self.awards):
             raise ValueError("referrer awards require trigger: referral_completed")
         return self

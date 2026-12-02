@@ -51,13 +51,17 @@ export class PricingEngine {
   ): CostBreakdown {
     const pricing = this.config.pricing;
     if (!pricing) throw new ConfigError("usage pricing not configured");
-    const operation = pricing.operations[metrics.operation];
+    const operation = Object.hasOwn(pricing.operations, metrics.operation)
+      ? pricing.operations[metrics.operation]
+      : undefined;
     if (!operation) throw new ConfigError(`unknown usage operation '${metrics.operation}'`);
     const measuresInput = metrics.measures ?? {};
     const dimensionsInput = metrics.dimensions ?? {};
-    const unknownMeasures = Object.keys(measuresInput).filter((key) => !operation.measures[key]);
+    const unknownMeasures = Object.keys(measuresInput).filter(
+      (key) => !Object.hasOwn(operation.measures, key),
+    );
     const unknownDimensions = Object.keys(dimensionsInput).filter(
-      (key) => !operation.dimensions[key],
+      (key) => !Object.hasOwn(operation.dimensions, key),
     );
     if (unknownMeasures.length)
       throw new ConfigError(
@@ -70,7 +74,7 @@ export class PricingEngine {
 
     const dimensions: Record<string, DimensionValue> = {};
     for (const [name, definition] of Object.entries(operation.dimensions)) {
-      const input = dimensionsInput[name];
+      const input = Object.hasOwn(dimensionsInput, name) ? dimensionsInput[name] : undefined;
       if (input == null) {
         if (definition.required)
           throw new ConfigError(`operation '${metrics.operation}' requires dimension '${name}'`);
@@ -100,9 +104,10 @@ export class PricingEngine {
 
     const measures: Record<string, Decimal> = {};
     for (const [name, definition] of Object.entries(operation.measures)) {
-      if (definition.required && measuresInput[name] == null)
+      const input = Object.hasOwn(measuresInput, name) ? measuresInput[name] : undefined;
+      if (definition.required && input == null)
         throw new ConfigError(`operation '${metrics.operation}' requires usage measure '${name}'`);
-      const value = pricingDecimal(measuresInput[name] ?? 0);
+      const value = pricingDecimal(input ?? 0);
       if (!value.isFinite() || value.isNegative())
         throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
       measures[name] = value;
@@ -160,7 +165,8 @@ export class PricingEngine {
   private resolveRateCard(requested?: string): string {
     const cards = this.config.pricing!.rateCards;
     if (requested) {
-      if (!cards[requested]) throw new ConfigError(`unknown rate card '${requested}'`);
+      if (!Object.hasOwn(cards, requested))
+        throw new ConfigError(`unknown rate card '${requested}'`);
       return requested;
     }
     const keys = Object.keys(cards);
@@ -170,9 +176,12 @@ export class PricingEngine {
   }
 
   private operationPricing(cardKey: string, operation: string): OperationPricing {
-    const card = this.config.pricing!.rateCards[cardKey];
+    const cards = this.config.pricing!.rateCards;
+    const card = Object.hasOwn(cards, cardKey) ? cards[cardKey] : undefined;
     if (!card) throw new ConfigError(`unknown rate card '${cardKey}'`);
-    const operationPrice = card.operations[operation];
+    const operationPrice = Object.hasOwn(card.operations, operation)
+      ? card.operations[operation]
+      : undefined;
     if (operationPrice) return operationPrice;
     if (!card.extends)
       throw new ConfigError(`rate card '${cardKey}' has no price for operation '${operation}'`);

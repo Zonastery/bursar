@@ -56,11 +56,23 @@ BEGIN
     v_digest:=extensions.digest(convert_to(v_envelope::text,'UTF8'),'sha256');
 
     INSERT INTO bursar.billing_events(
-        provider,provider_environment,provider_event_id,event_type,
+        provider,provider_environment,provider_event_id,event_type,cycle_reference,
         envelope_digest,payload_received_at,status,claim_token,claim_expires_at
     )
     VALUES (
-        p_provider,v_environment,p_event_id,p_event_type,v_digest,v_received_at,
+        p_provider,v_environment,p_event_id,p_event_type,
+        CASE
+            WHEN v_envelope #> '{subscription,cyclePayment}' IS NOT NULL
+                AND v_envelope #> '{subscription,cyclePayment}' <> 'true'::jsonb THEN NULL
+            WHEN p_event_type = 'invoice.paid' AND p_provider <> 'dodo'
+                THEN 'invoice:' || (v_envelope #>> '{invoice,providerInvoiceId}')
+            WHEN p_event_type = 'payment.succeeded' AND p_provider <> 'stripe'
+                AND v_envelope #>> '{payment,purpose}' = 'subscription'
+                THEN 'payment:' || (v_envelope #>> '{payment,providerPaymentId}')
+            WHEN p_event_type = 'subscription.renewed' AND p_provider NOT IN ('stripe', 'dodo')
+                THEN 'event:' || p_event_id
+        END,
+        v_digest,v_received_at,
         'processing',v_token,now()+make_interval(secs=>p_lease_seconds)
     )
     ON CONFLICT (
@@ -540,7 +552,7 @@ BEGIN
 
     END IF;
 
-    IF g.payment_id IS NOT NULL THEN
+    IF g.topup_id IS NOT NULL THEN
         SELECT
             topup.bucket_key,
             COALESCE(topup.expiry_policy,bucket.expiry_policy),
@@ -636,7 +648,7 @@ BEGIN
         IF v_new_lot IS NOT NULL THEN
             UPDATE bursar.credit_lots
             SET source_type=CASE
-                    WHEN g.payment_id IS NOT NULL THEN 'topup'
+                    WHEN g.topup_id IS NOT NULL THEN 'topup'
                     ELSE 'subscription_cycle'
                 END,
                 source_id=g.id,
@@ -645,7 +657,7 @@ BEGIN
 
             UPDATE bursar.credit_lot_sources AS source
             SET source_type=CASE
-                    WHEN g.payment_id IS NOT NULL THEN 'topup'
+                    WHEN g.topup_id IS NOT NULL THEN 'topup'
                     ELSE 'subscription_cycle'
                 END,
                 source_id=g.id
@@ -776,6 +788,25 @@ BEGIN
         RETURN;
     END IF;
 
+    IF g.ledger_entry_id IS NULL THEN
+        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'grant_not_posted';
+        RETURN;
+    END IF;
+
+    -- A positive monetary refund can round below the smallest credit unit.
+    -- Recognize that case without creating an invalid zero-value allocation.
+    IF r.payment_id = g.payment_id AND p_amount_minor <= r.amount_minor AND EXISTS (
+        SELECT 1 FROM bursar.billing_payments AS payment
+        WHERE payment.id = r.payment_id AND payment.amount_minor > 0
+          AND round(p_amount_minor::numeric * (
+              SELECT sum(configured_credits * quantity)
+              FROM bursar.billing_credit_grants WHERE payment_id = r.payment_id
+          ) / payment.amount_minor, 6) = 0
+    ) THEN
+        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'refund_credit_rounds_to_zero';
+        RETURN;
+    END IF;
+
     SELECT * INTO a
     FROM bursar.billing_refund_grants
     WHERE refund_id=p_refund_id AND grant_id=p_grant_id
@@ -803,13 +834,6 @@ BEGIN
         INSERT INTO bursar.billing_refund_grants(refund_id,grant_id,amount_minor)
         VALUES (p_refund_id,p_grant_id,p_amount_minor)
         RETURNING * INTO a;
-
-    END IF;
-
-    IF g.ledger_entry_id IS NULL THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'grant_not_posted';
-
-        RETURN;
 
     END IF;
 

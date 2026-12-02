@@ -64,7 +64,6 @@ export interface OutboxStatusSnapshot {
 
 export interface OutboxDependencyCheck extends DependencyCheck {
   snapshot: OutboxStatusSnapshot | null;
-  limit: number;
 }
 
 export interface BursarRuntimeDiagnostics {
@@ -79,11 +78,6 @@ export interface BursarRuntimeDiagnostics {
   outbox: OutboxDependencyCheck;
 }
 
-export interface CheckDependenciesOptions {
-  /** Bound forwarded to outbox diagnostics when the store supports one. */
-  outboxLimit?: number;
-}
-
 export interface CatalogRevisionSnapshot {
   id: string;
   version: number;
@@ -92,7 +86,7 @@ export interface CatalogRevisionSnapshot {
 export interface RuntimeDiagnosticsOperations {
   checkPostgres: () => Promise<void>;
   getCatalogRevision: () => Promise<CatalogRevisionSnapshot | null>;
-  getOutboxStatus?: (limit: number) => Promise<OutboxStatusSnapshot>;
+  getOutboxStatus?: () => Promise<OutboxStatusSnapshot>;
 }
 
 export interface RuntimeStateInput {
@@ -100,12 +94,6 @@ export interface RuntimeStateInput {
   closed: boolean;
   catalogLoaded: boolean;
 }
-
-const checkDependenciesOptionsSchema = z
-  .object({
-    outboxLimit: z.number().finite().int().min(1).max(1_000).default(100),
-  })
-  .strict();
 
 /** Runtime-local state plus active, non-HTTP dependency checks. */
 export class RuntimeDiagnosticsTracker {
@@ -182,11 +170,7 @@ export class RuntimeDiagnosticsTracker {
     };
   }
 
-  async checkDependencies(
-    input: RuntimeStateInput,
-    options: CheckDependenciesOptions = {},
-  ): Promise<BursarRuntimeDiagnostics> {
-    const parsed = checkDependenciesOptionsSchema.parse(options);
+  async checkDependencies(input: RuntimeStateInput): Promise<BursarRuntimeDiagnostics> {
     const state = this.state(input);
     if (input.closed) {
       const skipped = skippedDependency("runtime is closed");
@@ -207,14 +191,13 @@ export class RuntimeDiagnosticsTracker {
         outbox: {
           ...skipped,
           snapshot: null,
-          limit: parsed.outboxLimit,
         },
       };
     }
 
     const postgres = await checkDependency(this.operations.checkPostgres, "postgres_check_failed");
     const catalog = await this.checkCatalog(input.catalogLoaded);
-    const outbox = await this.checkOutbox(parsed.outboxLimit);
+    const outbox = await this.checkOutbox();
     const financialReady =
       state.financialReady && postgres.status === "ok" && catalog.status === "ok";
     const projectionReady =
@@ -264,32 +247,29 @@ export class RuntimeDiagnosticsTracker {
     }
   }
 
-  private async checkOutbox(limit: number): Promise<OutboxDependencyCheck> {
+  private async checkOutbox(): Promise<OutboxDependencyCheck> {
     if (!this.operations.getOutboxStatus) {
       return {
         status: "unsupported",
         latencyMs: null,
         snapshot: null,
-        limit,
-        reason: "the configured outbox store does not expose bounded status",
+        reason: "the configured outbox store does not expose status",
       };
     }
     const started = Date.now();
     try {
-      const snapshot = await this.operations.getOutboxStatus(limit);
+      const snapshot = await this.operations.getOutboxStatus();
       validateOutboxSnapshot(snapshot);
       return {
         status: "ok",
         latencyMs: Date.now() - started,
         snapshot,
-        limit,
       };
     } catch (cause) {
       return {
         status: "error",
         latencyMs: Date.now() - started,
         snapshot: null,
-        limit,
         error: persistedDiagnosticSummary(cause, "outbox_check_failed"),
       };
     }

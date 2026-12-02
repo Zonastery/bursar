@@ -6,9 +6,8 @@
 
 -- Provision credit accounts, execute grants, and post ledger credit.
 
--- Idempotently create or lock the tenant-scoped subject account. Only a newly
--- created personal account runs active account-created grants, so retries return
--- the stable account identity without duplicating exact-numeric ledger awards.
+-- Idempotently create or lock the tenant-scoped subject account. Financial
+-- operations may need an account before the host sends its signup event.
 
 CREATE FUNCTION bursar.account_for_subject(
     p_subject_id uuid,
@@ -21,8 +20,6 @@ SET search_path TO ''
 AS $$
 DECLARE
     v_id uuid;
-    v_revision uuid;
-    v_program_key text;
     v_pseudonymized_at timestamptz;
 BEGIN
     IF p_subject_id IS NULL
@@ -63,40 +60,7 @@ BEGIN
         WHERE subject_id = p_subject_id
           AND account_kind = p_kind
         FOR UPDATE;
-        RETURN v_id;
     END IF;
-
-    IF p_kind <> 'personal' THEN
-        RETURN v_id;
-    END IF;
-
-    SELECT id
-    INTO v_revision
-    FROM bursar.catalog_revisions
-    WHERE status = 'active';
-
-    IF v_revision IS NULL THEN
-        RETURN v_id;
-    END IF;
-
-    FOR v_program_key IN
-        SELECT program.program_key
-        FROM bursar.catalog_grant_programs AS program
-        WHERE program.catalog_revision_id = v_revision
-          AND program.trigger_type = 'account_created'
-        ORDER BY program.program_key, program.id
-    LOOP
-        PERFORM result.grant_event_id
-        FROM bursar.execute_grant_program(
-            'account_created',
-            v_program_key,
-            p_subject_id,
-            p_subject_id::text,
-            NULL,
-            NULL,
-            jsonb_build_object('source', 'account_provisioning')
-        ) AS result;
-    END LOOP;
 
     RETURN v_id;
 END
@@ -268,9 +232,10 @@ BEGIN
             execution.recipient_subject_id, execution.ledger_entry_id,
             entry.amount::numeric, true, NULL::text
         FROM bursar.grant_award_executions AS execution
+        JOIN bursar.catalog_grant_awards AS award ON award.id = execution.catalog_grant_award_id
         JOIN bursar.credit_ledger_entries AS entry ON entry.id = execution.ledger_entry_id
         WHERE execution.grant_event_id = v_event.id
-        ORDER BY execution.id;
+        ORDER BY award.award_index;
         RETURN;
     END IF;
 
@@ -519,6 +484,115 @@ $$;
 
 -- 2. Host signup trigger boundary
 
+-- Both the SDK and host-table trigger use this transaction. The shared catalog
+-- lock allows concurrent signups while holding the selected revision stable.
+CREATE FUNCTION bursar.provision_subject_account(
+    p_subject_id uuid,
+    p_event_key text,
+    p_region text DEFAULT NULL,
+    p_metadata jsonb DEFAULT '{}'::jsonb
+)
+RETURNS TABLE (plan_key text, plan_assigned boolean, grants jsonb, error_code text)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+    v_tenant uuid := bursar.require_tenant_id();
+    v_revision uuid;
+    v_default_plan uuid;
+    v_default_key text;
+    v_account uuid;
+    v_receipt jsonb;
+    v_digest text;
+    v_pseudonymized_at timestamptz;
+BEGIN
+    IF p_subject_id IS NULL OR NOT bursar.is_nonempty_text(p_event_key)
+       OR NOT bursar.is_bounded_json_object(COALESCE(p_metadata, '{}'::jsonb), 16384)
+       OR (p_region IS NOT NULL AND (octet_length(p_region) > 16
+           OR upper(btrim(p_region)) !~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$')) THEN
+        RAISE EXCEPTION 'invalid signup request' USING ERRCODE = '22023';
+    END IF;
+    v_digest := encode(extensions.digest(convert_to(jsonb_build_object(
+        'region', CASE WHEN p_region IS NULL THEN NULL ELSE upper(btrim(p_region)) END,
+        'metadata', COALESCE(p_metadata, '{}'::jsonb)
+    )::text, 'UTF8'), 'sha256'), 'hex');
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+        'bursar.tenant:' || v_tenant::text || ':catalog.active', 0));
+    -- Match grant execution's advisory -> subject -> account lock order. Locking
+    -- an existing subject does not create one when the catalog is unavailable.
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        'bursar.tenant:' || v_tenant::text || ':grant-subject:' || p_subject_id::text, 0));
+    SELECT subject.pseudonymized_at INTO v_pseudonymized_at
+    FROM bursar.subjects AS subject WHERE subject.id = p_subject_id FOR UPDATE;
+    IF v_pseudonymized_at IS NOT NULL THEN
+        RAISE EXCEPTION 'subject is pseudonymized' USING ERRCODE = '55000';
+    END IF;
+    SELECT account.id, account.signup_receipt INTO v_account, v_receipt
+    FROM bursar.credit_accounts AS account
+    WHERE account.subject_id = p_subject_id AND account.account_kind = 'personal'
+    FOR UPDATE;
+    IF v_receipt IS NOT NULL THEN
+        SELECT assignment.plan_key INTO plan_key FROM bursar.account_plan_assignments AS assignment
+        WHERE assignment.account_id = v_account;
+        plan_key := COALESCE(plan_key, v_receipt->>'plan_key');
+        plan_assigned := false;
+        IF v_receipt->>'request_digest' IS DISTINCT FROM v_digest THEN
+            grants := jsonb_build_array(jsonb_build_object(
+                'grant_event_id', NULL, 'grant_award_id', NULL, 'recipient_subject_id', NULL,
+                'ledger_entry_id', NULL, 'amount', NULL, 'replayed', false,
+                'error_code', 'idempotency_conflict'
+            ));
+        ELSE
+            SELECT COALESCE(jsonb_agg(
+                CASE WHEN item.value->>'error_code' IS NULL
+                    THEN item.value || jsonb_build_object('replayed', true)
+                    ELSE item.value END ORDER BY item.ordinality
+            ), '[]'::jsonb) INTO grants
+            FROM jsonb_array_elements(v_receipt->'grants') WITH ORDINALITY AS item(value, ordinality);
+        END IF;
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    SELECT revision.id, plan.id, plan.plan_key INTO v_revision, v_default_plan, v_default_key
+    FROM bursar.catalog_revisions AS revision
+    LEFT JOIN bursar.catalog_plans AS plan ON plan.catalog_revision_id = revision.id
+      AND plan.plan_key = revision.source_document #>> '{catalog,default_plan}'
+    WHERE revision.status = 'active';
+    IF v_default_plan IS NULL THEN
+        RETURN QUERY SELECT NULL::text, false, '[]'::jsonb,
+            CASE WHEN v_revision IS NULL THEN 'missing_active_catalog' ELSE 'missing_default_plan' END;
+        RETURN;
+    END IF;
+
+    v_account := bursar.account_for_subject(p_subject_id);
+    SELECT assignment.plan_key INTO plan_key FROM bursar.account_plan_assignments AS assignment
+    WHERE assignment.account_id = v_account FOR UPDATE;
+    plan_assigned := NOT FOUND;
+    IF plan_assigned THEN
+        IF NOT bursar.assign_plan(p_subject_id, v_default_plan) THEN
+            RAISE EXCEPTION 'Bursar account provisioning failed' USING ERRCODE = '55000';
+        END IF;
+        plan_key := v_default_key;
+    END IF;
+
+    SELECT COALESCE(jsonb_agg(
+        (to_jsonb(award) - 'ordinality') || jsonb_build_object('amount', award.amount::text)
+        ORDER BY program.program_key, award.ordinality
+    ), '[]'::jsonb) INTO grants
+    FROM bursar.catalog_grant_programs AS program
+    CROSS JOIN LATERAL bursar.execute_grant_program(
+        'account_created', program.program_key, p_subject_id, p_event_key, NULL, p_region, p_metadata
+    ) WITH ORDINALITY AS award
+    WHERE program.catalog_revision_id = v_revision AND program.trigger_type = 'account_created';
+    UPDATE bursar.credit_accounts SET signup_receipt = jsonb_build_object(
+        'request_digest', v_digest, 'plan_key', plan_key, 'grants', grants
+    ) WHERE id = v_account;
+    RETURN NEXT;
+END
+$$;
+
 -- Resolve the host-configured tenant before the runtime trigger binds RLS
 -- context. This narrowly scoped helper retains the migration owner in the
 -- multitenancy security step; migration 029 allow-lists runtime and operator use.
@@ -572,7 +646,7 @@ SET search_path TO ''
 AS $$
 DECLARE
     v_tenant_id uuid;
-    v_plan_id uuid;
+    v_error text;
 BEGIN
     IF TG_NARGS <> 1 THEN
         RAISE EXCEPTION
@@ -593,48 +667,10 @@ BEGIN
         (SELECT provider_environment FROM bursar.tenants WHERE id = v_tenant_id), true);
     PERFORM bursar.require_tenant_id();
 
-    -- Serialize signup with catalog activation so a new assignment is either
-    -- included in the activation rollout or sees the newly active revision.
-    PERFORM pg_advisory_xact_lock(
-        hashtextextended(
-            'bursar.tenant:' || v_tenant_id::text || ':catalog.active',
-            0
-        )
-    );
-
-    -- A configured default is authoritative. Catalogs without one fall back
-    -- to deterministic rank/key ordering.
-    SELECT plan.id
-    INTO v_plan_id
-    FROM bursar.catalog_revisions AS revision
-    JOIN bursar.catalog_plans AS plan
-      ON plan.catalog_revision_id = revision.id
-     AND plan.tenant_id = v_tenant_id
-    WHERE revision.tenant_id = v_tenant_id
-      AND revision.status = 'active'
-      AND (
-          NULLIF(
-              revision.source_document #>> '{catalog,default_plan}',
-              ''
-          ) IS NULL
-          OR plan.plan_key = NULLIF(
-              revision.source_document #>> '{catalog,default_plan}',
-              ''
-          )
-      )
-    ORDER BY
-        COALESCE((plan.definition ->> 'rank')::numeric, 0),
-        plan.plan_key
-    LIMIT 1;
-
-    IF v_plan_id IS NULL THEN
-        RAISE EXCEPTION 'Bursar catalog has no active default plan'
-            USING ERRCODE = '55000';
-    END IF;
-
-    IF NOT bursar.assign_plan(NEW.id, v_plan_id) THEN
-        RAISE EXCEPTION 'Bursar account provisioning failed'
-            USING ERRCODE = '55000';
+    SELECT signup.error_code INTO v_error
+    FROM bursar.provision_subject_account(NEW.id, NEW.id::text) AS signup;
+    IF v_error IS NOT NULL THEN
+        RAISE EXCEPTION 'Bursar signup failed: %', v_error USING ERRCODE = '55000';
     END IF;
 
     RETURN NEW;
@@ -712,7 +748,9 @@ RETURNS TABLE (
     entry_id uuid,
     balance_after numeric,
     replayed boolean,
-    error_code text
+    error_code text,
+    lifetime_purchased numeric,
+    resolved_bucket_key text
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -723,6 +761,7 @@ DECLARE
     v_old bursar.credit_ledger_entries;
     v_entry uuid;
     v_balance numeric;
+    v_lifetime_purchased numeric;
     v_digest bytea;
     v_available numeric;
     v_target_available numeric;
@@ -803,7 +842,7 @@ BEGIN
        )
     THEN
         RETURN QUERY
-        SELECT NULL::uuid, NULL::numeric, false, 'invalid_request';
+        SELECT NULL::uuid, NULL::numeric, false, 'invalid_request', NULL::numeric, NULL::text;
         RETURN;
     END IF;
 
@@ -812,10 +851,10 @@ BEGIN
     -- This lock serializes both the balance snapshot and the idempotency check.
     -- Checking idempotency before this lock allows two first attempts to race
     -- into the unique index.
-    SELECT balance
-    INTO v_balance
-    FROM bursar.credit_accounts
-    WHERE id = v_account
+    SELECT balance, account.lifetime_purchased::numeric
+    INTO v_balance, v_lifetime_purchased
+    FROM bursar.credit_accounts AS account
+    WHERE account.id = v_account
     FOR UPDATE;
 
     -- Idempotency is a property of caller input, not of the plan policy that
@@ -848,12 +887,17 @@ BEGIN
     IF FOUND THEN
         IF v_old.request_digest <> v_digest THEN
             RETURN QUERY
-            SELECT NULL::uuid, NULL::numeric, false, 'idempotency_conflict';
+            SELECT NULL::uuid, NULL::numeric, false, 'idempotency_conflict', NULL::numeric, NULL::text;
         ELSE
             RETURN QUERY
-            SELECT v_old.id, v_old.balance_after::numeric, true, NULL::text;
+            SELECT v_old.id, v_old.balance_after::numeric, true, NULL::text,
+                   v_old.lifetime_purchased_after::numeric, v_old.resolved_bucket_key;
         END IF;
         RETURN;
+    END IF;
+
+    IF p_kind = 'purchase' THEN
+        v_lifetime_purchased := v_lifetime_purchased + p_amount;
     END IF;
 
     -- Expiry is an accounting event, not merely a read filter. Settle this
@@ -929,7 +973,7 @@ BEGIN
           )
     THEN
         RETURN QUERY
-        SELECT NULL::uuid, v_balance, false, 'policy_mismatch';
+        SELECT NULL::uuid, v_balance, false, 'policy_mismatch', NULL::numeric, NULL::text;
         RETURN;
     END IF;
 
@@ -971,7 +1015,7 @@ BEGIN
 
         IF NOT FOUND THEN
             RETURN QUERY
-            SELECT NULL::uuid, NULL::numeric, false, 'missing_catalog_bucket';
+            SELECT NULL::uuid, NULL::numeric, false, 'missing_catalog_bucket', NULL::numeric, NULL::text;
             RETURN;
         END IF;
 
@@ -987,7 +1031,7 @@ BEGIN
             );
         ELSIF v_effective_expiry <= now() THEN
             RETURN QUERY
-            SELECT NULL::uuid, NULL::numeric, false, 'invalid_expiry';
+            SELECT NULL::uuid, NULL::numeric, false, 'invalid_expiry', NULL::numeric, NULL::text;
             RETURN;
         END IF;
     ELSE
@@ -1036,7 +1080,7 @@ BEGIN
            )
         THEN
             RETURN QUERY
-            SELECT NULL::uuid, v_balance, false, 'insufficient_credits';
+            SELECT NULL::uuid, v_balance, false, 'insufficient_credits', NULL::numeric, NULL::text;
             RETURN;
         END IF;
 
@@ -1050,7 +1094,7 @@ BEGIN
            )
         THEN
             RETURN QUERY
-            SELECT NULL::uuid, v_balance, false, 'missing_catalog_revision';
+            SELECT NULL::uuid, v_balance, false, 'missing_catalog_revision', NULL::numeric, NULL::text;
             RETURN;
         END IF;
 
@@ -1073,7 +1117,7 @@ BEGIN
 
     IF NOT bursar.is_credit_numeric(v_balance + p_amount) THEN
         RETURN QUERY
-        SELECT NULL::uuid, v_balance, false, 'balance_out_of_range';
+        SELECT NULL::uuid, v_balance, false, 'balance_out_of_range', NULL::numeric, NULL::text;
         RETURN;
     END IF;
 
@@ -1084,6 +1128,8 @@ BEGIN
         kind,
         amount,
         balance_after,
+        lifetime_purchased_after,
+        resolved_bucket_key,
         catalog_revision_id,
         idempotency_key,
         request_digest,
@@ -1095,6 +1141,8 @@ BEGIN
         p_kind,
         p_amount,
         v_balance + p_amount,
+        v_lifetime_purchased,
+        v_bucket_key,
         v_revision,
         p_idempotency_key,
         v_digest,
@@ -1108,6 +1156,7 @@ BEGIN
 
     UPDATE bursar.credit_accounts
     SET balance = v_balance,
+        lifetime_purchased = v_lifetime_purchased,
         version = version + 1
     WHERE id = v_account;
 
@@ -1297,6 +1346,6 @@ BEGIN
     END IF;
 
     RETURN QUERY
-    SELECT v_entry, v_balance, false, NULL::text;
+    SELECT v_entry, v_balance, false, NULL::text, v_lifetime_purchased, v_bucket_key;
 END
 $$;

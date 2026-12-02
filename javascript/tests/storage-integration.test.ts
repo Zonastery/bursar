@@ -630,10 +630,10 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
         catalogLoaded: false,
         worker: { configured: false, lifecycle: "not_configured" },
       });
-      await expect(runtime.checkDependencies({ outboxLimit: 3 })).resolves.toMatchObject({
+      await expect(runtime.checkDependencies()).resolves.toMatchObject({
         postgres: { status: "ok" },
         catalog: { status: "ok", loaded: false },
-        outbox: { status: "ok", limit: 3 },
+        outbox: { status: "ok" },
       });
 
       await expect(

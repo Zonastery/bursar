@@ -458,3 +458,33 @@ async def test_refund_event_preserves_lifecycle_state(
 async def test_unknown_stripe_event_is_ignored(sink: MagicMock) -> None:
     await emit("charge.succeeded", {}, sink, SimpleNamespace())
     sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("subscription_create", True),
+        ("subscription_cycle", True),
+        ("subscription_update", False),
+        ("threshold", False),
+        ("manual", False),
+        (None, False),
+        ("future", False),
+    ],
+)
+async def test_invoice_cycle_classification(sink: MagicMock, reason: object, expected: bool) -> None:
+    invoice = {
+        "id": "in_cycle",
+        "subscription": "sub_1",
+        "customer": "cus_1",
+        "amount_paid": 100,
+        "amount_due": 100,
+        "currency": "usd",
+        "billing_reason": reason,
+    }
+    await emit("invoice.paid", invoice, sink, stripe_client())
+    assert sink.ingest_billing_event.call_args.args[0].subscription.cycle_payment is expected
+    del invoice["billing_reason"]
+    await emit("invoice.paid", invoice, sink, stripe_client())
+    assert sink.ingest_billing_event.call_args.args[0].subscription.cycle_payment is None

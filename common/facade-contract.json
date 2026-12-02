@@ -27,6 +27,7 @@
     { "javascript": "deductCredits", "python": "deduct_credits" },
     { "javascript": "deduct", "python": "deduct" },
     { "javascript": "recordUsage", "python": "record_usage" },
+    { "javascript": "getOperationReceipt", "python": "get_operation_receipt" },
     { "javascript": "reserve", "python": "reserve" },
     { "javascript": "settle", "python": "settle" },
     { "javascript": "release", "python": "release" },

@@ -10,7 +10,6 @@ import pytest
 
 from bursar.storage.diagnostics import (
     CatalogRevisionSnapshot,
-    CheckDependenciesOptions,
     OutboxStatusSnapshot,
     RuntimeDiagnosticsOperations,
     RuntimeDiagnosticsTracker,
@@ -23,6 +22,7 @@ from bursar.storage.maintenance import (
     MaintenanceRunOptions,
     OperatorMaintenanceRunOptions,
 )
+from bursar.storage.ports import OutboxStats
 from bursar.storage.postgres_repository import PostgresStorageRepository
 from bursar.storage.runtime import (
     BursarRuntimeOptions,
@@ -207,17 +207,15 @@ def test_diagnostics_state_is_local_and_active_check_forwards_bound() -> None:
     tracker.mark_worker_started()
     diagnostics = tracker.check_dependencies(
         state_input,
-        CheckDependenciesOptions(outbox_limit=7),
     )
     assert diagnostics.ready is True
     assert diagnostics.financial_ready is True
     assert diagnostics.projection_ready is True
     assert diagnostics.degraded is False
     assert diagnostics.catalog.current_revision == 4
-    assert diagnostics.outbox.limit == 7
     assert diagnostics.outbox.snapshot is not None
     assert diagnostics.outbox.snapshot.pending_count == 2
-    get_outbox_status.assert_called_once_with(7)
+    get_outbox_status.assert_called_once_with()
 
 
 def test_diagnostics_separates_projection_degradation_from_financial_readiness() -> None:
@@ -225,7 +223,7 @@ def test_diagnostics_separates_projection_degradation_from_financial_readiness()
         RuntimeDiagnosticsOperations(
             check_postgres=lambda: None,
             get_catalog_revision=lambda: CatalogRevisionSnapshot(id="revision-id", version=4),
-            get_outbox_status=lambda _limit: OutboxStatusSnapshot(
+            get_outbox_status=lambda: OutboxStatusSnapshot(
                 pending_count=0,
                 processing_count=0,
                 delivered_count=5,
@@ -246,7 +244,7 @@ def test_diagnostics_separates_projection_degradation_from_financial_readiness()
     assert diagnostics.outbox.snapshot is not None
     assert diagnostics.outbox.snapshot.dead_letter_count == 1
 
-    def fail_outbox(_limit: int) -> OutboxStatusSnapshot:
+    def fail_outbox() -> OutboxStatusSnapshot:
         raise RuntimeError("private outbox failure")
 
     unavailable = RuntimeDiagnosticsTracker(
@@ -360,18 +358,16 @@ class _Pool:
         self.closeall = Mock()
 
 
-def test_runtime_owns_facades_and_adapts_options_object_stats(monkeypatch: Any) -> None:
-    seen_options: list[dict[str, int]] = []
-
-    def stats(_repository: PostgresStorageRepository, options: dict[str, int]) -> dict[str, object]:
-        seen_options.append(options)
-        return {
-            "pendingCount": 3,
-            "processingCount": 0,
-            "deliveredCount": 9,
-            "deadLetterCount": 1,
-            "oldestPendingAt": None,
-        }
+def test_runtime_owns_facades_and_reads_exact_stats(monkeypatch: Any) -> None:
+    stats = Mock(
+        return_value=OutboxStats(
+            pending_count=3,
+            processing_count=0,
+            delivered_count=9,
+            dead_letter_count=1,
+            oldest_pending_at=None,
+        )
+    )
 
     monkeypatch.setattr(PostgresStorageRepository, "stats", stats, raising=False)
     pool = _Pool()
@@ -392,12 +388,11 @@ def test_runtime_owns_facades_and_adapts_options_object_stats(monkeypatch: Any) 
     pool.getconn.assert_not_called()
     get_active.assert_not_called()
 
-    diagnostics = runtime.check_dependencies(CheckDependenciesOptions(outbox_limit=11))
+    diagnostics = runtime.check_dependencies()
 
     assert diagnostics.outbox.status == "ok"
-    assert diagnostics.outbox.limit == 11
     assert diagnostics.outbox.snapshot is not None
     assert diagnostics.outbox.snapshot.dead_letter_count == 1
-    assert seen_options == [{"limit": 11, "outbox_limit": 11}]
+    stats.assert_called_once_with()
     runtime.close()
     pool.closeall.assert_not_called()

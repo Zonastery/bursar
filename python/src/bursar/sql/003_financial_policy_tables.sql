@@ -30,6 +30,14 @@ CREATE TABLE bursar.credit_ledger_entries (
     amount bursar.credit_numeric NOT NULL
     CHECK (amount <> 0),
     balance_after bursar.credit_numeric NOT NULL,
+    -- post_credit stores the original response so retries cannot mix an old
+    -- balance with totals from a later operation.
+    lifetime_purchased_after bursar.credit_total,
+    resolved_bucket_key text CHECK (
+        resolved_bucket_key IS NULL
+        OR
+        (amount > 0 AND bursar.is_nonempty_bounded_text(resolved_bucket_key, 255))
+    ),
     reference_entry_id uuid,
     catalog_revision_id uuid,
     idempotency_key text NOT NULL

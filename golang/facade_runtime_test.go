@@ -20,6 +20,20 @@ type facadeStoreStub struct {
 
 func (s *facadeStoreStub) ProviderEnvironment() ProviderEnvironment { return s.environment }
 
+type tenantCreditStore struct {
+	*facadeStoreStub
+	tenant string
+}
+
+func (s *tenantCreditStore) TenantID() string { return s.tenant }
+
+type tenantBillingStore struct {
+	*facadeBillingStoreStub
+	tenant string
+}
+
+func (s *tenantBillingStore) TenantID() string { return s.tenant }
+
 func (s *facadeStoreStub) GetActiveCatalog(context.Context) (*CatalogRevision, error) {
 	return s.active, nil
 }
@@ -70,6 +84,28 @@ func TestBursarFacadeRejectsMismatchedProviderEnvironments(t *testing.T) {
 	classified, ok := AsBursarError(err)
 	if !ok || classified.Code != ErrorCodeConfig {
 		t.Fatalf("New() error = %#v, want CONFIG_ERROR", err)
+	}
+}
+
+func TestBursarFacadeValidatesTenantIdentityWhenAvailable(t *testing.T) {
+	const tenant = "abcdefab-cdef-abcd-efab-cdefabcdefab"
+	credit := &tenantCreditStore{&facadeStoreStub{environment: ProviderEnvironmentTest}, tenant}
+	billing := &tenantBillingStore{&facadeBillingStoreStub{environment: ProviderEnvironmentTest}, " " + strings.ToUpper(tenant) + " "}
+	if _, err := New(Options{CreditStore: credit, BillingStore: billing}); err != nil {
+		t.Fatalf("equivalent normalized tenant IDs rejected: %v", err)
+	}
+	billing.tenant = "00000000-0000-0000-0000-000000000001"
+	if _, err := New(Options{CreditStore: credit, BillingStore: billing}); err == nil {
+		t.Fatal("accepted mismatched tenant IDs")
+	} else if classified, ok := AsBursarError(err); !ok || classified.Code != ErrorCodeConfig {
+		t.Fatalf("mismatch error = %#v, want CONFIG_ERROR", err)
+	}
+	billing.tenant = "invalid"
+	if _, err := New(Options{CreditStore: credit, BillingStore: billing}); err == nil {
+		t.Fatal("accepted invalid tenant ID")
+	}
+	if _, err := New(Options{CreditStore: credit, BillingStore: &facadeBillingStoreStub{environment: ProviderEnvironmentTest}}); err != nil {
+		t.Fatalf("custom store without tenant introspection rejected: %v", err)
 	}
 }
 

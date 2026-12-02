@@ -154,7 +154,7 @@ export function parseCommerce(
     const offer = asObject(input);
     const references = Object.fromEntries(
       Object.entries(asObject(offer.providers)).map(([providerKey, inputReference]) => {
-        const provider = providers[providerKey];
+        const provider = Object.hasOwn(providers, providerKey) ? providers[providerKey] : undefined;
         if (!provider) {
           semanticError(`commerce.offers.${offerKey} references unknown provider`);
         }
@@ -207,7 +207,7 @@ export function parseCommerce(
                 `commerce.offers.${offerKey}.cycle_grant.expiry`,
               ),
             };
-      if (cycleGrant != null && !credits.buckets[cycleGrant.bucket]) {
+      if (cycleGrant != null && !Object.hasOwn(credits.buckets, cycleGrant.bucket)) {
         semanticError(`commerce.offers.${offerKey}.cycle_grant references unknown bucket`);
       }
       const subscriptionOffer: Extract<CommerceOffer, { type: "subscription" }> = {
@@ -243,7 +243,7 @@ export function parseCommerce(
     }
 
     const bucket = asString(offer.bucket);
-    if (!credits.buckets[bucket]) {
+    if (!Object.hasOwn(credits.buckets, bucket)) {
       semanticError(`commerce.offers.${offerKey}.bucket references unknown bucket`);
     }
     const quantityRaw = asObject(offer.quantity ?? {});

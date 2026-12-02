@@ -49,6 +49,7 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "get_balance",
         "get_bucket_balances",
         "get_ledger_entry",
+        "get_operation_receipt",
         "get_quota_state",
         "get_user_plan",
         "grant_subscription_cycle",
@@ -165,6 +166,17 @@ def test_bursar_rejects_provider_environment_drift() -> None:
         )
 
 
+def test_bursar_rejects_different_store_tenants() -> None:
+    class CreditTenant:
+        tenant_id = "00000000-0000-0000-0000-000000000001"
+
+    class BillingTenant:
+        tenant_id = "00000000-0000-0000-0000-000000000002"
+
+    with pytest.raises(ConfigError, match="tenant IDs must match"):
+        Bursar(credit_store=cast(CreditStore, CreditTenant()), billing_store=cast(BillingStore, BillingTenant()))
+
+
 def test_bursar_routes_provider_events_through_billing_service(monkeypatch):
     class FakeBilling:
         def ingest_billing_event(self, event):
@@ -205,19 +217,11 @@ def test_bursar_public_facade_emits_typed_errors(monkeypatch):
     with pytest.raises(CommerceNotConfiguredError):
         bursar.require_commerce()
 
-    class EmptyCatalog:
-        def get_config(self):
-            return type(
-                "Config",
-                (),
-                {
-                    "catalog": type("Catalog", (), {"default_plan": None})(),
-                    "plans": {},
-                    "credits": type("Credits", (), {"grant_programs": {}})(),
-                },
-            )()
+    class EmptyStore:
+        def provision_subject_account(self, *_args):
+            raise ConfigError("The active catalog has no default account plan")
 
-    accounts = AccountService(empty_credits, cast(Any, EmptyCatalog()))
+    accounts = AccountService(cast(CreditStore, EmptyStore()))
     with pytest.raises(ConfigError):
         accounts.on_account_created("user-1", "signup:user-1")
 

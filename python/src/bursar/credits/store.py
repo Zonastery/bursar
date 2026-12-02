@@ -40,6 +40,7 @@ from bursar.credits.types import (
     LedgerEntry,
     LedgerPage,
     ListQuotaEventsOptions,
+    OperationReceipt,
     PlanMigrationBatchResult,
     PlanMigrationStartResult,
     QuotaEvent,
@@ -120,6 +121,9 @@ class CreditStore(ABC):
     ``PostgresStore`` is the production adapter. Custom stores implement this
     interface to back Bursar with their own storage.
     """
+
+    def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
+        raise CapabilityNotSupportedError("get_operation_receipt not supported by this store")
 
     def __init__(self) -> None:
         """Initialize the store."""
@@ -337,6 +341,11 @@ class CreditStore(ABC):
     ) -> list[GrantProgramAwardResult]:
         """Execute one configured grant-program event."""
         raise CapabilityNotSupportedError("execute_grant_program is not supported by this store")
+
+    def provision_subject_account(
+        self, subject_id: str, event_key: str, region: str | None, metadata: CreditMetadata | None
+    ) -> tuple[str, bool, list[GrantProgramAwardResult]]:
+        raise CapabilityNotSupportedError("provision_subject_account is not supported by this store")
 
     # ── Catalog configuration ──────────────────────────────────────────
 

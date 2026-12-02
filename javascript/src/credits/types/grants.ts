@@ -1,6 +1,20 @@
 import type { Decimal } from "decimal.js";
 import type { CreditMetadata } from "./account.js";
 
+export interface AccountCreatedInput {
+  accountId: string;
+  eventKey: string;
+  region?: string | null;
+  metadata?: CreditMetadata | null;
+}
+
+export interface AccountCreatedResult {
+  accountId: string;
+  planKey: string;
+  planAssigned: boolean;
+  grants: GrantProgramAwardResult[];
+}
+
 export type GrantProgramTrigger =
   | "account_created"
   | "referral_completed"

@@ -1837,11 +1837,11 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
       1,
     );
 
-    const blockedByCooldown = await bursar.commerce!.autoRecharge.processIfNeeded({
+    const inFlight = await bursar.commerce!.autoRecharge.processIfNeeded({
       accountId: USER_ID,
       returnUrl: "https://app.example/auto-recharge/action",
     });
-    expect(blockedByCooldown.outcome).toBe("limit_reached");
+    expect(inFlight.outcome).toBe("already_processing");
 
     await bursar.ingestBillingEvent({
       provider: "stripe",

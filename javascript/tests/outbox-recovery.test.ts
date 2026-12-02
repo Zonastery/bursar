@@ -147,6 +147,45 @@ describe("OutboxWorker correctness", () => {
     }
   });
 
+  it("keeps the claim and heartbeat until all topic handlers settle, including concurrent stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = new FakeStore([event(1)]);
+      const deferred = Promise.withResolvers<void>();
+      const worker = new OutboxWorker(
+        store,
+        [
+          handler(() => {
+            throw new Error("first failure");
+          }),
+          handler(() => deferred.promise),
+        ],
+        { leaseSeconds: 1 },
+      );
+      const run = worker.runOnce();
+      await vi.advanceTimersByTimeAsync(334);
+      expect(store.renewed).toHaveLength(1);
+      expect(store.failed).toHaveLength(0);
+      let stopped = 0;
+      const firstStop = worker.stop().then(() => {
+        stopped++;
+      });
+      const secondStop = worker.stop().then(() => {
+        stopped++;
+      });
+      await Promise.resolve();
+      expect(stopped).toBe(0);
+      deferred.resolve();
+      await Promise.all([firstStop, secondStop]);
+      expect(stopped).toBe(2);
+      await expect(run).resolves.toMatchObject({ failed: 1 });
+      expect(store.failed).toHaveLength(1);
+      expect(store.completed).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("surfaces complete=false as claim loss without attempting failure", async () => {
     const store = new FakeStore([event(1, 3)]);
     store.completeResult = false;

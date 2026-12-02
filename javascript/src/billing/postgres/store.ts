@@ -37,6 +37,7 @@ import type {
 import type { QueryFn } from "../../shared/postgres-types.js";
 import {
   PostgresClient,
+  normalizeTenantId,
   type PostgresConnectionOptions,
   type PostgresPool,
   type PostgresPoolConstructor,
@@ -152,21 +153,24 @@ export interface PostgresBillingStoreOptions extends Omit<
 }
 
 export class PostgresBillingStore extends BillingStore {
+  readonly tenantId: string;
   private readonly postgres: PostgresClient;
   readonly providerEnvironment: ProviderEnvironment;
 
-  private _offer: BillingOfferRepository | null = null;
-  private _topup: BillingTopupRepository | null = null;
-  private _customer: BillingCustomerRepository | null = null;
-  private _subscription: BillingSubscriptionRepository | null = null;
-  private _event: BillingEventRepository | null = null;
-  private _payment: BillingPaymentRepository | null = null;
-  private _refund: BillingRefundRepository | null = null;
-  private _invoice: BillingInvoiceRepository | null = null;
-  private _dispute: BillingDisputeRepository | null = null;
-  private _preferences: BillingPreferencesRepository | null = null;
-  private _autoRecharge: BillingAutoRechargeRepository | null = null;
-  private _subscriptionChange: BillingSubscriptionChangeRepository | null = null;
+  private readonly queryFn: QueryFn;
+  private readonly billingOffer: BillingOfferRepository;
+  private readonly billingTopup: BillingTopupRepository;
+  private readonly billingCustomer: BillingCustomerRepository;
+  private readonly billingSubscription: BillingSubscriptionRepository;
+  private readonly billingEvent: BillingEventRepository;
+  private readonly billingPayment: BillingPaymentRepository;
+  private readonly billingRefund: BillingRefundRepository;
+  private readonly billingInvoice: BillingInvoiceRepository;
+  private readonly billingDispute: BillingDisputeRepository;
+  private readonly billingPreferences: BillingPreferencesRepository;
+  private readonly billingAutoRecharge: BillingAutoRechargeRepository;
+  private readonly billingSubscriptionChange: BillingSubscriptionChangeRepository;
+
   constructor(options: PostgresBillingStoreOptions) {
     super();
     if (!z.object({}).safeParse(options).success) {
@@ -175,11 +179,11 @@ export class PostgresBillingStore extends BillingStore {
     if (!z.string().safeParse(options.postgres).success && options.poolConstructor !== undefined) {
       throw new TypeError("poolConstructor cannot be used with an existing PostgreSQL pool");
     }
-    const providerEnvironment = normalizeProviderEnvironment(options.providerEnvironment);
-    this.providerEnvironment = providerEnvironment;
+    this.tenantId = normalizeTenantId(options.tenantId);
+    this.providerEnvironment = normalizeProviderEnvironment(options.providerEnvironment);
     this.postgres = new PostgresClient(options.postgres, {
-      tenantId: options.tenantId,
-      providerEnvironment,
+      tenantId: this.tenantId,
+      providerEnvironment: this.providerEnvironment,
       poolConstructor: options.poolConstructor,
       billingPayloadBackend: options.billingPayloadBackend,
       connectionTimeoutMs: options.connectionTimeoutMs,
@@ -189,78 +193,26 @@ export class PostgresBillingStore extends BillingStore {
       maxConnections: options.maxConnections,
       applicationName: options.applicationName,
       onPoolError: options.onPoolError,
+      instrumentation: options.instrumentation,
       closedError: () => new StoreClosedError("Billing store has been closed"),
     });
+    this.queryFn = this.postgres.query;
+    this.billingOffer = new BillingOfferRepository(this.queryFn);
+    this.billingTopup = new BillingTopupRepository(this.queryFn);
+    this.billingCustomer = new BillingCustomerRepository(this.queryFn);
+    this.billingSubscription = new BillingSubscriptionRepository(this.queryFn);
+    this.billingEvent = new BillingEventRepository(this.queryFn);
+    this.billingPayment = new BillingPaymentRepository(this.queryFn);
+    this.billingRefund = new BillingRefundRepository(this.queryFn);
+    this.billingInvoice = new BillingInvoiceRepository(this.queryFn);
+    this.billingDispute = new BillingDisputeRepository(this.queryFn);
+    this.billingPreferences = new BillingPreferencesRepository(this.queryFn);
+    this.billingAutoRecharge = new BillingAutoRechargeRepository(this.queryFn);
+    this.billingSubscriptionChange = new BillingSubscriptionChangeRepository(this.queryFn);
   }
 
   async close(): Promise<void> {
     await this.postgres.close();
-  }
-
-  private get queryFn(): QueryFn {
-    return this.postgres.query;
-  }
-
-  private get billingOffer(): BillingOfferRepository {
-    if (!this._offer) this._offer = new BillingOfferRepository(this.queryFn);
-    return this._offer;
-  }
-
-  private get billingTopup(): BillingTopupRepository {
-    if (!this._topup) this._topup = new BillingTopupRepository(this.queryFn);
-    return this._topup;
-  }
-
-  private get billingCustomer(): BillingCustomerRepository {
-    if (!this._customer) this._customer = new BillingCustomerRepository(this.queryFn);
-    return this._customer;
-  }
-
-  private get billingSubscription(): BillingSubscriptionRepository {
-    if (!this._subscription) this._subscription = new BillingSubscriptionRepository(this.queryFn);
-    return this._subscription;
-  }
-
-  private get billingEvent(): BillingEventRepository {
-    if (!this._event) this._event = new BillingEventRepository(this.queryFn);
-    return this._event;
-  }
-
-  private get billingPayment(): BillingPaymentRepository {
-    if (!this._payment) this._payment = new BillingPaymentRepository(this.queryFn);
-    return this._payment;
-  }
-
-  private get billingRefund(): BillingRefundRepository {
-    if (!this._refund) this._refund = new BillingRefundRepository(this.queryFn);
-    return this._refund;
-  }
-
-  private get billingInvoice(): BillingInvoiceRepository {
-    if (!this._invoice) this._invoice = new BillingInvoiceRepository(this.queryFn);
-    return this._invoice;
-  }
-
-  private get billingDispute(): BillingDisputeRepository {
-    if (!this._dispute) this._dispute = new BillingDisputeRepository(this.queryFn);
-    return this._dispute;
-  }
-
-  private get billingPreferences(): BillingPreferencesRepository {
-    if (!this._preferences) this._preferences = new BillingPreferencesRepository(this.queryFn);
-    return this._preferences;
-  }
-
-  private get billingAutoRecharge(): BillingAutoRechargeRepository {
-    if (!this._autoRecharge) this._autoRecharge = new BillingAutoRechargeRepository(this.queryFn);
-    return this._autoRecharge;
-  }
-
-  private get billingSubscriptionChange(): BillingSubscriptionChangeRepository {
-    if (!this._subscriptionChange) {
-      this._subscriptionChange = new BillingSubscriptionChangeRepository(this.queryFn);
-    }
-    return this._subscriptionChange;
   }
 
   async createOrGetCheckoutIntent(input: CheckoutIntentCreate): Promise<CheckoutIntent> {
@@ -869,6 +821,8 @@ export class PostgresBillingStore extends BillingStore {
 
   private rowToSubscriptionState(r: SubscriptionRow): BillingSubscriptionState {
     return {
+      cycleGrantCredits:
+        r.cycle_grant_amount == null ? null : new PricingDecimal(r.cycle_grant_amount),
       subscriptionId: r.id,
       userId: r.user_id,
       provider: r.provider,

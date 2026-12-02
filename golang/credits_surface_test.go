@@ -543,6 +543,27 @@ func TestCreditsServiceZeroCostTeamAndUsageRecoveryPaths(t *testing.T) {
 	}
 }
 
+func TestCreditsServicePricedDeductionValidationBoundaries(t *testing.T) {
+	ctx := context.Background()
+	store := &creditsSurfaceStore{activeCatalog: &CatalogRevision{
+		ID: "catalog-validation", Version: 1, Config: pricedCreditsCatalog("pro", "0.001"),
+	}}
+	service := newCreditsSurfaceService(t, store)
+	if err := service.Catalog().Load(ctx); err != nil {
+		t.Fatalf("load catalog: %v", err)
+	}
+
+	if _, err := service.DeductUsage(ctx, "user", UsageMetrics{Operation: "missing"}, PricedUsageOptions{IdempotencyKey: "unknown-operation"}); err == nil {
+		t.Fatal("DeductUsage accepted an operation absent from the catalog")
+	}
+	if _, err := service.DeductUsage(ctx, "user", pricedCreditsMetrics("1000"), PricedUsageOptions{
+		IdempotencyKey: "invalid-metadata",
+		Metadata:       CreditMetadata{"traceId": "bad"},
+	}); err == nil {
+		t.Fatal("DeductUsage accepted invalid trace metadata")
+	}
+}
+
 func TestCreditsServiceBusinessDenialsAndInvariantFailures(t *testing.T) {
 	ctx := context.Background()
 	store := &creditsSurfaceStore{}

@@ -87,6 +87,14 @@ removes all remaining lots sourced by one matching ledger operation; it is a
 broad cohort operation, not a single-transaction refund.
 `sweepExpiredCredits(dryRun = false)` expires eligible credit lots.
 
+Cycle grants only add credits; manage plan assignments separately. For expiring
+grants, pass the same absolute `expiresAt` on every retry of an idempotency key.
+
+Use `getOperationReceipt(userId, key, "charge" | "lease")` to reconcile a
+charge or reservation after an ambiguous outcome. It returns an
+`OperationReceipt` or `null` when no matching subject-owned record exists.
+The lookup reads the recorded outcome; it does not validate a new request.
+
 | Method                     | Parameters                                                           | Returns                        |
 | -------------------------- | -------------------------------------------------------------------- | ------------------------------ |
 | `deduct`                   | `userId: string`, `metrics: UsageMetrics`, `options: DeductOptions`  | `Promise<DeductionResult>`     |

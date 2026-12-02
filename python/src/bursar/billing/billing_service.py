@@ -1056,7 +1056,16 @@ class BillingService:
             status="active",
             action="subscription_renewed",
         )
-        if result.handled and result.action != "stale_subscription_event":
+        financial_grant = (
+            (event.provider == "stripe" and event.event_type == BillingEventType.invoice_paid)
+            or (event.provider == "dodo" and event.event_type == BillingEventType.payment_succeeded)
+            or event.provider not in {"stripe", "dodo"}
+        )
+        if (
+            result.handled
+            and financial_grant
+            and (result.action != "stale_subscription_event" or event.payment or event.invoice)
+        ):
             offer, _, _, _ = self._offer_for_event(event, existing is None)
             self._grant_subscription_cycle(event, offer)
         return result
@@ -1168,7 +1177,7 @@ class BillingService:
             return BillingEventResult(handled=False, error="no_invoice_data")
         renewal_result = (
             self._handle_subscription_renewed(event)
-            if event.subscription
+            if event.subscription and event.subscription.cycle_payment is not False
             else BillingEventResult(handled=True, action="invoice_paid")
         )
         if not renewal_result.handled:
@@ -1228,6 +1237,8 @@ class BillingService:
             )
 
         payment_id: str | None = None
+        subscription = event.subscription if event.payment.purpose == "subscription" else None
+        invoice_id = event.invoice.provider_invoice_id if event.invoice else event.payment.provider_payment_id
         if uid:
             payment_metadata: dict | None = None
             if topup_config and event.payment.purpose == "credit_topup":
@@ -1238,7 +1249,7 @@ class BillingService:
                 BillingPaymentUpsert(
                     provider=event.provider,
                     provider_payment_id=event.payment.provider_payment_id,
-                    provider_invoice_id=None,
+                    provider_invoice_id=invoice_id if subscription else None,
                     topup_id=topup_config.topup_id if topup_config else None,
                     user_id=uid,
                     amount_minor=event.payment.amount_minor,
@@ -1298,33 +1309,30 @@ class BillingService:
                 )
             )
 
-        if event.payment.purpose == "subscription" and event.subscription and uid:
-            renewal_result = self._handle_subscription_renewed(event)
-            if not renewal_result.handled:
-                return renewal_result
+        if subscription and uid:
+            if subscription.cycle_payment is not False:
+                renewal_result = self._handle_subscription_renewed(event)
+                if not renewal_result.handled:
+                    return renewal_result
             self._store.upsert_billing_invoice(
                 BillingInvoiceUpsert(
                     provider=event.provider,
-                    provider_invoice_id=event.payment.provider_payment_id,
-                    provider_subscription_id=(event.subscription.provider_subscription_id),
+                    provider_invoice_id=invoice_id,
+                    provider_subscription_id=subscription.provider_subscription_id,
                     user_id=uid,
                     status="paid",
                     amount_paid_minor=event.payment.amount_minor,
                     amount_due_minor=event.payment.amount_minor,
                     currency=event.payment.currency,
-                    period_start=event.subscription.period_start,
-                    period_end=event.subscription.period_end,
+                    period_start=subscription.period_start,
+                    period_end=subscription.period_end,
                     provider_updated_at=event.occurred_at,
                     metadata=event.metadata,
                 )
             )
 
-        intent_id = event.metadata.get("checkout_intent_id") if event.metadata else None
-        if intent_id:
-            self._store.update_checkout_intent(
-                intent_id,
-                CheckoutIntentUpdate(status="completed"),
-            )
+        if event.subscription is None or event.subscription.cycle_payment is not False:
+            self._update_checkout_intent_from_event(event, "completed")
 
         return BillingEventResult(handled=True, action="payment_succeeded")
 
@@ -1379,6 +1387,8 @@ class BillingService:
         if event.refund is None:
             return BillingEventResult(handled=False, error="no_refund_data")
         uid = self._resolve_account_id(event)
+        if not uid:
+            return BillingEventResult(handled=False, error="account_not_found")
         if uid:
             refund = event.refund
             refund_id = self._store.upsert_billing_refund(
@@ -1407,6 +1417,10 @@ class BillingService:
                         )
                         if not result.error_code:
                             return BillingEventResult(handled=True, action="refund_clawback")
+                        if result.error_code not in {"refund_not_succeeded", "refund_credit_rounds_to_zero"}:
+                            return BillingEventResult(handled=False, error=result.error_code)
+                    else:
+                        return BillingEventResult(handled=False, error="refund_grant_not_found")
         return BillingEventResult(handled=True, action="refund_recorded")
 
     def _handle_dispute_created(self, event: BillingEvent) -> BillingEventResult:
@@ -1536,9 +1550,7 @@ class BillingService:
         return outcome
 
     def _grant_subscription_cycle(self, event: BillingEvent, offer: BillingOfferResult | None) -> None:
-        grant = offer.grant if offer else None
-        credits = grant.credits if grant and grant.mode == "cycle_grant" else None
-        if not credits or Decimal(str(credits)) <= 0 or not event.billing_event_id or not event.subscription:
+        if not event.billing_event_id or not event.subscription:
             return
 
         subscription = self._store.get_billing_subscription(
@@ -1555,6 +1567,15 @@ class BillingService:
                 },
             )
 
+        grant = offer.grant if offer else None
+        credits = (
+            (grant.credits if grant and grant.mode == "cycle_grant" else None)
+            if offer
+            else subscription.cycle_grant_credits
+        )
+        if not credits or Decimal(str(credits)) <= 0:
+            return
+
         payment = (
             self._store.get_billing_payment(event.provider, event.payment.provider_payment_id)
             if event.payment
@@ -1570,10 +1591,12 @@ class BillingService:
                 billing_event_id=event.billing_event_id,
             )
         )
-        self._store.grant_billing_credit(
+        posting = self._store.grant_billing_credit(
             grant_id,
             f"billing:{event.event_id}:subscription-cycle",
         )
+        if posting.error_code:
+            raise StoreError(f"subscription cycle grant failed: {posting.error_code}")
 
     def _revoke_subscription(self, uid: str) -> None:
         if self._provisioning is None:

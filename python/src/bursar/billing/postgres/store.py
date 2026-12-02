@@ -179,6 +179,11 @@ class PostgresBillingStore(BillingStore):
             )
 
     @property
+    def tenant_id(self) -> str:
+        """Tenant bound to every billing transaction."""
+        return self._tenant_id
+
+    @property
     def provider_environment(self) -> ProviderEnvironment:
         """Provider namespace used by every billing transaction."""
         return self._provider_environment
@@ -252,6 +257,7 @@ class PostgresBillingStore(BillingStore):
         if r is None:
             return None
         return BillingSubscriptionState(
+            cycle_grant_credits=r.cycle_grant_amount,
             subscription_id=str(r.id),
             user_id=str(r.user_id),
             provider=r.provider,

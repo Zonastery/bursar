@@ -1396,7 +1396,14 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     await bm.ingestBillingEvent({
       provider: PROVIDER,
       eventId: "evt_sub_cg1",
-      eventType: "subscription.renewed",
+      eventType: "invoice.paid",
+      invoice: {
+        providerInvoiceId: "invoice_cycle_first",
+        status: "paid",
+        amountPaidMinor: 5000,
+        amountDueMinor: 5000,
+        currency: "USD",
+      },
       occurredAt: new Date().toISOString(),
       accountId: USER_ID3,
       customer: { providerCustomerId: CUSTOMER_ID2 },
@@ -1415,6 +1422,60 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     });
     const balance = await cm.getBalance(USER_ID3);
     expect(balance.balance.toString()).toBe("5000");
+    const duplicateInvoice = await bm.ingestBillingEvent({
+      provider: PROVIDER,
+      eventId: "evt_same_invoice_different_event",
+      eventType: "invoice.paid",
+      occurredAt: new Date(Date.now() + 1000).toISOString(),
+      accountId: USER_ID3,
+      invoice: {
+        providerInvoiceId: "invoice_cycle_first",
+        status: "paid",
+        amountPaidMinor: 5000,
+        amountDueMinor: 5000,
+        currency: "USD",
+      },
+      subscription: {
+        providerSubscriptionId: "sub_cg_test",
+        status: "active",
+        periodEnd: "2025-07-01T00:00:00Z",
+        refs: { priceId: "price_cycle_grant_5000" },
+      },
+    });
+    expect(duplicateInvoice.handled).toBe(true);
+    const second = await bm.ingestBillingEvent({
+      provider: PROVIDER,
+      eventId: "evt_sub_cg_payment",
+      eventType: "payment.succeeded",
+      occurredAt: new Date(Date.now() - 60_000).toISOString(),
+      accountId: USER_ID3,
+      payment: {
+        providerPaymentId: "pay_sub_cg",
+        amountMinor: 1000,
+        taxMinor: 0,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+      },
+      subscription: {
+        providerSubscriptionId: "sub_cg_test",
+        status: "active",
+        periodStart: "2025-06-01T00:00:00Z",
+        periodEnd: "2025-07-01T00:00:00Z",
+        refs: { productId: "prod_cycle_grant", priceId: "price_cycle_grant_5000" },
+      },
+    });
+    expect(second.handled).toBe(true);
+    expect((await cm.getBalance(USER_ID3)).balance.toString()).toBe("5000");
+    const grants = await pool.query(
+      "SELECT count(*)::int AS count, count(payment_id)::int AS linked FROM bursar.billing_credit_grants WHERE subject_id = $1 AND subscription_id IS NOT NULL",
+      [USER_ID3],
+    );
+    expect(grants.rows[0].count).toBe(1);
+    expect(grants.rows[0].linked).toBe(0);
+    expect(await bm.listBillingInvoices(USER_ID3)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ providerInvoiceId: "pay_sub_cg" })]),
+    );
   });
 
   it("refund clawback deducts credits", async () => {
@@ -1477,6 +1538,56 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(refundAudit.rows[0]?.metadata).toEqual({
       provider_case: "full_clawback",
     });
+  });
+
+  it("acknowledges a refund whose proportional credit amount rounds to zero", async () => {
+    const { cm, bm } = await makePgComponents(pool);
+    await cm.publishAndActivateCatalog({
+      ...PRICING_DICT,
+      commerce: {
+        ...PRICING_DICT.commerce,
+        offers: {
+          ...PRICING_DICT.commerce.offers,
+          standard_topup: {
+            ...PRICING_DICT.commerce.offers.standard_topup,
+            credits_per_unit: "0.000001",
+          },
+        },
+      },
+    });
+    const payment = await bm.ingestBillingEvent({
+      provider: PROVIDER,
+      eventId: "evt_tiny_payment",
+      eventType: "payment.succeeded",
+      occurredAt: new Date().toISOString(),
+      accountId: USER_ID,
+      payment: {
+        providerPaymentId: "pay_tiny",
+        amountMinor: 1000,
+        taxMinor: 0,
+        currency: "USD",
+        purpose: "credit_topup",
+        status: "succeeded",
+        refs: { priceId: PRICE_ID_TOPUP },
+      },
+    });
+    expect(payment.handled).toBe(true);
+    const refund = await bm.ingestBillingEvent({
+      provider: PROVIDER,
+      eventId: "evt_tiny_refund",
+      eventType: "refund.created",
+      occurredAt: new Date().toISOString(),
+      accountId: USER_ID,
+      refund: {
+        providerRefundId: "refund_tiny",
+        providerPaymentId: "pay_tiny",
+        amountMinor: 1,
+        currency: "USD",
+        status: "succeeded",
+      },
+    });
+    expect(refund).toEqual({ handled: true, action: "refund_recorded" });
+    expect((await cm.getBalance(USER_ID)).balance.toString()).toBe("0.000001");
   });
 
   it("partial refund rounds the credit clawback to six decimal places", async () => {
@@ -1946,7 +2057,14 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     await bm.ingestBillingEvent({
       provider: PROVIDER,
       eventId: "evt_sub_cg2a",
-      eventType: "subscription.renewed",
+      eventType: "invoice.paid",
+      invoice: {
+        providerInvoiceId: "invoice_cycle_1",
+        status: "paid",
+        amountPaidMinor: 5000,
+        amountDueMinor: 5000,
+        currency: "USD",
+      },
       occurredAt: new Date().toISOString(),
       accountId: USER_ID4,
       customer: { providerCustomerId: "cus_cg_replace" },
@@ -1970,7 +2088,14 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     await bm.ingestBillingEvent({
       provider: PROVIDER,
       eventId: "evt_sub_cg2b",
-      eventType: "subscription.renewed",
+      eventType: "invoice.paid",
+      invoice: {
+        providerInvoiceId: "invoice_cycle_2",
+        status: "paid",
+        amountPaidMinor: 5000,
+        amountDueMinor: 5000,
+        currency: "USD",
+      },
       occurredAt: new Date().toISOString(),
       accountId: USER_ID4,
       customer: { providerCustomerId: "cus_cg_replace" },
@@ -2217,11 +2342,112 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(plan.planId).not.toBeNull();
   });
 
+  it.each(["stripe", "dodo"] as const)(
+    "records noncycle %s financial events without renewing",
+    async (provider) => {
+      const { cm, bm, bs } = await makePgComponents(pool);
+      await cm.publishAndActivateCatalog({
+        ...PRICING_DICT,
+        commerce: {
+          ...PRICING_DICT.commerce,
+          offers: {
+            ...PRICING_DICT.commerce.offers,
+            cycle_grant_monthly: {
+              ...PRICING_DICT.commerce.offers.cycle_grant_monthly,
+              providers: {
+                ...PRICING_DICT.commerce.offers.cycle_grant_monthly.providers,
+                dodo: { type: "dodo_product", product_id: "dodo_cycle" },
+              },
+            },
+          },
+        },
+      });
+      const refs =
+        provider === "stripe" ? { priceId: "price_cycle_grant_5000" } : { productId: "dodo_cycle" };
+      const created = await bm.ingestBillingEvent({
+        provider,
+        eventId: `noncycle-created-${provider}`,
+        eventType: "subscription.created",
+        occurredAt: "2026-01-01T00:00:00Z",
+        accountId: USER_ID,
+        subscription: { providerSubscriptionId: "noncycle-sub", status: "active", refs },
+      });
+      expect(created.handled).toBe(true);
+      const noncycle = await bm.ingestBillingEvent({
+        provider,
+        eventId: `noncycle-event-${provider}`,
+        eventType: provider === "stripe" ? "invoice.paid" : "payment.succeeded",
+        occurredAt: "2027-01-01T00:00:00Z",
+        accountId: USER_ID,
+        subscription: {
+          providerSubscriptionId: "noncycle-sub",
+          status: "past_due",
+          cyclePayment: false,
+          periodEnd: "2028-01-01T00:00:00Z",
+        },
+        ...(provider === "stripe"
+          ? {
+              invoice: {
+                providerInvoiceId: "noncycle-document",
+                status: "paid" as const,
+                amountPaidMinor: 100,
+                amountDueMinor: 100,
+                currency: "USD",
+              },
+            }
+          : {
+              payment: {
+                providerPaymentId: "noncycle-document",
+                amountMinor: 100,
+                taxMinor: 0,
+                currency: "USD",
+                purpose: "subscription" as const,
+                status: "succeeded" as const,
+              },
+            }),
+      });
+      expect(noncycle.handled).toBe(true);
+      const stored = await bs.getBillingSubscription(provider, "noncycle-sub");
+      expect(stored).toMatchObject({
+        status: "active",
+        providerUpdatedAt: "2026-01-01T00:00:00.000Z",
+        currentPeriodEnd: null,
+      });
+      expect((await cm.getBalance(USER_ID)).balance.toString()).toBe("0");
+      expect(await bm.listBillingInvoices(USER_ID)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ providerInvoiceId: "noncycle-document" }),
+        ]),
+      );
+      if (provider === "dodo") {
+        expect(await bs.getBillingPayment(provider, "noncycle-document")).toMatchObject({
+          providerInvoiceId: "noncycle-document",
+        });
+      }
+    },
+  );
+
   it("reconciles a subscription payment, cycle grant, and invoice together", async () => {
     const { cm, bm } = await makePgComponents(pool);
+    await cm.publishAndActivateCatalog({
+      ...PRICING_DICT,
+      commerce: {
+        ...PRICING_DICT.commerce,
+        offers: {
+          ...PRICING_DICT.commerce.offers,
+          cycle_grant_monthly: {
+            ...PRICING_DICT.commerce.offers.cycle_grant_monthly,
+            providers: {
+              ...PRICING_DICT.commerce.offers.cycle_grant_monthly.providers,
+              dodo: { type: "dodo_product", product_id: "dodo_cycle" },
+            },
+          },
+        },
+      },
+    });
     const subscriptionId = "sub_payment_invoice_history";
     await bm.ingestBillingEvent({
-      provider: PROVIDER,
+      provider: "dodo",
       eventId: "evt_payment_invoice_subscription",
       eventType: "subscription.created",
       occurredAt: new Date().toISOString(),
@@ -2229,12 +2455,12 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       subscription: {
         providerSubscriptionId: subscriptionId,
         status: "active",
-        refs: { priceId: "price_cycle_grant_5000" },
+        refs: { productId: "dodo_cycle" },
       },
     });
 
     const result = await bm.ingestBillingEvent({
-      provider: PROVIDER,
+      provider: "dodo",
       eventId: "evt_payment_invoice_succeeded",
       eventType: "payment.succeeded",
       occurredAt: new Date().toISOString(),
@@ -2250,7 +2476,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       subscription: {
         providerSubscriptionId: subscriptionId,
         status: "active",
-        refs: { priceId: "price_cycle_grant_5000" },
+        refs: { productId: "dodo_cycle" },
       },
     });
 
@@ -2269,6 +2495,71 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     );
     expect((await cm.getUserPlan(USER_ID)).planKey).toBe("pro");
     expect((await cm.getBalance(USER_ID)).balance.toString()).toBe("5000");
+
+    // Period details do not affect the immutable payment identity.
+    const periodEnd = "2026-12-31T00:00:00Z";
+    const detailed = await bm.ingestBillingEvent({
+      provider: "dodo",
+      eventId: "evt_payment_invoice_period",
+      eventType: "payment.succeeded",
+      occurredAt: new Date(Date.now() + 1000).toISOString(),
+      accountId: USER_ID,
+      payment: {
+        providerPaymentId: "py_payment_invoice_history",
+        amountMinor: 5000,
+        taxMinor: 0,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+      },
+      subscription: {
+        providerSubscriptionId: subscriptionId,
+        status: "active",
+        periodEnd,
+        refs: { productId: "dodo_cycle" },
+      },
+    });
+    expect(detailed.handled).toBe(true);
+    const renewal = await bm.ingestBillingEvent({
+      provider: "dodo",
+      eventId: "evt_payment_invoice_renewal",
+      eventType: "subscription.renewed",
+      occurredAt: new Date(Date.now() + 2000).toISOString(),
+      accountId: USER_ID,
+      subscription: {
+        providerSubscriptionId: subscriptionId,
+        status: "active",
+        periodEnd,
+        refs: { productId: "dodo_cycle" },
+      },
+    });
+    expect(renewal.handled).toBe(true);
+    expect((await cm.getBalance(USER_ID)).balance.toString()).toBe("5000");
+    const next = await bm.ingestBillingEvent({
+      provider: "dodo",
+      eventId: "evt_payment_invoice_next",
+      eventType: "payment.succeeded",
+      occurredAt: new Date(Date.now() + 3000).toISOString(),
+      accountId: USER_ID,
+      payment: {
+        providerPaymentId: "py_payment_invoice_next",
+        amountMinor: 5000,
+        taxMinor: 0,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+      },
+      subscription: {
+        providerSubscriptionId: subscriptionId,
+        status: "active",
+      },
+    });
+    expect(next.handled).toBe(true);
+    const grants = await pool.query(
+      "SELECT count(*)::int AS count, count(payment_id)::int AS linked FROM bursar.billing_credit_grants WHERE subject_id=$1 AND subscription_id IS NOT NULL",
+      [USER_ID],
+    );
+    expect(grants.rows[0]).toMatchObject({ count: 2, linked: 2 });
   });
 
   it("checkout completed without subscription", async () => {

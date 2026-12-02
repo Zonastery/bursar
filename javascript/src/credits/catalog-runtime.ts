@@ -26,6 +26,7 @@ function toNonNegativeAmount(value: ExactAmount): Decimal {
 /** Owns catalog publication, cache refresh, and revision-aware pricing engines. */
 export class CatalogRuntime {
   private engine: PricingEngine | null;
+  private generation = 0;
   private readonly cache: LRUCache<string, PricingEngine>;
   private readonly versionEngines = new Map<number, PricingEngine>();
   private readonly engineVersions = new WeakMap<PricingEngine, number>();
@@ -45,7 +46,9 @@ export class CatalogRuntime {
       // same fresh value just like the Python SDK's refresh lock.
       allowStale: false,
       fetchMethod: async () => {
+        const generation = ++this.generation;
         const engine = await this.fetchEngineFromStore();
+        this.assertCurrentGeneration(generation);
         // `lru-cache` installs the returned value when the fetch completes.
         // Calling cache.set() from inside fetchMethod aborts the in-flight
         // refresh with a "replaced" error.
@@ -62,7 +65,16 @@ export class CatalogRuntime {
   }
 
   async loadFromStore(): Promise<void> {
-    this.setEngine(await this.fetchEngineFromStore());
+    const generation = ++this.generation;
+    const engine = await this.fetchEngineFromStore();
+    this.assertCurrentGeneration(generation);
+    this.setEngine(engine);
+  }
+
+  private assertCurrentGeneration(generation: number): void {
+    if (generation !== this.generation) {
+      throw new CatalogNotLoadedError("Catalog changed while loading; reload it again");
+    }
   }
 
   private async fetchEngineFromStore(): Promise<PricingEngine> {
@@ -95,16 +107,9 @@ export class CatalogRuntime {
       label,
     });
     const canonical = canonicalBursarConfigDict(config, this.store.providerEnvironment);
-    const nextEngine = PricingEngineClass.fromDict(canonical, this.store.providerEnvironment);
     const revisionId = await this.store.publishAndActivateCatalog(canonical, label, rollout);
-    const active = await this.store.getActiveCatalog();
-    if (!active) throw new CatalogNotLoadedError("No active catalog revision is available");
-    const engine =
-      active.id === revisionId
-        ? nextEngine
-        : PricingEngineClass.fromDict(active.config, this.store.providerEnvironment);
-    this.engineVersions.set(engine, active.version);
-    this.setEngine(engine);
+    this.clearEngine();
+    await this.loadFromStore();
     return revisionId;
   }
 
@@ -117,6 +122,7 @@ export class CatalogRuntime {
 
   async activateRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
     const id = await this.store.activateCatalogRevision(version, rollout);
+    this.clearEngine();
     await this.loadFromStore();
     return id;
   }
@@ -186,7 +192,15 @@ export class CatalogRuntime {
     return this.engineVersions.get(engine) ?? null;
   }
 
+  private clearEngine(): void {
+    this.generation++;
+    this.engine = null;
+    this.versionEngines.clear();
+    this.cache.delete("catalog");
+  }
+
   private setEngine(engine: PricingEngine): void {
+    this.generation++;
     this.engine = engine;
     this.versionEngines.clear();
     this.cache.set("catalog", engine);

@@ -106,6 +106,7 @@ class BillingCustomerInfo(BaseModel):
 
 class BillingSubscriptionInfo(BaseModel):
     provider_subscription_id: NonEmptyString
+    cycle_payment: bool | None = None
     status: BillingSubscriptionStatus | None = None
     cancel_at_period_end: bool | None = None
     period_start: str | None = None
@@ -349,6 +350,7 @@ class CheckoutIntent(BaseModel):
 
 
 class BillingSubscriptionState(BaseModel):
+    cycle_grant_credits: Decimal | None = None
     subscription_id: str | None = None
     user_id: str
     provider: str

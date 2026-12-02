@@ -162,6 +162,7 @@ export type {
   LedgerCursor,
   LedgerPage,
   LedgerEntry,
+  OperationReceipt,
   UsageCharge,
   UsageChargeCursor,
   UsageChargePage,

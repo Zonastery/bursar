@@ -42,7 +42,9 @@ function validateFeatureValue(
   featureValue: FeatureValue,
   entitlements: EntitlementsConfig,
 ): void {
-  const definition = entitlements.features[featureKey];
+  const definition = Object.hasOwn(entitlements.features, featureKey)
+    ? entitlements.features[featureKey]
+    : undefined;
   if (!definition) {
     semanticError(`plans.${planKey} references unknown feature '${featureKey}'`);
   }
@@ -128,7 +130,7 @@ export function parsePlans(
       if (new Set(allowedOperations).size !== allowedOperations.length)
         semanticError(`plans.${planKey}.allowed_operations must not contain duplicates`);
     }
-    if (rateCard != null && !pricing?.rateCards[rateCard]) {
+    if (rateCard != null && !Object.hasOwn(pricing?.rateCards ?? {}, rateCard)) {
       semanticError(`plans.${planKey}.rate_card references unknown rate card '${rateCard}'`);
     }
     const operationsToValidate =
@@ -139,7 +141,7 @@ export function parsePlans(
           : allowedOperations;
     for (const operation of operationsToValidate) {
       identifier(operation, `plans.${planKey}.allowed_operations`);
-      if (!pricing?.operations[operation]) {
+      if (!pricing || !Object.hasOwn(pricing.operations, operation)) {
         semanticError(`plans.${planKey} references unknown operation '${operation}'`);
       }
       if (rateCard == null || !resolvesOperation(pricing, rateCard, operation)) {
@@ -186,7 +188,11 @@ export function parsePlans(
           `plans.${planKey}.quotas.${quotaKey}.emit_at_percent must be unique, increasing, and between 1 and 100`,
         );
       }
-      if (!pricing?.operations[operation]?.measures[measure]) {
+      if (
+        !pricing ||
+        !Object.hasOwn(pricing.operations, operation) ||
+        !Object.hasOwn(pricing.operations[operation]?.measures ?? {}, measure)
+      ) {
         semanticError(
           `plans.${planKey}.quotas.${quotaKey} references an unknown operation measure`,
         );
@@ -202,12 +208,12 @@ export function parsePlans(
     }
 
     const creditPolicy = plan.credit_policy == null ? undefined : asString(plan.credit_policy);
-    if (creditPolicy != null && !credits.policies[creditPolicy]) {
+    if (creditPolicy != null && !Object.hasOwn(credits.policies, creditPolicy)) {
       semanticError(`plans.${planKey}.credit_policy references unknown policy`);
     }
     const admissionPolicy =
       plan.admission_policy == null ? undefined : asString(plan.admission_policy);
-    if (admissionPolicy != null && !admission.policies[admissionPolicy]) {
+    if (admissionPolicy != null && !Object.hasOwn(admission.policies, admissionPolicy)) {
       semanticError(`plans.${planKey}.admission_policy references unknown policy`);
     }
     const allowanceInput =

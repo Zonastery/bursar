@@ -75,7 +75,7 @@ func New(options Options) (*Bursar, error) {
 		catalog.storefrontProviders = options.CommerceOptions.Providers.Configured()
 		catalog.storefrontProvidersConfigured = true
 	}
-	accounts, err := NewAccountService(credits, catalog)
+	accounts, err := NewAccountService(options.CreditStore)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,26 @@ type providerEnvironmentSource interface {
 	ProviderEnvironment() ProviderEnvironment
 }
 
+type tenantIDSource interface {
+	TenantID() string
+}
+
 func validateFacadeEnvironments(options Options) error {
+	if credit, ok := options.CreditStore.(tenantIDSource); ok && options.BillingStore != nil {
+		if billing, ok := options.BillingStore.(tenantIDSource); ok {
+			creditTenant, err := normalizeTenantID(credit.TenantID())
+			if err != nil {
+				return err
+			}
+			billingTenant, err := normalizeTenantID(billing.TenantID())
+			if err != nil {
+				return err
+			}
+			if creditTenant != billingTenant {
+				return NewError("Bursar credit and billing store tenant IDs must match", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+			}
+		}
+	}
 	environments := map[string]ProviderEnvironment{}
 	if source, ok := options.CreditStore.(providerEnvironmentSource); ok {
 		if environment := source.ProviderEnvironment(); environment != "" {

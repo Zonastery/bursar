@@ -2,11 +2,11 @@ import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
 import { quantizeMoney } from "../../../expr.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
+import type { AccountCreatedInput } from "../../types/index.js";
 import {
   pgBoolean,
   postgresUuid,
   requireRecordRow,
-  optionalRecordRow,
   safeParse,
 } from "../../../shared/postgres-validation.js";
 
@@ -116,6 +116,21 @@ export type AddCreditsRow = z.infer<typeof AddCreditsRowSchema>;
 export type AvailableRow = z.infer<typeof AvailableRowSchema>;
 export type GrantProgramAwardRow = z.infer<typeof GrantProgramAwardRowSchema>;
 
+const SignupRowSchema = z.discriminatedUnion("error_code", [
+  z.object({
+    plan_key: z.string().min(1),
+    plan_assigned: z.boolean(),
+    grants: z.array(GrantProgramAwardRowSchema),
+    error_code: z.null(),
+  }),
+  z.object({
+    plan_key: z.null(),
+    plan_assigned: z.literal(false),
+    grants: z.array(GrantProgramAwardRowSchema).length(0),
+    error_code: z.enum(["missing_active_catalog", "missing_default_plan"]),
+  }),
+]);
+
 /** Repository for user credit balance operations.
  *
  * All methods call Postgres RPCs via the callproc function.
@@ -166,29 +181,15 @@ export class BalanceRepository {
       "0",
     ]);
     const row = requireRecordRow(rows, "BalanceRepository.addCredits");
-    const state =
-      row.error_code == null
-        ? optionalRecordRow(
-            await this.callproc("get_credit_state", [userId]),
-            "BalanceRepository.addCredits.state",
-          )
-        : undefined;
-    const grant =
-      row.error_code == null && decimalAmount.isPositive() && row.entry_id != null
-        ? optionalRecordRow(
-            await this.callproc("get_credit_grant_details", [userId, row.entry_id]),
-            "BalanceRepository.addCredits.grant",
-          )
-        : undefined;
     return safeParse(
       AddCreditsRowSchema,
       {
         entry_id: row.entry_id ?? null,
         user_id: userId,
         amount: row.error_code == null ? quantizeMoney(decimalAmount).toString() : amount,
-        new_balance: row.balance_after ?? null,
-        lifetime_purchased: state?.lifetime_purchased ?? null,
-        bucket: decimalAmount.isPositive() ? (grant?.bucket_key ?? null) : null,
+        new_balance: row.error_code == null ? (row.balance_after ?? null) : null,
+        lifetime_purchased: row.lifetime_purchased ?? null,
+        bucket: row.resolved_bucket_key ?? null,
         idempotent: row.replayed,
         error: row.error_code,
       },
@@ -212,6 +213,17 @@ export class BalanceRepository {
       },
       "BalanceRepository.getAvailable",
     );
+  }
+
+  async provisionAccount(input: AccountCreatedInput) {
+    const rows = await this.callproc("provision_subject_account", [
+      input.accountId,
+      input.eventKey,
+      input.region ?? null,
+      JSON.stringify(input.metadata ?? {}),
+    ]);
+    const context = "BalanceRepository.provisionAccount";
+    return safeParse(SignupRowSchema, requireRecordRow(rows, context), context);
   }
 
   /** Execute a configured grant-program event and return every award row. */

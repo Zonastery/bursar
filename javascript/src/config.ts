@@ -57,10 +57,35 @@ function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
   ].join("; ");
 }
 
+// Ajv and object-copying libraries can silently ignore an own __proto__ key.
+// Reject it before either validation or normalization so input is never dropped.
+// The check runs before the schema can establish the domain type.
+// oxlint-disable-next-line anti-slop/no-object-parameters
+function rejectPrototypeKeys(data: object): void {
+  const pending: object[] = [data];
+  const seen = new WeakSet<object>();
+  while (pending.length > 0) {
+    const value = pending.pop()!;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    for (const key of Object.keys(value)) {
+      if (key === "__proto__")
+        throw new ConfigError("configuration contains invalid field '__proto__'");
+      // SAFETY: Object.keys returns own string keys of this object. Values remain untrusted.
+      // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+      const child: unknown = (value as Record<string, unknown>)[key];
+      // Untrusted input must be traversed before it can be parsed.
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof
+      if (child !== null && typeof child === "object") pending.push(child);
+    }
+  }
+}
+
 export function loadConfigFromDict<T extends object>(
   data: T,
   environment?: ProviderEnvironment,
 ): ParsedBursarConfig {
+  rejectPrototypeKeys(data);
   if (!validateStructure(data)) {
     throw new ConfigError(
       formatAjvErrors(validateStructure.errors),
@@ -79,7 +104,7 @@ export function loadConfigFromDict<T extends object>(
 
   for (const [policyKey, policy] of Object.entries(admission.policies)) {
     const unknown = Object.keys(policy.operations).filter(
-      (operation) => !pricing?.operations[operation],
+      (operation) => !Object.hasOwn(pricing?.operations ?? {}, operation),
     );
     if (unknown.length) {
       semanticError(
@@ -97,12 +122,12 @@ export function loadConfigFromDict<T extends object>(
   const plans = parsePlans(raw.plans, pricing, credits, entitlements, admission, subscriptionPlans);
 
   for (const [offerKey, offer] of Object.entries(commerce.offers)) {
-    if (offer.type === "subscription" && !plans[offer.plan]) {
+    if (offer.type === "subscription" && !Object.hasOwn(plans, offer.plan)) {
       semanticError(`commerce.offers.${offerKey}.plan references unknown plan '${offer.plan}'`);
     }
   }
   for (const [programKey, program] of Object.entries(credits.grantPrograms)) {
-    const unknown = program.eligibility.plans.filter((plan) => !plans[plan]);
+    const unknown = program.eligibility.plans.filter((plan) => !Object.hasOwn(plans, plan));
     if (unknown.length) {
       semanticError(`grant program '${programKey}' references unknown plans ${unknown.join(", ")}`);
     }
@@ -110,7 +135,7 @@ export function loadConfigFromDict<T extends object>(
 
   const catalogRaw = asObject(raw.catalog ?? {});
   const defaultPlan = catalogRaw.default_plan == null ? undefined : String(catalogRaw.default_plan);
-  if (defaultPlan != null && !plans[defaultPlan]) {
+  if (defaultPlan != null && !Object.hasOwn(plans, defaultPlan)) {
     semanticError(`catalog.default_plan references unknown plan '${defaultPlan}'`);
   }
   if (Object.keys(plans).length > 0 && defaultPlan == null) {
@@ -118,7 +143,7 @@ export function loadConfigFromDict<T extends object>(
   }
   const subscriptionEndPlan =
     catalogRaw.subscription_end_plan == null ? undefined : String(catalogRaw.subscription_end_plan);
-  if (subscriptionEndPlan != null && !plans[subscriptionEndPlan]) {
+  if (subscriptionEndPlan != null && !Object.hasOwn(plans, subscriptionEndPlan)) {
     semanticError(`catalog.subscription_end_plan references unknown plan '${subscriptionEndPlan}'`);
   }
   const result: ParsedBursarConfig = {
@@ -245,7 +270,7 @@ export function validateCatalogRollout(
       .map((offer) => offer.plan),
   );
   for (const [planKey, policy] of Object.entries(rollout.plans)) {
-    if (!config.plans[planKey]) {
+    if (!Object.hasOwn(config.plans, planKey)) {
       throw new ConfigError(`rollout.plans references unknown plan '${planKey}'`);
     }
     if (policy.effective === "next_renewal" && !subscriptionPlans.has(planKey)) {

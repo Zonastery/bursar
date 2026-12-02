@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,7 +14,6 @@ from bursar.credits.service_types import (
     LowBalanceConfig,
     ReserveOptions,
 )
-from bursar.credits.types import SetUserPlanResult
 from bursar.engine import PricingEngine
 from bursar.errors import (
     CapReachedError,
@@ -104,6 +102,17 @@ def test_catalog_publication_failure_keeps_the_committed_engine() -> None:
     assert credits.pricing_engine is original
 
 
+def test_catalog_activation_reload_failure_discards_old_engine() -> None:
+    store = SimpleNamespace(
+        activate_catalog_revision=MagicMock(return_value="revision-2"),
+        get_active_catalog=MagicMock(side_effect=RuntimeError("read failed")),
+    )
+    credits = CreditsService(store=cast(Any, store), engine=PricingEngine.from_dict(CONFIG))
+    with pytest.raises(RuntimeError, match="read failed"):
+        credits.activate_catalog_revision(2)
+    assert credits.pricing_engine is None
+
+
 @pytest.mark.parametrize(
     "invoke",
     [
@@ -184,66 +193,14 @@ def test_integer_usage_inputs_are_normalized_to_decimal() -> None:
     assert metrics.dimensions == {"max_results": Decimal(12)}
 
 
-def test_cycle_replay_does_not_reanchor_an_existing_plan() -> None:
-    store = SimpleNamespace(
-        add_credits=MagicMock(
-            return_value=SimpleNamespace(
-                entry_id="entry-1",
-                amount=Decimal(10),
-                new_balance=Decimal(10),
-                idempotent=True,
-            )
-        ),
-        get_user_plan=MagicMock(return_value=SimpleNamespace(plan_key="pro")),
-        set_user_plan=MagicMock(),
-    )
-    credits = _service(store)
-
-    credits.grant_subscription_cycle(
-        "user-1",
-        10,
-        GrantSubscriptionCycleOptions(
-            plan_key="pro",
-            idempotency_key="invoice-1",
-        ),
-    )
-
-    store.set_user_plan.assert_not_called()
+def test_cycle_options_reject_relative_expiry() -> None:
+    with pytest.raises(ValueError, match="ttl_days"):
+        GrantSubscriptionCycleOptions.model_validate({"idempotency_key": "invoice-1", "ttl_days": 30})
 
 
-def test_cycle_replay_repairs_an_interrupted_plan_assignment() -> None:
-    store = SimpleNamespace(
-        add_credits=MagicMock(
-            return_value=SimpleNamespace(
-                entry_id="entry-1",
-                amount=Decimal(10),
-                new_balance=Decimal(10),
-                idempotent=True,
-            )
-        ),
-        get_user_plan=MagicMock(return_value=SimpleNamespace(plan_key="free")),
-        set_user_plan=MagicMock(
-            return_value=SetUserPlanResult(
-                user_id="user-1",
-                plan_id="plan-pro",
-                plan_key="pro",
-                plan_assigned_at=datetime(2026, 1, 1, tzinfo=UTC),
-                assignment_state="applied",
-            )
-        ),
-    )
-    credits = _service(store)
-
-    credits.grant_subscription_cycle(
-        "user-1",
-        10,
-        GrantSubscriptionCycleOptions(
-            plan_key="pro",
-            idempotency_key="invoice-1",
-        ),
-    )
-
-    store.set_user_plan.assert_called_once_with("user-1", "pro", plan_assigned_at=None)
+def test_cycle_options_reject_implicit_plan_assignment() -> None:
+    with pytest.raises(ValueError, match="plan_key"):
+        GrantSubscriptionCycleOptions.model_validate({"idempotency_key": "invoice-1", "plan_key": "pro"})
 
 
 def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:

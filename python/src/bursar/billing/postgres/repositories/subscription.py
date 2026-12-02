@@ -144,6 +144,7 @@ class BillingSubscriptionRepository:
                 "plan_key": context.get("plan_key"),
                 "billing_unit": context.get("billing_unit"),
                 "billing_count": context.get("billing_count"),
+                "cycle_grant_amount": context.get("cycle_grant_amount"),
             },
             "BillingSubscriptionRepository.offer_context",
         )
@@ -162,6 +163,7 @@ class BillingSubscriptionRepository:
                 "offer_key": context.offer_key,
                 "plan_id": context.plan_id,
                 "plan": context.plan_key,
+                "cycle_grant_amount": context.cycle_grant_amount,
                 "status": row.status,
                 "current_period_start": row.current_period_start,
                 "current_period_end": row.current_period_end,

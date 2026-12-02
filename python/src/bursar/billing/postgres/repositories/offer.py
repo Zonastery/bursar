@@ -45,6 +45,7 @@ class _OfferContextRow(BaseModel):
     plan_key: str = Field(min_length=1)
     billing_unit: Literal["day", "week", "month", "year"]
     billing_count: int = Field(gt=0)
+    cycle_grant_amount: Decimal | None = None
 
 
 def _validate_row[T: BaseModel](model: type[T], value: object, context: str) -> T:

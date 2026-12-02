@@ -62,31 +62,20 @@ func TestPostgresStorePureProjections(t *testing.T) {
 	})
 
 	t.Run("credit posting", func(t *testing.T) {
-		posted := map[string]any{"entry_id": "entry", "balance_after": "5", "replayed": false}
-		state := map[string]any{"balance": "5", "lifetime_purchased": "8"}
-		if got, err := addCreditsResultFromRows("user", MustAmount("2"), posted, state, map[string]any{"bucket_key": "purchased"}); err != nil || got.EntryID != "entry" || got.Bucket != "purchased" {
+		posted := map[string]any{"entry_id": "entry", "balance_after": "5", "lifetime_purchased": "8", "resolved_bucket_key": "purchased", "replayed": false}
+		if got, err := addCreditsResultFromRow("user", MustAmount("2"), posted); err != nil || got.EntryID != "entry" || got.Bucket != "purchased" {
 			t.Fatalf("posted credit = %+v, %v", got, err)
 		}
-		if got, err := addCreditsResultFromRows("user", MustAmount("2"), posted, state, map[string]any{"value": "fallback"}); err != nil || got.Bucket != "fallback" {
-			t.Fatalf("fallback grant bucket = %+v, %v", got, err)
-		}
-		if got, err := addCreditsResultFromRows("user", MustAmount("-1"), posted, state, nil); err != nil || !got.Amount.Equal(MustAmount("-1")) {
-			t.Fatalf("credit correction = %+v, %v", got, err)
-		}
-		invalid := []struct {
-			row   map[string]any
-			state map[string]any
-		}{
-			{map[string]any{"error_code": "denied"}, nil},
-			{map[string]any{"balance_after": "5", "replayed": false}, state},
-			{map[string]any{"entry_id": "entry", "balance_after": nil, "replayed": false}, state},
-			{map[string]any{"entry_id": "entry", "balance_after": "5", "replayed": "bad"}, state},
-			{posted, map[string]any{"balance": nil, "lifetime_purchased": "8"}},
-			{posted, map[string]any{"balance": "5", "lifetime_purchased": nil}},
-		}
-		for index, test := range invalid {
-			if _, err := addCreditsResultFromRows("user", MustAmount("2"), test.row, test.state, nil); err == nil {
-				t.Errorf("invalid posted credit %d accepted", index)
+		for _, row := range []map[string]any{
+			{"error_code": "denied"},
+			{"balance_after": "5", "replayed": false},
+			{"entry_id": "entry", "balance_after": nil, "replayed": false},
+			{"entry_id": "entry", "balance_after": "5", "lifetime_purchased": "8", "replayed": "bad"},
+			{"entry_id": "entry", "balance_after": "5", "lifetime_purchased": nil, "replayed": false},
+			{"entry_id": "entry", "balance_after": "5", "lifetime_purchased": "8", "replayed": false},
+		} {
+			if _, err := addCreditsResultFromRow("user", MustAmount("2"), row); err == nil {
+				t.Errorf("invalid posted credit accepted: %#v", row)
 			}
 		}
 	})

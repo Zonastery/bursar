@@ -676,7 +676,15 @@ export class BillingEventHandlers {
       action: "subscription_renewed",
       status: "active",
     });
-    if (result.handled && result.action !== "stale_subscription_event") {
+    const financialGrant =
+      (event.provider === "stripe" && event.eventType === BillingEventType.INVOICE_PAID) ||
+      (event.provider === "dodo" && event.eventType === BillingEventType.PAYMENT_SUCCEEDED) ||
+      (event.provider !== "stripe" && event.provider !== "dodo");
+    if (
+      result.handled &&
+      financialGrant &&
+      (result.action !== "stale_subscription_event" || event.payment || event.invoice)
+    ) {
       const { offer } = await this.resolveOfferAndKeys(event, !existing);
       await this.grantSubscriptionCycle(event, offer);
     }
@@ -779,8 +787,7 @@ export class BillingEventHandlers {
     event: BillingEvent,
     offer: BillingOfferResult | null,
   ): Promise<void> {
-    const credits = offer?.grant?.mode === "cycle_grant" ? offer.grant.credits : null;
-    if (!credits || credits.lte(0) || !event.billingEventId || !event.subscription) return;
+    if (!event.billingEventId || !event.subscription) return;
 
     const subscription = await this.store.getBillingSubscription(
       event.provider,
@@ -795,6 +802,15 @@ export class BillingEventHandlers {
         },
       });
     }
+    if (!offer && subscription.cycleGrantCredits === undefined) {
+      throw new StoreError("subscription offer could not be resolved", { retryable: true });
+    }
+    const credits = offer
+      ? offer.grant?.mode === "cycle_grant"
+        ? offer.grant.credits
+        : null
+      : subscription.cycleGrantCredits;
+    if (!credits || credits.lte(0)) return;
     const payment =
       event.payment?.providerPaymentId != null
         ? await this.store.getBillingPayment(event.provider, event.payment.providerPaymentId)
@@ -806,7 +822,12 @@ export class BillingEventHandlers {
       quantity: 1,
       billingEventId: event.billingEventId,
     });
-    await this.store.grantBillingCredit(grantId, `billing:${event.eventId}:subscription-cycle`);
+    const posting = await this.store.grantBillingCredit(
+      grantId,
+      `billing:${event.eventId}:subscription-cycle`,
+    );
+    if (posting.errorCode)
+      throw new StoreError(`subscription cycle grant failed: ${posting.errorCode}`);
   }
 
   private async revokeCustomerAccess(uid: string): Promise<void> {

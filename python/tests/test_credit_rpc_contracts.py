@@ -39,6 +39,28 @@ USAGE_ID = "00000000-0000-0000-0000-000000000904"
 TEAM_ID = "00000000-0000-0000-0000-000000000905"
 
 
+def test_operation_receipt_maps_durable_row_and_missing_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = object.__new__(PostgresStore)
+    row = {
+        "kind": "lease",
+        "receipt_id": LEASE_ID,
+        "operation": "completion",
+        "requested": Decimal("2.5"),
+        "charged": None,
+        "allowance_amount": Decimal("1"),
+        "status": "active",
+        "expires_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "ledger_entry_id": None,
+        "usage_charge_id": None,
+    }
+    monkeypatch.setattr(store, "_callproc", lambda name, params: [row])
+    result = store.get_operation_receipt(USER_ID, "request-1", "lease")
+    assert result is not None and result.receipt_id == LEASE_ID
+    assert result.requested == Decimal("2.5") and result.status == "active"
+    monkeypatch.setattr(store, "_callproc", lambda name, params: [])
+    assert store.get_operation_receipt(USER_ID, "missing", "lease") is None
+
+
 def test_usage_metadata_preserves_typed_dimensions() -> None:
     service = object.__new__(CreditsService)
     metadata = service._build_tx_metadata(
@@ -316,54 +338,41 @@ def test_credit_repository_postconditions_use_canonical_six_place_amounts() -> N
     assert Decimal(str(team_charge.amount)) == Decimal("1.000001")
 
 
-def test_balance_repository_hydrates_scalar_destination_bucket() -> None:
-    calls: list[tuple[str, list[object]]] = []
+def test_balance_repository_reads_committed_snapshot_in_one_call() -> None:
+    calls: list[str] = []
 
-    def callproc(name: str, params: list[object]) -> list[object]:
-        calls.append((name, params))
-        if name == "post_credit":
-            return [
-                {
-                    "entry_id": ENTRY_ID,
-                    "balance_after": "10",
-                    "replayed": False,
-                    "error_code": None,
-                }
-            ]
-        if name == "get_credit_state":
-            return [{"lifetime_purchased": "10"}]
-        if name == "get_credit_grant_details":
-            return ["default"]
-        raise AssertionError(f"unexpected RPC: {name}")
+    def callproc(name: str, _params: list[object]) -> list[object]:
+        calls.append(name)
+        return [
+            {
+                "entry_id": ENTRY_ID,
+                "balance_after": "10",
+                "lifetime_purchased": "10",
+                "resolved_bucket_key": "default",
+                "replayed": False,
+                "error_code": None,
+            }
+        ]
 
-    result = BalanceRepository(callproc).add_credits(
-        USER_ID,
-        "10",
-        "purchase",
-        "{}",
-        None,
-        None,
-        "purchase-1",
-    )
-
+    result = BalanceRepository(callproc).add_credits(USER_ID, "10", "purchase", "{}", None, None, "purchase-1")
     assert result.bucket == "default"
-    assert [name for name, _params in calls] == [
-        "post_credit",
-        "get_credit_state",
-        "get_credit_grant_details",
-    ]
+    assert Decimal(str(result.lifetime_purchased)) == Decimal(10)
+    assert calls == ["post_credit"]
 
 
 @pytest.mark.parametrize(("amount", "expected"), [("0.0000005", "0.000001"), ("-0.0000005", "-0.000001")])
 def test_balance_repository_returns_rounded_committed_amount(amount: str, expected: str) -> None:
-    def callproc(name: str, _params: list[object]) -> list[object]:
-        if name == "post_credit":
-            return [{"entry_id": ENTRY_ID, "balance_after": "1", "replayed": True, "error_code": None}]
-        if name == "get_credit_state":
-            return [{"lifetime_purchased": "1"}]
-        if name == "get_credit_grant_details":
-            return [{"bucket_key": "default"}]
-        raise AssertionError(name)
+    def callproc(_name: str, _params: list[object]) -> list[object]:
+        return [
+            {
+                "entry_id": ENTRY_ID,
+                "balance_after": "1",
+                "lifetime_purchased": "1",
+                "resolved_bucket_key": "default" if Decimal(amount) > 0 else None,
+                "replayed": True,
+                "error_code": None,
+            }
+        ]
 
     result = BalanceRepository(callproc).add_credits(USER_ID, amount, "purchase", "{}", None, None, "key")
     assert Decimal(str(result.amount)) == Decimal(expected)
@@ -406,6 +415,41 @@ def test_balance_repository_executes_every_grant_program_award() -> None:
     assert len(awards) == 1
     assert awards[0].amount == "12.5"
     assert str(awards[0].recipient_subject_id) == USER_ID
+
+
+def test_account_provisioning_maps_awards_and_catalog_errors() -> None:
+    from bursar.errors import CatalogNotLoadedError, ConfigError
+
+    response = {
+        "plan_key": "starter",
+        "plan_assigned": True,
+        "error_code": None,
+        "grants": [
+            {
+                "grant_event_id": USER_ID,
+                "grant_award_id": ENTRY_ID,
+                "recipient_subject_id": USER_ID,
+                "ledger_entry_id": ENTRY_ID,
+                "amount": "12.5",
+                "replayed": False,
+                "error_code": None,
+            }
+        ],
+    }
+    calls = []
+
+    def callproc(name, params):
+        calls.append((name, params))
+        return [response]
+
+    repository = BalanceRepository(callproc)
+    plan, assigned, grants = repository.provision_subject_account(USER_ID, "signup", "US", "{}")
+    assert (plan, assigned, grants[0].amount) == ("starter", True, "12.5")
+    assert calls == [("provision_subject_account", [USER_ID, "signup", "US", "{}"])]
+    for code, error_type in [("missing_active_catalog", CatalogNotLoadedError), ("missing_default_plan", ConfigError)]:
+        response["error_code"] = code
+        with pytest.raises(error_type):
+            repository.provision_subject_account(USER_ID, "signup", None, "{}")
 
 
 def test_catalog_repository_fetches_historical_revision_instead_of_active_revision() -> None:

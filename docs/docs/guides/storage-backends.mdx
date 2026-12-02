@@ -252,7 +252,8 @@ const diagnostics = await runtime.checkDependencies();
 
 `state()` is local and side-effect free. `checkDependencies()` /
 `check_dependencies()` actively checks PostgreSQL, the catalog, and outbox
-status, and returns safe diagnostic codes rather than raw exception messages.
+status, including exact tenant outbox counts, and returns safe diagnostic codes
+rather than raw exception messages.
 Both surfaces distinguish `financialReady` / `financial_ready` from
 `projectionReady` / `projection_ready`. A failed outbox check, stopped local
 worker, or any dead letter makes the optional projection degraded without
