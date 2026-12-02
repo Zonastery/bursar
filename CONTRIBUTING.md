@@ -33,7 +33,7 @@ uv sync --group dev
 
 ```bash
 cd bursar/javascript
-bun ci                        # Bun 1.4.0; installs the committed bun.lock
+bun ci                        # Bun 1.4.4; installs the committed bun.lock
 ```
 
 The published SDK remains ESM for Node.js 22 or newer. Bun manages development
@@ -47,14 +47,14 @@ go mod download
 go test ./...
 ```
 
-The Go SDK supports Go 1.25 and 1.26. It is a versioned source module; use
+The Go SDK requires Go 1.26.11 or newer. It is a versioned source module; use
 `github.com/Zonastery/bursar/golang/v2` from applications. It deliberately provides no
 CLI or schema migration command: use the Python `bursar` CLI for the shared SQL
 baseline and tenant administration.
 
 The optional Google ADK adapter is a separate module at
-`golang/integrations/googleadk` because ADK requires Go 1.26.5. Keeping that
-dependency isolated preserves the core SDK's Go 1.25 floor.
+`golang/integrations/googleadk`. Both modules require Go 1.26.11 or newer;
+the separate module keeps ADK dependencies optional.
 
 ## Running Tests
 
@@ -78,7 +78,7 @@ gmake test-integration
 ```
 
 The fixtures apply `python/src/bursar/sql/*.sql` themselves; no preloaded Bursar
-schema is needed. CI runs this matrix on Python 3.12 and 3.13.
+schema is needed. CI runs this matrix on Python 3.12 through 3.15.
 Supplying `DATABASE_URL` requires `BURSAR_ALLOW_DATABASE_RESET=1` because the
 harness truncates every Bursar-owned table between tests. Set it only for a
 disposable test database; `gmake test-integration` handles this automatically
@@ -88,10 +88,11 @@ for its isolated container.
 
 ```bash
 cd javascript
-bun run test                  # unit, parity, and available Postgres tests
+bun run test                  # full suite; requires disposable PostgreSQL
+bun run test:unit             # explicitly excludes database integration suites
 BURSAR_ALLOW_DATABASE_RESET=1 \
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/bursar bun run test
-                              # also runs the PostgresStore integration tests
+                              # use an explicitly disposable database
 bun run typecheck             # typecheck
 ```
 
@@ -101,13 +102,13 @@ bun run typecheck             # typecheck
 cd golang
 go test -race ./...
 go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
 cd integrations/googleadk
 go mod tidy
 go test -race ./...
 go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 ```
 
 The required coverage checks use the maintained, pinned `go-test-coverage`
@@ -159,7 +160,7 @@ bun run typecheck
 cd golang
 gofmt -w $(rg --files -g '*.go')
 go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 ```
 
 ### Git hooks (lefthook)
@@ -187,10 +188,11 @@ authoritative gate.** Install them with `lefthook install`.
    in every SDK. Do not introduce a divergence.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
-6. CI runs lint → typecheck → test (Python 3.12–3.13 and Node 22/24 against
-   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.25–1.26 unit and
+6. CI runs lint → typecheck → test (Python 3.12–3.15 and Node 22/24/26 against
+   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.26.11 unit and
    race tests, plus the required Go PostgreSQL package-smoke suite) and the
-   cross-SDK parity gate.
+   cross-SDK parity gate. The package-smoke job also runs `.github/package-smoke/team-parity.py` against a fresh tenant: the installed Python wheel, npm tarball and Go module alternate calls against the same team receipts, with direct PostgreSQL assertions. The runner accepts the npm script and Go executable paths as arguments and uses the invoking Python environment.
+
 
 ## Adding Storage Backends (Python)
 
@@ -217,32 +219,35 @@ is distributed directly from an immutable nested-module tag:
 
 ```bash
 # tag and push (version must match python/pyproject.toml and javascript/package.json)
-git tag v2.0.4
-git push origin v2.0.4
+git tag v2.1.1
+git push origin v2.1.1
 ```
 
 On a `v*` tag, CI runs the full matrix, then the ordered publish jobs run under
 a **protected `release` GitHub environment**:
 
 - `release-go-tag` — creates or verifies the core and optional Google ADK Go
-  module tags at the release commit.
-- `release-pypi` — `uv build && uv publish` to PyPI via OIDC.
-- `release-npm` — Bun installs and builds the SDK, then
-  `npm publish --access public --provenance` publishes it via npm OIDC.
+module tags at the release commit.
+- `release-pypi` — publishes the source distribution and the wheel built from it, retained and checksum-verified after package smoke, to PyPI via OIDC.
+- `release-npm` — publishes the exact npm tarball built and exercised by package smoke, via npm OIDC with provenance.
 
 The Go SDK lives in `golang/` as the nested module
 `github.com/Zonastery/bursar/golang/v2`. Its `/v2` semantic import suffix is
 verified against the shared release version before anything is published. Once
 the complete release preflight passes, `release-go-tag` creates
-`golang/v2.0.4` and `golang/integrations/googleadk/v2.0.4` at the exact commit
-referenced by `v2.0.4`. A rerun accepts an existing nested tag only when it
+`golang/v2.1.1` and `golang/integrations/googleadk/v2.1.1` at the exact commit
+referenced by `v2.1.1`. A rerun accepts an existing nested tag only when it
 resolves to that same commit; a conflicting tag fails the release. Maintainers
 create and push only the shared root tag—the workflow owns both nested tags. No
 separate Go registry or release CLI is needed.
 
 The ordered, idempotent jobs let maintainers recover from a registry outage by
-rerunning the same immutable release, and the `release` environment allows an
-approval requirement before publishing begins. Tag (release) runs are
+rerunning the original tag workflow or dispatching
+`gh workflow run ci.yml --ref vX.Y.Z`, replacing `vX.Y.Z` with the release
+tag. A tag dispatch runs the workflow revision stored at that tag, so older
+tags may have different recovery behavior. All checks and publishing use that
+tag revision. Protect release tags against mutation. The `release` environment can
+require approval before publishing begins. Tag (release) runs are
 explicitly **not** cancellable in the workflow concurrency config so a publish
 cannot be killed mid-flight.
 

@@ -107,13 +107,19 @@ func (e *PricingEngine) Calculate(metrics UsageMetrics, options ...PricingOption
 		dimensions[name] = parsed
 	}
 	measures := make(map[string]Amount, len(operation.Measures))
-	for name := range operation.Measures {
+	for name, definition := range operation.Measures {
+		if _, exists := metrics.Measures[name]; !exists && definition.Required {
+			return CostBreakdown{}, newConfigError(fmt.Sprintf("operation '%s' requires measure '%s'", metrics.Operation, name), nil)
+		}
 		value := decimal.Zero
 		if input, exists := metrics.Measures[name]; exists {
 			value = input
 		}
 		if value.IsNegative() {
 			return CostBreakdown{}, newConfigError(fmt.Sprintf("usage measure '%s' must be finite and non-negative", name), nil)
+		}
+		if err := checkDecimalContext(value); err != nil {
+			return CostBreakdown{}, err
 		}
 		measures[name] = value
 	}
@@ -149,6 +155,9 @@ func (e *PricingEngine) Calculate(metrics UsageMetrics, options ...PricingOption
 	}
 	if value.IsNegative() {
 		return CostBreakdown{}, newConfigError(fmt.Sprintf("price charge for '%s' produced a negative credit cost", metrics.Operation), nil)
+	}
+	if err := checkDecimalContext(value); err != nil {
+		return CostBreakdown{}, err
 	}
 	measureBreakdown := make(map[string]string, len(measures))
 	for name, amount := range measures {
@@ -353,7 +362,7 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 		if err != nil {
 			return decimal.Zero, err
 		}
-		return units.Mul(charge.Rate), nil
+		return decimalArithmetic(units, charge.Rate, '*')
 	case "package":
 		measure, err := requiredMeasure(charge.Measure)
 		if err != nil {
@@ -373,7 +382,7 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 		default:
 			return decimal.Zero, newConfigError("unsupported package rounding '"+charge.Rounding+"'", nil)
 		}
-		return packages.Mul(charge.Amount), nil
+		return decimalArithmetic(packages, charge.Amount, '*')
 	case "graduated":
 		remaining, err := requiredMeasure(charge.Measure)
 		if err != nil {
@@ -384,7 +393,10 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 		for _, tier := range charge.Tiers {
 			units := remaining
 			if tier.UpTo != nil {
-				width := tier.UpTo.Sub(previous)
+				width, err := decimalArithmetic(*tier.UpTo, previous, '-')
+				if err != nil {
+					return decimal.Zero, err
+				}
 				if remaining.LessThan(width) {
 					units = remaining
 				} else {
@@ -392,8 +404,18 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 				}
 			}
 			if units.GreaterThan(decimal.Zero) {
-				total = total.Add(units.Mul(tier.Rate))
-				remaining = remaining.Sub(units)
+				cost, err := decimalArithmetic(units, tier.Rate, '*')
+				if err != nil {
+					return decimal.Zero, err
+				}
+				total, err = decimalArithmetic(total, cost, '+')
+				if err != nil {
+					return decimal.Zero, err
+				}
+				remaining, err = decimalArithmetic(remaining, units, '-')
+				if err != nil {
+					return decimal.Zero, err
+				}
 			}
 			if !remaining.GreaterThan(decimal.Zero) {
 				break
@@ -418,7 +440,7 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 				break
 			}
 		}
-		return measure.Mul(selected.Rate), nil
+		return decimalArithmetic(measure, selected.Rate, '*')
 	case "expression":
 		return EvaluateExpression(charge.Formula, measures)
 	case "sum":
@@ -428,7 +450,10 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 			if err != nil {
 				return decimal.Zero, err
 			}
-			total = total.Add(value)
+			total, err = decimalArithmetic(total, value, '+')
+			if err != nil {
+				return decimal.Zero, err
+			}
 		}
 		return total, nil
 	default:

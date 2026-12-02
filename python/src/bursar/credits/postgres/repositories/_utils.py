@@ -139,8 +139,8 @@ def validate_amount(value: str | Decimal, name: str) -> None:
     if value is None or (isinstance(value, str) and not value.strip()):
         raise ValueError(f"{name} must be a non-empty amount, got {value!r}")
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    if dec < 0:
-        raise ValueError(f"{name} must be non-negative, got {value}")
+    if not dec.is_finite() or dec < 0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value}")
 
 
 def unwrap_jsonb(rows: list[Any]) -> dict[str, Any] | None:

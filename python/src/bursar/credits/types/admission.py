@@ -37,6 +37,7 @@ class LeasePricingContext(BaseModel):
     plan_id: str | None
     plan_key: str | None
     rate_card: str | None
+    operation: str | None = None
 
 
 class ReleaseResult(BaseModel):

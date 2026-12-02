@@ -21,7 +21,9 @@ CREATE FUNCTION bursar.create_lease_for_operation(
     p_measures jsonb DEFAULT '{}'::jsonb,
     p_dimensions jsonb DEFAULT '{}'::jsonb,
     p_minimum_balance numeric DEFAULT NULL,
-    p_max_concurrent integer DEFAULT NULL
+    p_max_concurrent integer DEFAULT NULL,
+    p_expected_plan_id uuid DEFAULT NULL,
+    p_expected_revision_no bigint DEFAULT NULL
 )
 RETURNS TABLE (
     lease_id uuid,
@@ -46,6 +48,8 @@ AS $$
         p_feature,
         p_measures,
         p_dimensions,
-        p_max_concurrent
+        p_max_concurrent,
+        p_expected_plan_id,
+        p_expected_revision_no
     )
 $$;

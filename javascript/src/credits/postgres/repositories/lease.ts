@@ -1,3 +1,4 @@
+import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import { DeductionRowSchema } from "./deduction.js";
@@ -9,14 +10,16 @@ import {
   safeParse,
 } from "../../../shared/postgres-validation.js";
 import { StoreError } from "../../../errors.js";
-import { Decimal } from "decimal.js";
 import { quantizeMoney } from "../../../expr.js";
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
 const timestamp = z.union([z.string().min(1), z.date()] as const).transform((value, context) => {
   const parsed = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(parsed.getTime())) {
-    context.addIssue({ code: "custom", message: "expected a valid timestamp" });
+    context.addIssue({
+      code: "custom",
+      message: "expected a valid timestamp",
+    });
     return z.NEVER;
   }
   return parsed.toISOString();
@@ -27,7 +30,8 @@ const safeInteger = z
   .refine(Number.isSafeInteger, "expected a safe integer");
 const leaseStatus = z.enum(["active", "settling", "settled", "released", "expired"]);
 
-const LeaseMutationRpcRowSchema = z
+// Acquisition may replay a terminal lease. Such a receipt must not authorize work.
+const LeaseAcquireRpcRowSchema = z
   .object({
     lease_id: postgresUuid.nullable(),
     status: leaseStatus,
@@ -36,13 +40,22 @@ const LeaseMutationRpcRowSchema = z
   })
   .strict()
   .superRefine((row, context) => {
-    if (row.error_code === null && (row.lease_id === null || row.status !== "active")) {
+    if (row.error_code === null && row.lease_id === null) {
       context.addIssue({
         code: "custom",
-        message: "successful lease mutations require an active lease",
+        message: "successful lease acquisition requires an identity",
       });
     }
   });
+
+const LeaseMutationRpcRowSchema = LeaseAcquireRpcRowSchema.superRefine((row, context) => {
+  if (row.error_code === null && (row.lease_id === null || row.status !== "active")) {
+    context.addIssue({
+      code: "custom",
+      message: "successful lease mutations require an active lease",
+    });
+  }
+});
 
 const SettleLeaseRpcRowSchema = z
   .object({
@@ -121,11 +134,15 @@ const LeasePricingContextRowSchema = z
     plan_id: postgresUuid.nullable(),
     plan_key: z.string().min(1).nullable(),
     rate_card: z.string().min(1).nullable(),
+    operation: z.string().min(1),
   })
   .strict()
   .superRefine((row, context) => {
     if ((row.plan_id === null) !== (row.plan_key === null)) {
-      context.addIssue({ code: "custom", message: "lease plan identity fields are inconsistent" });
+      context.addIssue({
+        code: "custom",
+        message: "lease plan identity fields are inconsistent",
+      });
     }
   });
 
@@ -150,6 +167,8 @@ export class LeaseRepository {
     dimensions: string;
     minimumBalance: string | null;
     maxConcurrent: number | null;
+    expectedPlanId?: string | null;
+    expectedRevisionNo?: number | null;
   }): Promise<LeaseRow> {
     const rows = await this.callproc("create_lease_for_operation", [
       params.userId,
@@ -163,13 +182,16 @@ export class LeaseRepository {
       params.dimensions,
       params.minimumBalance,
       params.maxConcurrent,
+      params.expectedPlanId ?? null,
+      params.expectedRevisionNo ?? null,
     ]);
     const row = safeParse(
-      LeaseMutationRpcRowSchema,
+      LeaseAcquireRpcRowSchema,
       requireRow(rows, "LeaseRepository.createLease"),
       "LeaseRepository.createLease",
     );
-    if (row.error_code !== null) {
+    if (row.error_code !== null || row.status !== "active") {
+      const error = row.error_code ?? `${row.status}_lease`;
       return safeParse(
         LeaseRowSchema,
         {
@@ -178,7 +200,7 @@ export class LeaseRepository {
           amount: null,
           expires_at: null,
           minimum_balance: null,
-          error: row.error_code,
+          error,
         },
         "LeaseRepository.createLease",
       );
@@ -233,7 +255,9 @@ export class LeaseRepository {
     );
     if (
       row.error_code === null &&
-      !new Decimal(row.settled_amount).equals(quantizeMoney(new Decimal(params.amount)))
+      !new PricingDecimal(row.settled_amount).equals(
+        quantizeMoney(new PricingDecimal(params.amount)),
+      )
     ) {
       throw new StoreError(
         "LeaseRepository.settleLease: committed amount differs from the request",

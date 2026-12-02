@@ -116,7 +116,7 @@ class SettleOptions(_CreditsServiceModel):
 class CanAffordOptions(_CreditsServiceModel):
     feature: str | None = None
     billing_mode: BillingMode | None = None
-    operation_type: str = "usage"
+    operation_type: str | None = None
 
 
 class GrantSubscriptionCycleOptions(_CreditsServiceModel):
@@ -131,7 +131,7 @@ class GrantSubscriptionCycleOptions(_CreditsServiceModel):
 class RunBilledOptions(_CreditsServiceModel):
     estimate: MetricsOrAmount
     do_work: Callable[[], tuple[Any, MetricsOrAmount]]
-    operation_type: str = "usage"
+    operation_type: str | None = None
     billing_mode: BillingMode | None = None
     operation_key: ReplayKey
     ttl: int | None = Field(default=None, strict=True, ge=1)
@@ -143,7 +143,7 @@ class RunBilledOptions(_CreditsServiceModel):
 class RunBilledAsyncOptions(_CreditsServiceModel):
     estimate: MetricsOrAmount
     do_work: Callable[[], Awaitable[tuple[Any, MetricsOrAmount]]]
-    operation_type: str = "usage"
+    operation_type: str | None = None
     billing_mode: BillingMode | None = None
     operation_key: ReplayKey
     ttl: int | None = Field(default=None, strict=True, ge=1)
@@ -155,7 +155,7 @@ class RunBilledAsyncOptions(_CreditsServiceModel):
 class BeginBilledOperationOptions(_CreditsServiceModel):
     estimate: MetricsOrAmount
     operation_key: ReplayKey
-    operation_type: str = "usage"
+    operation_type: str | None = None
     billing_mode: BillingMode | None = None
     ttl: int | None = Field(default=None, strict=True, ge=1)
     feature: str | None = None

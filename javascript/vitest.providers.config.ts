@@ -5,6 +5,7 @@ export default defineConfig({
     include: ["tests/provider-adapters.test.ts"],
     coverage: {
       provider: "v8",
+      reportsDirectory: "./coverage/providers",
       include: ["src/providers/*/provider.ts"],
       exclude: ["src/providers/index.ts", "src/providers/*/index.ts", "src/providers/types.ts"],
       reporter: ["text", "json"],
