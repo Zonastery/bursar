@@ -1,14 +1,25 @@
 import { ConfigError } from "../errors.js";
-import { isJsonObject, type JsonObject } from "../shared/json.js";
+import type { JsonObject, JsonValue } from "../shared/json.js";
 
 import { PROVIDER_ENVIRONMENTS, type ProviderEnvironment } from "../providers/environment.js";
-const object = isJsonObject;
+function object(value: JsonValue | undefined): value is JsonObject {
+  // Input was validated as JSON before this shape check.
+  // oxlint-disable-next-line anti-slop/no-runtime-typeof
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 /** Resolve shorthand and provider bindings for the validated wire configuration. */
 export function normalizeConfig(data: JsonObject, environment?: ProviderEnvironment): JsonObject {
+  return normalizeValidatedConfig(structuredClone(data), environment);
+}
+
+/** Normalize a validated JSON value owned by the caller. */
+export function normalizeValidatedConfig(
+  result: JsonObject,
+  environment?: ProviderEnvironment,
+): JsonObject {
   if (environment != null && !PROVIDER_ENVIRONMENTS.includes(environment))
     throw new ConfigError("invalid provider environment");
-  const result: JsonObject = structuredClone(data);
   const credits = (result.credits ??= {});
   if (!object(credits)) throw new ConfigError("credits must be an object");
   const hasSignup = "on_signup" in credits;
@@ -57,7 +68,11 @@ export function normalizeConfig(data: JsonObject, environment?: ProviderEnvironm
         if (!object(operations))
           throw new ConfigError(`pricing.rate_cards.${cardKey}.operations must be an object`);
         for (const [key, value] of Object.entries(shorthand)) {
-          if (!(key in operations)) operations[key] = value;
+          if (key in operations)
+            throw new ConfigError(
+              `pricing.operations.${key}.charge conflicts with pricing.rate_cards.${cardKey}.operations.${key}`,
+            );
+          operations[key] = value;
         }
       }
     }

@@ -1,5 +1,6 @@
-import { z } from "zod";
 import { Decimal } from "decimal.js";
+import { PricingDecimal } from "../../../pricing-decimal.js";
+import { z } from "zod";
 import { StoreError } from "../../../errors.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import type { JsonObject, PostgresRow } from "../../../shared/json.js";
@@ -30,7 +31,7 @@ const timestamp = z
   .transform((value) => (value instanceof Date ? value : new Date(value)).toISOString());
 const decimal = z
   .union([z.instanceof(Decimal), z.string().min(1), z.number().finite()])
-  .transform((value) => new Decimal(value))
+  .transform((value) => new PricingDecimal(value))
   .refine((value) => value.isFinite() && !value.isNegative(), "expected a non-negative decimal");
 
 const ProfileRowSchema = z

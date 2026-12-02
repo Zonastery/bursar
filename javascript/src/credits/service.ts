@@ -3,7 +3,9 @@ import { z } from "zod";
 import {
   CapReachedError,
   ConfigError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
+  OperationNotAllowedError,
   RefundError,
   StoreError,
 } from "../errors.js";
@@ -58,6 +60,7 @@ import { LowBalanceMonitor } from "./low-balance-monitor.js";
 import { CreditQueries } from "./queries.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
 import { toDecimal } from "./amount.js";
+import { ratedMeasures, ratedDimensions, callerMetadata } from "./rated-wire.js";
 import { CreditLeaseWorkflow } from "./lease-workflow.js";
 import { requireStableKey } from "../shared/idempotency.js";
 import { getDefaultInstrumentation, type Instrumentation } from "../telemetry/index.js";
@@ -83,6 +86,7 @@ import type {
   RunBilledOptions,
   SettleOptions,
 } from "./service-types.js";
+
 export type {
   AddCreditsOptions,
   BeginBilledOperationOptions,
@@ -337,10 +341,20 @@ export class CreditsService {
   }
 
   private async emitQuotaEvents(userId: string, idempotencyKey: string): Promise<void> {
-    const events = await this.store.listQuotaEvents(userId, {
-      idempotencyKey,
-      limit: 100,
-    });
+    let events: Awaited<ReturnType<CreditStore["listQuotaEvents"]>>;
+    try {
+      events = await this.store.listQuotaEvents(userId, {
+        idempotencyKey,
+        limit: 100,
+      });
+    } catch (error) {
+      this.logger.warn("[CreditsService] failed to fetch quota events", {
+        userId,
+        idempotencyKey,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     for (const event of events) {
       const data = {
         quotaKey: event.quotaKey,
@@ -427,7 +441,10 @@ export class CreditsService {
     planKey: string,
     planAssignedAt?: Date | null,
   ): Promise<SetUserPlanResult> {
-    this.logger.info("[CreditsService] setUserPlan", { planKey, planAssignedAt });
+    this.logger.info("[CreditsService] setUserPlan", {
+      planKey,
+      planAssignedAt,
+    });
     const result = await this.store.setUserPlan(userId, planKey, planAssignedAt);
     this.emit("credits.plan_changed", userId, {
       userId,
@@ -489,7 +506,11 @@ export class CreditsService {
   ): Promise<AddCreditsResult> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
     const type = options.type ?? "adjustment";
-    this.logger.info("[CreditsService] addCredits", { amount, type, bucket: options.bucket });
+    this.logger.info("[CreditsService] addCredits", {
+      amount,
+      type,
+      bucket: options.bucket,
+    });
     const result = await this.store.addCredits(userId, positiveAmount(amount, "addCredits"), {
       ...options,
       type,
@@ -722,7 +743,7 @@ export class CreditsService {
     options: DeductOptions,
   ): Promise<DeductionResult> {
     return this.instrumentation.run("credits.deduct", undefined, () =>
-      this.deductUninstrumented(userId, metrics, options),
+      this.catalogRuntime.withFreshQuote(() => this.deductUninstrumented(userId, metrics, options)),
     );
   }
 
@@ -737,40 +758,42 @@ export class CreditsService {
       model: metrics.dimensions?.model,
       feature: options.feature,
     });
-    const engine = await this.catalogRuntime.engineForUser(userId);
+    const plan = await this.store.getUserPlan(userId);
+    const engine = await this.catalogRuntime.engineForPlan(plan);
+    const quoteVersion = plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine);
     if (flatJob && engine.hasMeasure(metrics.operation, "jobs"))
       metrics = { ...metrics, measures: { jobs: 1 } };
-    const plan = await this.store.getUserPlan(userId);
     const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
     const model = z.string().safeParse(metrics.dimensions?.model).data ?? null;
     const region = z.string().safeParse(metrics.dimensions?.region).data ?? null;
 
     // 1) Calculate cost as an exact Decimal, never truncated.
-    const breakdown = engine.calculate(metrics, { rateCard: plan.rateCard ?? undefined });
+    const breakdown = engine.calculate(metrics, {
+      rateCard: plan.rateCard ?? undefined,
+    });
     const cost = breakdown.total;
+
+    const measures = ratedMeasures(metrics.measures);
+    const dimensions = ratedDimensions(metrics.dimensions);
 
     // Build ledger metadata: caller fields FIRST, system fields LAST so the
     // protected system fields win.
-    const meta: CreditMetadata = {};
-    if (options.metadata) {
-      for (const [k, v] of Object.entries(options.metadata)) {
-        if (v != null) meta[k] = v;
-      }
-    }
+    const meta: CreditMetadata = callerMetadata(options.metadata, true);
     meta["operation"] = metrics.operation;
-    meta["measures"] = { ...(metrics.measures ?? {}) };
-    meta["dimensions"] = { ...(metrics.dimensions ?? {}) };
-    meta["breakdownTotal"] = breakdown.total.toString();
-    meta["idempotencyKey"] = effectiveIdempotencyKey;
+    meta["measures"] = measures;
+    meta["dimensions"] = dimensions;
+    meta["breakdownTotal"] = breakdown.total.toFixed(6);
+    meta["idempotency_key"] = effectiveIdempotencyKey;
 
     const deductionOptions: DeductWithAllowanceOptions = {
       idempotencyKey: effectiveIdempotencyKey,
+      expectedPricing: this.catalogRuntime.expectedPricing(plan, quoteVersion),
       operation: metrics.operation,
       feature: options.feature ?? null,
       model,
       region,
-      measures: { ...(metrics.measures ?? {}) },
-      dimensions: { ...(metrics.dimensions ?? {}) },
+      measures,
+      dimensions,
       metadata: meta,
     };
 
@@ -830,34 +853,50 @@ export class CreditsService {
     metrics: UsageMetrics,
     options: RecordUsageOptions,
   ): Promise<UsageRecordResult> {
-    const engine = await this.catalogRuntime.engineForUser(userId);
+    return this.catalogRuntime.withFreshQuote(() => this.recordUsageOnce(userId, metrics, options));
+  }
+
+  private async recordUsageOnce(
+    userId: string,
+    metrics: UsageMetrics,
+    options: RecordUsageOptions,
+  ): Promise<UsageRecordResult> {
     const plan = await this.store.getUserPlan(userId);
+    const engine = await this.catalogRuntime.engineForPlan(plan);
     const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
     const model = z.string().safeParse(metrics.dimensions?.model).data ?? null;
     const region = z.string().safeParse(metrics.dimensions?.region).data ?? null;
-    const breakdown = engine.calculate(metrics, { rateCard: plan.rateCard ?? undefined });
-    const meta: CreditMetadata = {};
-    if (options.metadata) {
-      for (const [key, value] of Object.entries(options.metadata)) {
-        if (value != null) meta[key] = value;
-      }
-    }
+    const breakdown = engine.calculate(metrics, {
+      rateCard: plan.rateCard ?? undefined,
+    });
+    const measures = ratedMeasures(metrics.measures);
+    const dimensions = ratedDimensions(metrics.dimensions);
+    const meta: CreditMetadata = callerMetadata(options.metadata, true);
     meta.operation = metrics.operation;
-    meta.measures = { ...(metrics.measures ?? {}) };
-    meta.dimensions = { ...(metrics.dimensions ?? {}) };
-    meta.breakdownTotal = breakdown.total.toString();
-    meta.idempotencyKey = effectiveIdempotencyKey;
+    meta.measures = measures;
+    meta.dimensions = dimensions;
+    meta.breakdownTotal = breakdown.total.toFixed(6);
+    meta.idempotency_key = effectiveIdempotencyKey;
 
     const result = await this.store.recordUsage(userId, metrics.operation, breakdown.total, {
       idempotencyKey: effectiveIdempotencyKey,
+      expectedPricing: this.catalogRuntime.expectedPricing(
+        plan,
+        plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
+      ),
       operation: metrics.operation,
       model,
       region,
-      measures: { ...(metrics.measures ?? {}) },
-      dimensions: { ...(metrics.dimensions ?? {}) },
+      measures,
+      dimensions,
       metadata: meta,
     });
     if (result.error !== null) {
+      if (result.error === "idempotency_conflict") {
+        throw new IdempotencyConflictError(
+          `Idempotency key conflicts with a prior request. user=${userId}`,
+        );
+      }
       throw new StoreError(`Usage record failed: ${result.error}`);
     }
     return result;
@@ -878,7 +917,9 @@ export class CreditsService {
     options: DeductFlatJobOptions,
   ): Promise<DeductionResult> {
     return this.instrumentation.run("credits.deduct", undefined, () =>
-      this.deductUninstrumented(userId, { operation: jobName }, options, true),
+      this.catalogRuntime.withFreshQuote(() =>
+        this.deductUninstrumented(userId, { operation: jobName }, options, true),
+      ),
     );
   }
 
@@ -945,71 +986,73 @@ export class CreditsService {
     options: DeductTeamOptions,
   ): Promise<TeamDeductionResult> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    await this.maybeLazyExpire(userId);
-    // Lazy expiry is scoped to the individual member's credits, not the team's
-    // shared pool — there's no per-team expiry concept.
-    const engine = await this.catalogRuntime.engineForUser(userId);
-    const plan = await this.store.getUserPlan(userId);
+    return this.catalogRuntime.withFreshQuote(async () => {
+      await this.maybeLazyExpire(userId);
+      const plan = await this.store.getUserPlan(userId);
+      const engine = await this.catalogRuntime.engineForPlan(plan);
+      const breakdown = engine.calculate(metrics, {
+        rateCard: plan.rateCard ?? undefined,
+      });
+      const cost = breakdown.total;
 
-    const breakdown = engine.calculate(metrics, { rateCard: plan.rateCard ?? undefined });
-    const cost = breakdown.total;
-
-    if (cost.lte(0)) {
-      const teamBal = await this.store.getTeamBalance(teamId);
-      if (teamBal === null) {
-        throw new StoreError(`Team not found: ${teamId}`);
-      }
-      return {
-        entryId: null,
-        teamId,
-        userId,
-        amount: new Decimal(0),
-        teamBalanceAfter: teamBal.balance,
-        idempotent: false,
-        error: null,
+      const teamMetadata: CreditMetadata = {
+        ...callerMetadata(options.metadata, true),
+        operation: metrics.operation,
+        measures: ratedMeasures(metrics.measures),
+        dimensions: ratedDimensions(metrics.dimensions),
+        breakdownTotal: breakdown.total.toFixed(6),
       };
-    }
-
-    const teamMetadata: CreditMetadata = {
-      ...(options.metadata ?? {}),
-      operation: metrics.operation,
-      measures: { ...(metrics.measures ?? {}) },
-      dimensions: Object.fromEntries(
-        Object.entries(metrics.dimensions ?? {}).map(([key, value]) => [key, String(value)]),
-      ),
-      breakdownTotal: breakdown.total.toString(),
-    };
-    const result = await this.store.deductTeam(teamId, userId, cost, {
-      metadata: teamMetadata,
-      idempotencyKey,
-    });
-    // Surface store errors: emit credits.deduct_failed and throw,
-    // mirroring the Python credit service implementation. Previously returned a silent
-    // success-shaped object with an .error field, so failed charges looked OK.
-    if (result.error !== null) {
-      this.emit("credits.deduct_failed", userId, {
-        error: result.error,
-        amount: cost,
+      const result = await this.store.deductTeam(teamId, userId, cost, {
+        metadata: teamMetadata,
+        idempotencyKey,
+        expectedPricing: this.catalogRuntime.expectedPricing(
+          plan,
+          plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
+        ),
+      });
+      // Surface store errors: emit credits.deduct_failed and throw,
+      // mirroring the Python credit service implementation. Previously returned a silent
+      // success-shaped object with an .error field, so failed charges looked OK.
+      if (result.error !== null) {
+        this.emit("credits.deduct_failed", userId, {
+          error: result.error,
+          amount: cost,
+          teamId,
+          deductType: "team",
+        });
+        if (result.error === "member_spend_cap_exceeded") {
+          throw new CapReachedError(
+            `Team member spend cap exceeded. Team=${teamId}, user=${userId}, requested=${cost}`,
+          );
+        }
+        if (result.error === "idempotency_conflict") {
+          throw new IdempotencyConflictError(
+            `Team idempotency key conflicts with a prior request. Team=${teamId}`,
+          );
+        }
+        if (result.error === "not_team_member") {
+          throw new OperationNotAllowedError(
+            `Active team membership is required. Team=${teamId}, user=${userId}`,
+          );
+        }
+        if (result.error === "insufficient_credits" || result.error === "insufficient_headroom") {
+          throw new InsufficientCreditsError(
+            `Insufficient team credits. Team=${teamId}, user=${userId}, requested=${cost}`,
+          );
+        }
+        throw new StoreError(
+          `Team deduction failed: ${result.error}. Team=${teamId}, user=${userId}`,
+        );
+      }
+      this.emit("credits.deducted", userId, {
+        entryId: result.entryId,
+        amount: result.amount,
+        teamBalanceAfter: result.teamBalanceAfter,
         teamId,
         deductType: "team",
       });
-      if (result.error === "member_spend_cap_exceeded") {
-        throw new CapReachedError(
-          `Team member spend cap exceeded. Team=${teamId}, user=${userId}, requested=${cost}`,
-        );
-      }
-      throw new InsufficientCreditsError(
-        `Team deduction failed: ${result.error}. Team=${teamId}, user=${userId}, requested=${cost}`,
-      );
-    }
-    this.emit("credits.deducted", userId, {
-      entryId: result.entryId,
-      amount: result.amount,
-      teamBalanceAfter: result.teamBalanceAfter,
-      teamId,
-      deductType: "team",
+      return result;
     });
-    return result;
   }
   private async runSweep(dryRun: boolean, userId?: string): Promise<SweepResult> {
     const result = await this.store.sweepExpiredCredits(dryRun, userId);

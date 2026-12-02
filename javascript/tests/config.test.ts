@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   type BursarConfigData,
   canonicalBursarConfigDict,
+  canonicalCatalogRolloutDict,
   loadCatalogRollout,
   loadConfigFromDict,
   validateCatalogRollout,
@@ -224,6 +225,30 @@ describe("typed v1 config", () => {
         }),
       ),
     ).toThrow(/unknown plan/);
+  });
+
+  it("strictly validates both rollout field spellings before publishing", () => {
+    const expected = { plans: { pro: { effective: "immediate", include_pinned: true } } };
+    expect(
+      canonicalCatalogRolloutDict({
+        plans: { pro: { effective: "immediate", includePinned: true } },
+      }),
+    ).toEqual(expected);
+    expect(
+      canonicalCatalogRolloutDict({
+        plans: { pro: { effective: "immediate", include_pinned: true } },
+      }),
+    ).toEqual(expected);
+    for (const plan of [
+      { effective: "immediate", includePinned: true, include_pinned: true },
+      { effective: "immediate", includePinned: true, typo: true },
+    ]) {
+      expect(() => loadCatalogRollout({ plans: { pro: plan } })).toThrow(ConfigError);
+      expect(() => canonicalCatalogRolloutDict({ plans: { pro: plan } })).toThrow(ConfigError);
+    }
+    expect(() =>
+      loadCatalogRollout({ plans: { Pro: { effective: "immediate", includePinned: true } } }),
+    ).toThrow(ConfigError);
   });
 
   it("rejects next-renewal evolution for a plan without a subscription offer", () => {

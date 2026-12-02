@@ -1,6 +1,6 @@
-import { readFileSync, statSync } from "fs";
+import { readFile, stat } from "node:fs/promises";
 import { extname } from "path";
-import { load as parseYaml } from "js-yaml";
+import { CORE_SCHEMA, load as parseYaml, realMapTag } from "js-yaml";
 import { z } from "zod";
 import { canonicalBursarConfigDict } from "./config.js";
 import type { BursarConfigData } from "./config/types.js";
@@ -8,13 +8,37 @@ import type { ProviderEnvironment } from "./providers/environment.js";
 import { ConfigError } from "./errors.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "./shared/json.js";
 
+// js-yaml's real-map schema preserves scalar key types; validate every
+// nested mapping before turning it into a JSON object.
+const yamlJsonValue: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number().finite(),
+    z.boolean(),
+    z.null(),
+    z.array(yamlJsonValue),
+    z.map(z.string(), yamlJsonValue).transform((value) => Object.fromEntries(value)),
+  ]),
+);
+
+function rejectYamlVersionDirective(content: string): void {
+  // YAML directives can only appear in the header, before document content.
+  for (const line of content.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    if (/^%YAML(?:\s|$)/.test(line)) {
+      throw new Error("YAML version directives are not supported");
+    }
+    if (!line.startsWith("%")) break;
+  }
+}
+
 function parseJsonWithUniqueKeys(content: string): JsonValue {
   const parsed = z.json().parse(JSON.parse(content));
   // JSON is a strict subset of YAML. js-yaml retains source-level mapping
   // keys and rejects duplicates, including nested and escape-equivalent keys;
   // native JSON.parse above remains the authority for strict JSON syntax and
   // for the returned JavaScript value.
-  parseYaml(content, { json: false });
+  parseYaml(content, { json: false, maxAliases: 0 });
   return parsed;
 }
 
@@ -23,10 +47,10 @@ function parseJsonWithUniqueKeys(content: string): JsonValue {
  * failures into a clean {@link ConfigError} instead of a raw Node `fs` error
  * (mirrors the Python CLI's `_load_config_file`).
  */
-function readFileClean(filepath: string): string {
-  let stat: ReturnType<typeof statSync> | undefined;
+async function readFileClean(filepath: string): Promise<string> {
+  let fileStat: Awaited<ReturnType<typeof stat>>;
   try {
-    stat = statSync(filepath);
+    fileStat = await stat(filepath);
   } catch (cause) {
     const code = z.object({ code: z.string().optional() }).safeParse(cause).data?.code;
     if (code === "ENOENT") throw new ConfigError(`Config file not found: ${filepath}`);
@@ -36,11 +60,11 @@ function readFileClean(filepath: string): string {
       cause,
     });
   }
-  if (stat.isDirectory()) {
+  if (fileStat.isDirectory()) {
     throw new ConfigError(`Not a file (is a directory): ${filepath}`);
   }
   try {
-    return readFileSync(filepath, "utf-8");
+    return await readFile(filepath, "utf-8");
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
     throw new ConfigError(`Could not read ${filepath}: ${message}`, [], {
@@ -81,11 +105,17 @@ export async function loadRawConfigFile(filepath: string): Promise<JsonObject> {
   }
 
   if (extension === ".yaml" || extension === ".yml") {
-    const content = readFileClean(filepath);
+    const content = await readFileClean(filepath);
     let parsed: JsonValue | undefined;
     try {
-      const yamlValue = parseYaml(content, { json: false });
-      const jsonValue = z.json().safeParse(yamlValue);
+      rejectYamlVersionDirective(content);
+      const jsonValue = yamlJsonValue.optional().safeParse(
+        parseYaml(content, {
+          json: false,
+          maxAliases: 0,
+          schema: CORE_SCHEMA.withTags(realMapTag),
+        }),
+      );
       if (!jsonValue.success) throw new ConfigError("YAML document must contain JSON values");
       parsed = jsonValue.data;
     } catch (cause) {
@@ -97,7 +127,7 @@ export async function loadRawConfigFile(filepath: string): Promise<JsonObject> {
     return assertNonEmptyObject(parsed, filepath);
   }
 
-  const content = readFileClean(filepath);
+  const content = await readFileClean(filepath);
   let parsed: JsonValue;
   try {
     parsed = parseJsonWithUniqueKeys(content);

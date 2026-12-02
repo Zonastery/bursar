@@ -17,7 +17,7 @@ export type Unit = string;
  */
 export type Required = boolean;
 /**
- * Inline standard rate-card charge; null means omitted.
+ * Inline charge for root rate cards; cannot duplicate a root card operation. Null means omitted.
  */
 export type Charge =
   | (

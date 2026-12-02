@@ -275,9 +275,8 @@ CREATE INDEX event_outbox_tenant_dead_letter_idx
 ON bursar.event_outbox (tenant_id, created_at, id)
 WHERE status = 'dead_letter';
 
--- Follow the optional financial ledger entry for charged usage without indexing
--- record-only or allowance-only facts whose link is NULL.
-CREATE INDEX credit_usage_charges_ledger_entry_idx
+-- A debit can back only one usage charge; zero-charge facts have no link.
+CREATE UNIQUE INDEX credit_usage_charges_ledger_entry_idx
 ON bursar.credit_usage_charges (ledger_entry_id)
 WHERE ledger_entry_id IS NOT null;
 

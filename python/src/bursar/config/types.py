@@ -23,7 +23,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_core import PydanticCustomError
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
+from pydantic_core import PydanticCustomError, core_schema
 
 from bursar.errors import ConfigError as ConfigError
 from bursar.shared.numbers import (
@@ -374,7 +375,10 @@ class OperationPricing(StrictModel):
 
 class OperationDefinition(StrictModel):
     measures: dict[str, MeasureDefinition] = Field(default_factory=dict)
-    charge: Charge | None = Field(default=None, description="Inline standard rate-card charge; null means omitted.")
+    charge: Charge | None = Field(
+        default=None,
+        description="Inline charge for root rate cards; cannot duplicate a root card operation. Null means omitted.",
+    )
     dimensions: dict[str, DimensionDefinition] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -867,9 +871,18 @@ class BursarConfig(StrictModel):
     )
 
 
+class _StandardJsonSchema(GenerateJsonSchema):
+    def tagged_union_schema(self, schema: core_schema.TaggedUnionSchema) -> JsonSchemaValue:
+        # The oneOf branches already enforce their const tags; the OpenAPI
+        # discriminator annotation is unnecessary for JSON Schema validators.
+        result = super().tagged_union_schema(schema)
+        result.pop("discriminator", None)
+        return result
+
+
 def public_config_json_schema() -> dict[str, Any]:
     """Return the shared public catalog schema for tools and editors."""
-    schema = BursarConfig.model_json_schema()
+    schema = BursarConfig.model_json_schema(schema_generator=_StandardJsonSchema)
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["$id"] = "https://zonastery.github.io/bursar/pricing-config.schema.json"
     schema["$comment"] = "Structural schema. Run `bursar config validate` for cross-reference and pricing semantics."

@@ -47,14 +47,14 @@ go mod download
 go test ./...
 ```
 
-The Go SDK supports Go 1.25 and 1.26. It is a versioned source module; use
+The Go SDK requires Go 1.26.11 or newer. It is a versioned source module; use
 `github.com/Zonastery/bursar/golang/v2` from applications. It deliberately provides no
 CLI or schema migration command: use the Python `bursar` CLI for the shared SQL
 baseline and tenant administration.
 
 The optional Google ADK adapter is a separate module at
-`golang/integrations/googleadk` because ADK requires Go 1.26.5. Keeping that
-dependency isolated preserves the core SDK's Go 1.25 floor.
+`golang/integrations/googleadk`. Both modules require Go 1.26.11 or newer;
+the separate module keeps ADK dependencies optional.
 
 ## Running Tests
 
@@ -88,10 +88,11 @@ for its isolated container.
 
 ```bash
 cd javascript
-bun run test                  # unit, parity, and available Postgres tests
+bun run test                  # full suite; requires disposable PostgreSQL
+bun run test:unit             # explicitly excludes database integration suites
 BURSAR_ALLOW_DATABASE_RESET=1 \
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/bursar bun run test
-                              # also runs the PostgresStore integration tests
+                              # use an explicitly disposable database
 bun run typecheck             # typecheck
 ```
 
@@ -187,10 +188,11 @@ authoritative gate.** Install them with `lefthook install`.
    in every SDK. Do not introduce a divergence.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
-6. CI runs lint → typecheck → test (Python 3.12–3.15 and Node 22/24 against
-   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.25–1.26 unit and
+6. CI runs lint → typecheck → test (Python 3.12–3.15 and Node 22/24/26 against
+   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.26.11 unit and
    race tests, plus the required Go PostgreSQL package-smoke suite) and the
-   cross-SDK parity gate.
+   cross-SDK parity gate. The package-smoke job also runs `.github/package-smoke/team-parity.py` against a fresh tenant: the installed Python wheel, npm tarball and Go module alternate calls against the same team receipts, with direct PostgreSQL assertions. The runner accepts the npm script and Go executable paths as arguments and uses the invoking Python environment.
+
 
 ## Adding Storage Backends (Python)
 
@@ -226,9 +228,8 @@ a **protected `release` GitHub environment**:
 
 - `release-go-tag` — creates or verifies the core and optional Google ADK Go
 module tags at the release commit.
-- `release-pypi` — `uv build && uv publish` to PyPI via OIDC.
-- `release-npm` — Bun installs and builds the SDK, then
-  `npm publish --access public --provenance` publishes it via npm OIDC.
+- `release-pypi` — publishes the source distribution and the wheel built from it, retained and checksum-verified after package smoke, to PyPI via OIDC.
+- `release-npm` — publishes the exact npm tarball built and exercised by package smoke, via npm OIDC with provenance.
 
 The Go SDK lives in `golang/` as the nested module
 `github.com/Zonastery/bursar/golang/v2`. Its `/v2` semantic import suffix is
@@ -241,8 +242,12 @@ create and push only the shared root tag—the workflow owns both nested tags. N
 separate Go registry or release CLI is needed.
 
 The ordered, idempotent jobs let maintainers recover from a registry outage by
-rerunning the same immutable release, and the `release` environment allows an
-approval requirement before publishing begins. Tag (release) runs are
+rerunning the original tag workflow or dispatching
+`gh workflow run ci.yml --ref vX.Y.Z`, replacing `vX.Y.Z` with the release
+tag. A tag dispatch runs the workflow revision stored at that tag, so older
+tags may have different recovery behavior. All checks and publishing use that
+tag revision. Protect release tags against mutation. The `release` environment can
+require approval before publishing begins. Tag (release) runs are
 explicitly **not** cancellable in the workflow concurrency config so a publish
 cannot be killed mid-flight.
 

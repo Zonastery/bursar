@@ -413,7 +413,8 @@ CREATE TABLE bursar.credit_usage_charges (
             AND allowance_covered = 0
         )
     ),
-    CHECK (allowance_covered <= allowance_requested)
+    CHECK (allowance_covered <= allowance_requested),
+    CHECK ((charged > 0) = (ledger_entry_id IS NOT NULL))
 );
 
 -- Keep high-cardinality measures, dimensions, and metadata in a time-partitioned
@@ -955,10 +956,12 @@ CREATE TABLE bursar.credit_team_usage_charges (
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     team_id uuid NOT NULL,
     subject_id uuid NOT NULL,
-    ledger_entry_id uuid NOT NULL UNIQUE,
+    ledger_entry_id uuid UNIQUE,
     operation text NOT NULL CHECK (bursar.is_nonempty_text(operation)),
     amount bursar.credit_numeric NOT NULL
-    CHECK (amount > 0),
+    CHECK (amount >= 0),
+    balance_after bursar.credit_numeric NOT NULL,
+    CHECK ((amount = 0) = (ledger_entry_id IS NULL)),
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     idempotency_key text NOT NULL

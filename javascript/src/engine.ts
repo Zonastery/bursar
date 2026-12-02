@@ -15,10 +15,9 @@ import {
 } from "./config.js";
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
-import { evaluateExpression } from "./expr.js";
+import { evaluateExpression, quantizeMoney } from "./expr.js";
+import { PricingDecimal, pricingDecimal } from "./pricing-decimal.js";
 import type { UsageMetrics } from "./metrics.js";
-
-const quantize = (value: Decimal): Decimal => value.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
 
 type DimensionValue = string | Decimal | boolean;
 
@@ -88,11 +87,11 @@ export class PricingEngine {
       } else {
         let numeric: Decimal;
         if (input instanceof Decimal) {
-          numeric = input;
+          numeric = pricingDecimal(input);
         } else {
           const parsed = z.union([z.string(), z.number(), z.bigint()]).safeParse(input);
           if (!parsed.success) throw new ConfigError(`dimension '${name}' must be number`);
-          numeric = new Decimal(parsed.data);
+          numeric = pricingDecimal(parsed.data);
         }
         if (!numeric.isFinite()) throw new ConfigError(`dimension '${name}' must be finite`);
         dimensions[name] = numeric;
@@ -103,7 +102,7 @@ export class PricingEngine {
     for (const [name, definition] of Object.entries(operation.measures)) {
       if (definition.required && measuresInput[name] == null)
         throw new ConfigError(`operation '${metrics.operation}' requires usage measure '${name}'`);
-      const value = new Decimal(measuresInput[name] ?? 0);
+      const value = pricingDecimal(measuresInput[name] ?? 0);
       if (!value.isFinite() || value.isNegative())
         throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
       measures[name] = value;
@@ -125,7 +124,7 @@ export class PricingEngine {
       throw new ConfigError(
         `price charge for '${metrics.operation}' produced a negative or non-finite credit cost`,
       );
-    const total = quantize(value);
+    const total = quantizeMoney(value);
     return makeCostBreakdown({
       operationCredits: total,
       breakdown: {
@@ -217,7 +216,7 @@ export class PricingEngine {
           : z.union([z.string(), z.number(), z.bigint()]).safeParse(right);
       if (!leftValue.success || !rightValue.success) return false;
       try {
-        return new Decimal(leftValue.data).eq(new Decimal(rightValue.data));
+        return pricingDecimal(leftValue.data).eq(pricingDecimal(rightValue.data));
       } catch {
         return false;
       }
@@ -226,32 +225,36 @@ export class PricingEngine {
   }
 
   private evaluateCharge(charge: Charge, measures: Record<string, Decimal>): Decimal {
-    if (charge.type === "flat") return charge.amount;
+    if (charge.type === "flat") return pricingDecimal(charge.amount);
     if (charge.type === "per_unit")
-      return requiredMeasure(measures, charge.measure).div(charge.unitSize).mul(charge.rate);
+      return requiredMeasure(measures, charge.measure)
+        .div(pricingDecimal(charge.unitSize))
+        .mul(pricingDecimal(charge.rate));
     if (charge.type === "package") {
-      const packages = requiredMeasure(measures, charge.measure).div(charge.units);
+      const packages = requiredMeasure(measures, charge.measure).div(pricingDecimal(charge.units));
       const rounded =
         charge.rounding === "ceil"
           ? packages.ceil()
           : charge.rounding === "floor"
             ? packages.floor()
             : packages.toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
-      return rounded.mul(charge.amount);
+      return rounded.mul(pricingDecimal(charge.amount));
     }
     if (charge.type === "graduated") {
       let remaining = requiredMeasure(measures, charge.measure);
-      let previous = new Decimal(0);
-      let total = new Decimal(0);
+      let previous = new PricingDecimal(0);
+      let total = new PricingDecimal(0);
       for (const tier of charge.tiers) {
         const units =
-          tier.upTo == null ? remaining : Decimal.min(remaining, tier.upTo.sub(previous));
+          tier.upTo == null
+            ? remaining
+            : PricingDecimal.min(remaining, pricingDecimal(tier.upTo).sub(previous));
         if (units.isPositive()) {
-          total = total.add(units.mul(tier.rate));
+          total = total.add(units.mul(pricingDecimal(tier.rate)));
           remaining = remaining.sub(units);
         }
         if (!remaining.isPositive()) break;
-        if (tier.upTo != null) previous = tier.upTo;
+        if (tier.upTo != null) previous = pricingDecimal(tier.upTo);
       }
       return total;
     }
@@ -261,11 +264,11 @@ export class PricingEngine {
         charge.tiers.find((candidate) => candidate.upTo == null || value.lte(candidate.upTo)) ??
         charge.tiers.at(-1);
       if (!tier) throw new ConfigError("volume charge requires at least one tier");
-      return value.mul(tier.rate);
+      return value.mul(pricingDecimal(tier.rate));
     }
     if (charge.type === "expression") return evaluateExpression(charge.formula, measures);
     if (charge.type === "sum")
-      return Decimal.sum(
+      return PricingDecimal.sum(
         ...charge.components.map((component) => this.evaluateCharge(component, measures)),
       );
     throw new ConfigError("unsupported charge type");

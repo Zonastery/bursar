@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 // PostgresStoreOptions configures the production CreditStore implementation.
@@ -331,12 +332,13 @@ func parseAmount(value any, field string) (Amount, error) {
 	case string:
 		text = typed
 	case json.Number:
-		text = typed.String()
-	case float64:
-		// pgx may decode JSONB into map[string]any before this boundary. Use
-		// fixed-point formatting so ordinary credit-scale values do not acquire
-		// exponent notation or binary-artifact digits before decimal parsing.
-		text = strconv.FormatFloat(typed, 'f', -1, 64)
+		// Historical JSONB can contain numeric exponent notation. Parse its
+		// original token directly; a binary float has already lost precision.
+		amount, err := decimal.NewFromString(typed.String())
+		if err != nil {
+			return DecimalZero, NewStoreError("PostgreSQL returned an invalid "+field, ErrorOptions{Cause: err})
+		}
+		return amount, nil
 	case []byte:
 		text = string(typed)
 	case pgtype.Numeric:
@@ -950,6 +952,7 @@ func (s *PostgresStore) DeductWithAllowance(ctx context.Context, userID string, 
 			metadataJSON,
 			measuresJSON,
 			dimensionsJSON,
+			expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
 		)
 		if err != nil {
 			return err
@@ -1039,7 +1042,7 @@ func (s *PostgresStore) RecordUsage(ctx context.Context, userID, operation strin
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "record_usage", userID, operation, amountArgument(requested), idempotencyKey, nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region), metadataJSON, measuresJSON, dimensionsJSON)
+		rows, err := tx.Call(ctx, "record_usage", userID, operation, amountArgument(requested), idempotencyKey, nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region), metadataJSON, measuresJSON, dimensionsJSON, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
 		if err != nil {
 			return err
 		}
@@ -1130,6 +1133,7 @@ func (s *PostgresStore) CreateLease(ctx context.Context, userID string, amount A
 			dimensionsJSON,
 			amountArgument(options.Floor),
 			options.MaxConcurrent,
+			expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
 		)
 		if err != nil {
 			return err
@@ -1174,6 +1178,9 @@ func createLeaseResultFromRows(userID string, mode BillingMode, row map[string]a
 			return LeaseResult{}, err
 		}
 		return LeaseResult{UserID: userID, Amount: reserved, Available: available.Available, ReservedTotal: available.Reserved, BillingMode: mode, ErrorCode: errorCode}, nil
+	}
+	if status := optionalRowText(row, "status"); status != "" && status != "active" {
+		return LeaseResult{UserID: userID, Available: available.Available, ReservedTotal: available.Reserved, BillingMode: mode, ErrorCode: status + "_lease"}, nil
 	}
 	leaseID, err := requiredRowText(row, "lease_id", "create_lease_for_operation")
 	if err != nil {
@@ -1347,7 +1354,7 @@ func leasePricingContextFromRow(row map[string]any) (*LeasePricingContext, error
 	if err != nil {
 		return nil, err
 	}
-	return &LeasePricingContext{CatalogVersion: version, PlanID: optionalRowText(row, "plan_id"), PlanKey: optionalRowText(row, "plan_key"), RateCard: optionalRowText(row, "rate_card")}, nil
+	return &LeasePricingContext{OperationType: optionalRowText(row, "operation"), CatalogVersion: version, PlanID: optionalRowText(row, "plan_id"), PlanKey: optionalRowText(row, "plan_key"), RateCard: optionalRowText(row, "rate_card")}, nil
 }
 
 // ReleaseLease releases an active or expired lease without a debit. It is safe
@@ -3215,23 +3222,37 @@ func (s *PostgresStore) DeductTeam(ctx context.Context, teamID, userID string, a
 	if err != nil {
 		return result, err
 	}
-	if _, err = requirePositiveAmount(amount, "team deduct"); err != nil {
+	if _, err = requireNonNegativeAmount(amount, "team deduct"); err != nil {
 		return result, err
 	}
 	idempotencyKey, err := requireStableKey(options.IdempotencyKey, "team deduct idempotency key")
 	if err != nil {
 		return result, err
 	}
-	operation, err := requireText(options.Operation, "team operation")
+	operation := strings.TrimSpace(options.Operation)
+	if operation == "" {
+		if value, ok := options.Metadata["operation"].(string); ok {
+			operation = strings.TrimSpace(value)
+		}
+		if operation == "" {
+			operation = "team_usage"
+		}
+	}
+	_, err = requireText(operation, "team operation")
 	if err != nil {
 		return result, err
 	}
-	metadata, err := marshalMetadata(options.Metadata)
+	meta := options.Metadata.Clone()
+	if meta == nil {
+		meta = CreditMetadata{}
+	}
+	meta["idempotency_key"] = idempotencyKey
+	metadata, err := marshalMetadata(meta)
 	if err != nil {
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "deduct_team", teamID, userID, amountArgument(amount), idempotencyKey, operation, metadata)
+		rows, err := tx.Call(ctx, "deduct_team", teamID, userID, amountArgument(amount), idempotencyKey, operation, metadata, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
 		if err != nil {
 			return err
 		}
@@ -3263,7 +3284,7 @@ func teamDeductionResultFromRow(requested Amount, row map[string]any) (TeamDeduc
 	if errorCode == "" && !committed.Equal(requested) {
 		return TeamDeductionResult{}, NewStoreError("deduct_team committed amount differs from request", ErrorOptions{Indeterminate: true})
 	}
-	return TeamDeductionResult{EntryID: optionalRowText(row, "entry_id"), TeamID: optionalRowText(row, "team_id"), UserID: optionalRowText(row, "subject_id"), Amount: requested, TeamBalanceAfter: balanceAfter, Idempotent: idempotent, ErrorCode: errorCode}, nil
+	return TeamDeductionResult{EntryID: optionalRowText(row, "entry_id"), TeamID: optionalRowText(row, "team_id"), UserID: optionalRowText(row, "subject_id"), Amount: committed, TeamBalanceAfter: balanceAfter, Idempotent: idempotent, ErrorCode: errorCode}, nil
 }
 
 // WithUsageBackend holds the tenant cutover fence while a projection is read.
@@ -3277,4 +3298,17 @@ func (s *PostgresStore) WithUsageBackend(ctx context.Context, backend string, re
 		}
 		return read()
 	})
+}
+
+func expectedPlanID(expected *ExpectedPricing) any {
+	if expected == nil {
+		return nil
+	}
+	return nullableText(expected.PlanID)
+}
+func expectedCatalogVersion(expected *ExpectedPricing) any {
+	if expected == nil {
+		return nil
+	}
+	return expected.CatalogVersion
 }

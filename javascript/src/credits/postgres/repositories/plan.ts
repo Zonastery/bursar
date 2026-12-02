@@ -7,6 +7,7 @@ import {
   safeParse,
 } from "../../../shared/postgres-validation.js";
 import { StoreError } from "../../../errors.js";
+import { utcTimestamp } from "../../../shared/timestamp.js";
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
 const timestamp = z.union([z.string().min(1), z.date()] as const).transform((value, context) => {
@@ -158,7 +159,9 @@ const QuotaEventRowSchema = z
     threshold_percent: z.number().finite().min(0).max(100).nullable(),
     idempotency_key: z.string().min(1),
     usage_charge_id: postgresUuid.nullable(),
-    created_at: timestamp.transform((value) => value.toISOString()),
+    created_at: z
+      .union([z.string().min(1), z.date()])
+      .transform((value) => (value instanceof Date ? value.toISOString() : utcTimestamp(value))),
   })
   .strict();
 

@@ -40,8 +40,8 @@ The complete exported signatures are available on
 
 Google ADK users install
 `github.com/Zonastery/bursar/golang/integrations/googleadk/v2` separately and
-register its plugin through ADK's `runner.PluginConfig`. That module follows
-ADK's Go 1.26.5 requirement; the core SDK retains its Go 1.25 floor. See
+register its plugin through ADK's `runner.PluginConfig`. Both modules require
+Go 1.26.11 or later. See
 [Meter Google ADK model calls](../guides/google-adk.mdx) for the complete
 registration and financial-lifecycle example.
 
@@ -134,6 +134,12 @@ price `UsageMetrics` with the subject's effective catalog and rate card.
 `ReserveUsage` records the pricing context on a durable lease;
 `SettleUsage` prices final metrics against that immutable lease revision, so a
 catalog activation cannot change an in-flight charge.
+A keyed team charge, including a zero-cost charge, persists a receipt. A replay
+with the same request returns the original balance even after later charges or
+membership removal; changed input conflicts. `DeductTeamUsage` prices each
+call with the current rate card, so if a rate change changes the priced request,
+reusing the key conflicts rather than replaying a differently priced charge.
+Use a reserved lease when final usage must use the original pricing snapshot.
 
 For work whose final metrics are only known after execution,
 `CreditsService.RunBilledUsage` combines a metric-priced reserve, work

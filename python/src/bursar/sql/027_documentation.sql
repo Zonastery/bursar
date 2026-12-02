@@ -181,14 +181,16 @@ COMMENT ON FUNCTION bursar.revoke_subject_credits_by_operation(uuid, text) IS
 'Atomically revoke all remaining subject credits sourced by one operation key.';
 COMMENT ON FUNCTION bursar.execute_grant_program(text, text, uuid, text, uuid, text, jsonb)
 IS 'Execute an eligible catalog grant program with lifetime award limits and event- or subject-scoped idempotency.';
-COMMENT ON FUNCTION bursar.charge_usage_for_operation(uuid, text, numeric, text, text, text, text, jsonb, jsonb, jsonb)
+COMMENT ON FUNCTION bursar.charge_usage_for_operation(
+    uuid, text, numeric, text, text, text, text, jsonb, jsonb, jsonb, uuid, bigint
+)
 IS 'Authorize and record one operation charge using plan policy and allowance state.';
 COMMENT ON FUNCTION bursar.record_usage(
-    uuid, text, numeric, text, text, text, text, jsonb, jsonb, jsonb
+    uuid, text, numeric, text, text, text, text, jsonb, jsonb, jsonb, uuid, bigint
 )
 IS 'Append one idempotent record-only usage event without a ledger debit or allowance consumption.';
 COMMENT ON FUNCTION bursar.create_lease_for_operation(
-    uuid, text, numeric, text, interval, jsonb, text, jsonb, jsonb, numeric, integer
+    uuid, text, numeric, text, interval, jsonb, text, jsonb, jsonb, numeric, integer, uuid, bigint
 )
 IS 'Create an idempotent operation lease with credit and concurrent-admission reservations.';
 COMMENT ON FUNCTION bursar.expire_leases(integer) IS
@@ -276,7 +278,7 @@ COMMENT ON FUNCTION bursar.advance_checkout_intent(uuid, text, text, text)
 IS 'Advance an open checkout intent and reject data attachment to terminal intents.';
 COMMENT ON FUNCTION bursar.create_team(uuid, text, text, numeric)
 IS 'Create or return one team bound to a tenant-scoped idempotency key and immutable request digest.';
-COMMENT ON FUNCTION bursar.deduct_team(uuid, uuid, numeric, text, text, jsonb) IS
+COMMENT ON FUNCTION bursar.deduct_team(uuid, uuid, numeric, text, text, jsonb, uuid, bigint) IS
 'Atomically debit a tenant team under membership, spend-cap, and immutable replay checks.';
 
 -- ---------------------------------------------------------------------------

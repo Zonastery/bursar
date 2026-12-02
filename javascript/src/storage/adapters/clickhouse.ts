@@ -1,4 +1,5 @@
-import { Decimal } from "decimal.js";
+import type { Decimal } from "decimal.js";
+import { PricingDecimal } from "../../pricing-decimal.js";
 import { z } from "zod";
 import type {
   AggregateStats,
@@ -289,7 +290,7 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
     const rows = await this.spendRows("subject_id", start, end);
     return rows.map((row) => ({
       userId: row.key,
-      totalSpend: new Decimal(row.total_spend),
+      totalSpend: new PricingDecimal(row.total_spend),
       entryCount: Number(row.entry_count),
     }));
   }
@@ -298,7 +299,7 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
     const rows = await this.spendRows("coalesce(model, 'unknown')", start, end);
     return rows.map((row) => ({
       model: row.key,
-      totalSpend: new Decimal(row.total_spend),
+      totalSpend: new PricingDecimal(row.total_spend),
       entryCount: Number(row.entry_count),
     }));
   }
@@ -310,7 +311,7 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
     const rows = await this.spendRows("subject_id", start, end, limit);
     return rows.map((row) => ({
       userId: row.key,
-      totalSpend: new Decimal(row.total_spend),
+      totalSpend: new PricingDecimal(row.total_spend),
     }));
   }
 
@@ -332,7 +333,7 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
     );
     return rows.map((row) => ({
       date: row.key,
-      totalSpend: new Decimal(row.total_spend),
+      totalSpend: new PricingDecimal(row.total_spend),
       entryCount: Number(row.entry_count),
     }));
   }
@@ -354,7 +355,7 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
       this.spendRows("coalesce(model, 'unknown')", start, end, 1),
       this.spendRows("subject_id", start, end, 1),
     ]);
-    const total = new Decimal(totals[0]?.total_spend ?? 0);
+    const total = new PricingDecimal(totals[0]?.total_spend ?? 0);
     const days = Math.max(Math.ceil((end.getTime() - start.getTime()) / 86_400_000), 1);
     return {
       totalCreditsConsumed: total,
@@ -423,10 +424,10 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
       usageId: row.usage_id,
       accountId: row.account_id,
       operation: row.operation,
-      requested: new Decimal(row.requested),
-      charged: new Decimal(row.charged),
-      allowanceRequested: new Decimal(row.allowance_requested),
-      allowanceCovered: new Decimal(row.allowance_covered),
+      requested: new PricingDecimal(row.requested),
+      charged: new PricingDecimal(row.charged),
+      allowanceRequested: new PricingDecimal(row.allowance_requested),
+      allowanceCovered: new PricingDecimal(row.allowance_covered),
       billingDisposition: row.billing_disposition === "record_only" ? "record_only" : "billable",
       feature: row.feature ?? null,
       model: row.model ?? null,

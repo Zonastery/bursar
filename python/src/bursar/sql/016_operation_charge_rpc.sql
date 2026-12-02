@@ -22,7 +22,9 @@ CREATE FUNCTION bursar.charge_usage_for_operation(
     p_region text DEFAULT NULL,
     p_metadata jsonb DEFAULT '{}'::jsonb,
     p_measures jsonb DEFAULT '{}'::jsonb,
-    p_dimensions jsonb DEFAULT '{}'::jsonb
+    p_dimensions jsonb DEFAULT '{}'::jsonb,
+    p_expected_plan_id uuid DEFAULT NULL,
+    p_expected_revision_no bigint DEFAULT NULL
 )
 RETURNS TABLE (
     charge_id uuid,
@@ -47,6 +49,7 @@ DECLARE
     v_quota_error text;
     v_event_at timestamptz := now();
     v_replay_metadata jsonb;
+    v_quote_revision uuid;
 BEGIN
     p_requested := round(p_requested, 6);
 
@@ -94,6 +97,14 @@ BEGIN
         RETURN;
     END IF;
 
+    -- Activation takes the same tenant lock before scheduling plan rollout.
+    -- Guarded quotes take it before the account lock to preserve lock order.
+    IF p_expected_revision_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+        ));
+    END IF;
+
     v_account := bursar.account_for_subject(p_subject_id);
 
     -- One account lock serializes allowance consumption, rolling-window
@@ -107,6 +118,8 @@ BEGIN
         c.allowance_requested,
         c.allowance_covered,
         c.event_at,
+        c.plan_id,
+        c.catalog_revision_id,
         allowance.allowance_key,
         allowance.window_start,
         allowance.window_end
@@ -159,6 +172,8 @@ BEGIN
             v_existing.allowance_covered,
             v_replay_metadata,
             v_existing.allowance_requested,
+            p_catalog_revision_id => CASE WHEN v_existing.plan_id IS NULL
+                THEN v_existing.catalog_revision_id ELSE NULL END,
             p_event_at => v_existing.event_at,
             p_measures => COALESCE(p_measures, '{}'::jsonb),
             p_dimensions => COALESCE(p_dimensions, '{}'::jsonb)
@@ -175,6 +190,7 @@ BEGIN
         RETURN;
     END IF;
 
+    v_event_at := clock_timestamp();
     SELECT
         a.plan_id,
         a.catalog_revision_id,
@@ -194,10 +210,33 @@ BEGIN
       ON p.id = a.plan_id
      AND p.catalog_revision_id = a.catalog_revision_id
     WHERE a.account_id = v_account
-      AND a.starts_at <= now()
-      AND (a.ends_at IS NULL OR a.ends_at > now());
+      AND a.starts_at <= v_event_at
+      AND (a.ends_at IS NULL OR a.ends_at > v_event_at)
+    FOR SHARE OF a;
 
     v_has_assignment := FOUND;
+
+    IF p_expected_revision_no IS NOT NULL AND (
+        (CASE WHEN v_has_assignment THEN v_assignment.plan_id ELSE NULL END)
+            IS DISTINCT FROM p_expected_plan_id
+        OR NOT EXISTS (
+            SELECT 1 FROM bursar.catalog_revisions AS revision
+            WHERE revision.revision_no = p_expected_revision_no
+              AND revision.id = CASE WHEN v_has_assignment
+                  THEN v_assignment.catalog_revision_id
+                  ELSE (SELECT active.id FROM bursar.catalog_revisions AS active
+                        WHERE active.status = 'active') END
+        )
+    ) THEN
+        RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
+    END IF;
+
+    IF p_expected_revision_no IS NOT NULL AND NOT v_has_assignment THEN
+        SELECT revision.id INTO v_quote_revision
+        FROM bursar.catalog_revisions AS revision
+        WHERE revision.revision_no = p_expected_revision_no
+          AND revision.status = 'active';
+    END IF;
 
     IF v_has_assignment
        AND COALESCE(v_assignment.operation_access <> '"all"'::jsonb, true)
@@ -418,6 +457,7 @@ BEGIN
             0,
             p_metadata,
             0,
+            p_catalog_revision_id => v_quote_revision,
             p_event_at => v_event_at,
             p_measures => COALESCE(p_measures, '{}'::jsonb),
             p_dimensions => COALESCE(p_dimensions, '{}'::jsonb)

@@ -5,10 +5,21 @@ import type { PgPool, PgPoolConstructor } from "../src/credits/postgres/store.js
 import { PostgresStore as BasePostgresStore } from "../src/credits/postgres/store.js";
 import { PostgresBillingStore as BasePostgresBillingStore } from "../src/billing/postgres/store.js";
 import { PostgresClient } from "../src/shared/postgres-client.js";
+import { normalizePostgresError } from "../src/shared/postgres-errors.js";
+import { decimalValue } from "../src/credits/postgres/value-mappers.js";
+import { BucketRepository } from "../src/credits/postgres/repositories/bucket.js";
 import { StoreUnavailableError } from "../src/errors.js";
 import { LeaseRepository } from "../src/credits/postgres/repositories/lease.js";
 import { TeamRepository } from "../src/credits/postgres/repositories/team.js";
 import type { PostgresParams, PostgresRow } from "../src/shared/json.js";
+
+it("keeps tenant guard SQLSTATE distinct from stale quotes", () => {
+  const error = normalizePostgresError(
+    Object.assign(new Error("tenant rejected"), { code: "PZ001" }),
+  );
+  expect(error.message).toContain("tenant is inactive");
+  expect(error.details?.sqlState).toBe("PZ001");
+});
 
 const D = (n: number | string) => new Decimal(n);
 const TEST_TENANT_ID = "00000000-0000-0000-0000-000000000001";
@@ -138,6 +149,15 @@ function makeRecordingPool(
 }
 
 describe("PostgresStore", () => {
+  it("rejects tiny negative team deductions before rounding", async () => {
+    const store = new PostgresStore("postgresql://localhost/db", makeMockPool([]));
+    await expect(
+      store.deductTeam("team", "user", new Decimal("-0.0000001"), {
+        idempotencyKey: "key",
+      }),
+    ).rejects.toThrow(/non-negative/);
+  });
+
   it("binds the provider environment on every tenant transaction", async () => {
     const query = vi.fn(async (text: string, _params?: unknown[]) => ({
       rows: text === "SELECT 1 AS value" ? [{ value: 1 }] : [],
@@ -201,6 +221,41 @@ describe("PostgresStore", () => {
     const result = await store.getBalance("user-1");
     expect(result.balance).toBeInstanceOf(Decimal);
     expect(result.balance.toString()).toBe("0");
+  });
+
+  it("preserves database values and bucket sums despite host Decimal settings", async () => {
+    const precision = Decimal.precision;
+    const minE = Decimal.minE;
+    try {
+      Decimal.set({ precision: 3, minE: -2 });
+      expect(decimalValue("0.000001").toFixed(6)).toBe("0.000001");
+      const buckets = new BucketRepository(async () => [
+        {
+          bucket_key: "a",
+          label: "A",
+          priority: 1,
+          expires: false,
+          balance: "99999999999999.999998",
+        },
+        {
+          bucket_key: "b",
+          label: "B",
+          priority: 2,
+          expires: false,
+          balance: "0.000001",
+        },
+      ]);
+      const result = await buckets.getBucketBalances("00000000-0000-4000-8000-000000000001");
+      expect(result.total_balance).toBe("99999999999999.999999");
+    } finally {
+      Decimal.set({ precision, minE });
+    }
+  });
+
+  it("rejects PostgreSQL numeric values already coerced to JavaScript numbers", () => {
+    expect(() => decimalValue(Number("90071992547409.123456"))).toThrow();
+    expect(() => decimalValue(["1"])).toThrow();
+    expect(decimalValue("90071992547409.123456").toString()).toBe("90071992547409.123456");
   });
 
   it("getBalance parses NUMERIC string columns to exact Decimal", async () => {
@@ -353,10 +408,23 @@ describe("PostgresStore", () => {
     expect(award.amount.toString()).toBe("12.5");
   });
 
+  it("keeps precise quota cursors while accepting Date cursors", async () => {
+    const { ctor, calls } = makeRecordingPool([]);
+    const store = new PostgresStore("postgresql://localhost/db", ctor);
+    const exact = "2026-01-01T00:00:00.123456Z";
+    await store.listQuotaEvents(TEST_USER_ID, { after: exact });
+    await store.listQuotaEvents(TEST_USER_ID, {
+      after: new Date("2026-01-01T00:00:00.123Z"),
+    });
+    expect(calls[0]!.params?.[1]).toBe(exact);
+    expect(calls[1]!.params?.[1]).toBe("2026-01-01T00:00:00.123Z");
+  });
+
   it("reads the immutable lease pricing context", async () => {
     const { ctor, calls } = makeRecordingPool([
       {
         catalog_revision_no: "7",
+        operation: "completion",
         plan_id: TEST_PLAN_ID,
         plan_key: "pro",
         rate_card: "premium",
@@ -368,6 +436,7 @@ describe("PostgresStore", () => {
       store.getLeasePricingContext(TEST_USER_ID, "00000000-0000-0000-0000-000000000016"),
     ).resolves.toEqual({
       catalogVersion: 7,
+      operationType: "completion",
       planId: TEST_PLAN_ID,
       planKey: "pro",
       rateCard: "premium",
@@ -617,6 +686,8 @@ describe("PostgresStore", () => {
         JSON.stringify({ foo: "bar" }),
         JSON.stringify({ input_tokens: 2 }),
         JSON.stringify({ model: "gpt-4", region: "us-east" }),
+        null,
+        null,
       ]);
       if (result.error !== null) throw new Error(result.error);
       // Parses NUMERIC strings to exact Decimal.
@@ -751,6 +822,8 @@ describe("PostgresStore", () => {
         JSON.stringify({ workflowStep: "outline" }),
         JSON.stringify({ requests: 1 }),
         JSON.stringify({ provider: "linkup" }),
+        null,
+        null,
       ]);
       expect(result).toMatchObject({
         usageId: TEST_CHARGE_ID,
@@ -1305,25 +1378,17 @@ describe("PostgresStore", () => {
     });
   });
 
-  // PG7 — NUMERIC string precision: values with more than 6dp are quantized to
-  // 6dp ROUND_HALF_UP by the store's internal dec() + quantizeMoney helpers.
-  // This tests that the store's parsing pipeline does not silently truncate or
-  // lose precision when the DB returns a high-precision NUMERIC string.
-  it("NUMERIC string with >6dp is parsed and quantized to 6dp ROUND_HALF_UP (PG7)", async () => {
-    // Simulate a DB row where amount has 10 decimal places (more than our 6dp contract).
-    // "100.1234567890" → rounds to "100.1235" (5th dp = 5 → rounds up).
+  it("returns the same six-place amount committed by PostgreSQL", async () => {
     const store = new PostgresStore(
       "postgresql://localhost/db",
       makeMockPool([
         {
           entry_id: "tx-pg7",
-          user_id: "user-1",
-          amount: "100.1234567890",
-          balance_after: "100.1235",
-          lifetime_purchased: "100.1235",
-          bucket_key: "purchased",
+          balance_after: "100.123457",
           replayed: false,
           error_code: null,
+          lifetime_purchased: "100.123457",
+          bucket_key: "purchased",
         },
       ]),
     );
@@ -1331,12 +1396,41 @@ describe("PostgresStore", () => {
       type: "purchase",
       idempotencyKey: "quantized-purchase",
     });
-    // The store parses the raw DB string "100.1234567890" via dec() into a Decimal.
-    // The amount field is read directly from the DB row — Decimal("100.1234567890").
-    // Quantization to 6dp ROUND_HALF_UP: 100.12345... → 100.1235.
-    const quantized = result.amount.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-    expect(quantized.equals(D("100.1235"))).toBe(true);
+    expect(result.amount.toString()).toBe("100.123457");
   });
+
+  it.each(["expired", "released", "settled", "settling"] as const)(
+    "does not authorize a %s lease replay",
+    async (status) => {
+      const callproc = vi.fn().mockResolvedValue([
+        {
+          lease_id: TEST_LEASE_ID,
+          status,
+          reserved_amount: "3",
+          error_code: null,
+        },
+      ]);
+      const repository = new LeaseRepository(callproc);
+      const result = await repository.createLease({
+        userId: TEST_USER_ID,
+        amount: "3",
+        operationType: "usage",
+        idempotencyKey: "same-key",
+        ttlSeconds: 60,
+        metadata: "{}",
+        feature: null,
+        measures: "{}",
+        dimensions: "{}",
+        minimumBalance: "0",
+        maxConcurrent: null,
+      });
+      expect(result).toMatchObject({
+        lease_id: null,
+        error: `${status}_lease`,
+      });
+      expect(callproc).toHaveBeenCalledOnce();
+    },
+  );
 
   it("accepts canonical six-place amounts in lease and team postconditions", async () => {
     const lease = new LeaseRepository(async (name) => {

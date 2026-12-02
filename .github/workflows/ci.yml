@@ -7,11 +7,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      recovery_release_tag:
-        description: Existing immutable release tag whose npm publish needs recovery
-        required: false
-        type: string
 
 # Cancel superseded PR/branch runs, but never cancel a release tag: stopping a
 # publish midway can leave the PyPI, npm, and GitHub releases out of sync.
@@ -104,6 +99,14 @@ jobs:
         run: |
           uv run --locked --extra test --extra postgres pytest \
             --cov=bursar --cov-branch --cov-report=term-missing --cov-report=xml
+      - name: Exercise live ClickHouse cutover
+        if: matrix.python-version == '3.15' && matrix.postgres.major == '17'
+        working-directory: python
+        env:
+          BURSAR_TEST_CLICKHOUSE: "1"
+        run: |
+          uv sync --locked --extra test --extra postgres --extra clickhouse
+          uv run --locked --extra test --extra postgres --extra clickhouse pytest tests/test_usage_cutover_live.py
       - name: Verify pricing JSON schema is up to date
         run: |
           uv run --project python --locked --extra test --extra postgres \
@@ -111,7 +114,8 @@ jobs:
           git diff --exit-code -- \
             docs/pricing-config.schema.json \
             javascript/src/generated/pricing-config.schema.json \
-            golang/internal/config/pricing-config.schema.json
+            golang/internal/config/pricing-config.schema.json \
+            python/src/bursar/sql/001_schema_and_types.sql
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: matrix.python-version == '3.15' && matrix.postgres.major == '17'
         with:
@@ -129,7 +133,7 @@ jobs:
       matrix:
         # Supported Node.js runtimes and the same PostgreSQL support boundary
         # exercised by the Python SDK.
-        node-version: ["22", "24"]
+        node-version: ["22", "24", "26"]
         postgres:
           - major: "16"
             base_image: postgres:16.10-bookworm@sha256:38471f330eb885e04de130b768d6db4e10469e2311879c7e5c699f6d2d8a1c74
@@ -400,11 +404,21 @@ jobs:
           bun ci --ignore-scripts
           bun run build
           mkdir -p /tmp/bursar-npm
-          bun pm pack --destination /tmp/bursar-npm --ignore-scripts
+          npm pack --pack-destination /tmp/bursar-npm --ignore-scripts
+          cd /tmp/bursar-npm
+          sha512sum *.tgz > SHA512SUMS
       - name: Build and exercise Python wheel in a clean consumer
         run: |
           mkdir -p /tmp/bursar-wheel
-          python -m pip wheel --no-deps --wheel-dir /tmp/bursar-wheel ./python
+          cmp LICENSE python/LICENSE
+          python -m pip install uv==0.13.8
+          cp -a python /tmp/bursar-python-source-check
+          find /tmp/bursar-python-source-check -type f -exec touch -t 200001010000 {} +
+          uv build --out-dir /tmp/bursar-wheel ./python
+          uv build --out-dir /tmp/bursar-wheel-check /tmp/bursar-python-source-check
+          for artifact in /tmp/bursar-wheel/*; do
+            cmp "$artifact" "/tmp/bursar-wheel-check/$(basename "$artifact")"
+          done
           python -m venv /tmp/bursar-python-consumer
           /tmp/bursar-python-consumer/bin/pip install /tmp/bursar-wheel/*.whl
           /tmp/bursar-python-consumer/bin/python -c 'import bursar; assert bursar.Bursar and bursar.PricingEngine'
@@ -422,7 +436,18 @@ jobs:
             --id "$BURSAR_SECONDARY_TENANT_ID" \
             --display-name "Package smoke secondary" \
             --label initial
+          cd /tmp/bursar-wheel
+          sha512sum *.whl *.tar.gz > SHA512SUMS
+          cd "$GITHUB_WORKSPACE"
           /tmp/bursar-python-consumer/bin/python .github/package-smoke/python-postgres-smoke.py
+          cd /tmp/bursar-wheel
+          sha512sum --check SHA512SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: python-package
+          path: /tmp/bursar-wheel/
+          if-no-files-found: error
+          overwrite: true
       - name: Install and exercise npm artifact in a clean consumer
         run: |
           mkdir -p /tmp/bursar-npm-consumer
@@ -442,6 +467,15 @@ jobs:
           npx --no-install tsc -p tsconfig.opentelemetry.json
           node --input-type=module -e 'const telemetry = await import("@zonastery/bursar/opentelemetry"); if (!telemetry.createOpenTelemetryInstrumentation) process.exit(1)'
           node npm-postgres-smoke.mjs
+      - name: Verify and retain tested npm artifact
+        run: cd /tmp/bursar-npm && sha512sum --check SHA512SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-package
+          path: /tmp/bursar-npm/
+          if-no-files-found: error
+          overwrite: true
+
       - name: Compile and exercise the Go module in a clean consumer
         run: |
           mkdir -p /tmp/bursar-go-consumer
@@ -453,6 +487,20 @@ jobs:
           cp "$GITHUB_WORKSPACE"/.github/package-smoke/go-postgres-smoke.go main.go
           go mod tidy
           go run .
+      - name: Verify shared team receipts across installed SDKs
+        run: |
+          cp .github/package-smoke/npm-team-parity.mjs /tmp/bursar-npm-consumer/
+          cp .github/package-smoke/go-team-parity.go /tmp/bursar-go-consumer/main.go
+          (cd /tmp/bursar-go-consumer && go mod tidy && go build -o team-parity .)
+          /tmp/bursar-python-consumer/bin/python .github/package-smoke/team-parity.py \
+            /tmp/bursar-npm-consumer/npm-team-parity.mjs /tmp/bursar-go-consumer/team-parity
+      - name: Verify personal receipts across installed SDKs
+        run: |
+          cp .github/package-smoke/npm-personal-parity.mjs /tmp/bursar-npm-consumer/
+          cp .github/package-smoke/go-personal-parity.go /tmp/bursar-go-consumer/main.go
+          (cd /tmp/bursar-go-consumer && go mod tidy && go build -o personal-parity .)
+          /tmp/bursar-python-consumer/bin/python .github/package-smoke/personal-parity.py \
+            /tmp/bursar-npm-consumer/npm-personal-parity.mjs /tmp/bursar-go-consumer/personal-parity
       - name: Run Go PostgreSQL integration suite and enforce coverage
         run: make test-go-coverage
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -487,9 +535,7 @@ jobs:
   # release.
 
   release-preflight:
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recovery_release_tag != '')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs:
       [
         lint,
@@ -514,25 +560,12 @@ jobs:
           python-version: "3.15"
       - name: Verify tag and SDK module versions agree
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ inputs.recovery_release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "release tag must be a semantic version tag such as v2.1.0" >&2
             exit 1
-          fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
-            git checkout --detach "$RELEASE_TAG"
-            release_commit="$(git rev-parse "${RELEASE_TAG}^{commit}")"
-            for go_tag in "golang/${RELEASE_TAG}" "golang/integrations/googleadk/${RELEASE_TAG}"; do
-              go_commit="$(git ls-remote --exit-code origin "refs/tags/${go_tag}" | awk 'NR == 1 { print $1 }')"
-              if [ "$go_commit" != "$release_commit" ]; then
-                echo "${go_tag} does not point to ${RELEASE_TAG} commit ${release_commit}" >&2
-                exit 1
-              fi
-            done
           fi
           python - <<'PY'
           import json
@@ -646,28 +679,49 @@ jobs:
       contents: read
       id-token: write # PyPI OIDC trusted publishing
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-package
+          path: ${{ runner.temp }}/bursar-python-release
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.15"
-      - run: pip install uv
-      - working-directory: python
+      - run: pip install uv==0.13.8
+      - working-directory: ${{ runner.temp }}/bursar-python-release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          uv build
-          uv publish --check-url https://pypi.org/simple
+          set -euo pipefail
+          sha512sum --check SHA512SUMS
+          python - <<'PYCODE'
+          import email.parser
+          import glob
+          import os
+          import tarfile
+          import zipfile
+
+          wheels = glob.glob('*.whl')
+          sdists = glob.glob('*.tar.gz')
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit('expected exactly one tested wheel and its source distribution')
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              metadata_files = [name for name in wheel.namelist() if name.endswith('.dist-info/METADATA')]
+              if len(metadata_files) != 1:
+                  raise SystemExit('wheel must contain exactly one METADATA file')
+              metadata = email.parser.BytesParser().parsebytes(wheel.read(metadata_files[0]))
+          with tarfile.open(sdists[0], 'r:gz') as sdist:
+              entries = [member for member in sdist.getmembers() if member.name.count('/') == 1 and member.name.endswith('/PKG-INFO')]
+              if len(entries) != 1:
+                  raise SystemExit('sdist must contain exactly one root PKG-INFO')
+              source_metadata = email.parser.BytesParser().parsebytes(sdist.extractfile(entries[0]).read())
+          for label, item in [('wheel', metadata), ('sdist', source_metadata)]:
+              if item['Name'] != 'bursar' or 'v' + item['Version'] != os.environ['RELEASE_TAG']:
+                  raise SystemExit(f'unexpected {label} identity: {item["Name"]} {item["Version"]}')
+          PYCODE
+          uv publish --check-url https://pypi.org/simple ./*.whl ./*.tar.gz
 
   release-npm:
-    if: >-
-      !cancelled() &&
-      (
-        startsWith(github.ref, 'refs/tags/v') ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recovery_release_tag != '')
-      ) &&
-      needs.release-preflight.result == 'success' &&
-      (
-        needs.release-pypi.result == 'success' ||
-        (github.event_name == 'workflow_dispatch' && needs.release-pypi.result == 'skipped')
-      )
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-preflight, release-pypi]
     runs-on: ubuntu-latest
     environment: release
@@ -675,32 +729,29 @@ jobs:
       contents: read
       id-token: write # npm OIDC trusted publishing + provenance
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          ref: ${{ inputs.recovery_release_tag || github.ref }}
+          name: npm-package
+          path: ${{ runner.temp }}/bursar-npm-release
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.4.4"
-      - name: Cache Bun install artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-${{ runner.arch }}-bun-1.4.4-${{ hashFiles('javascript/bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-bun-1.4.4-
+          package-manager-cache: false
       # Pin the first npm release with OIDC trusted publishing support. The CLI
       # mints a short-lived token from the id-token, so no NODE_AUTH_TOKEN is needed.
       - run: npm install -g npm@11.5.1
-      - working-directory: javascript
+      - working-directory: ${{ runner.temp }}/bursar-npm-release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          bun ci --ignore-scripts
-          bun run build
-          package_name="$(node -p 'require("./package.json").name')"
-          package_version="$(node -p 'require("./package.json").version')"
+          sha512sum --check SHA512SUMS
+          tarball="$(find . -maxdepth 1 -type f -name '*.tgz' -print -quit)"
+          test -n "$tarball"
+          package_name="$(tar -xOf "$tarball" package/package.json | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).name')"
+          package_version="$(tar -xOf "$tarball" package/package.json | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')"
+          test "$package_name" = "@zonastery/bursar"
+          test "v${package_version}" = "$RELEASE_TAG"
           if npm view "${package_name}@${package_version}" dist.integrity \
             >"${RUNNER_TEMP}/published-integrity.txt" \
             2>"${RUNNER_TEMP}/npm-view-error.txt"; then
@@ -709,14 +760,6 @@ jobs:
             published_integrity=""
           else
             cat "${RUNNER_TEMP}/npm-view-error.txt" >&2
-            exit 1
-          fi
-          tarball_dir="${RUNNER_TEMP}/bursar-npm-release"
-          mkdir -p "$tarball_dir"
-          npm pack --ignore-scripts --pack-destination "$tarball_dir"
-          tarball="$(find "$tarball_dir" -maxdepth 1 -type f -name '*.tgz' -print -quit)"
-          if [ -z "$tarball" ]; then
-            echo "npm pack did not create a package tarball" >&2
             exit 1
           fi
           local_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
@@ -733,12 +776,7 @@ jobs:
           fi
 
   release-github:
-    if: >-
-      !cancelled() &&
-      (
-        startsWith(github.ref, 'refs/tags/v') ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recovery_release_tag != '')
-      ) && needs.release-npm.result == 'success'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-npm]
     runs-on: ubuntu-latest
     permissions:
@@ -747,7 +785,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.recovery_release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "GitHub Release $RELEASE_TAG already exists; skipping"
@@ -760,9 +798,7 @@ jobs:
           fi
 
   refresh-context7:
-    if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recovery_release_tag != '')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-github]
     uses: ./.github/workflows/context7-refresh.yml
     secrets: inherit

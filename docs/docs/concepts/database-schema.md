@@ -738,6 +738,7 @@ erDiagram
         uuid ledger_entry_id FK
         text operation
         bursar_credit_numeric amount
+        bursar_credit_numeric balance_after
         jsonb metadata
         text idempotency_key
         bytea request_digest
@@ -1138,7 +1139,7 @@ erDiagram
     subjects ||--o{ credit_team_members : "tenant_id, subject_id to tenant_id, id"
     credit_teams ||--o{ credit_team_members : "tenant_id, team_id to tenant_id, id"
     tenants ||--o{ credit_team_usage_charges : "tenant_id to id"
-    credit_ledger_entries ||--o| credit_team_usage_charges : "tenant_id, ledger_entry_id to tenant_id, id"
+    credit_ledger_entries |o--o| credit_team_usage_charges : "tenant_id, ledger_entry_id to tenant_id, id"
     subjects ||--o{ credit_team_usage_charges : "tenant_id, subject_id to tenant_id, id"
     credit_teams ||--o{ credit_team_usage_charges : "tenant_id, team_id to tenant_id, id"
     credit_team_members ||--o{ credit_team_usage_charges : "tenant_id, team_id, subject_id to tenant_id, team_id, subject_id"

@@ -88,7 +88,7 @@ commerce:
           price_id: { test: price_test, live: price_live }
 ```
 
-A single rate card is selected automatically regardless of its name. When multiple cards exist, plans that allow operations must choose a `rate_card`. An operation's inline `charge` supplies the base price for each root card that does not define that operation; explicit card prices and inherited rules take precedence. Null `on_signup` or `charge` has the same effect as omission.
+A single rate card is selected automatically regardless of its name. When multiple cards exist, plans that allow operations must choose a `rate_card`. An operation's inline `charge` supplies the base price for each root card. Do not also define that operation on a root card: the two prices conflict and validation rejects the configuration. Inherited cards may override the base price. Null `on_signup` or `charge` has the same effect as omission.
 
 ## Catalog revisions are immutable
 
@@ -137,6 +137,15 @@ const allConfiguredOffers = projectPublicCatalog(config);
 ```
 
 Passing a scope with `providerEnvironment` and optional `providers` to `projectPublicCatalog` selects the offers with matching provider bindings instead.
+
+## Priced receipt metadata
+
+Priced receipts preserve caller metadata, omit top-level null values, and retain
+nested values including nulls. Stored receipts use the names `providerRequestId`,
+`referenceType`, `referenceId`, `traceId`, and `spanId` for supported provenance
+fields. The SDKs accept snake_case and camelCase spellings, coalesce equal values,
+and reject conflicts. Python also exposes these fields as snake_case attributes.
+The system owns `idempotency_key`.
 
 ## Related
 

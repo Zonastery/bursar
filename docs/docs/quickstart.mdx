@@ -25,7 +25,7 @@ Prepare these dependencies before continuing:
 - A PostgreSQL migration-owner connection and permission to create two
   least-privilege login roles
 - Node.js 22 or newer if you will use the TypeScript example
-- Go 1.25 or newer if you will use the Go example
+- Go 1.26.11 or newer if you will use the Go example
 
 :::caution Use a development database
 
@@ -314,7 +314,7 @@ log.Println(charge.Amount, charge.EntryID)
   </TabItem>
 </Tabs>
 
-Call `deduct` again with the same idempotency key and payload. Bursar returns the original result without adding another ledger entry. Reusing the key with a different payload returns a conflict.
+Call `deduct` again with the same idempotency key and payload while pricing is unchanged. Bursar returns the original result without adding another ledger entry. Reusing the key with a different priced request returns a conflict. If pricing changes, the same metrics can produce a conflict; if the operation is removed, pricing can fail before the receipt lookup. Retain the original receipt when you need it after catalog changes.
 
 ## 7. Verify the ledger
 

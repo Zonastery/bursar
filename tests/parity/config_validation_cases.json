@@ -1058,6 +1058,237 @@
           }
         }
       }
+    },
+    {
+      "name": "inline_charge_conflicts_with_root_rate_card",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": {
+                "tokens": {
+                  "unit": "token"
+                }
+              },
+              "dimensions": {
+                "temperature": {
+                  "type": "number"
+                }
+              },
+              "charge": {
+                "type": "flat",
+                "amount": "2"
+              }
+            }
+          },
+          "rate_cards": {
+            "standard": {
+              "operations": {
+                "completion": {
+                  "rules": [
+                    {
+                      "when": {
+                        "temperature": {
+                          "op": "eq",
+                          "value": "0.5"
+                        }
+                      },
+                      "charge": {
+                        "type": "flat",
+                        "amount": "1"
+                      }
+                    }
+                  ],
+                  "unmatched": {
+                    "action": "reject"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "credits": {}
+      }
+    },
+    {
+      "name": "range_matcher_conflicting_lower_bounds",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": {
+                "tokens": {
+                  "unit": "token"
+                }
+              },
+              "dimensions": {
+                "temperature": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "rate_cards": {
+            "standard": {
+              "operations": {
+                "completion": {
+                  "rules": [
+                    {
+                      "when": {
+                        "temperature": {
+                          "op": "range",
+                          "gt": "1",
+                          "gte": "2"
+                        }
+                      },
+                      "charge": {
+                        "type": "flat",
+                        "amount": "1"
+                      }
+                    }
+                  ],
+                  "unmatched": {
+                    "action": "reject"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "credits": {}
+      }
+    },
+    {
+      "name": "unmatched_charge_requires_charge",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": {
+                "tokens": {
+                  "unit": "token"
+                }
+              },
+              "dimensions": {
+                "temperature": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "rate_cards": {
+            "standard": {
+              "operations": {
+                "completion": {
+                  "rules": [
+                    {
+                      "when": {
+                        "temperature": {
+                          "op": "eq",
+                          "value": "0.5"
+                        }
+                      },
+                      "charge": {
+                        "type": "flat",
+                        "amount": "1"
+                      }
+                    }
+                  ],
+                  "unmatched": {
+                    "action": "charge"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "credits": {}
+      }
+    },
+    {
+      "name": "admission_references_unknown_operation",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": {
+                "tokens": {
+                  "unit": "token"
+                }
+              },
+              "dimensions": {
+                "temperature": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "rate_cards": {
+            "standard": {
+              "operations": {
+                "completion": {
+                  "rules": [
+                    {
+                      "when": {
+                        "temperature": {
+                          "op": "eq",
+                          "value": "0.5"
+                        }
+                      },
+                      "charge": {
+                        "type": "flat",
+                        "amount": "1"
+                      }
+                    }
+                  ],
+                  "unmatched": {
+                    "action": "reject"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "credits": {},
+        "admission": {
+          "policies": {
+            "default": {
+              "operations": {
+                "missing": {
+                  "max_in_flight": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "admission_operation_without_pricing_rejected",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": {},
+        "admission": {
+          "policies": {
+            "default": {
+              "operations": {
+                "missing": {
+                  "max_in_flight": 1
+                }
+              }
+            }
+          }
+        }
+      }
     }
   ]
 }

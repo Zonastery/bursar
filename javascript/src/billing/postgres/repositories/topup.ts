@@ -1,4 +1,5 @@
 import { Decimal } from "decimal.js";
+import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
@@ -6,7 +7,7 @@ import { postgresUuid, safeParse, unwrapJsonb } from "../../../shared/postgres-v
 
 const PositiveDecimalSchema = z
   .union([z.string(), z.number(), z.instanceof(Decimal)])
-  .transform((value) => new Decimal(value))
+  .transform((value) => new PricingDecimal(value))
   .refine((value) => value.isFinite() && value.gt(0), "expected a finite positive decimal");
 
 const SafeMinorUnitsSchema = z

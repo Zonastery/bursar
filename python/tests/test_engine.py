@@ -156,3 +156,16 @@ def test_typed_charge_rules(charge: dict, measure: Decimal, expected: Decimal) -
         )
     )
     assert result.total == expected
+
+
+def test_pricing_isolated_from_application_decimal_context() -> None:
+    from decimal import ROUND_DOWN, localcontext
+
+    engine = PricingEngine.from_dict(base_config())
+    metrics = UsageMetrics(
+        operation="completion", measures={"input_tokens": Decimal("123456789.123456")}, dimensions={"model": "other"}
+    )
+    with localcontext() as context:
+        context.prec = 6
+        context.rounding = ROUND_DOWN
+        assert engine.calculate(metrics).total == Decimal("123456789.123456")

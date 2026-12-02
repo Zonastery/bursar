@@ -291,3 +291,17 @@ def test_per_call_strict_override_cannot_inherit_credit_line_floor() -> None:
     assert options.billing_mode == "strict"
     assert options.floor == Decimal("0")
     assert options.overdraft_floor == Decimal("-7.50")
+
+
+def test_run_billed_preserves_work_error_if_release_fails() -> None:
+    store = _planless_store(
+        create_lease=MagicMock(return_value=_successful_lease()),
+        release_lease=MagicMock(side_effect=RuntimeError("release failed")),
+    )
+    service = CreditsService(store=cast(Any, store))
+
+    def fail() -> tuple[Any, Decimal]:
+        raise ValueError("work failed")
+
+    with pytest.raises(ValueError, match="work failed"):
+        service.run_billed(USER_ID, RunBilledOptions(estimate=Decimal(1), do_work=fail, operation_key="job:failure"))

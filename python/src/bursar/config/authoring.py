@@ -72,7 +72,12 @@ def _normalize_pricing(result: dict[str, Any]) -> None:
                 if not isinstance(operations, dict):
                     raise ConfigError(f"pricing.rate_cards.{card_key}.operations must be an object")
                 for key, value in shorthand.items():
-                    operations.setdefault(key, value)
+                    if key in operations:
+                        raise ConfigError(
+                            f"pricing.operations.{key}.charge conflicts with "
+                            f"pricing.rate_cards.{card_key}.operations.{key}"
+                        )
+                    operations[key] = value
 
 
 def _normalize_plans(result: dict[str, Any]) -> None:

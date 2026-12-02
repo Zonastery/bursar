@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
-    optional_mapping_row,
     require_mapping_row,
     validate_amount,
     validate_non_empty,
@@ -18,6 +17,7 @@ from bursar.credits.postgres.repositories.schemas import (
     UsageRecordRow,
     UsageRecordRpcRow,
 )
+from bursar.errors import StoreError
 
 
 class DeductionRepository:
@@ -41,6 +41,11 @@ class DeductionRepository:
                     params.metadata,
                     params.measures,
                     params.dimensions,
+                    *(
+                        [params.expected_plan_id, params.expected_revision_no]
+                        if params.expected_revision_no is not None
+                        else []
+                    ),
                 ],
             )
             or []
@@ -51,17 +56,22 @@ class DeductionRepository:
             "DeductionRepository.deduct_with_allowance",
             indeterminate=True,
         )
-        details = (
-            optional_mapping_row(
-                self._callproc(
-                    "get_credit_operation_details",
-                    [params.user_id, row.ledger_entry_id, params.idempotency_key],
-                ),
-                "DeductionRepository.deduct_with_allowance.details",
+        try:
+            details = (
+                require_mapping_row(
+                    self._callproc(
+                        "get_credit_operation_details",
+                        [params.user_id, row.ledger_entry_id, params.idempotency_key],
+                    ),
+                    "DeductionRepository.deduct_with_allowance.details",
+                )
+                if row.error_code is None
+                else None
             )
-            if row.error_code is None
-            else None
-        )
+        except Exception as error:
+            raise StoreError(
+                "charge committed but its details could not be read", cause=error, indeterminate=True
+            ) from error
         return validate_row(
             DeductionRow,
             {
@@ -76,6 +86,7 @@ class DeductionRepository:
                 "error": row.error_code,
             },
             "DeductionRepository.deduct_with_allowance",
+            indeterminate=row.error_code is None,
         )
 
     def record_usage(self, params: DeductParams) -> UsageRecordRow:
@@ -95,6 +106,11 @@ class DeductionRepository:
                     params.metadata,
                     params.measures,
                     params.dimensions,
+                    *(
+                        [params.expected_plan_id, params.expected_revision_no]
+                        if params.expected_revision_no is not None
+                        else []
+                    ),
                 ],
             )
             or []

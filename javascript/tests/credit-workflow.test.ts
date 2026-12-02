@@ -1,11 +1,19 @@
 import { Decimal } from "decimal.js";
+import { PricingDecimal } from "../src/pricing-decimal.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { CreditsService } from "../src/credits/service.js";
 import type { CreditStore } from "../src/credits/store.js";
 import type { PricingEngine } from "../src/engine.js";
 import type { DeductionResult, LeaseResult } from "../src/credits/types/index.js";
-import { LeaseExpiredError, LeaseNotFoundError, QuotaExceededError } from "../src/errors.js";
+import {
+  InsufficientCreditsError,
+  LeaseExpiredError,
+  LeaseNotFoundError,
+  OperationNotAllowedError,
+  QuotaExceededError,
+  StoreError,
+} from "../src/errors.js";
 
 type LeaseSuccess = Extract<LeaseResult, { error: null }>;
 type DeductionSuccess = Extract<DeductionResult, { error: null }>;
@@ -56,6 +64,153 @@ function testPricingEngine<TEngine>(engine: TEngine): PricingEngine {
 }
 
 describe("credit lease workflow", () => {
+  it.each(["deduct", "reserve", "recordUsage", "deductTeam"] as const)(
+    "maps %s idempotency conflicts to a public conflict error",
+    async (method) => {
+      const failure = vi.fn().mockResolvedValue({ error: "idempotency_conflict" });
+      const service = new CreditsService(
+        testCreditStore({
+          getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+          deductWithAllowance: failure,
+          createLease: failure,
+          recordUsage: failure,
+          deductTeam: failure,
+        }),
+        testPricingEngine({
+          calculate: vi.fn().mockReturnValue({ total: new Decimal(1) }),
+        }),
+        null,
+        null,
+      );
+      const metrics = { operation: "completion" };
+      const options = { idempotencyKey: "same-key" };
+      const promise =
+        method === "deduct"
+          ? service.deduct("user", metrics, options)
+          : method === "reserve"
+            ? service.reserve("user", metrics, options)
+            : method === "recordUsage"
+              ? service.recordUsage("user", metrics, options)
+              : service.deductTeam("team", "user", metrics, options);
+      await expect(promise).rejects.toMatchObject({
+        name: "IdempotencyConflictError",
+        code: "IDEMPOTENCY_CONFLICT",
+        category: "conflict",
+      });
+    },
+  );
+
+  it.each([
+    ["not_team_member", OperationNotAllowedError, "forbidden"],
+    ["insufficient_credits", InsufficientCreditsError, "payment_required"],
+    ["unexpected", StoreError, "unavailable"],
+  ] as const)("maps team %s to its real public category", async (code, type, category) => {
+    const service = new CreditsService(
+      testCreditStore({
+        getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+        deductTeam: vi.fn().mockResolvedValue({ error: code }),
+      }),
+      testPricingEngine({
+        calculate: vi.fn().mockReturnValue({ total: new Decimal(1) }),
+      }),
+      null,
+      null,
+    );
+    try {
+      await service.deductTeam(
+        "team",
+        "user",
+        { operation: "completion" },
+        { idempotencyKey: "key" },
+      );
+      throw new Error("expected team deduction to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(type);
+      expect(error).toHaveProperty("category", category);
+    }
+  });
+
+  it("canonicalizes team pricing metadata without losing exact measures or dimension types", async () => {
+    const deductTeam = vi.fn().mockResolvedValue({ error: null });
+    const service = new CreditsService(
+      testCreditStore({
+        getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+        deductTeam,
+      }),
+      testPricingEngine({
+        calculate: vi.fn().mockReturnValue({ total: new Decimal(0) }),
+      }),
+      null,
+      null,
+    );
+    await service.deductTeam(
+      "team",
+      "user",
+      {
+        operation: "completion",
+        measures: {
+          large: "9007199254740993.000",
+          fraction: "1.2300",
+          zero: "-0",
+        },
+        dimensions: {
+          enabled: true,
+          label: "true",
+          amount: new Decimal("2.500"),
+        },
+      },
+      {
+        idempotencyKey: "key",
+        metadata: {
+          operation: "spoof",
+          breakdownTotal: "spoof",
+          traceId: "0123456789abcdef0123456789abcdef",
+        },
+      },
+    );
+    expect(deductTeam).toHaveBeenCalledWith(
+      "team",
+      "user",
+      expect.any(Decimal),
+      expect.objectContaining({
+        metadata: {
+          operation: "completion",
+          measures: { large: "9007199254740993", fraction: "1.23", zero: "0" },
+          dimensions: { enabled: true, label: "true", amount: "2.5" },
+          breakdownTotal: "0.000000",
+          traceId: "0123456789abcdef0123456789abcdef",
+        },
+      }),
+    );
+  });
+
+  it("rejects oversized expanded team measures before serializing them", async () => {
+    const deductTeam = vi.fn();
+    const service = new CreditsService(
+      testCreditStore({
+        getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+        deductTeam,
+      }),
+      testPricingEngine({
+        calculate: vi.fn().mockReturnValue({ total: new Decimal(0) }),
+      }),
+      null,
+      null,
+    );
+    await expect(
+      service.deductTeam(
+        "team",
+        "user",
+        {
+          operation: "completion",
+          measures: { tokens: "1e100000000" },
+        },
+        { idempotencyKey: "key" },
+      ),
+    ).rejects.toThrow("exceeds 16 KiB");
+    expect(deductTeam).not.toHaveBeenCalled();
+  });
+
   it("records externally billed usage without another debit", async () => {
     const recordUsage = vi.fn().mockResolvedValue({
       usageId: "usage-1",
@@ -64,7 +219,9 @@ describe("credit lease workflow", () => {
       idempotent: false,
       error: null,
     });
-    const engine = { calculate: vi.fn().mockReturnValue({ total: new Decimal(12) }) };
+    const engine = {
+      calculate: vi.fn().mockReturnValue({ total: new Decimal(12) }),
+    };
     // SAFETY: This fixture supplies the store and engine methods used by recordUsage.
     const testStore = testCreditStore({
       getUserPlan: vi.fn().mockResolvedValue({ rateCard: "standard" }),
@@ -96,10 +253,75 @@ describe("credit lease workflow", () => {
         idempotencyKey: "external:usage:1",
         metadata: expect.objectContaining({
           providerRequestId: "request-1",
-          breakdownTotal: "12",
+          breakdownTotal: "12.000000",
         }),
       }),
     );
+  });
+
+  it("uses one plan snapshot for reservation policy and metric pricing", async () => {
+    const getUserPlan = vi.fn().mockResolvedValue({
+      planId: null,
+      catalogVersion: null,
+      rateCard: undefined,
+    });
+    const createLease = vi.fn().mockResolvedValue(leaseResult());
+    const engine = testPricingEngine({
+      calculate: vi.fn().mockReturnValue({ total: new Decimal(10) }),
+    });
+    const service = new CreditsService(
+      testCreditStore({
+        getUserPlan,
+        createLease,
+        listQuotaEvents: vi.fn().mockResolvedValue([]),
+      }),
+      engine,
+      null,
+      null,
+    );
+    await service.reserve(
+      "user-1",
+      { operation: "completion" },
+      { idempotencyKey: "single-plan-snapshot" },
+    );
+    expect(getUserPlan).toHaveBeenCalledOnce();
+    expect(createLease).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a reservation whose metrics name a different operation", async () => {
+    const createLease = vi.fn();
+    const service = makeService({ createLease });
+    await expect(
+      service.reserve(
+        "user-1",
+        { operation: "completion" },
+        {
+          operationType: "export",
+          idempotencyKey: "mismatched-operation",
+        },
+      ),
+    ).rejects.toThrow(/operationType must match/);
+    expect(createLease).not.toHaveBeenCalled();
+  });
+
+  it("preserves a raw decimal string under host exponent limits", async () => {
+    const createLease = vi.fn().mockResolvedValue(leaseResult());
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+      createLease,
+      listQuotaEvents: vi.fn().mockResolvedValue([]),
+    });
+    const minE = Decimal.minE;
+    const maxE = Decimal.maxE;
+    try {
+      Decimal.set({ minE: -2, maxE: 2 });
+      await service.reserve("user-1", "0.000001", {
+        idempotencyKey: "raw-small",
+      });
+      expect(createLease.mock.calls[0]?.[1].toFixed(6)).toBe("0.000001");
+    } finally {
+      Decimal.set({ minE, maxE });
+    }
   });
 
   it("derives overdraft policy from the preset when the user has no plan", async () => {
@@ -129,9 +351,12 @@ describe("credit lease workflow", () => {
 
     expect(createLease).toHaveBeenCalledWith(
       "user-1",
-      new Decimal(10),
+      new PricingDecimal(10),
       "usage",
-      expect.objectContaining({ billingMode: "overdraft", floor: new Decimal(-100) }),
+      expect.objectContaining({
+        billingMode: "overdraft",
+        floor: new PricingDecimal(-100),
+      }),
     );
   });
 
@@ -146,7 +371,10 @@ describe("credit lease workflow", () => {
         allowance: null,
         entitlements: {},
         creditPolicy: { type: "credit_line", creditLimit: new Decimal(200) },
-        admission: { maxInFlight: 5, operations: { completion: { maxInFlight: 3 } } },
+        admission: {
+          maxInFlight: 5,
+          operations: { completion: { maxInFlight: 3 } },
+        },
       }),
       createLease,
       listQuotaEvents: vi.fn().mockResolvedValue([]),
@@ -162,7 +390,7 @@ describe("credit lease workflow", () => {
 
     expect(createLease).toHaveBeenCalledWith(
       "user-1",
-      new Decimal(10),
+      new PricingDecimal(10),
       "completion",
       expect.objectContaining({
         billingMode: "overdraft",
@@ -192,8 +420,38 @@ describe("credit lease workflow", () => {
     });
 
     await expect(
-      service.reserve("user-1", new Decimal(10), { idempotencyKey: "quota-reserve-1" }),
+      service.reserve("user-1", new Decimal(10), {
+        idempotencyKey: "quota-reserve-1",
+      }),
     ).rejects.toThrow(QuotaExceededError);
+  });
+
+  it("does not lose a committed reservation when quota event lookup fails", async () => {
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+      createLease: vi.fn().mockResolvedValue(leaseResult()),
+      listQuotaEvents: vi.fn().mockRejectedValue(new Error("quota events unavailable")),
+    });
+
+    await expect(
+      service.reserve("user-1", new Decimal(10), {
+        idempotencyKey: "quota-events-unavailable",
+      }),
+    ).resolves.toMatchObject({ leaseId: "lease-1" });
+  });
+
+  it("preserves a quota rejection when quota event lookup fails", async () => {
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+      createLease: vi.fn().mockResolvedValue({ error: "quota_exceeded" }),
+      listQuotaEvents: vi.fn().mockRejectedValue(new Error("quota events unavailable")),
+    });
+
+    await expect(
+      service.reserve("user-1", new Decimal(10), {
+        idempotencyKey: "quota-rejection",
+      }),
+    ).rejects.toBeInstanceOf(QuotaExceededError);
   });
 
   it("records usage metadata on settle with metrics", async () => {
@@ -216,7 +474,11 @@ describe("credit lease workflow", () => {
                 rules: [
                   {
                     when: { model: { op: "prefix", value: "gpt-" } },
-                    charge: { type: "per_unit", measure: "input_tokens", rate: "2.000000" },
+                    charge: {
+                      type: "per_unit",
+                      measure: "input_tokens",
+                      rate: "2.000000",
+                    },
                   },
                 ],
                 unmatched: { action: "reject" },
@@ -236,6 +498,7 @@ describe("credit lease workflow", () => {
     const testStore = testCreditStore({
       getLeasePricingContext: vi.fn().mockResolvedValue({
         catalogVersion: 1,
+        operationType: "completion",
         rateCard: null,
         planKey: null,
       }),
@@ -246,7 +509,9 @@ describe("credit lease workflow", () => {
     const service = new CreditsService(testStore, null, null, null);
 
     await expect(
-      service.settle("user-1", "lease-1", new Decimal(1), { idempotencyKey: " " }),
+      service.settle("user-1", "lease-1", new Decimal(1), {
+        idempotencyKey: " ",
+      }),
     ).rejects.toThrow(/idempotencyKey/);
 
     await service.settle(
@@ -276,8 +541,8 @@ describe("credit lease workflow", () => {
         metadata: expect.objectContaining({
           operation: "completion",
           referenceId: "42",
-          breakdownTotal: "4",
-          idempotencyKey: "settle:key",
+          breakdownTotal: "4.000000",
+          idempotency_key: "settle:key",
         }),
       }),
     );
@@ -342,7 +607,7 @@ describe("credit lease workflow", () => {
     });
     await expect(
       service.beginBilledOperation("user-1", {
-        estimate: new Decimal(1),
+        estimate: new PricingDecimal(1),
         operationKey: "  ",
       }),
     ).rejects.toThrow(TypeError);
@@ -369,18 +634,18 @@ describe("credit lease workflow", () => {
       }),
       getAvailable: vi.fn().mockResolvedValue({
         userId: "user-1",
-        balance: new Decimal(100),
-        reserved: new Decimal(0),
-        available: new Decimal(100),
+        balance: new PricingDecimal(100),
+        reserved: new PricingDecimal(0),
+        available: new PricingDecimal(100),
       }),
       checkAllowance: vi.fn().mockResolvedValue(null),
     });
 
-    await expect(service.canAfford("user-1", new Decimal(25))).resolves.toMatchObject({
+    await expect(service.canAfford("user-1", new PricingDecimal(25))).resolves.toMatchObject({
       affordable: true,
-      spendable: new Decimal(100),
+      spendable: new PricingDecimal(100),
     });
-    await expect(service.canAfford("user-1", new Decimal(500))).resolves.toMatchObject({
+    await expect(service.canAfford("user-1", new PricingDecimal(500))).resolves.toMatchObject({
       affordable: false,
       reason: "insufficient_credits",
     });
@@ -400,13 +665,13 @@ describe("credit lease workflow", () => {
       }),
       getAvailable: vi.fn().mockResolvedValue({
         userId: "user-1",
-        balance: new Decimal(100),
-        reserved: new Decimal(0),
-        available: new Decimal(100),
+        balance: new PricingDecimal(100),
+        reserved: new PricingDecimal(0),
+        available: new PricingDecimal(100),
       }),
       checkAllowance: vi.fn().mockResolvedValue({
         planId: "none",
-        allowanceRemaining: new Decimal(20),
+        allowanceRemaining: new PricingDecimal(20),
         periodStart: "",
         periodEnd: "",
       }),
@@ -419,8 +684,13 @@ describe("credit lease workflow", () => {
     });
 
     await expect(
-      service.canAfford("user-1", new Decimal(25), { feature: "tutor_chat" }),
-    ).resolves.toMatchObject({ affordable: false, reason: "feature_not_entitled" });
+      service.canAfford("user-1", new PricingDecimal(25), {
+        feature: "tutor_chat",
+      }),
+    ).resolves.toMatchObject({
+      affordable: false,
+      reason: "feature_not_entitled",
+    });
   });
 
   it("falls back to unavailable policy when the plan lookup fails", async () => {
@@ -428,13 +698,13 @@ describe("credit lease workflow", () => {
       getUserPlan: vi.fn().mockRejectedValue(new Error("plan service down")),
       getAvailable: vi.fn().mockResolvedValue({
         userId: "user-1",
-        balance: new Decimal(100),
-        reserved: new Decimal(0),
-        available: new Decimal(100),
+        balance: new PricingDecimal(100),
+        reserved: new PricingDecimal(0),
+        available: new PricingDecimal(100),
       }),
     });
 
-    await expect(service.canAfford("user-1", new Decimal(25))).resolves.toMatchObject({
+    await expect(service.canAfford("user-1", new PricingDecimal(25))).resolves.toMatchObject({
       affordable: false,
       reason: "policy_unavailable",
     });
@@ -454,14 +724,14 @@ describe("credit lease workflow", () => {
       }),
       getAvailable: vi.fn().mockResolvedValue({
         userId: "user-1",
-        balance: new Decimal(100),
-        reserved: new Decimal(0),
-        available: new Decimal(100),
+        balance: new PricingDecimal(100),
+        reserved: new PricingDecimal(0),
+        available: new PricingDecimal(100),
       }),
       checkAllowance: vi.fn().mockRejectedValue(new Error("allowance query failed")),
     });
 
-    await expect(service.canAfford("user-1", new Decimal(25))).resolves.toMatchObject({
+    await expect(service.canAfford("user-1", new PricingDecimal(25))).resolves.toMatchObject({
       affordable: true,
     });
   });
@@ -469,13 +739,13 @@ describe("credit lease workflow", () => {
   it("passes allowance checks through to the store", async () => {
     const checkAllowance = vi.fn().mockResolvedValue({
       planId: "pro",
-      allowanceRemaining: new Decimal(10),
+      allowanceRemaining: new PricingDecimal(10),
       periodStart: "2026-07-01",
       periodEnd: "2026-08-01",
     });
     const service = makeService({ checkAllowance });
     await expect(service.checkAllowance("user-1")).resolves.toMatchObject({
-      allowanceRemaining: new Decimal(10),
+      allowanceRemaining: new PricingDecimal(10),
     });
   });
 
@@ -500,12 +770,32 @@ describe("credit lease workflow", () => {
 
     await expect(
       service.runBilled("user-1", {
-        estimate: new Decimal(10),
+        estimate: new PricingDecimal(10),
         operationKey: "job:44",
         doWork: vi.fn().mockRejectedValue(new Error("worker crashed")),
       }),
     ).rejects.toThrow("worker crashed");
     expect(releaseLease).toHaveBeenCalledWith("user-1", "lease-1");
+  });
+
+  it("preserves the work error when lease release also fails", async () => {
+    const workError = new Error("worker crashed");
+    const releaseLease = vi.fn().mockRejectedValue(new Error("release failed"));
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+      createLease: vi.fn().mockResolvedValue(leaseResult()),
+      releaseLease,
+      listQuotaEvents: vi.fn().mockResolvedValue([]),
+    });
+
+    await expect(
+      service.runBilled("user-1", {
+        estimate: new PricingDecimal(10),
+        operationKey: "job:release-failure",
+        doWork: vi.fn().mockRejectedValue(workError),
+      }),
+    ).rejects.toBe(workError);
+    expect(releaseLease).toHaveBeenCalledOnce();
   });
 
   it("settles after successful work", async () => {
@@ -528,17 +818,17 @@ describe("credit lease workflow", () => {
     });
 
     const outcome = await service.runBilled("user-1", {
-      estimate: new Decimal(10),
+      estimate: new PricingDecimal(10),
       operationKey: "job:45",
       settlementAttempts: 2,
-      doWork: vi.fn().mockResolvedValue({ result: "done", actual: new Decimal(8) }),
+      doWork: vi.fn().mockResolvedValue({ result: "done", actual: new PricingDecimal(8) }),
     });
 
     expect(outcome.result).toBe("done");
     expect(settleLease).toHaveBeenCalledWith(
       "user-1",
       "lease-1",
-      new Decimal(8),
+      new PricingDecimal(8),
       expect.objectContaining({ idempotencyKey: "job:45:settle" }),
     );
   });

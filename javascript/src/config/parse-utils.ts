@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
+import { PricingDecimal } from "../pricing-decimal.js";
 
 import { ConfigError } from "../errors.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
@@ -66,7 +67,7 @@ export function asDecimal(value: ConfigValue, path = "value"): Decimal {
     semanticError(`${path} must be a decimal string or number`);
   }
   try {
-    const result = new Decimal(parsed.data);
+    const result = new PricingDecimal(parsed.data);
     if (!result.isFinite()) semanticError(`${path} must be a finite decimal`);
     return result;
   } catch {

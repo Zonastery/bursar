@@ -14,6 +14,7 @@ import pytest
 from psycopg2 import sql
 from psycopg2.extensions import make_dsn
 
+from bursar import IdempotencyConflictError
 from bursar.credits.postgres.store import PostgresStore, run_migrations
 from bursar.credits.service import CreditsService
 from bursar.credits.service_types import ReserveOptions, SettleOptions
@@ -985,11 +986,11 @@ def test_record_usage_appends_external_usage_without_debiting(store: PostgresSto
     assert recorded[0].allowance_requested == Decimal("0")
     assert recorded[0].allowance_covered == Decimal("0")
     assert recorded[0].metadata is not None
-    assert recorded[0].metadata["provider_request_id"] == "request-1"
+    assert recorded[0].metadata["providerRequestId"] == "request-1"
     now = datetime.now(UTC)
     assert service.spend_by_user(now - timedelta(minutes=5), now + timedelta(minutes=5)) == []
 
-    with pytest.raises(StoreError, match="idempotency_conflict"):
+    with pytest.raises(IdempotencyConflictError):
         service.record_usage(
             USER_ID,
             UsageMetrics(
@@ -1584,3 +1585,26 @@ def test_plan_policies_persist_as_typed_references(
         "duration": {"unit": "hour", "count": 1},
     }
     assert enforcement == "block"
+
+
+def test_credit_client_preserves_exact_json_numeric_values(store: PostgresStore) -> None:
+    rows = store._client.query("SELECT '{\"amount\": 9007199254740993.123456}'::jsonb AS value")
+    assert rows[0]["value"]["amount"] == Decimal("9007199254740993.123456")
+    assert isinstance(rows[0]["value"]["amount"], Decimal)
+
+
+def test_team_rpc_rejects_tiny_negative_before_rounding(store: PostgresStore) -> None:
+    team = store.create_team(USER_ID, "Negative team", idempotency_key="team:negative:create")
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s::uuid, 'test')", (TEST_TENANT_ID,))
+        cursor.execute(
+            "SELECT error_code FROM bursar.deduct_team(%s::uuid, %s::uuid, %s::numeric, %s, %s, %s::jsonb)",
+            (team.team_id, USER_ID, Decimal("-0.0000001"), "team:negative:charge", "completion", "{}"),
+        )
+        assert cursor.fetchone() == ("invalid_request",)
+        cursor.execute(
+            "SELECT count(*) FROM bursar.credit_team_usage_charges WHERE team_id = %s AND idempotency_key = %s",
+            (team.team_id, "team:negative:charge"),
+        )
+        assert cursor.fetchone() == (0,)
+    assert store.get_team_balance(team.team_id).balance == Decimal("0")

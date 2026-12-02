@@ -187,13 +187,13 @@ def _validate_bucket_priorities(config: BursarConfig) -> None:
 
 
 def _validate_admission_operations(config: BursarConfig) -> None:
-    if config.pricing is not None:
-        for policy_key, policy in config.admission.policies.items():
-            unknown = set(policy.operations) - set(config.pricing.operations)
-            if unknown:
-                raise ValueError(
-                    f"admission.policies.{policy_key}.operations references unknown operations {sorted(unknown)}"
-                )
+    operations = set(config.pricing.operations) if config.pricing is not None else set()
+    for policy_key, policy in config.admission.policies.items():
+        unknown = set(policy.operations) - operations
+        if unknown:
+            raise ValueError(
+                f"admission.policies.{policy_key}.operations references unknown operations {sorted(unknown)}"
+            )
 
 
 def _validate_grant_programs(config: BursarConfig) -> None:

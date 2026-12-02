@@ -255,16 +255,6 @@
           "type": "integer"
         },
         "expiry": {
-          "discriminator": {
-            "mapping": {
-              "after_grant": "#/$defs/AfterGrantExpiry",
-              "end_of_window": "#/$defs/EndOfWindowExpiry",
-              "fixed_at": "#/$defs/FixedExpiry",
-              "never": "#/$defs/NeverExpiry",
-              "subscription_end": "#/$defs/SubscriptionEndExpiry"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/NeverExpiry"
@@ -370,18 +360,6 @@
           "type": "string"
         },
         "charge": {
-          "discriminator": {
-            "mapping": {
-              "expression": "#/$defs/ExpressionCharge",
-              "flat": "#/$defs/FlatCharge",
-              "graduated": "#/$defs/GraduatedCharge",
-              "package": "#/$defs/PackageCharge",
-              "per_unit": "#/$defs/PerUnitCharge",
-              "sum": "#/$defs/SumCharge",
-              "volume": "#/$defs/VolumeCharge"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/FlatCharge"
@@ -420,14 +398,6 @@
       "properties": {
         "providers": {
           "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "custom": "#/$defs/CustomProvider",
-                "dodo": "#/$defs/DodoProvider",
-                "stripe": "#/$defs/StripeProvider"
-              },
-              "propertyName": "type"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/StripeProvider"
@@ -445,13 +415,6 @@
         },
         "offers": {
           "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "subscription": "#/$defs/SubscriptionOffer",
-                "topup": "#/$defs/TopupOffer"
-              },
-              "propertyName": "type"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/SubscriptionOffer"
@@ -509,14 +472,6 @@
           "type": "integer"
         },
         "window": {
-          "discriminator": {
-            "mapping": {
-              "calendar": "#/$defs/CalendarWindow",
-              "plan_assignment": "#/$defs/PlanAssignmentWindow",
-              "rolling": "#/$defs/RollingWindow"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/CalendarWindow"
@@ -628,13 +583,6 @@
         },
         "policies": {
           "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "credit_line": "#/$defs/CreditLinePolicy",
-                "prepaid": "#/$defs/PrepaidCreditPolicy"
-              },
-              "propertyName": "type"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/PrepaidCreditPolicy"
@@ -764,16 +712,6 @@
           "type": "string"
         },
         "expiry": {
-          "discriminator": {
-            "mapping": {
-              "after_grant": "#/$defs/AfterGrantExpiry",
-              "end_of_window": "#/$defs/EndOfWindowExpiry",
-              "fixed_at": "#/$defs/FixedExpiry",
-              "never": "#/$defs/NeverExpiry",
-              "subscription_end": "#/$defs/SubscriptionEndExpiry"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/NeverExpiry"
@@ -978,15 +916,6 @@
       "properties": {
         "features": {
           "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "boolean": "#/$defs/BooleanFeature",
-                "enum": "#/$defs/EnumFeature",
-                "integer": "#/$defs/IntegerFeature",
-                "string": "#/$defs/StringFeature"
-              },
-              "propertyName": "type"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/BooleanFeature"
@@ -1225,16 +1154,6 @@
         "expiry": {
           "anyOf": [
             {
-              "discriminator": {
-                "mapping": {
-                  "after_grant": "#/$defs/AfterGrantExpiry",
-                  "end_of_window": "#/$defs/EndOfWindowExpiry",
-                  "fixed_at": "#/$defs/FixedExpiry",
-                  "never": "#/$defs/NeverExpiry",
-                  "subscription_end": "#/$defs/SubscriptionEndExpiry"
-                },
-                "propertyName": "type"
-              },
               "oneOf": [
                 {
                   "$ref": "#/$defs/NeverExpiry"
@@ -1591,18 +1510,6 @@
         "charge": {
           "anyOf": [
             {
-              "discriminator": {
-                "mapping": {
-                  "expression": "#/$defs/ExpressionCharge",
-                  "flat": "#/$defs/FlatCharge",
-                  "graduated": "#/$defs/GraduatedCharge",
-                  "package": "#/$defs/PackageCharge",
-                  "per_unit": "#/$defs/PerUnitCharge",
-                  "sum": "#/$defs/SumCharge",
-                  "volume": "#/$defs/VolumeCharge"
-                },
-                "propertyName": "type"
-              },
               "oneOf": [
                 {
                   "$ref": "#/$defs/FlatCharge"
@@ -1632,7 +1539,7 @@
             }
           ],
           "default": null,
-          "description": "Inline standard rate-card charge; null means omitted.",
+          "description": "Inline charge for root rate cards; cannot duplicate a root card operation. Null means omitted.",
           "title": "Charge"
         },
         "dimensions": {
@@ -1657,13 +1564,6 @@
           "type": "array"
         },
         "unmatched": {
-          "discriminator": {
-            "mapping": {
-              "charge": "#/$defs/ChargeUnmatched",
-              "reject": "#/$defs/RejectUnmatched"
-            },
-            "propertyName": "action"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/RejectUnmatched"
@@ -2003,16 +1903,6 @@
       "properties": {
         "when": {
           "additionalProperties": {
-            "discriminator": {
-              "mapping": {
-                "eq": "#/$defs/EqualMatcher",
-                "in": "#/$defs/InMatcher",
-                "not_in": "#/$defs/NotInMatcher",
-                "prefix": "#/$defs/PrefixMatcher",
-                "range": "#/$defs/RangeMatcher"
-              },
-              "propertyName": "op"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/EqualMatcher"
@@ -2036,18 +1926,6 @@
           "type": "object"
         },
         "charge": {
-          "discriminator": {
-            "mapping": {
-              "expression": "#/$defs/ExpressionCharge",
-              "flat": "#/$defs/FlatCharge",
-              "graduated": "#/$defs/GraduatedCharge",
-              "package": "#/$defs/PackageCharge",
-              "per_unit": "#/$defs/PerUnitCharge",
-              "sum": "#/$defs/SumCharge",
-              "volume": "#/$defs/VolumeCharge"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/FlatCharge"
@@ -2153,14 +2031,6 @@
           "type": "string"
         },
         "window": {
-          "discriminator": {
-            "mapping": {
-              "calendar": "#/$defs/CalendarWindow",
-              "plan_assignment": "#/$defs/PlanAssignmentWindow",
-              "rolling": "#/$defs/RollingWindow"
-            },
-            "propertyName": "type"
-          },
           "oneOf": [
             {
               "$ref": "#/$defs/CalendarWindow"
@@ -2644,18 +2514,6 @@
         },
         "components": {
           "items": {
-            "discriminator": {
-              "mapping": {
-                "expression": "#/$defs/ExpressionCharge",
-                "flat": "#/$defs/FlatCharge",
-                "graduated": "#/$defs/GraduatedCharge",
-                "package": "#/$defs/PackageCharge",
-                "per_unit": "#/$defs/PerUnitCharge",
-                "sum": "#/$defs/SumCharge",
-                "volume": "#/$defs/VolumeCharge"
-              },
-              "propertyName": "type"
-            },
             "oneOf": [
               {
                 "$ref": "#/$defs/FlatCharge"
@@ -2774,16 +2632,6 @@
         "expiry": {
           "anyOf": [
             {
-              "discriminator": {
-                "mapping": {
-                  "after_grant": "#/$defs/AfterGrantExpiry",
-                  "end_of_window": "#/$defs/EndOfWindowExpiry",
-                  "fixed_at": "#/$defs/FixedExpiry",
-                  "never": "#/$defs/NeverExpiry",
-                  "subscription_end": "#/$defs/SubscriptionEndExpiry"
-                },
-                "propertyName": "type"
-              },
               "oneOf": [
                 {
                   "$ref": "#/$defs/NeverExpiry"

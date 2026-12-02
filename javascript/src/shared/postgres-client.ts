@@ -167,7 +167,7 @@ function normalizeConnectionOptions(
 }
 
 function postgresTelemetryOperation(text: string): "postgres.query" | "postgres.rpc" {
-  return /^\s*select\s+\*\s+from\s+bursar\.[a-z_][a-z0-9_]*\s*\(/i.test(text)
+  return /^\s*select\s+[^;]+?\s+from\s+bursar\.[a-z_][a-z0-9_]*\s*\(/i.test(text)
     ? "postgres.rpc"
     : "postgres.query";
 }
