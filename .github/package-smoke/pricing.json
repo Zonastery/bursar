@@ -1,11 +1,51 @@
 {
   "version": 1,
-  "catalog": { "default_plan": "pro" },
+  "catalog": {
+    "default_plan": "pro"
+  },
   "pricing": {
     "operations": {
       "completion": {
-        "measures": { "tokens": { "unit": "token" } },
-        "dimensions": {}
+        "measures": {
+          "tokens": {
+            "unit": "token"
+          },
+          "large": {
+            "unit": "token",
+            "required": false
+          },
+          "fraction": {
+            "unit": "token",
+            "required": false
+          }
+        },
+        "dimensions": {
+          "enabled": {
+            "type": "boolean",
+            "required": false
+          }
+        }
+      },
+      "completion_alternate": {
+        "measures": {
+          "tokens": {
+            "unit": "token"
+          },
+          "large": {
+            "unit": "token",
+            "required": false
+          },
+          "fraction": {
+            "unit": "token",
+            "required": false
+          }
+        },
+        "dimensions": {
+          "enabled": {
+            "type": "boolean",
+            "required": false
+          }
+        }
       }
     },
     "rate_cards": {
@@ -21,13 +61,28 @@
                 "rate": "1"
               }
             }
+          },
+          "completion_alternate": {
+            "rules": [],
+            "unmatched": {
+              "action": "charge",
+              "charge": {
+                "type": "per_unit",
+                "measure": "tokens",
+                "rate": "1"
+              }
+            }
           }
         }
       }
     }
   },
   "credits": {
-    "buckets": { "purchased": { "priority": 10 } },
+    "buckets": {
+      "purchased": {
+        "priority": 10
+      }
+    },
     "default_bucket": "purchased"
   },
   "plans": {
@@ -35,7 +90,9 @@
       "display_name": "Pro",
       "rank": 0,
       "rate_card": "standard",
-      "allowed_operations": ["completion"]
+      "allowed_operations": [
+        "completion"
+      ]
     }
   }
 }

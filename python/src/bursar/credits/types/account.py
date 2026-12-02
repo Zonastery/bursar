@@ -12,16 +12,38 @@ from bursar.shared.idempotency import StableKey
 
 
 class CreditMetadata(BaseModel, extra="allow"):
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_conflicting_aliases(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            value = dict(value)
+            for name, alias in (
+                ("provider_request_id", "providerRequestId"),
+                ("reference_type", "referenceType"),
+                ("reference_id", "referenceId"),
+                ("trace_id", "traceId"),
+                ("span_id", "spanId"),
+            ):
+                if name in value and alias in value:
+                    if value[name] is not None and value[alias] is not None and value[name] != value[alias]:
+                        raise ValueError(f"conflicting metadata fields: {name} and {alias}")
+                    if value[alias] is None:
+                        value[alias] = value[name]
+                    del value[name]
+        return value
+
     operation: str | None = None
     measures: dict[str, Any] | None = None
     dimensions: dict[str, str | Decimal | bool] | None = None
     breakdown_total: str | None = None
-    reference_type: str | None = None
-    reference_id: str | None = None
+    reference_type: str | None = Field(default=None, alias="referenceType")
+    reference_id: str | None = Field(default=None, alias="referenceId")
     idempotency_key: str | None = None
-    provider_request_id: str | None = Field(default=None, max_length=512)
-    trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+    provider_request_id: str | None = Field(default=None, max_length=512, alias="providerRequestId")
+    trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$", alias="traceId")
+    span_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$", alias="spanId")
 
 
 class BalanceResult(BaseModel):

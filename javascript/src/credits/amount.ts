@@ -1,5 +1,6 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
+import { pricingDecimal } from "../pricing-decimal.js";
 
 import type { ExactAmount, MetricsOrAmount } from "./service-types.js";
 
@@ -7,10 +8,10 @@ import type { ExactAmount, MetricsOrAmount } from "./service-types.js";
 export function toDecimal(value: ExactAmount): Decimal {
   let amount: Decimal;
   if (value instanceof Decimal) {
-    amount = value;
+    amount = pricingDecimal(value);
   } else if (z.string().min(1).safeParse(value).success) {
     try {
-      amount = new Decimal(z.string().parse(value));
+      amount = pricingDecimal(z.string().parse(value));
     } catch (cause) {
       throw new TypeError("amount must be a valid decimal string", { cause });
     }

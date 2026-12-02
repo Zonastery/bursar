@@ -3,12 +3,19 @@ package bursar
 import (
 	"container/list"
 	"context"
+	"errors"
+
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/shopspring/decimal"
+	"math/big"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // CreditsService is the portable orchestration layer over CreditStore. It does
@@ -352,38 +359,67 @@ func (s *CreditsService) DeductUsage(ctx context.Context, userID string, metrics
 		if err != nil {
 			return DeductionResult{}, err
 		}
-		breakdown, err := s.catalog.CalculateForUser(ctx, userID, metrics)
-		if err != nil {
-			return DeductionResult{}, err
-		}
-		operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, options.Feature, options.Metadata)
-		result, err := s.Deduct(ctx, userID, breakdown.Total, DeductWithAllowanceOptions{
-			OperationUsageOptions: operationOptions,
-			IdempotencyKey:        idempotencyKey,
-			Operation:             metrics.Operation,
-			Metadata:              pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
-		})
-		if err != nil {
-			if result.ErrorCode == "quota_exceeded" {
-				s.emitQuotaEvents(ctx, userID, idempotencyKey)
+		return withFreshQuote(ctx, s.catalog, func() (DeductionResult, error) {
+			breakdown, expected, err := s.catalog.quoteForUser(ctx, userID, metrics)
+			if err != nil {
+				return DeductionResult{}, err
 			}
-			return result, err
-		}
-		if !result.Idempotent {
-			s.emitQuotaEvents(ctx, userID, idempotencyKey)
-		}
-		return result, nil
+			return s.deductQuotedUsage(ctx, userID, metrics, breakdown, expected, idempotencyKey, options)
+		})
 	})
 }
 
-// DeductFlatJob charges one configured named job with the canonical jobs=1
-// measure rather than making applications duplicate pricing metadata.
+func (s *CreditsService) deductQuotedUsage(ctx context.Context, userID string, metrics UsageMetrics, breakdown CostBreakdown, expected *ExpectedPricing, idempotencyKey string, options PricedUsageOptions) (DeductionResult, error) {
+	if err := validateMetadataAliases(options.Metadata); err != nil {
+		return DeductionResult{}, err
+	}
+	operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, options.Feature, options.Metadata)
+	operationOptions.ExpectedPricing = expected
+	result, err := s.Deduct(ctx, userID, breakdown.Total, DeductWithAllowanceOptions{
+		OperationUsageOptions: operationOptions,
+		IdempotencyKey:        idempotencyKey,
+		Operation:             metrics.Operation,
+		Metadata:              pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
+	})
+	if err != nil {
+		if result.ErrorCode == "quota_exceeded" {
+			s.emitQuotaEvents(ctx, userID, idempotencyKey)
+		}
+		return result, err
+	}
+	if !result.Idempotent {
+		s.emitQuotaEvents(ctx, userID, idempotencyKey)
+	}
+	return result, nil
+}
+
+// DeductFlatJob charges one configured named job, supplying jobs=1 when declared.
 func (s *CreditsService) DeductFlatJob(ctx context.Context, userID, jobName string, options PricedUsageOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeduct, nil, func(ctx context.Context) (DeductionResult, error) {
-		return s.DeductUsage(ctx, userID, UsageMetrics{
-			Operation: jobName,
-			Measures:  map[string]Amount{"jobs": MustAmount("1")},
-		}, options)
+		if s == nil || s.catalog == nil {
+			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		}
+		idempotencyKey, err := requireStableKey(options.IdempotencyKey, "deduct idempotency key")
+		if err != nil {
+			return DeductionResult{}, err
+		}
+		return withFreshQuote(ctx, s.catalog, func() (DeductionResult, error) {
+			metrics, breakdown, expected, err := s.catalog.quoteForUserWithMetrics(ctx, userID, func(engine *PricingEngine) UsageMetrics {
+				measures := map[string]Amount{}
+				if engine.config.Pricing != nil {
+					if operation, ok := engine.config.Pricing.Operations[jobName]; ok {
+						if _, declared := operation.Measures["jobs"]; declared {
+							measures["jobs"] = MustAmount("1")
+						}
+					}
+				}
+				return UsageMetrics{Operation: jobName, Measures: measures}
+			})
+			if err != nil {
+				return DeductionResult{}, err
+			}
+			return s.deductQuotedUsage(ctx, userID, metrics, breakdown, expected, idempotencyKey, options)
+		})
 	})
 }
 
@@ -479,27 +515,35 @@ func (s *CreditsService) Reserve(ctx context.Context, userID string, amount Amou
 // and dimensions used by admission and quota policy.
 func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metrics UsageMetrics, options ReserveOptions) (LeaseResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsReserve, nil, func(ctx context.Context) (LeaseResult, error) {
+		if err := validateMetadataAliases(options.Metadata); err != nil {
+			return LeaseResult{}, err
+		}
 		if s == nil || s.catalog == nil {
 			return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
-		breakdown, err := s.catalog.CalculateForUser(ctx, userID, metrics)
-		if err != nil {
-			return LeaseResult{}, err
-		}
-		if strings.TrimSpace(options.OperationType) == "" {
-			options.OperationType = metrics.Operation
-		}
-		options.OperationUsageOptions = pricedOperationOptions(metrics, breakdown, options.IdempotencyKey, options.Feature, options.Metadata)
-		options.Metadata = pricedMetadata(metrics, breakdown, options.IdempotencyKey, options.Metadata)
-		result, err := s.Reserve(ctx, userID, breakdown.Total, options)
-		if err != nil {
-			if result.ErrorCode == "quota_exceeded" {
-				s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
+		return withFreshQuote(ctx, s.catalog, func() (LeaseResult, error) {
+			breakdown, expected, err := s.catalog.quoteForUser(ctx, userID, metrics)
+			if err != nil {
+				return LeaseResult{}, err
 			}
-			return result, err
-		}
-		s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
-		return result, nil
+			if strings.TrimSpace(options.OperationType) == "" {
+				options.OperationType = metrics.Operation
+			} else if options.OperationType != metrics.Operation {
+				return LeaseResult{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "operation type must match usage operation")
+			}
+			options.OperationUsageOptions = pricedOperationOptions(metrics, breakdown, options.IdempotencyKey, options.Feature, options.Metadata)
+			options.ExpectedPricing = expected
+			options.Metadata = callerMetadata(options.Metadata, false)
+			result, err := s.Reserve(ctx, userID, breakdown.Total, options)
+			if err != nil {
+				if result.ErrorCode == "quota_exceeded" {
+					s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
+				}
+				return result, err
+			}
+			s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
+			return result, nil
+		})
 	})
 }
 
@@ -560,6 +604,9 @@ func (s *CreditsService) Settle(ctx context.Context, userID, leaseID string, amo
 // snapshot captured by the lease, then commits the full (unclamped) cost.
 func (s *CreditsService) SettleUsage(ctx context.Context, userID, leaseID string, metrics UsageMetrics, options SettleOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsSettle, nil, func(ctx context.Context) (DeductionResult, error) {
+		if err := validateMetadataAliases(options.Metadata); err != nil {
+			return DeductionResult{}, err
+		}
 		if s == nil || s.catalog == nil {
 			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
@@ -696,6 +743,8 @@ func (s *CreditsService) CanAffordUsage(ctx context.Context, userID string, metr
 		}
 		if strings.TrimSpace(options.OperationType) == "" {
 			options.OperationType = metrics.Operation
+		} else if options.OperationType != metrics.Operation {
+			return CanAffordResult{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "operation type must match usage operation")
 		}
 		return s.CanAfford(ctx, userID, breakdown.Total, options)
 	})
@@ -1015,6 +1064,9 @@ func (s *CreditsService) RecordUsage(ctx context.Context, userID, operation stri
 // the same catalog snapshot and audit metadata as a normal Bursar charge.
 func (s *CreditsService) RecordUsageMetrics(ctx context.Context, userID string, metrics UsageMetrics, options PricedUsageRecordOptions) (UsageRecordResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsRecordUsage, nil, func(ctx context.Context) (UsageRecordResult, error) {
+		if err := validateMetadataAliases(options.Metadata); err != nil {
+			return UsageRecordResult{}, err
+		}
 		if s == nil || s.catalog == nil {
 			return UsageRecordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
@@ -1022,15 +1074,18 @@ func (s *CreditsService) RecordUsageMetrics(ctx context.Context, userID string, 
 		if err != nil {
 			return UsageRecordResult{}, err
 		}
-		breakdown, err := s.catalog.CalculateForUser(ctx, userID, metrics)
-		if err != nil {
-			return UsageRecordResult{}, err
-		}
-		operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, "", options.Metadata)
-		return s.RecordUsage(ctx, userID, metrics.Operation, breakdown.Total, RecordUsageOptions{
-			OperationUsageOptions: operationOptions,
-			IdempotencyKey:        idempotencyKey,
-			Metadata:              pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
+		return withFreshQuote(ctx, s.catalog, func() (UsageRecordResult, error) {
+			breakdown, expected, err := s.catalog.quoteForUser(ctx, userID, metrics)
+			if err != nil {
+				return UsageRecordResult{}, err
+			}
+			operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, "", options.Metadata)
+			operationOptions.ExpectedPricing = expected
+			return s.RecordUsage(ctx, userID, metrics.Operation, breakdown.Total, RecordUsageOptions{
+				OperationUsageOptions: operationOptions,
+				IdempotencyKey:        idempotencyKey,
+				Metadata:              pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
+			})
 		})
 	})
 }
@@ -1153,6 +1208,9 @@ func (s *CreditsService) DeductTeam(ctx context.Context, teamID, userID string, 
 		if s == nil || s.store == nil {
 			return TeamDeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
+		if _, err := requireNonNegativeAmount(amount, "team deduct"); err != nil {
+			return TeamDeductionResult{}, err
+		}
 		if err := s.maybeLazyExpire(ctx, userID); err != nil {
 			return TeamDeductionResult{}, err
 		}
@@ -1184,30 +1242,165 @@ func (s *CreditsService) DeductTeamUsage(ctx context.Context, teamID, userID str
 		if err != nil {
 			return TeamDeductionResult{}, err
 		}
-		breakdown, err := s.catalog.CalculateForUser(ctx, userID, metrics)
-		if err != nil {
-			return TeamDeductionResult{}, err
-		}
-		if breakdown.Total.IsZero() {
-			if err := s.maybeLazyExpire(ctx, userID); err != nil {
+		for _, value := range metrics.Measures {
+			if _, err := boundedDecimalString(value); err != nil {
 				return TeamDeductionResult{}, err
 			}
-			team, err := s.store.GetTeamBalance(ctx, teamID)
+		}
+		return withFreshQuote(ctx, s.catalog, func() (TeamDeductionResult, error) {
+			breakdown, expected, err := s.catalog.quoteForUser(ctx, userID, metrics)
 			if err != nil {
 				return TeamDeductionResult{}, err
 			}
-			if team == nil {
-				return TeamDeductionResult{}, NewError("team was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+			metadata, err := pricedTeamMetadata(metrics, breakdown, idempotencyKey, options.Metadata)
+			if err != nil {
+				return TeamDeductionResult{}, err
 			}
-			balance := team.Balance
-			return TeamDeductionResult{TeamID: teamID, UserID: userID, Amount: DecimalZero, TeamBalanceAfter: &balance}, nil
-		}
-		return s.DeductTeam(ctx, teamID, userID, breakdown.Total, TeamDeductionOptions{
-			IdempotencyKey: idempotencyKey,
-			Operation:      metrics.Operation,
-			Metadata:       pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
+			return s.DeductTeam(ctx, teamID, userID, breakdown.Total, TeamDeductionOptions{
+				ExpectedPricing: expected,
+				IdempotencyKey:  idempotencyKey,
+				Operation:       metrics.Operation,
+				Metadata:        metadata,
+			})
 		})
 	})
+}
+
+func pricedTeamMetadata(metrics UsageMetrics, breakdown CostBreakdown, key string, caller CreditMetadata) (CreditMetadata, error) {
+	if err := validateMetadataAliases(caller); err != nil {
+		return nil, err
+	}
+	if err := validateRatedWire(metrics); err != nil {
+		return nil, err
+	}
+	return pricedMetadata(metrics, breakdown, key, caller), nil
+}
+
+func validateRatedWire(metrics UsageMetrics) error {
+	for _, value := range metrics.Measures {
+		if _, err := boundedDecimalString(value); err != nil {
+			return err
+		}
+	}
+	for key, value := range metrics.Dimensions {
+		if number, ok := value.(decimal.Decimal); ok {
+			if _, err := boundedDecimalString(number); err != nil {
+				return err
+			}
+			continue
+		}
+		switch value.(type) {
+		case string, bool:
+			continue
+		}
+		number, err := decimal.NewFromString(fmt.Sprint(value))
+		if err != nil {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "invalid usage dimension %s", key)
+		}
+		if _, err = boundedDecimalString(number); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var metadataAliases = [][2]string{{"provider_request_id", "providerRequestId"}, {"reference_type", "referenceType"}, {"reference_id", "referenceId"}, {"trace_id", "traceId"}, {"span_id", "spanId"}}
+
+var metadataTracePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var metadataSpanPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+func validateMetadataAliases(metadata CreditMetadata) error {
+	for _, pair := range metadataAliases {
+		snake, camel := metadata[pair[0]], metadata[pair[1]]
+		if snake != nil && camel != nil && !reflect.DeepEqual(snake, camel) {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "conflicting metadata fields: %s and %s", pair[0], pair[1])
+		}
+		value := camel
+		if value == nil {
+			value = snake
+		}
+		if value == nil {
+			continue
+		}
+		text, ok := value.(string)
+		if !ok {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "metadata field %s must be a string", pair[1])
+		}
+		if pair[1] == "providerRequestId" && utf8.RuneCountInString(text) > 512 {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "metadata providerRequestId exceeds 512 characters")
+		}
+		if pair[1] == "traceId" && !metadataTracePattern.MatchString(text) {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "invalid metadata traceId")
+		}
+		if pair[1] == "spanId" && !metadataSpanPattern.MatchString(text) {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "invalid metadata spanId")
+		}
+	}
+	return nil
+}
+
+func callerMetadata(caller CreditMetadata, rated bool) CreditMetadata {
+	metadata := make(CreditMetadata)
+	for key, value := range caller {
+		if value == nil {
+			continue
+		}
+		if rated {
+			switch key {
+			case "operation", "measures", "dimensions", "breakdownTotal", "breakdown_total", "idempotencyKey", "idempotency_key":
+				continue
+			}
+		}
+		metadata[key] = value
+	}
+	for _, pair := range metadataAliases {
+		if metadata[pair[1]] == nil {
+			metadata[pair[1]] = metadata[pair[0]]
+		}
+		delete(metadata, pair[0])
+		if metadata[pair[1]] == nil {
+			delete(metadata, pair[1])
+		}
+	}
+	return metadata
+}
+
+func boundedDecimalString(value Amount) (string, error) {
+	if value.IsZero() {
+		return "0", nil
+	}
+	// Ignore insignificant coefficient zeros before bounding the expanded form.
+	coefficient := value.Abs().Coefficient().String()
+	trimmed := strings.TrimRight(coefficient, "0")
+	digits := int64(len(trimmed))
+	exponent := int64(value.Exponent()) + int64(len(coefficient)-len(trimmed))
+	size := digits
+	if exponent >= 0 {
+		size += exponent
+	} else if -exponent >= digits {
+		size = -exponent + 2
+	} else {
+		size++
+	}
+	if value.IsNegative() {
+		size++
+	}
+	if size > 16384 {
+		return "", errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "team metric is too large")
+	}
+	// Format the reduced value so insignificant scale cannot cause a large
+	// temporary allocation even when the canonical result is short.
+	if len(trimmed) != len(coefficient) {
+		reduced, ok := new(big.Int).SetString(trimmed, 10)
+		if !ok {
+			return "", errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "invalid team metric")
+		}
+		if value.IsNegative() {
+			reduced.Neg(reduced)
+		}
+		return decimal.NewFromBigInt(reduced, int32(exponent)).String(), nil
+	}
+	return value.String(), nil
 }
 
 // BeginBilledOperation reserves a replay-safe lease for a complete application
@@ -1405,8 +1598,11 @@ func (s *CreditsService) RunBilled(ctx context.Context, userID string, options R
 	workResult, actual, workErr := options.DoWork(ctx)
 	if workErr != nil {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = operation.Release(releaseCtx)
+		_, releaseErr := operation.Release(releaseCtx)
 		cancel()
+		if releaseErr != nil {
+			return RunBilledResult{}, errors.Join(workErr, fmt.Errorf("release lease: %w", releaseErr))
+		}
 		return RunBilledResult{}, workErr
 	}
 	var deduction DeductionResult
@@ -1444,8 +1640,11 @@ func (s *CreditsService) RunBilledUsage(ctx context.Context, userID string, opti
 	workResult, actual, workErr := options.DoWork(ctx)
 	if workErr != nil {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = operation.Release(releaseCtx)
+		_, releaseErr := operation.Release(releaseCtx)
 		cancel()
+		if releaseErr != nil {
+			return RunBilledResult{}, errors.Join(workErr, fmt.Errorf("release lease: %w", releaseErr))
+		}
 		return RunBilledResult{}, workErr
 	}
 	var deduction DeductionResult
@@ -1476,7 +1675,7 @@ func pricedOperationOptions(metrics UsageMetrics, _ CostBreakdown, _ string, fea
 	for key, value := range metrics.Measures {
 		measures[key] = value
 	}
-	dimensions := cloneAnyMap(metrics.Dimensions)
+	dimensions := pricedWireDimensions(metrics.Dimensions)
 	return OperationUsageOptions{
 		Feature:    feature,
 		Model:      metricDimensionString(metrics.Dimensions, "model"),
@@ -1486,19 +1685,35 @@ func pricedOperationOptions(metrics UsageMetrics, _ CostBreakdown, _ string, fea
 	}
 }
 
-func pricedMetadata(metrics UsageMetrics, breakdown CostBreakdown, idempotencyKey string, caller CreditMetadata) CreditMetadata {
-	metadata := caller.Clone()
-	if metadata == nil {
-		metadata = make(CreditMetadata)
+func pricedWireDimensions(input map[string]any) map[string]any {
+	dimensions := make(map[string]any, len(input))
+	for key, value := range input {
+		switch value := value.(type) {
+		case string, bool:
+			dimensions[key] = value
+		default:
+			number, err := decimal.NewFromString(fmt.Sprint(value))
+			if err == nil {
+				dimensions[key] = number.String()
+			} else {
+				dimensions[key] = value
+			}
+		}
 	}
+	return dimensions
+}
+
+func pricedMetadata(metrics UsageMetrics, breakdown CostBreakdown, idempotencyKey string, caller CreditMetadata) CreditMetadata {
+	metadata := callerMetadata(caller, true)
 	measures := make(map[string]string, len(metrics.Measures))
 	for key, value := range metrics.Measures {
 		measures[key] = value.String()
 	}
+	delete(metadata, "breakdown_total")
 	metadata["operation"] = metrics.Operation
 	metadata["measures"] = measures
-	metadata["dimensions"] = cloneAnyMap(metrics.Dimensions)
-	metadata["breakdown_total"] = breakdown.Total.String()
+	metadata["dimensions"] = pricedWireDimensions(metrics.Dimensions)
+	metadata["breakdownTotal"] = QuantizeMoney(breakdown.Total).StringFixed(6)
 	metadata["idempotency_key"] = idempotencyKey
 	return metadata
 }
@@ -1508,7 +1723,7 @@ func metricDimensionString(dimensions map[string]any, key string) string {
 	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(value)
+	return value
 }
 
 func (s *CreditsService) emitQuotaEvents(ctx context.Context, userID, idempotencyKey string) {
@@ -1566,12 +1781,16 @@ func creditBusinessError(operation, userID, code string) error {
 		return NewError(message, ErrorOptions{Code: ErrorCodeQuotaExceeded, Category: ErrorCategoryRateLimited, Details: details})
 	case "feature_not_entitled":
 		return NewError(message, ErrorOptions{Code: ErrorCodeFeatureNotEntitled, Category: ErrorCategoryForbidden, Details: details})
-	case "operation_not_allowed":
+	case "operation_not_allowed", "not_team_member":
 		return NewError(message, ErrorOptions{Code: ErrorCodeOperationNotAllowed, Category: ErrorCategoryForbidden, Details: details})
 	case "lease_expired", "expired_lease":
 		return NewError(message, ErrorOptions{Code: ErrorCodeLeaseExpired, Category: ErrorCategoryConflict, Details: details})
 	case "lease_not_found", "not_found", "missing_lease", "released_lease", "settled_lease":
 		return NewError(message, ErrorOptions{Code: ErrorCodeLeaseNotFound, Category: ErrorCategoryNotFound, Details: details})
+	case "member_spend_cap_exceeded":
+		return NewError(message, ErrorOptions{Code: ErrorCodeCapReached, Category: ErrorCategoryPaymentRequired, Details: details})
+	case "idempotency_conflict":
+		return NewError(message, ErrorOptions{Code: ErrorCodeIdempotencyConflict, Category: ErrorCategoryConflict, Details: details})
 	case "settlement_conflict":
 		return NewStoreError(message, ErrorOptions{Category: ErrorCategoryConflict, Details: details})
 	case "missing_quota_measure", "invalid_measure", "policy_mismatch", "invalid_amount", "invalid_request":
@@ -1732,4 +1951,18 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// withFreshQuote retries a rejected stale catalog snapshot once, before any write commits.
+func withFreshQuote[T any](ctx context.Context, catalog *CatalogService, operation func() (T, error)) (T, error) {
+	result, err := operation()
+	var pgErr *pgconn.PgError
+	if err == nil || !errors.As(err, &pgErr) || pgErr.Code != "PZ003" {
+		return result, err
+	}
+	if err := catalog.Load(ctx); err != nil {
+		var zero T
+		return zero, err
+	}
+	return operation()
 }

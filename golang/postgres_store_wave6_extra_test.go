@@ -102,7 +102,6 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 	}{
 		{"string", "1.000001", "1.000001"},
 		{"json number", jsonNumber, "1.230000"},
-		{"float", float64(2.5), "2.500000"},
 		{"bytes", []byte("3.25"), "3.250000"},
 		{"int", int64(4), "4.000000"},
 		{"numeric", pgtype.Numeric{Int: big.NewInt(1234), Exp: -3, Valid: true, InfinityModifier: pgtype.Finite}, "1.234000"},
@@ -114,7 +113,7 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 			}
 		})
 	}
-	for _, value := range []any{nil, "not-money", pgtype.Numeric{Valid: false}, pgtype.Numeric{Int: big.NewInt(1), Valid: true, NaN: true}, pgtype.Numeric{Int: big.NewInt(1), Valid: true, InfinityModifier: pgtype.Infinity}} {
+	for _, value := range []any{nil, "not-money", float64(2.5), float32(2.5), pgtype.Numeric{Valid: false}, pgtype.Numeric{Int: big.NewInt(1), Valid: true, NaN: true}, pgtype.Numeric{Int: big.NewInt(1), Valid: true, InfinityModifier: pgtype.Infinity}} {
 		if _, err := parseAmount(value, "amount"); err == nil {
 			t.Errorf("parseAmount(%#v) accepted", value)
 		}
