@@ -36,7 +36,8 @@ export interface QuotaEvent {
 }
 
 export interface ListQuotaEventsOptions {
-  after?: Date | null;
+  /** Use the returned createdAt string to retain microseconds; Date is millisecond precision. */
+  after?: string | Date | null;
   afterId?: string | null;
   limit?: number;
   idempotencyKey?: string | null;

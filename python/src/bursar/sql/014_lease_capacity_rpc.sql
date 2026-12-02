@@ -1003,7 +1003,9 @@ CREATE FUNCTION bursar.create_lease(
     p_feature text DEFAULT NULL,
     p_measures jsonb DEFAULT '{}'::jsonb,
     p_dimensions jsonb DEFAULT '{}'::jsonb,
-    p_max_concurrent integer DEFAULT NULL
+    p_max_concurrent integer DEFAULT NULL,
+    p_expected_plan_id uuid DEFAULT NULL,
+    p_expected_revision_no bigint DEFAULT NULL
 )
 RETURNS TABLE (
     lease_id uuid,
@@ -1035,11 +1037,14 @@ DECLARE
     v_plan_id uuid;
     v_lease_id uuid;
     v_max_concurrent integer;
+    v_global_max_concurrent integer;
     v_requested_minimum numeric;
     v_requested_max_concurrent integer := p_max_concurrent;
     v_quota_error text;
     v_expires_at timestamptz;
     v_stale_lease record;
+    v_expected_plan uuid;
+    v_expected_revision uuid;
 BEGIN
     p_estimate := round(p_estimate, 6);
     p_minimum_balance := CASE
@@ -1117,6 +1122,11 @@ BEGIN
         RETURN;
     END IF;
 
+    IF p_expected_revision_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+        ));
+    END IF;
     v_account := bursar.account_for_subject(p_subject_id);
 
     SELECT balance
@@ -1124,39 +1134,6 @@ BEGIN
     FROM bursar.credit_accounts
     WHERE id = v_account
     FOR UPDATE;
-
-    -- Admission cannot depend on a background sweeper having run. Release all
-    -- expired holds for this account before reading allowance/quota caches;
-    -- otherwise stale rows can deny fresh work indefinitely. Account locking
-    -- serializes this cleanup with settlement, renewal, and other admissions.
-    FOR v_stale_lease IN
-        SELECT lease.*
-        FROM bursar.credit_leases AS lease
-        WHERE lease.account_id = v_account
-          AND lease.status = 'active'
-          AND lease.expires_at <= now()
-        ORDER BY lease.expires_at, lease.id
-        FOR UPDATE
-    LOOP
-        IF v_stale_lease.allowance_window_id IS NOT NULL THEN
-            UPDATE bursar.allowance_windows
-            SET reserved = reserved - v_stale_lease.reserved_allowance
-            WHERE id = v_stale_lease.allowance_window_id
-              AND reserved >= v_stale_lease.reserved_allowance;
-
-            IF NOT FOUND THEN
-                RAISE EXCEPTION 'lease allowance expiry is inconsistent'
-                    USING ERRCODE = '23514';
-            END IF;
-        END IF;
-
-        PERFORM bursar.release_lease_quota_reservations(v_stale_lease.id);
-
-        UPDATE bursar.credit_leases
-        SET status = 'expired'
-        WHERE id = v_stale_lease.id
-          AND status = 'active';
-    END LOOP;
 
     -- Idempotency describes only caller input. Derived plan policy is persisted
     -- on the lease, but must not turn a retry into a conflict after activation
@@ -1232,6 +1209,57 @@ BEGIN
         RETURN;
     END IF;
 
+    IF p_expected_revision_no IS NOT NULL THEN
+        SELECT assignment.plan_id, assignment.catalog_revision_id
+        INTO v_expected_plan, v_expected_revision
+        FROM bursar.account_plan_assignments AS assignment
+        WHERE assignment.account_id = v_account
+          AND assignment.starts_at <= clock_timestamp()
+          AND (assignment.ends_at IS NULL OR assignment.ends_at > clock_timestamp())
+        FOR SHARE;
+        IF v_expected_plan IS DISTINCT FROM p_expected_plan_id OR NOT EXISTS (
+            SELECT 1 FROM bursar.catalog_revisions AS revision
+            WHERE revision.revision_no = p_expected_revision_no
+              AND revision.id = COALESCE(v_expected_revision,
+                  (SELECT active.id FROM bursar.catalog_revisions AS active WHERE active.status = 'active'))
+        ) THEN
+            RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
+        END IF;
+    END IF;
+
+    -- Admission cannot depend on a background sweeper having run. Release all
+    -- expired holds for this account before reading allowance/quota caches;
+    -- otherwise stale rows can deny fresh work indefinitely. Account locking
+    -- serializes this cleanup with settlement, renewal, and other admissions.
+    FOR v_stale_lease IN
+        SELECT lease.*
+        FROM bursar.credit_leases AS lease
+        WHERE lease.account_id = v_account
+          AND lease.status = 'active'
+          AND lease.expires_at <= now()
+        ORDER BY lease.expires_at, lease.id
+        FOR UPDATE
+    LOOP
+        IF v_stale_lease.allowance_window_id IS NOT NULL THEN
+            UPDATE bursar.allowance_windows
+            SET reserved = reserved - v_stale_lease.reserved_allowance
+            WHERE id = v_stale_lease.allowance_window_id
+              AND reserved >= v_stale_lease.reserved_allowance;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'lease allowance expiry is inconsistent'
+                    USING ERRCODE = '23514';
+            END IF;
+        END IF;
+
+        PERFORM bursar.release_lease_quota_reservations(v_stale_lease.id);
+
+        UPDATE bursar.credit_leases
+        SET status = 'expired'
+        WHERE id = v_stale_lease.id
+          AND status = 'active';
+    END LOOP;
+
     SELECT *
     INTO v_policy
     FROM bursar.effective_subject_policy(
@@ -1266,6 +1294,7 @@ BEGIN
             RETURN;
         END IF;
         v_max_concurrent := v_policy.max_concurrent;
+        v_global_max_concurrent := v_policy.global_max_concurrent;
         v_revision := v_policy.catalog_revision_id;
         v_plan_id := v_policy.plan_id;
     ELSE
@@ -1303,6 +1332,7 @@ BEGIN
     IF v_plan_id IS NOT NULL THEN
         SELECT
             plan.allowed_operations,
+            plan.definition->'allowed_operations' AS operation_access,
             plan.credit_allowance_amount,
             plan.credit_allowance_priority,
             plan.credit_allowance_reset_unit,
@@ -1335,7 +1365,7 @@ BEGIN
             RETURN;
         END IF;
 
-        IF cardinality(v_plan.allowed_operations) > 0
+        IF COALESCE(v_plan.operation_access <> '"all"'::jsonb, true)
            AND NOT p_operation = ANY(v_plan.allowed_operations)
         THEN
             RETURN QUERY
@@ -1537,6 +1567,16 @@ BEGIN
             'active'::bursar.lease_status,
             0::numeric,
             'insufficient_headroom';
+        RETURN;
+    END IF;
+
+    IF v_global_max_concurrent IS NOT NULL
+       AND (SELECT count(*) FROM bursar.credit_leases AS lease
+            WHERE lease.account_id = v_account AND lease.status = 'active'
+              AND lease.expires_at > now()) >= v_global_max_concurrent
+    THEN
+        RETURN QUERY SELECT NULL::uuid, 'active'::bursar.lease_status,
+            0::numeric, 'max_concurrent_reached';
         RETURN;
     END IF;
 

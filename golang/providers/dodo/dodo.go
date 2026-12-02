@@ -129,6 +129,10 @@ func (p *Provider) CreateCheckoutSession(ctx context.Context, request bursar.Che
 	if err := validateCheckoutRequest(request); err != nil {
 		return bursar.CheckoutSession{}, err
 	}
+	trialDays, err := bursar.CheckoutTrialDays(request, 10000)
+	if err != nil {
+		return bursar.CheckoutSession{}, err
+	}
 	metadata := make(dodopayments.MetadataParam, len(request.Metadata)+1)
 	for key, value := range request.Metadata {
 		metadata[key] = shared.UnionString(value)
@@ -144,6 +148,9 @@ func (p *Provider) CreateCheckoutSession(ctx context.Context, request bursar.Che
 			Metadata:  dodopayments.F(metadata),
 			ReturnURL: dodopayments.F(request.SuccessURL),
 		},
+	}
+	if trialDays > 0 {
+		params.CheckoutSessionRequest.SubscriptionData = dodopayments.F(dodopayments.SubscriptionDataParam{TrialPeriodDays: dodopayments.F(trialDays)})
 	}
 	if customerID := strings.TrimSpace(request.CustomerID); customerID != "" {
 		params.CheckoutSessionRequest.Customer = dodopayments.F[dodopayments.CustomerRequestUnionParam](dodopayments.AttachExistingCustomerParam{
@@ -407,7 +414,9 @@ func (p *Provider) ListPaymentMethods(ctx context.Context, customerID string) ([
 	if err != nil {
 		return nil, err
 	}
-	response, err := p.client.Customers.GetPaymentMethods(ctx, customerID)
+	response, err := p.client.Customers.GetPaymentMethods(
+		ctx, customerID, dodopayments.CustomerGetPaymentMethodsParams{},
+	)
 	if err != nil {
 		return nil, dodoRequestError("list payment methods", err, false)
 	}
@@ -547,9 +556,10 @@ func (p *Provider) ChargeSavedPaymentMethod(ctx context.Context, params bursar.S
 	return result, nil
 }
 
-// GetInvoiceURL retrieves the invoice URL attached to a Dodo payment. The
-// pinned official SDK exposes invoice URLs through Payments.Get and exposes no
-// standalone invoice retrieval endpoint, so callers must pass a payment ID.
+// GetInvoiceURL retrieves the browser-accessible invoice URL attached to a
+// Dodo payment. Dodo's invoice retrieval endpoint returns PDF bytes and
+// requires API authentication, so this URL-valued contract uses the hosted
+// invoice URL from the payment response.
 func (p *Provider) GetInvoiceURL(ctx context.Context, paymentID string) (string, error) {
 	if p == nil || p.client == nil || p.client.Payments == nil {
 		return "", dodoUninitializedError()
@@ -565,6 +575,7 @@ func (p *Provider) GetInvoiceURL(ctx context.Context, paymentID string) (string,
 	if payment == nil {
 		return "", dodoResponseError("retrieve invoice URL", "payment")
 	}
+	//lint:ignore SA1019 Dodo's replacement endpoint returns an authenticated PDF, but this contract requires a browser-accessible URL.
 	return strings.TrimSpace(payment.InvoiceURL), nil
 }
 
@@ -603,7 +614,7 @@ func (p *Provider) ChangePlan(ctx context.Context, request bursar.ProviderPlanCh
 	if err != nil {
 		return bursar.ProviderPlanChangeResult{}, err
 	}
-	if err := p.client.Subscriptions.ChangePlan(ctx, subscriptionID, dodopayments.SubscriptionChangePlanParams{
+	if _, err := p.client.Subscriptions.ChangePlan(ctx, subscriptionID, dodopayments.SubscriptionChangePlanParams{
 		UpdateSubscriptionPlanReq: body,
 	}, dodoIdempotencyOption(request.IdempotencyKey)); err != nil {
 		return bursar.ProviderPlanChangeResult{}, dodoRequestError("change plan", err, true)

@@ -67,7 +67,7 @@ func main() {
 			result.Expressions[testCase.Name] = "error"
 			continue
 		}
-		result.Expressions[testCase.Name] = value.StringFixed(4)
+		result.Expressions[testCase.Name] = bursar.QuantizeMoney(value).StringFixed(bursar.MoneyDecimalPlaces)
 	}
 
 	for _, testCase := range configs.Cases {

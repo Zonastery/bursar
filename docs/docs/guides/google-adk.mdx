@@ -35,9 +35,9 @@ go get github.com/Zonastery/bursar/golang/integrations/googleadk/v2
 ```
 
 The Go integration is a separate optional module tested against Google ADK Go
-v2.1.0. It requires Go 1.26.5 because ADK does; the core
-`github.com/Zonastery/bursar/golang/v2` module remains compatible with Go 1.25
-and does not pull ADK into applications that do not use it.
+v2.1.0. Both the integration and core
+`github.com/Zonastery/bursar/golang/v2` module require Go 1.26.11 or newer.
+The separate integration module keeps ADK optional.
 
 ## Register the plugin
 

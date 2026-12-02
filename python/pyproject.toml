@@ -1,14 +1,15 @@
 [project]
 name = "bursar"
-version = "2.0.4"
+version = "2.1.1"
 description = "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS"
 readme = "README.md"
 license = "AGPL-3.0-only"
-# Bursar supports the two Python versions exercised by its release matrix.
-requires-python = ">=3.12,<3.14"
+license-files = ["LICENSE"]
+# Bursar supports Python 3.12 through 3.15, covered by its release matrix.
+requires-python = ">=3.12,<3.16"
 dependencies = [
     "pydantic>=2.13.4,<3",
-    "pyyaml>=6.0.3,<7",
+    "ruamel-yaml>=0.18,<0.19",
     "tenacity>=9.1.4,<10",
 ]
 keywords = [
@@ -37,6 +38,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
@@ -49,18 +52,18 @@ Changelog = "https://github.com/Zonastery/bursar/releases"
 Security = "https://github.com/Zonastery/bursar/security/policy"
 
 [build-system]
-requires = ["setuptools>=83.0.0"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build==0.13.8"]
+build-backend = "uv_build"
 
 [project.scripts]
 bursar = "bursar.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.uv.build-backend]
+source-include = ["tests/**", "scripts/**"]
 
 [project.optional-dependencies]
 stripe = [
-    "stripe>=15.5.0,<16",
+    "stripe>=16.0.0,<18",
 ]
 dodo = [
     "dodopayments[webhooks]>=1.112.0,<2",
@@ -68,11 +71,14 @@ dodo = [
 postgres = [
     "psycopg2-binary>=2.9.12",
 ]
+clickhouse = [
+    "clickhouse-connect>=0.8,<1",
+]
 s3 = [
     "boto3>=1.43.72,<2",
 ]
 google-adk = [
-    "google-adk>=2.7.0,<2.8.0",
+    "google-adk>=2.7.0,<2.15.0",
 ]
 opentelemetry = [
     "opentelemetry-api>=1.43.0,<2",
@@ -90,15 +96,12 @@ test = [
     "httpx>=0.28.1",
     "psycopg2-binary>=2.9.12",
     "pyyaml>=6.0.3",
-    "stripe>=15.5.0,<16",
+    "stripe>=16.0.0,<18",
     "dodopayments[webhooks]>=1.112.0,<2",
     "boto3>=1.43.72,<2",
-    "google-adk>=2.7.0,<2.8.0",
+    "google-adk>=2.7.0,<2.15.0",
     "opentelemetry-api>=1.43.0,<2",
 ]
-
-[tool.setuptools.package-data]
-bursar = ["sql/*.sql"]
 
 [tool.ruff]
 target-version = "py312"
@@ -238,9 +241,9 @@ test-deps = [
     "httpx>=0.28.1",
     "psycopg2-binary>=2.9.12",
     "pyyaml>=6.0.3",
-    "stripe>=15.5.0,<16",
+    "stripe>=16.0.0,<18",
     "dodopayments[webhooks]>=1.112.0,<2",
     "boto3>=1.43.72,<2",
-    "google-adk>=2.7.0,<2.8.0",
+    "google-adk>=2.7.0,<2.15.0",
     "opentelemetry-api>=1.43.0,<2",
 ]

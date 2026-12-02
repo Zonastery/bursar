@@ -70,6 +70,13 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
         topUser: "",
       }),
     };
+    await adminPool.query(
+      "SELECT bursar.begin_usage_backend_cutover($1::uuid,'clickhouse',now())",
+      [TEST_TENANT_ID],
+    );
+    await adminPool.query("SELECT bursar.finish_usage_backend_cutover($1::uuid,'clickhouse',0)", [
+      TEST_TENANT_ID,
+    ]);
     const runtime = await createBursarRuntime({
       postgres: `${DATABASE_URL!}?application_name=bursar-owned-runtime`,
       operatorPostgres: `${DATABASE_URL!}?application_name=bursar-owned-operator`,
@@ -95,12 +102,12 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
       await expect(
         runtime.bursar.credits.getLedgerEntry(UNKNOWN_SUBJECT_ID, UNKNOWN_SUBJECT_ID),
       ).resolves.toBeNull();
-      await expect(runtime.bursar.credits.getAvailable(UNKNOWN_SUBJECT_ID)).resolves.toMatchObject({
-        userId: UNKNOWN_SUBJECT_ID,
-        balance: new Decimal(0),
-        reserved: new Decimal(0),
-        available: new Decimal(0),
-      });
+      const available = await runtime.bursar.credits.getAvailable(UNKNOWN_SUBJECT_ID);
+      expect(available.userId).toBe(UNKNOWN_SUBJECT_ID);
+      for (const amount of [available.balance, available.reserved, available.available]) {
+        expect(amount).toBeInstanceOf(Decimal);
+        expect(amount.toString()).toBe("0");
+      }
     } finally {
       const firstClose = runtime.close();
       expect(runtime.close()).toBe(firstClose);

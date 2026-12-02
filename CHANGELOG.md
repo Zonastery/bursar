@@ -6,7 +6,108 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 2.0.4](https://github.com/Zonastery/bursar/compare/v2.0.4...HEAD).
+See the [comparison with 2.1.1](https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD).
+
+### Changed
+
+- Reject duplicate pricing definitions and invalid rollout fields. Usage
+  operations must match the operation specified for a reservation or
+  affordability check.
+- Publish the exact npm tarball and Python wheel exercised by package smoke,
+  together with the source distribution from which the wheel was built. Release
+  recovery runs the checks against the original tag.
+- Priced personal and team receipt metadata uses canonical decimal text for measures, fixed
+  six-place totals, and retains boolean dimension types. String dimensions remain
+  distinct from numeric dimensions.
+
+### Fixed
+
+- Preserve free team receipts and reserved credit buckets, correct ledger
+  pagination, and retain decimal precision when reading monetary values.
+- Reject stale priced writes in the JavaScript, Python, and Go SDKs and reprice once where
+  possible. This covers immediate deductions, metric reservations, usage
+  recording, and team operations.
+
+### Database rollout
+
+- Baseline SQL migrations have changed, including their checksums. Use a fresh
+  Bursar schema or plan a separate upgrade for existing installations. Do not
+  reapply the revised baseline to an existing schema.
+
+## [2.1.1] - 2026-11-28
+
+### Fixed
+
+- Use the winning checkout's catalog revision and billed account for payment
+  settlement, including when the original offer has been retired.
+- Preserve auto-recharge enrollments across catalog updates and use the same
+  active limits for status and charging.
+- Report YAML validation errors for the right offer and infer a single rate
+  card for both omitted and null values.
+
+### Changed
+
+- Filter storefront offers by provider environment, availability dates, and
+  trusted region.
+- Publish the verified npm tarball and support resuming npm publication from
+  the original release tag after a partial publish.
+
+### Database rollout
+
+- This release updates the original PostgreSQL migrations for a fresh Bursar
+  schema. Existing installations with earlier migration checksums need a
+  separate upgrade plan.
+
+## [2.1.0] - 2026-11-27
+
+### Added
+
+- Added a unified version 1 pricing configuration model with consistent
+  authoring and validation across the Python, JavaScript, and Go SDKs.
+- Added guarded usage-storage cutover and bounded storage maintenance paths.
+
+### Changed
+
+- Simplified catalog and storage contracts across SDKs and updated the original
+  PostgreSQL migrations in place.
+- Aligned provider adapters and maintenance jobs with the canonical catalog
+  and tenant-scoped database contracts.
+
+### Fixed
+
+- Hardened cross-SDK catalog round trips, provider checkout handling, and
+  maintenance behavior.
+
+## [2.0.6] - 2026-11-17
+
+### Changed
+
+- Synchronized Python, JavaScript, telemetry, and Google ADK Go dependency
+  versions for this patch release. No public API changes.
+
+## [2.0.5] - 2026-11-16
+
+### Added
+
+- Added the Bursar web service foundation, a Go HTTP service for hosted
+  deployments.
+
+### Changed
+
+- Upgraded the Python SDK dependency and development-dependency sets to their
+  latest stable releases, including Stripe 17 and Google ADK 2.14. The optional
+  Stripe extra now requires `stripe>=16,<18` for Checkout
+  `allowed_payment_method_types`, and the Google ADK extra supports
+  `google-adk>=2.7,<2.15`.
+- Upgraded the JavaScript and Go SDK dependency sets and pinned the Bun
+  toolchain to 1.4.0.
+
+### Fixed
+
+- Restored the repository CI gates so generated pricing schemas, generated
+  TypeScript declarations, and lint tooling are verified on every change.
+- Regenerated the JavaScript pricing configuration types so they match the
+  shared JSON Schema exactly.
 
 ## [2.0.4] - 2026-08-21
 
@@ -129,6 +230,11 @@ See the [comparison with 2.0.4](https://github.com/Zonastery/bursar/compare/v2.0
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/Zonastery/bursar/compare/v2.1.0...v2.1.1
+[2.1.0]: https://github.com/Zonastery/bursar/compare/v2.0.6...v2.1.0
+[2.0.6]: https://github.com/Zonastery/bursar/compare/v2.0.5...v2.0.6
+[2.0.5]: https://github.com/Zonastery/bursar/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/Zonastery/bursar/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/Zonastery/bursar/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/Zonastery/bursar/compare/v2.0.1...v2.0.2

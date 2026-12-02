@@ -57,11 +57,15 @@ double-applying.
 ## Metered charging
 
 `deduct(userId, metrics, options)` prices a
-`UsageMetrics` event with the active pricing engine and charges the cost in
-one atomic, idempotency-keyed transaction. The idempotency key is **the**
-replay guard for metered usage: the same key returns the same
-`DeductionResult` instead of double-charging, so every replayable mutation
-requires the caller to supply a stable key.
+`UsageMetrics` event with the applicable pricing engine and charges the cost in
+an atomic, idempotency-keyed transaction. Supply a stable key to prevent a
+second charge. A replay returns the original `DeductionResult` when the priced
+request is unchanged. Bursar prices metrics before looking up the receipt.
+A rate change can cause an `IdempotencyConflictError` even with the same
+metrics. Removing the operation can cause pricing to fail before receipt lookup.
+The same qualification applies to metric reservations and `recordUsage`.
+Retain the original receipt when it is needed after catalog changes. If a quote
+changes before admission, Bursar refreshes it and retries once with the same key.
 
 ```ts
 const result = await bursar.credits.deduct(
@@ -221,10 +225,20 @@ that omit them reject with `CapabilityNotSupportedError`.
 Team management is a store-level capability: `createTeam`, `getTeamBalance`,
 `addTeamMember`, `removeTeamMember`, and `listTeamMembers` live on the
 `CreditStore` (call them on your store object), while
-`bursar.credits.deductTeam` charges the shared pool through the facade.
+`bursar.credits.deductTeam` charges the shared pool through the facade. Each
+new request requires active membership, including free usage. Free usage records
+a replay-safe receipt without moving credits or creating a ledger entry, so its
+successful result has a null `entryId`. Retrying the same key and request returns
+the original balance. Changing the request with that key is rejected. A prior
+receipt can still be replayed after membership is removed. The key identifies the
+priced request, including its calculated amount and breakdown. If the member's
+rate changes before a retry, the same metrics can produce a conflict. An
+operation removed from pricing can fail before the receipt is consulted.
 
 ```ts
-await store.createTeam(teamId, { displayName: "Acme" });
+const { teamId } = await store.createTeam(ownerId, "Acme", {
+  idempotencyKey: "team:create:acme",
+});
 await store.addTeamMember(teamId, userId);
 await bursar.credits.deductTeam(
   teamId,

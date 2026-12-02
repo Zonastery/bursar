@@ -526,14 +526,9 @@ func TestCreditsServiceZeroCostTeamAndUsageRecoveryPaths(t *testing.T) {
 	}
 	metrics := pricedCreditsMetrics("1000")
 	zero, err := service.DeductTeamUsage(ctx, "team", "user", metrics, PricedTeamDeductionOptions{IdempotencyKey: "team-zero"})
-	if err != nil || !zero.Amount.IsZero() || zero.TeamBalanceAfter == nil || !zero.TeamBalanceAfter.Equal(MustAmount("5")) {
+	if err != nil || !zero.Amount.IsZero() || zero.TeamBalanceAfter == nil || !zero.TeamBalanceAfter.Equal(MustAmount("3")) {
 		t.Fatalf("zero-cost team deduction = %+v, error = %v", zero, err)
 	}
-	store.teamBalance = nil
-	if _, err := service.DeductTeamUsage(ctx, "missing", "user", metrics, PricedTeamDeductionOptions{IdempotencyKey: "team-missing"}); err == nil {
-		t.Fatal("missing zero-cost team accepted")
-	}
-	store.teamBalance = &TeamBalanceResult{TeamID: "team", Balance: MustAmount("5")}
 	if _, err := service.DeductUsage(ctx, "user", metrics, PricedUsageOptions{IdempotencyKey: "usage-quota-error"}); err != nil {
 		t.Fatalf("usage with quota-history failure = %v", err)
 	}

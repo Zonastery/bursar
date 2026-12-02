@@ -395,10 +395,10 @@ describe("ClickHouseUsageStore hardening", () => {
               feature: "chat",
               model: "gpt",
               region: null,
-              event_at: "2026-07-29 12:00:00.123456",
+              event_at_text: "2026-07-29 12:00:00.123456",
               idempotency_key: "usage:42",
               metadata: null,
-              created_at: "2026-07-29 12:00:01.123456",
+              created_at_text: "2026-07-29 12:00:01.123456",
             },
             {
               usage_id: "00000000-0000-0000-0000-000000000041",
@@ -412,10 +412,10 @@ describe("ClickHouseUsageStore hardening", () => {
               feature: null,
               model: null,
               region: "in",
-              event_at: "2026-07-28 12:00:00",
+              event_at_text: "2026-07-28 12:00:00",
               idempotency_key: "usage:41",
               metadata: '{"source":"test"}',
-              created_at: "2026-07-28 12:00:01",
+              created_at_text: "2026-07-28 12:00:01",
             },
           ];
         } else if (query.includes("active_users")) {
@@ -439,22 +439,30 @@ describe("ClickHouseUsageStore hardening", () => {
     const start = new Date("2026-07-28T00:00:00.000Z");
     const end = new Date("2026-07-30T00:00:00.000Z");
 
-    await expect(store.spendByUser(start, end)).resolves.toMatchObject([
-      { userId: TENANT_ID, totalSpend: new Decimal("12.5"), entryCount: 1 },
+    const users = await store.spendByUser(start, end);
+    expect(users).toMatchObject([
+      { userId: TENANT_ID, totalSpend: expect.any(Decimal), entryCount: 1 },
     ]);
-    await expect(store.spendByModel(start, end)).resolves.toMatchObject([
-      { model: "gpt", totalSpend: new Decimal("12.5"), entryCount: 1 },
+    expect(users[0]?.totalSpend.toString()).toBe("12.5");
+    const models = await store.spendByModel(start, end);
+    expect(models).toMatchObject([
+      { model: "gpt", totalSpend: expect.any(Decimal), entryCount: 1 },
     ]);
+    expect(models[0]?.totalSpend.toString()).toBe("12.5");
     await expect(store.topUsers(1, start, end)).resolves.toHaveLength(1);
-    await expect(store.dailySpend(start, end)).resolves.toMatchObject([
-      { date: "2026-07-29", totalSpend: new Decimal("12.5"), entryCount: 1 },
+    const daily = await store.dailySpend(start, end);
+    expect(daily).toMatchObject([
+      { date: "2026-07-29", totalSpend: expect.any(Decimal), entryCount: 1 },
     ]);
-    await expect(store.aggregateStats(start, end)).resolves.toMatchObject({
-      totalCreditsConsumed: new Decimal("12.5"),
+    expect(daily[0]?.totalSpend.toString()).toBe("12.5");
+    const aggregate = await store.aggregateStats(start, end);
+    expect(aggregate).toMatchObject({
+      totalCreditsConsumed: expect.any(Decimal),
       activeUsers: 1,
       topModel: "gpt",
       topUser: TENANT_ID,
     });
+    expect(aggregate.totalCreditsConsumed.toString()).toBe("12.5");
     await expect(
       store.listUsageCharges("00000000-0000-0000-0000-000000000007", {
         limit: 1,
