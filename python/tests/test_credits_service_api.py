@@ -17,6 +17,14 @@ from bursar.credits.service_types import (
 )
 from bursar.credits.types import SetUserPlanResult
 from bursar.engine import PricingEngine
+from bursar.errors import (
+    CapReachedError,
+    IdempotencyConflictError,
+    InsufficientCreditsError,
+    LeaseNotFoundError,
+    OperationNotAllowedError,
+    StoreError,
+)
 from bursar.metrics import UsageMetrics
 
 CONFIG = {
@@ -286,7 +294,6 @@ def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:
 
 def test_team_pricing_retries_stale_quote_with_new_assignment() -> None:
     from bursar.credits.types import TeamDeductionResult
-    from bursar.errors import StoreError
 
     plans = [SimpleNamespace(plan_id="old", rate_card="standard"), SimpleNamespace(plan_id="new", rate_card="standard")]
     engine = PricingEngine.from_dict(CONFIG)
@@ -328,7 +335,6 @@ def test_flat_job_rebuilds_measures_after_stale_quote() -> None:
     import copy
 
     from bursar.credits.types import DeductionResult
-    from bursar.errors import StoreError
 
     original = copy.deepcopy(CONFIG)
     original["pricing"]["operations"]["completion"]["measures"] = {"jobs": {"unit": "job"}}
@@ -366,7 +372,6 @@ def test_flat_job_rebuilds_measures_after_stale_quote() -> None:
 
 def test_repeated_stale_quote_surfaces_retryable_typed_conflict() -> None:
     from bursar import StaleQuoteError
-    from bursar.errors import StoreError
 
     service = _service(SimpleNamespace())
     action = MagicMock(side_effect=StoreError("stale", details={"sql_state": "PZ003"}))
@@ -425,7 +430,6 @@ def test_personal_deduction_sends_canonical_rated_request() -> None:
 
 def test_planless_pricing_snapshot_reuses_catalog_and_refreshes_after_stale_quote() -> None:
     from bursar.credits.types import CatalogRevision
-    from bursar.errors import StoreError
 
     plan = SimpleNamespace(plan_id=None, catalog_version=None, rate_card="standard")
     revisions = [
@@ -484,16 +488,15 @@ def test_caller_engine_is_reused_with_custom_store_without_second_plan_read() ->
 @pytest.mark.parametrize(
     ("code", "exception"),
     [
-        ("member_spend_cap_exceeded", "CapReachedError"),
-        ("idempotency_conflict", "IdempotencyConflictError"),
-        ("not_team_member", "OperationNotAllowedError"),
-        ("insufficient_credits", "InsufficientCreditsError"),
-        ("insufficient_headroom", "InsufficientCreditsError"),
-        ("unexpected_failure", "StoreError"),
+        ("member_spend_cap_exceeded", CapReachedError),
+        ("idempotency_conflict", IdempotencyConflictError),
+        ("not_team_member", OperationNotAllowedError),
+        ("insufficient_credits", InsufficientCreditsError),
+        ("insufficient_headroom", InsufficientCreditsError),
+        ("unexpected_failure", StoreError),
     ],
 )
-def test_team_denials_raise_the_matching_public_error(code: str, exception: str) -> None:
-    import bursar.errors as errors
+def test_team_denials_raise_the_matching_public_error(code: str, exception: type[Exception]) -> None:
 
     engine = PricingEngine.from_dict(CONFIG)
     store = SimpleNamespace(deduct_team=MagicMock(return_value=SimpleNamespace(error=code)))
@@ -502,7 +505,7 @@ def test_team_denials_raise_the_matching_public_error(code: str, exception: str)
     service._pricing_snapshot = MagicMock(  # type: ignore[method-assign]
         return_value=(SimpleNamespace(plan_id=None, rate_card="standard"), engine, 1)
     )
-    with pytest.raises(getattr(errors, exception)):
+    with pytest.raises(exception):
         service.deduct_team(
             "team", "user", UsageMetrics(operation="completion", measures={"tokens": 1}), idempotency_key="denied"
         )
@@ -510,7 +513,6 @@ def test_team_denials_raise_the_matching_public_error(code: str, exception: str)
 
 
 def test_team_success_without_committed_balance_is_rejected() -> None:
-    from bursar.errors import StoreError
 
     engine = PricingEngine.from_dict(CONFIG)
     store = SimpleNamespace(deduct_team=MagicMock(return_value=SimpleNamespace(error=None, team_balance_after=None)))
@@ -549,7 +551,6 @@ def test_lease_pricing_uses_admission_revision_and_rate_card() -> None:
 
 def test_lease_pricing_rejects_missing_and_mismatched_context() -> None:
     from bursar.credits.types import LeasePricingContext
-    from bursar.errors import LeaseNotFoundError
 
     store = SimpleNamespace(get_lease_pricing_context=MagicMock(return_value=None))
     service = _service(store)

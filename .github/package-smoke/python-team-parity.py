@@ -2,25 +2,27 @@
 
 import os
 from decimal import Decimal
-from bursar.credits.postgres.store import PostgresStore
+
 from bursar import Bursar, IdempotencyConflictError, OperationNotAllowedError
+from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.types import CreditMetadata
 from bursar.metrics import UsageMetrics
 
-store = PostgresStore(
+with PostgresStore(
     os.environ["DATABASE_URL"],
     tenant_id=os.environ["BURSAR_TENANT_ID"],
     provider_environment="test",
-)
-try:
+) as store:
     sdk = Bursar(credit_store=store)
     sdk.load_catalog()
     phase = os.environ["PARITY_PHASE"]
     metrics = UsageMetrics(
-        operation="completion_alternate" if phase == "conflict_operation" else "completion",
+        operation="completion_alternate"
+        if phase == "conflict_operation"
+        else "completion",
         measures={
             "tokens": Decimal(phase == "paid"),
-            "large": Decimal("9007199254740993"),
+            "large": Decimal(9007199254740993),
             "fraction": Decimal("1.24" if phase == "conflict" else "1.23"),
         },
         dimensions={"enabled": True},
@@ -37,7 +39,9 @@ try:
     try:
         result = sdk.credits.deduct_team(
             os.environ["TEAM_ID"],
-            os.environ["OTHER_MEMBER_ID"] if phase == "conflict_member" else os.environ["MEMBER_ID"],
+            os.environ["OTHER_MEMBER_ID"]
+            if phase == "conflict_member"
+            else os.environ["MEMBER_ID"],
             metrics,
             idempotency_key=key,
             metadata=CreditMetadata(
@@ -66,5 +70,3 @@ try:
         assert result.idempotent == (os.environ["EXPECT_REPLAY"] == "1")
         assert result.amount == Decimal(1 if phase == "paid" else 0)
         assert result.team_balance_after == Decimal(4 if phase == "paid" else 5)
-finally:
-    store.close()

@@ -7,19 +7,26 @@ from decimal import Decimal
 from pathlib import Path
 
 import psycopg2
-
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service import CreditsService
 
 if len(sys.argv) != 3:
     raise SystemExit("usage: personal-parity.py <javascript-script> <go-executable>")
 user = "00000000-0000-4000-8000-000000000293"
-store = PostgresStore(os.environ["DATABASE_URL"], tenant_id=os.environ["BURSAR_TENANT_ID"], provider_environment="test")
-try:
+with PostgresStore(
+    os.environ["DATABASE_URL"],
+    tenant_id=os.environ["BURSAR_TENANT_ID"],
+    provider_environment="test",
+) as store:
     service = CreditsService(store=store)
-    service.add_credits(user, Decimal("10"), entry_type="purchase", idempotency_key="personal:fund")
+    service.add_credits(
+        user, Decimal(10), entry_type="purchase", idempotency_key="personal:fund"
+    )
     commands = {
-        "python": [sys.executable, str(Path(__file__).with_name("python-personal-parity.py"))],
+        "python": [
+            sys.executable,
+            str(Path(__file__).with_name("python-personal-parity.py")),
+        ],
         "javascript": ["node", str(Path(sys.argv[1]).resolve())],
         "go": [str(Path(sys.argv[2]).resolve())],
     }
@@ -27,7 +34,9 @@ try:
 
     def call(language, phase, replay=False):
         subprocess.run(
-            commands[language], check=True, env=dict(env, PARITY_PHASE=phase, EXPECT_REPLAY="1" if replay else "0")
+            commands[language],
+            check=True,
+            env=dict(env, PARITY_PHASE=phase, EXPECT_REPLAY="1" if replay else "0"),
         )
 
     call("python", "debit")
@@ -39,7 +48,10 @@ try:
     for language in ("python", "go"):
         call(language, "record", True)
     call("go", "reserve")
-    with psycopg2.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
+    with (
+        psycopg2.connect(os.environ["DATABASE_URL"]) as connection,
+        connection.cursor() as cursor,
+    ):
         cursor.execute(
             """
             SELECT id FROM bursar.credit_leases
@@ -53,8 +65,11 @@ try:
     call("javascript", "settle")
     for language in ("python", "go"):
         call(language, "settle", True)
-    assert service.get_balance(user).balance == Decimal("8")
-    with psycopg2.connect(os.environ["DATABASE_URL"]) as connection, connection.cursor() as cursor:
+    assert service.get_balance(user).balance == Decimal(8)
+    with (
+        psycopg2.connect(os.environ["DATABASE_URL"]) as connection,
+        connection.cursor() as cursor,
+    ):
         cursor.execute(
             """
             SELECT idempotency_key, requested, charged, billing_disposition
@@ -72,5 +87,3 @@ try:
             ("personal:record", Decimal(1), Decimal(0), "record_only"),
             ("personal:settle", Decimal(1), Decimal(1), "billable"),
         ], rows
-finally:
-    store.close()

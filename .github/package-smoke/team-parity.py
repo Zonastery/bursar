@@ -19,16 +19,19 @@ other_member = "00000000-0000-4000-8000-000000000294"
 fixture_dir = Path(__file__).resolve().parent
 if len(sys.argv) != 3:
     raise SystemExit("usage: team-parity.py <javascript-script> <go-executable>")
-store = PostgresStore(
+with PostgresStore(
     os.environ["DATABASE_URL"],
     tenant_id=os.environ["BURSAR_TENANT_ID"],
     provider_environment="test",
-)
-try:
-    team = store.create_team(owner, "Mixed SDK team", Decimal("5"), idempotency_key="parity:team")
+) as store:
+    team = store.create_team(
+        owner, "Mixed SDK team", Decimal(5), idempotency_key="parity:team"
+    )
     store.add_team_member(team.team_id, member)
     store.add_team_member(team.team_id, other_member)
-    env = dict(os.environ, TEAM_ID=team.team_id, MEMBER_ID=member, OTHER_MEMBER_ID=other_member)
+    env = dict(
+        os.environ, TEAM_ID=team.team_id, MEMBER_ID=member, OTHER_MEMBER_ID=other_member
+    )
     commands = {
         "python": [sys.executable, str(fixture_dir / "python-team-parity.py")],
         "javascript": ["node", str(Path(sys.argv[1]).resolve())],
@@ -60,7 +63,7 @@ try:
     for language in commands:
         call(language, "free", True)
         call(language, "denied")
-    assert store.get_team_balance(team.team_id).balance == Decimal("4")
+    assert store.get_team_balance(team.team_id).balance == Decimal(4)
     with (
         psycopg2.connect(os.environ["DATABASE_URL"]) as connection,
         connection.cursor() as cursor,
@@ -73,8 +76,13 @@ try:
         assert len(rows) == 3, rows
         free, jsfree, paid = rows
         assert free[:3] == ("parity:free", Decimal(0), Decimal(5)) and free[3] is None
-        assert jsfree[:3] == ("parity:js-free", Decimal(0), Decimal(5)) and jsfree[3] is None
-        assert paid[:3] == ("parity:paid", Decimal(1), Decimal(4)) and paid[3] is not None
+        assert (
+            jsfree[:3] == ("parity:js-free", Decimal(0), Decimal(5))
+            and jsfree[3] is None
+        )
+        assert (
+            paid[:3] == ("parity:paid", Decimal(1), Decimal(4)) and paid[3] is not None
+        )
         expected = {
             "operation": "completion",
             "measures": {
@@ -109,5 +117,3 @@ try:
             (team.team_id,),
         )
         assert cursor.fetchone() == (1, Decimal(-1))
-finally:
-    store.close()
