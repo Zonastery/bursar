@@ -699,11 +699,23 @@ def test_only_explicit_bursar_context_selects_a_tenant(
             cursor.execute("SELECT bursar.current_tenant_id()")
             assert cursor.fetchone() == (None,)
             cursor.execute("SET ROLE bursar_client")
-            cursor.execute(
-                "SELECT balance FROM bursar.get_credit_state(%s)",
-                (SHARED_SUBJECT_ID,),
-            )
-            assert cursor.fetchone() is None
+            # RLS may filter the absent tenant before evaluating the provider
+            # environment guard. Either outcome must deny access to host data.
+            cursor.execute("SAVEPOINT missing_context_read")
+            read_error = None
+            try:
+                cursor.execute(
+                    "SELECT balance FROM bursar.get_credit_state(%s)",
+                    (SHARED_SUBJECT_ID,),
+                )
+                assert cursor.fetchone() is None
+            except psycopg2.errors.InvalidParameterValue as exc:
+                read_error = exc
+            finally:
+                cursor.execute("ROLLBACK TO SAVEPOINT missing_context_read")
+            if read_error is not None:
+                assert read_error.pgcode == "22023"
+                assert "bursar provider environment is required" in str(read_error)
             with pytest.raises(psycopg2.Error) as exc_info:
                 cursor.execute(
                     """
