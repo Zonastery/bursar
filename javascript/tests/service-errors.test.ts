@@ -6,6 +6,7 @@ import {
   ConcurrencyLimitError,
   ConfigError,
   FeatureNotEntitledError,
+  IdempotencyConflictError,
   InsufficientCreditsError,
   LeaseExpiredError,
   LeaseNotFoundError,
@@ -16,6 +17,7 @@ import {
 
 describe("raiseLeaseError", () => {
   const cases = [
+    ["idempotency_conflict", IdempotencyConflictError],
     ["max_concurrent_reached", ConcurrencyLimitError],
     ["quota_exceeded", QuotaExceededError],
     ["feature_not_entitled", FeatureNotEntitledError],
@@ -26,6 +28,7 @@ describe("raiseLeaseError", () => {
     ["missing_lease", LeaseNotFoundError],
     ["released_lease", LeaseNotFoundError],
     ["settled_lease", LeaseNotFoundError],
+    ["settling_lease", LeaseNotFoundError],
     ["missing_quota_measure", ConfigError],
     ["invalid_measure", ConfigError],
     ["invalid_request", RangeError],
@@ -45,6 +48,7 @@ describe("raiseLeaseError", () => {
 
 describe("raiseDeductError", () => {
   const cases = [
+    ["idempotency_conflict", IdempotencyConflictError],
     ["quota_exceeded", QuotaExceededError],
     ["feature_not_entitled", FeatureNotEntitledError],
     ["operation_not_allowed", OperationNotAllowedError],

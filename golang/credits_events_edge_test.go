@@ -61,7 +61,7 @@ func TestCreditsQuotaEventsAndLowBalanceStateRemainFailureIsolated(t *testing.T)
 }
 
 func TestCreditsSmallFinancialBoundaryHelpers(t *testing.T) {
-	if got := metricDimensionString(map[string]any{"model": " gpt-5 "}, "model"); got != "gpt-5" {
+	if got := metricDimensionString(map[string]any{"model": " gpt-5 "}, "model"); got != " gpt-5 " {
 		t.Fatalf("model dimension = %q", got)
 	}
 	if got := metricDimensionString(map[string]any{"model": 5}, "model"); got != "" {

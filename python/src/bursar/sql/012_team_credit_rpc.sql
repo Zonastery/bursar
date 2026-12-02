@@ -18,7 +18,9 @@ CREATE FUNCTION bursar.deduct_team(
     p_amount numeric,
     p_idempotency_key text,
     p_operation text DEFAULT 'team_usage',
-    p_metadata jsonb DEFAULT '{}'::jsonb
+    p_metadata jsonb DEFAULT '{}'::jsonb,
+    p_expected_plan_id uuid DEFAULT NULL,
+    p_expected_revision_no bigint DEFAULT NULL
 )
 RETURNS TABLE (
     entry_id uuid,
@@ -39,14 +41,21 @@ DECLARE
     v_result record;
     v_spent numeric;
     v_digest bytea;
+    v_balance numeric;
+    v_entry uuid;
+    v_plan uuid;
+    v_revision uuid;
+    v_admission_at timestamptz;
+    v_negative_amount boolean;
 BEGIN
+    v_negative_amount := p_amount < 0;
     p_amount := round(p_amount, 6);
 
     IF p_team_id IS NULL
        OR p_subject_id IS NULL
        OR p_amount IS NULL
        OR NOT bursar.is_credit_numeric(p_amount)
-       OR p_amount <= 0
+       OR v_negative_amount
        OR NOT bursar.is_nonempty_text(p_idempotency_key)
        OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
        OR NOT bursar.is_nonempty_text(p_operation)
@@ -126,11 +135,9 @@ BEGIN
                 p_team_id,
                 v_existing.subject_id,
                 v_existing.amount::numeric,
-                ledger.balance_after::numeric,
+                v_existing.balance_after::numeric,
                 true,
-                NULL::text
-            FROM bursar.credit_ledger_entries AS ledger
-            WHERE ledger.id = v_existing.ledger_entry_id;
+                NULL::text;
         END IF;
         RETURN;
     END IF;
@@ -156,6 +163,28 @@ BEGIN
         RETURN;
     END IF;
 
+    IF p_expected_revision_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+        ));
+        v_admission_at := clock_timestamp();
+        SELECT assignment.plan_id, assignment.catalog_revision_id
+        INTO v_plan, v_revision
+        FROM bursar.account_plan_assignments AS assignment
+        JOIN bursar.credit_accounts AS account ON account.id = assignment.account_id
+        WHERE account.subject_id = p_subject_id AND account.account_kind = 'personal'
+          AND assignment.starts_at <= v_admission_at
+          AND (assignment.ends_at IS NULL OR assignment.ends_at > v_admission_at);
+        IF v_plan IS DISTINCT FROM p_expected_plan_id OR NOT EXISTS (
+            SELECT 1 FROM bursar.catalog_revisions AS revision
+            WHERE revision.revision_no = p_expected_revision_no
+              AND revision.id = COALESCE(v_revision,
+                  (SELECT active.id FROM bursar.catalog_revisions AS active WHERE active.status = 'active'))
+        ) THEN
+            RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
+        END IF;
+    END IF;
+
     IF v_member.spend_cap IS NOT NULL THEN
         SELECT COALESCE(sum(team_usage.amount), 0)
         INTO v_spent
@@ -177,36 +206,48 @@ BEGIN
         END IF;
     END IF;
 
-    SELECT *
-    INTO v_result
-    FROM bursar.post_credit_account(
-        (
-            SELECT account.id
-            FROM bursar.credit_teams AS team
-            JOIN bursar.credit_accounts AS account
-              ON account.subject_id = team.subject_id
-             AND account.account_kind = 'team'
-            WHERE team.id = p_team_id
-        ),
-        'usage',
-        -p_amount,
-        p_operation,
-        p_idempotency_key,
-        COALESCE(p_metadata, '{}'::jsonb)
-            || jsonb_build_object('actor_subject_id', p_subject_id)
-    );
+    IF p_amount = 0 THEN
+        SELECT account.balance INTO v_balance
+        FROM bursar.credit_teams AS team
+        JOIN bursar.credit_accounts AS account
+          ON account.subject_id = team.subject_id AND account.account_kind = 'team'
+        WHERE team.id = p_team_id
+        FOR UPDATE OF account;
+    ELSE
+        SELECT *
+        INTO v_result
+        FROM bursar.post_credit_account(
+            (
+                SELECT account.id
+                FROM bursar.credit_teams AS team
+                JOIN bursar.credit_accounts AS account
+                  ON account.subject_id = team.subject_id
+                 AND account.account_kind = 'team'
+                WHERE team.id = p_team_id
+            ),
+            'usage',
+            -p_amount,
+            p_operation,
+            p_idempotency_key,
+            COALESCE(p_metadata, '{}'::jsonb)
+                || jsonb_build_object('actor_subject_id', p_subject_id)
+        );
 
-    IF v_result.error_code IS NOT NULL THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            p_team_id,
-            p_subject_id,
-            0::numeric,
-            v_result.balance_after,
-            false,
-            v_result.error_code;
-        RETURN;
+        IF v_result.error_code IS NOT NULL THEN
+            RETURN QUERY
+            SELECT
+                NULL::uuid,
+                p_team_id,
+                p_subject_id,
+                0::numeric,
+                v_result.balance_after,
+                false,
+                v_result.error_code;
+            RETURN;
+        END IF;
+
+        v_balance := v_result.balance_after;
+        v_entry := v_result.entry_id;
     END IF;
 
     INSERT INTO bursar.credit_team_usage_charges(
@@ -215,6 +256,7 @@ BEGIN
         ledger_entry_id,
         operation,
         amount,
+        balance_after,
         metadata,
         idempotency_key,
         request_digest
@@ -222,9 +264,10 @@ BEGIN
     VALUES(
         p_team_id,
         p_subject_id,
-        v_result.entry_id,
+        v_entry,
         p_operation,
         p_amount,
+        v_balance,
         COALESCE(p_metadata, '{}'::jsonb),
         p_idempotency_key,
         v_digest
@@ -232,12 +275,12 @@ BEGIN
 
     RETURN QUERY
     SELECT
-        v_result.entry_id,
+        v_entry,
         p_team_id,
         p_subject_id,
         p_amount,
-        v_result.balance_after,
-        v_result.replayed,
+        v_balance,
+        false,
         NULL::text;
 END
 $$;

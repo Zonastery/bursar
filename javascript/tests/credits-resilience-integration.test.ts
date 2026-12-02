@@ -115,13 +115,13 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
       mutationClient.release();
     }
 
-    await expect(credits.getBalance(EXPIRING_USER_ID)).resolves.toMatchObject({
-      balance: new Decimal(0),
-    });
+    const expiredBalance = await credits.getBalance(EXPIRING_USER_ID);
+    expect(expiredBalance.balance).toBeInstanceOf(Decimal);
+    expect(expiredBalance.balance.toString()).toBe("0");
     expect(events).toEqual(["expired"]);
-    await expect(credits.getBalance(EXPIRING_USER_ID)).resolves.toMatchObject({
-      balance: new Decimal(0),
-    });
+    const repeatedBalance = await credits.getBalance(EXPIRING_USER_ID);
+    expect(repeatedBalance.balance).toBeInstanceOf(Decimal);
+    expect(repeatedBalance.balance.toString()).toBe("0");
     expect(events).toEqual(["expired"]);
   });
 

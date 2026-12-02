@@ -1,25 +1,25 @@
 import { Decimal } from "decimal.js";
+import { PricingDecimal, pricingDecimal } from "../../pricing-decimal.js";
 
 import { StoreError } from "../../errors.js";
 import { isJsonObject, type JsonObject, type PostgresValue } from "../../shared/json.js";
 import type { LedgerEntryRow, UsageChargeRow } from "./repositories/analytics.js";
 import type { CatalogRevision, LedgerEntry, UsageCharge } from "../types/index.js";
 
-export const ZERO = new Decimal(0);
+export const ZERO = new PricingDecimal(0);
 
 export function decimalValue(value: PostgresValue | undefined): Decimal {
   if (
     value === null ||
     value === undefined ||
-    value instanceof Date ||
-    value instanceof Uint8Array
+    (typeof value !== "string" && !(value instanceof Decimal))
   ) {
     throw new StoreError("PostgreSQL returned a missing or invalid Decimal value", {
       details: { valueType: "non-scalar" },
     });
   }
   try {
-    const parsed = value instanceof Decimal ? value : new Decimal(String(value));
+    const parsed = pricingDecimal(value);
     if (!parsed.isFinite()) {
       throw new Error("Decimal value must be finite");
     }

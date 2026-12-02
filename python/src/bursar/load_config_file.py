@@ -6,32 +6,63 @@ Loads a Bursar configuration from a JSON or YAML file.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
-import yaml
+from ruamel.yaml import YAML
+from ruamel.yaml.composer import Composer
+from ruamel.yaml.constructor import SafeConstructor
+from ruamel.yaml.error import YAMLError
+from ruamel.yaml.events import AliasEvent
+from ruamel.yaml.resolver import VersionedResolver
 
 from bursar.errors import ConfigError
 
 
-class _StrictYamlLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects ambiguous duplicate mapping keys."""
+class _NoAliasComposer(Composer):
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.parser.check_event(AliasEvent):
+            raise ValueError("YAML aliases are not supported")
+        return super().compose_node(parent, index)
 
 
-def _construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise yaml.YAMLError(f"duplicate key: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+class _StringKeyConstructor(SafeConstructor):
+    def construct_mapping(self, node: Any, deep: bool = False) -> Any:
+        if any(key.tag != "tag:yaml.org,2002:str" for key, _ in node.value):
+            raise ValueError("YAML configuration keys must be strings")
+        return super().construct_mapping(node, deep=deep)
 
 
-_StrictYamlLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_mapping,
-)
+class _CoreResolver(VersionedResolver):
+    @property
+    def versioned_resolver(self) -> Any:
+        # ruamel also enables the optional timestamp tag; YAML core leaves
+        # unquoted dates as strings, matching the other SDKs.
+        return {
+            key: [(tag, pattern) for tag, pattern in values if tag != "tag:yaml.org,2002:timestamp"]
+            for key, values in super().versioned_resolver.items()
+        }
+
+
+def _reject_yaml_version_directive(content: str) -> None:
+    # Directives only occur in the header, before the first content line.
+    for line in content.lstrip("\ufeff").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.startswith("%YAML") and (len(line) == 5 or line[5].isspace()):
+            raise ValueError("YAML version directives are not supported")
+        if not line.startswith("%"):
+            break
+
+
+def _load_yaml(content: str) -> Any:
+    _reject_yaml_version_directive(content)
+    parser = YAML(typ="safe", pure=True)
+    parser.Composer = _NoAliasComposer
+    parser.Constructor = _StringKeyConstructor
+    parser.Resolver = _CoreResolver
+    return parser.load(content)
 
 
 class _DuplicateJsonKeyError(ValueError):
@@ -45,6 +76,28 @@ def _construct_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise _DuplicateJsonKeyError(f"duplicate key: {key!r}")
         mapping[key] = value
     return mapping
+
+
+def _validate_json_values(value: Any) -> None:
+    if value is None or isinstance(value, (str, bool, int)):
+        return
+    if isinstance(value, float) and math.isfinite(value):
+        return
+    if isinstance(value, list):
+        for child in value:
+            _validate_json_values(child)
+        return
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValueError("object keys must be strings")
+            _validate_json_values(child)
+        return
+    raise ValueError("document must contain JSON values")
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
 
 
 def _read_clean(path: Path) -> str:
@@ -76,14 +129,15 @@ def load_config_text(content: str, *, is_yaml: bool, source: str | Path = "<stri
 
     if is_yaml:
         try:
-            # This loader subclasses SafeLoader solely to add duplicate-key rejection.
-            parsed = yaml.load(content, Loader=_StrictYamlLoader)  # noqa: S506
-        except yaml.YAMLError as exc:
+            parsed = _load_yaml(content)
+            _validate_json_values(parsed)
+        except (YAMLError, ValueError, TypeError) as exc:
             raise ConfigError(f"Invalid YAML in {source}: {exc}") from exc
     else:
         try:
-            parsed = json.loads(content, object_pairs_hook=_construct_json_object)
-        except (json.JSONDecodeError, _DuplicateJsonKeyError) as exc:
+            parsed = json.loads(content, object_pairs_hook=_construct_json_object, parse_constant=_reject_json_constant)
+            _validate_json_values(parsed)
+        except ValueError as exc:
             raise ConfigError(f"Invalid JSON in {source}: {exc}") from exc
     return _assert_non_empty_object(parsed, source)
 

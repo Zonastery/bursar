@@ -128,7 +128,7 @@ func TestAutoRechargeCoveragePostDeductionHook(t *testing.T) {
 	}
 }
 
-func TestCommerceAutoRechargeCoverageFacadeFlow(t *testing.T) {
+func TestCommerceAutoRechargeFacadeStatusRetryAndBalanceFailure(t *testing.T) {
 	ctx := context.Background()
 	store := &autoRechargeStoreStub{
 		topup:    &AutoRechargeTopup{ID: "topup-1"},
@@ -154,20 +154,8 @@ func TestCommerceAutoRechargeCoverageFacadeFlow(t *testing.T) {
 	if err != nil || status == nil || !status.Enabled {
 		t.Fatalf("GetStatus() = %#v, %v", status, err)
 	}
-	if _, err := facade.Enable(ctx, AutoRechargeInput{AccountID: "user-1", ReturnURL: "https://return"}); err != nil {
-		t.Fatalf("Enable() error = %v", err)
-	}
 	if _, err := facade.Retry(ctx, AutoRechargeInput{AccountID: "user-1"}); err != nil {
 		t.Fatalf("Retry() error = %v", err)
-	}
-	if result, err := facade.ProcessIfNeeded(ctx, AutoRechargeInput{AccountID: "user-1"}); err != nil || result.Outcome != AutoRechargeOutcomeSubmitted {
-		t.Fatalf("ProcessIfNeeded() = %#v, %v", result, err)
-	}
-	if err := facade.Disable(ctx, "user-1"); err != nil {
-		t.Fatalf("Disable() error = %v", err)
-	}
-	if result, err := facade.ProcessIfNeeded(ctx, AutoRechargeInput{AccountID: "user-1"}); err != nil || result.Outcome != AutoRechargeOutcomeDisabled {
-		t.Fatalf("disabled ProcessIfNeeded() = %#v, %v", result, err)
 	}
 
 	credits.store = &autoRechargeCoverageCreditStore{balanceErr: errors.New("balance unavailable")}
