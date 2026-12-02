@@ -417,6 +417,18 @@ func TestPostgresBillingLifecycleReturnsAccountResolutionError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "invalid checkout intent") {
 		t.Fatalf("paymentSucceeded() invalid checkout-intent metadata error = %v", err)
 	}
+	_, err = processor.paymentSucceeded(context.Background(), BillingEvent{
+		Provider: "stripe",
+		Payment: &BillingPayment{
+			ProviderPaymentID: "pay-invalid-attempt",
+			Purpose:           "credit_topup",
+			Refs:              &ProviderRef{PriceID: "price-1"},
+		},
+		Metadata: map[string]any{"auto_recharge_attempt_id": 42},
+	}, "account-1")
+	if err == nil || !strings.Contains(err.Error(), "invalid recharge attempt") {
+		t.Fatalf("paymentSucceeded() invalid recharge-attempt metadata error = %v", err)
+	}
 	if err := processor.updateCheckoutFromEvent(context.Background(), BillingEvent{
 		Metadata: map[string]any{"checkout_intent_id": "not-a-uuid"},
 	}, "completed"); err == nil {

@@ -304,6 +304,7 @@ func TestPostgresLifecycleFailsClosedAtPersistenceBoundaries(t *testing.T) {
 		{"payment account lookup", accountError(processor.resolveAccount(canceledCtx, BillingEvent{Provider: "alpha", Payment: payment}, ""))},
 		{"subscription customer upsert", billingError(processor.applySubscription(canceledCtx, BillingEvent{Provider: "alpha", Customer: customer, Subscription: subscription}, accountID, "subscription_updated"))},
 		{"subscription lookup", billingError(processor.applySubscription(canceledCtx, BillingEvent{Provider: "alpha", Subscription: subscription}, accountID, "subscription_updated"))},
+		{"subscription payment lookup", billingError(processor.paymentSucceeded(canceledCtx, BillingEvent{Provider: "alpha", Payment: &BillingPayment{ProviderPaymentID: "pay-subscription-lookup-" + runID, Purpose: "subscription"}, Subscription: subscription}, accountID))},
 		{"top-up resolution", billingError(processor.paymentSucceeded(canceledCtx, BillingEvent{Provider: "alpha", Payment: &BillingPayment{ProviderPaymentID: "pay-topup-failure-" + runID, Purpose: "credit_topup", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}}, accountID))},
 		{"payment upsert", billingError(processor.paymentSucceeded(canceledCtx, BillingEvent{Provider: "alpha", Payment: payment}, accountID))},
 		{"failed payment upsert", billingError(processor.paymentFailed(canceledCtx, BillingEvent{Provider: "alpha", Payment: payment}, accountID))},
@@ -322,6 +323,12 @@ func TestPostgresLifecycleFailsClosedAtPersistenceBoundaries(t *testing.T) {
 
 	if _, err := processor.applySubscription(ctx, BillingEvent{Provider: "alpha", Subscription: subscription}, "", "subscription_updated"); err == nil {
 		t.Fatal("subscription without an account was accepted")
+	}
+	invalidOfferSubscription := &BillingSubscription{ProviderSubscriptionID: "sub-invalid-offer-" + runID, Status: "active", Refs: &ProviderRef{PriceID: "alpha-pro-month"}}
+	if _, err := processor.applySubscription(ctx, BillingEvent{
+		Provider: "alpha", Subscription: invalidOfferSubscription, Metadata: map[string]any{"checkout_intent_id": 42},
+	}, accountID, "subscription_created"); err == nil {
+		t.Fatal("subscription with invalid checkout-offer metadata was accepted")
 	}
 	missingOffer := &BillingSubscription{ProviderSubscriptionID: "sub-missing-offer-" + runID, Status: "active"}
 	if _, err := processor.applySubscription(ctx, BillingEvent{Provider: "alpha", Subscription: missingOffer}, uuid.NewString(), "subscription_updated"); err == nil {

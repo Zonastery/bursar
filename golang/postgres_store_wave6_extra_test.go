@@ -213,9 +213,12 @@ func TestPostgresStoreListAndPayloadHelpers(t *testing.T) {
 			t.Errorf("stringSlice(%#v) accepted", value)
 		}
 	}
-	for _, value := range []any{[]float64{1, 2}, []any{float64(1), float32(2), int(3), int64(4), "5", []byte("6")}} {
+	if values, err := floatSlice(nil, "values"); err != nil || values != nil {
+		t.Fatalf("floatSlice(nil) = %#v, %v", values, err)
+	}
+	for _, value := range []any{[]float64{1, 2}, []any{float64(1), float32(2), int8(3), int16(4), int(5), int64(6), "7", []byte("8")}} {
 		got, err := floatSlice(value, "values")
-		if err != nil || len(got) != 2 && len(got) != 6 {
+		if err != nil || len(got) != 2 && len(got) != 8 {
 			t.Errorf("floatSlice(%#v) = %#v, %v", value, got, err)
 		}
 	}
