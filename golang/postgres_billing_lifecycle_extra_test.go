@@ -231,6 +231,46 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	}
 }
 
+func TestPostgresBillingLifecycleNoPersistenceBranches(t *testing.T) {
+	ctx := context.Background()
+	processor := postgresBillingLifecycle{store: &PostgresStore{}}
+
+	upcoming, err := processor.process(ctx, BillingEvent{Provider: "stripe", Type: BillingEventInvoiceUpcoming}, "")
+	if err != nil || !upcoming.Handled || !upcoming.Ignored {
+		t.Fatalf("invoice upcoming = %+v, %v", upcoming, err)
+	}
+
+	created, err := processor.process(ctx, BillingEvent{Provider: "stripe", Type: BillingEventInvoiceCreated}, "")
+	if err != nil || !created.Handled {
+		t.Fatalf("unassociated invoice created = %+v, %v", created, err)
+	}
+
+	nonCycle := false
+	paidWithoutCycle, err := processor.process(ctx, BillingEvent{
+		Provider: "stripe", Type: BillingEventInvoicePaid,
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-non-cycle", CyclePayment: &nonCycle},
+	}, "account-1")
+	if err != nil || !paidWithoutCycle.Handled {
+		t.Fatalf("non-cycle invoice paid = %+v, %v", paidWithoutCycle, err)
+	}
+
+	cycle := true
+	_, err = processor.process(ctx, BillingEvent{
+		Provider: "stripe", Type: BillingEventInvoicePaid,
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-cycle", CyclePayment: &cycle},
+	}, "account-1")
+	if err == nil {
+		t.Fatal("cycle invoice paid succeeded without a PostgreSQL client")
+	}
+
+	if _, err := processor.applySubscription(ctx, BillingEvent{}, "", "subscription_updated"); err == nil {
+		t.Fatal("subscription without an account was accepted")
+	}
+	if offer, err := processor.offerForEvent(ctx, BillingEvent{}, "", false); err != nil || offer != nil {
+		t.Fatalf("offer without subscription refs = %+v, %v", offer, err)
+	}
+}
+
 func TestPostgresBillingLifecycleResolvesPaymentAndRefundAccounts(t *testing.T) {
 	ctx, cancel, config := financialContext(t)
 	defer cancel()
