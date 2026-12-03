@@ -163,7 +163,12 @@ function dodoExactIdentity(raw: DodoDateInput): DodoExactIdentity {
   if (typeof raw !== "string") return { idTimestamp: normalized };
   const match = DODO_ISO_INSTANT.exec(raw.trim());
   if (!match) return { idTimestamp: normalized };
-  const fraction = (match[2] ?? "").replace(/0+$/, "");
+  const fractionDigits = match[2] ?? "";
+  let fractionLength = fractionDigits.length;
+  while (fractionLength > 0 && fractionDigits.charCodeAt(fractionLength - 1) === 48) {
+    fractionLength -= 1;
+  }
+  const fraction = fractionDigits.slice(0, fractionLength);
   if (fraction.length <= 6) return { idTimestamp: normalized, version: 3 };
   const second = utcTimestamp(`${match[1]}${match[3]}`);
   return {

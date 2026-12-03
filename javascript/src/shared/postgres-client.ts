@@ -413,7 +413,6 @@ export class PostgresClient {
       });
       phase = "commit";
       await client.query("COMMIT");
-      transactionStarted = false;
       return result;
     } catch (cause) {
       const failedPhase = phase;
@@ -428,9 +427,7 @@ export class PostgresClient {
       let rollbackFailed = false;
       if (transactionStarted) {
         try {
-          phase = "rollback";
           await client.query("ROLLBACK");
-          transactionStarted = false;
         } catch (rollbackError) {
           rollbackFailed = true;
           discardConnection =
