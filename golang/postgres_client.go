@@ -398,6 +398,9 @@ func (c *PostgresClient) WithTx(ctx context.Context, callback func(context.Conte
 
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
+		// A failed BEGIN may have reached PostgreSQL before the connection failed.
+		// Do not return a connection with unknown transaction state to the pool.
+		_ = conn.Conn().Close(context.Background())
 		return normalizePostgresError(err, "begin PostgreSQL transaction", false)
 	}
 	committed := false
@@ -420,6 +423,8 @@ func (c *PostgresClient) WithTx(ctx context.Context, callback func(context.Conte
 		return normalizePostgresError(err, "execute PostgreSQL transaction", true)
 	}
 	if err = tx.Commit(ctx); err != nil {
+		// COMMIT failures can leave an ambiguous outcome and connection state.
+		_ = conn.Conn().Close(context.Background())
 		return normalizePostgresError(err, "commit PostgreSQL transaction", true)
 	}
 	committed = true

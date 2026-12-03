@@ -57,7 +57,8 @@ from bursar.billing.types import (
     BillingCustomerRecord,
     BillingEventClaim,
     BillingGrantResult,
-    BillingInvoiceRecord,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingOfferResult,
     BillingPaymentRecord,
     BillingPreferences,
@@ -202,6 +203,15 @@ class PostgresBillingStore(BillingStore):
         """Execute raw SQL and return all result rows as dicts via the connection pool."""
         return self._client.query(sql, params)
 
+    def run_billing_event_transaction(self, callback: Callable[[], Any]) -> Any:
+        return self._client.run_in_transaction(callback)
+
+    def observe_billing_invoice_outcome(self, provider: str, invoice_id: str, outcome: str) -> bool:
+        rows = self._execute(
+            "SELECT bursar.observe_billing_invoice_outcome(%s, %s, %s) AS accepted", [provider, invoice_id, outcome]
+        )
+        return bool(rows[0]["accepted"])
+
     @cached_property
     def _offer_repo(self) -> BillingOfferRepository:
         return BillingOfferRepository(self._execute)
@@ -319,6 +329,7 @@ class PostgresBillingStore(BillingStore):
             credits_per_unit=result.credits_per_unit,
             deposit_to=result.bucket_key,
             amount_minor=result.amount_minor,
+            tax_behavior=result.tax_behavior,
             currency=result.currency,
             min_quantity=result.min_quantity,
             max_quantity=result.max_quantity,
@@ -360,7 +371,7 @@ class PostgresBillingStore(BillingStore):
             raise ValueError("request_digest must be a 32-byte hex string")
         rows = self._execute(
             """SELECT bursar.create_checkout_intent(
-                   %s::uuid, %s, %s, %s, %s, decode(%s, 'hex'), %s::timestamptz, NULL, NULL, %s, %s::uuid, %s::uuid
+                   %s::uuid, %s, %s, %s, %s, decode(%s, 'hex'), %s::timestamptz, NULL, NULL, %s, %s::uuid, %s::uuid, %s
                ) AS id""",
             [
                 input.subject_id,
@@ -373,6 +384,7 @@ class PostgresBillingStore(BillingStore):
                 input.region,
                 input.expected_revision_id,
                 input.account_id or input.subject_id,
+                input.provider_customer_id,
             ],
         )
         intent_id = require_identifier_result(
@@ -400,13 +412,17 @@ class PostgresBillingStore(BillingStore):
                    %s::uuid,
                    %s,
                    %s,
-                   %s
+                   %s,
+                   %s,
+                   %s::uuid
                ) AS advanced""",
             [
                 id,
                 update.status,
                 update.provider_session_id,
                 update.checkout_url,
+                update.expected_provider,
+                update.expected_account_id,
             ],
         )
         if not require_boolean_result(rows, "advanced", "PostgresBillingStore.update_checkout_intent"):
@@ -607,6 +623,11 @@ class PostgresBillingStore(BillingStore):
 
         return self._subscription_change_repo.create(str(subscription.id), input)
 
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str
+    ) -> BillingSubscriptionChange | None:
+        return self._subscription_change_repo.find(provider, provider_subscription_id, operation_key)
+
     def get_open_billing_subscription_change(
         self, provider: str, provider_subscription_id: str
     ) -> BillingSubscriptionChange | None:
@@ -628,6 +649,8 @@ class PostgresBillingStore(BillingStore):
         subject_id: str | None = None,
         provider_payment_id: str | None = None,
         recharge_attempt_id: str | None = None,
+        billing_event_id: str | None = None,
+        lookup_key: str | None = None,
     ) -> BillingTopupResult | None:
         """Resolve a credit topup by provider and product/price IDs.
 
@@ -640,7 +663,15 @@ class PostgresBillingStore(BillingStore):
             BillingTopupResult if found, None otherwise.
         """
         result = self._topup_repo.resolve_by_price(
-            provider, price_id, product_id, checkout_intent_id, subject_id, provider_payment_id, recharge_attempt_id
+            provider,
+            price_id,
+            product_id,
+            checkout_intent_id,
+            subject_id,
+            provider_payment_id,
+            recharge_attempt_id,
+            billing_event_id,
+            lookup_key,
         )
         return self._row_to_topup(result)
 
@@ -710,6 +741,7 @@ class PostgresBillingStore(BillingStore):
             input.status,
             input.provider_updated_at,
             input.topup_id,
+            input.billing_event_id,
         )
 
     def upsert_billing_refund(
@@ -795,8 +827,13 @@ class PostgresBillingStore(BillingStore):
             input.provider_updated_at,
         )
 
-    def list_billing_invoices(self, user_id: str) -> list[BillingInvoiceRecord]:
-        return self._invoice_repo.list_for_user(user_id)
+    def list_billing_invoices(
+        self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage:
+        return self._invoice_repo.list_for_user(user_id, limit=limit, cursor=cursor)
+
+    def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool:
+        return self._invoice_repo.has_for_user(user_id, provider, invoice_id)
 
     def upsert_billing_dispute(
         self,
@@ -1037,6 +1074,7 @@ class PostgresBillingStore(BillingStore):
                 checkout_kind=row["checkout_kind"],
                 product_key=str(row["product_key"]),
                 request_digest=request_digest.hex(),
+                provider_customer_id=row.get("provider_customer_id"),
                 status=CheckoutIntentStatus(str(row["status"])),
                 provider_session_id=(str(row["provider_session_id"]) if row.get("provider_session_id") else None),
                 checkout_url=(str(row["checkout_url"]) if row.get("checkout_url") else None),

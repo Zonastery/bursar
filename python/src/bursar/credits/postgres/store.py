@@ -11,8 +11,8 @@ import json
 from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from functools import cached_property
-from typing import Any, Literal
+from functools import cached_property, wraps
+from typing import Any, Concatenate, Literal
 from uuid import UUID
 
 import psycopg2
@@ -159,6 +159,16 @@ class DecimalEncoder(json.JSONEncoder):
         if isinstance(o, Decimal):
             return str(o)
         return super().default(o)
+
+
+def _credit_transaction[**P, R](
+    method: Callable[Concatenate[PostgresStore, P], R],
+) -> Callable[Concatenate[PostgresStore, P], R]:
+    @wraps(method)
+    def wrapped(self: PostgresStore, *args: P.args, **kwargs: P.kwargs) -> R:
+        return self._client.run_in_transaction(lambda: method(self, *args, **kwargs))
+
+    return wrapped
 
 
 class PostgresStore(CreditStore):
@@ -411,6 +421,7 @@ class PostgresStore(CreditStore):
             lifetime_purchased=_dec(result_dict.lifetime_purchased),
         )
 
+    @_credit_transaction
     def add_credits(
         self,
         user_id: str,
@@ -465,6 +476,7 @@ class PostgresStore(CreditStore):
             idempotent=result.idempotent,
         )
 
+    @_credit_transaction
     def deduct_with_allowance(
         self,
         user_id: str,
@@ -528,6 +540,7 @@ class PostgresStore(CreditStore):
             bucket_breakdown=_dec_map(result.bucket_breakdown),
         )
 
+    @_credit_transaction
     def record_usage(
         self,
         user_id: str,
@@ -583,6 +596,7 @@ class PostgresStore(CreditStore):
 
     # ── Lease lifecycle (atomic admission) ─────────────────────────────
 
+    @_credit_transaction
     def create_lease(
         self,
         user_id: str,
@@ -640,26 +654,19 @@ class PostgresStore(CreditStore):
             max_concurrent=options.max_concurrent,
         )
         result = self._lease_repo.create_lease(params)
-        try:
-            availability = self.get_available(user_id)
-        except Exception as error:
-            if result.error is None:
-                raise StoreError(
-                    "lease committed but availability could not be read", cause=error, indeterminate=True
-                ) from error
-            raise
         if result.error is not None:
             return LeaseResult(
                 lease_id=None,
                 user_id=user_id,
                 amount=_dec(result.amount) if result.amount is not None else None,
-                available=availability.available,
-                reserved_total=availability.reserved,
+                available=Decimal(0),
+                reserved_total=Decimal(0),
                 minimum_balance=(_dec(result.minimum_balance) if result.minimum_balance is not None else None),
                 billing_mode=options.billing_mode,
                 expires_at=None,
                 error=str(result.error),
             )
+        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
             lease_id=_require_text(result.lease_id, "create_lease_for_operation"),
@@ -673,6 +680,7 @@ class PostgresStore(CreditStore):
             error=None,
         )
 
+    @_credit_transaction
     def settle_lease(
         self,
         user_id: str,
@@ -773,17 +781,17 @@ class PostgresStore(CreditStore):
             reason=result.reason,
         )
 
+    @_credit_transaction
     def renew_lease(self, user_id: str, lease_id: str, ttl_seconds: int) -> LeaseResult:
         """Extend an active lease's expiry without changing its policy snapshot."""
         result = self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds)
-        availability = self.get_available(user_id)
         if result.error is not None:
             return LeaseResult(
                 lease_id=None,
                 user_id=user_id,
                 amount=_dec(result.amount) if result.amount is not None else None,
-                available=availability.available,
-                reserved_total=availability.reserved,
+                available=Decimal(0),
+                reserved_total=Decimal(0),
                 minimum_balance=(_dec(result.minimum_balance) if result.minimum_balance is not None else None),
                 billing_mode=(
                     "overdraft" if result.minimum_balance is not None and _dec(result.minimum_balance) < 0 else "strict"
@@ -791,6 +799,7 @@ class PostgresStore(CreditStore):
                 expires_at=None,
                 error=result.error,
             )
+        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
             lease_id=_require_text(result.lease_id, "renew_lease"),
@@ -871,12 +880,11 @@ class PostgresStore(CreditStore):
         canonical = canonical_bursar_config_dict(config, self._provider_environment)
         parsed = load_config_from_dict(canonical, self.provider_environment)
         rollout_document = canonical_catalog_rollout_dict(rollout, parsed)
-        result = self._catalog_repo.publish_and_activate_catalog(
-            json.dumps(canonical, cls=DecimalEncoder),
+        return self._catalog_repo.publish_and_activate_catalog(
+            canonical,
             label,
             rollout_document,
         )
-        return result.id
 
     def get_catalog_history(self) -> list[CatalogRevisionSummary]:
         """Get all catalog revisions.
@@ -945,8 +953,7 @@ class PostgresStore(CreditStore):
         from bursar.config import canonical_bursar_config_dict
 
         canonical = canonical_bursar_config_dict(config, self._provider_environment)
-        result = self._catalog_repo.publish_catalog_draft(json.dumps(canonical, cls=DecimalEncoder), label)
-        return result.id
+        return self._catalog_repo.publish_catalog_draft(canonical, label)
 
     # ── Plan management ────────────────────────────────────────────────
 

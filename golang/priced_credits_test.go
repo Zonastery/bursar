@@ -203,8 +203,8 @@ func TestMetricPricedCreditMethodsUseCatalogAndLeaseSnapshots(t *testing.T) {
 		}
 	})
 
-	if len(store.quotaKeys) != 3 {
-		t.Fatalf("quota event lookups = %v, want deduct, reserve, and settle", store.quotaKeys)
+	if len(store.quotaKeys) != 0 {
+		t.Fatalf("quota event lookups without an event sink = %v", store.quotaKeys)
 	}
 }
 

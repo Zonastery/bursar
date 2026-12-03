@@ -22,9 +22,26 @@ export interface BillingInvoiceRecord extends BillingInvoiceInfo {
   provider: string;
 }
 
+export interface BillingInvoiceCursor {
+  sortAt: string;
+  id: string;
+}
+
+export interface ListBillingInvoicesOptions {
+  limit?: number;
+  cursor?: BillingInvoiceCursor | null;
+}
+
+export interface BillingInvoicePage {
+  items: BillingInvoiceRecord[];
+  nextCursor: BillingInvoiceCursor | null;
+}
+
 export interface BillingPaymentInfo {
   providerPaymentId: string;
+  /** Amount received excluding tax, in the payment currency's minor units. */
   amountMinor: number;
+  /** Tax included in the customer charge, in minor units. */
   taxMinor: number;
   currency: string;
   refs?: ProviderRef | null;
@@ -43,7 +60,15 @@ export interface BillingPaymentRecord {
   taxMinor: number;
   currency: string;
   purpose: "subscription" | "credit_topup";
-  status: "pending" | "succeeded" | "failed" | "canceled";
+  status:
+    | "pending"
+    | "requires_action"
+    | "succeeded"
+    | "failed"
+    | "canceled"
+    | "refunded"
+    | "partially_refunded"
+    | "disputed";
   providerUpdatedAt: string;
   metadata: JsonObject;
 }

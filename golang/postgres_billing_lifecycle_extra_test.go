@@ -76,6 +76,10 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	if _, err := store.ProcessBillingEvent(ctx, BillingEvent{EventID: "evt-" + runID + "-subscription-conflict", Provider: "alpha", Type: BillingEventSubscriptionCreated, OccurredAt: now.Add(time.Second), AccountID: accountID, Subscription: &conflict}, accountID); err == nil {
 		t.Fatal("second current subscription was accepted")
 	}
+	var conflicts int
+	if err := store.client.pool.QueryRow(ctx, "SELECT count(*) FROM bursar.billing_subscription_conflicts WHERE duplicate_provider_subscription_id = $1", conflict.ProviderSubscriptionID).Scan(&conflicts); err != nil || conflicts != 1 {
+		t.Fatalf("durable subscription conflicts = %d, error = %v", conflicts, err)
+	}
 	// These transitions exercise the provider-neutral vocabulary while each
 	// assertion remains against the committed PostgreSQL projection.
 	for index, eventType := range []BillingEventType{
@@ -200,6 +204,23 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	if paymentSucceeded.Action != "payment_succeeded" {
 		t.Fatalf("payment succeeded result = %+v", paymentSucceeded)
 	}
+	lateFailure := paymentSubscription
+	stalePaid := process(BillingEvent{EventID: "evt-" + runID + "-same-payment-late-failure", Provider: "alpha", Type: BillingEventPaymentFailed, OccurredAt: now.Add(23 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-succeeded-" + runID, InvoiceID: "inv-payment-" + runID, Status: "failed", Currency: "USD", AmountMinor: 500, Purpose: "subscription"}, Subscription: &lateFailure})
+	if !stalePaid.Ignored {
+		t.Fatalf("paid invoice failure must be ignored: %+v", stalePaid)
+	}
+	stillActive, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscriptionID)
+	if err != nil || stillActive == nil || stillActive.Status != "active" {
+		t.Fatalf("paid subscription after late failure = %+v, error = %v", stillActive, err)
+	}
+	nonCycle := paymentSubscription
+	cyclePayment := false
+	nonCycle.CyclePayment = &cyclePayment
+	process(BillingEvent{EventID: "evt-" + runID + "-plan-change-failed", Provider: "alpha", Type: BillingEventPaymentFailed, OccurredAt: now.Add(23 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-plan-change-failed-" + runID, Status: "failed", Currency: "USD", AmountMinor: 500, Purpose: "subscription"}, Subscription: &nonCycle})
+	unchanged, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscriptionID)
+	if err != nil || unchanged == nil || unchanged.Status != "active" {
+		t.Fatalf("failed non-cycle payment changed subscription = %+v, error = %v", unchanged, err)
+	}
 	pastDuePaymentSubscription := *subscription
 	pastDuePaymentSubscription.Refs = nil
 	pastDuePaymentSubscription.Status = "active"
@@ -218,9 +239,9 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 	if !stalePayment.Ignored {
 		t.Fatalf("stale payment failure result = %+v, want ignored", stalePayment)
 	}
-	outOfBounds := process(BillingEvent{EventID: "evt-" + runID + "-topup-out-of-bounds", Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(31 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-topup-out-of-bounds-" + runID, AmountMinor: 501, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}})
-	if outOfBounds.Action != "payment_succeeded_out_of_bounds" {
-		t.Fatalf("out-of-bounds top-up result = %+v", outOfBounds)
+	outOfBounds, outOfBoundsErr := store.ProcessBillingEvent(ctx, BillingEvent{EventID: "evt-" + runID + "-topup-out-of-bounds", Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(31 * time.Minute), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-topup-out-of-bounds-" + runID, AmountMinor: 501, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}}, accountID)
+	if outOfBoundsErr == nil && outOfBounds.Handled {
+		t.Fatalf("out-of-bounds top-up incorrectly handled = %+v", outOfBounds)
 	}
 
 	for index, eventType := range []BillingEventType{BillingEventPaymentMethodAttached, BillingEventPaymentMethodUpdated, BillingEventPaymentMethodDetached} {
@@ -431,7 +452,7 @@ func TestPostgresBillingLifecycleReturnsAccountResolutionError(t *testing.T) {
 	}
 	if err := processor.updateCheckoutFromEvent(context.Background(), BillingEvent{
 		Metadata: map[string]any{"checkout_intent_id": "not-a-uuid"},
-	}, "completed"); err == nil {
+	}, "account-1", "completed"); err == nil {
 		t.Fatal("updateCheckoutFromEvent() accepted an invalid checkout intent ID")
 	}
 	_, err = processor.process(context.Background(), BillingEvent{

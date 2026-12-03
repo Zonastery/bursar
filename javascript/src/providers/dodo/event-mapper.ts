@@ -9,6 +9,7 @@ import type {
 } from "../../billing/types/index.js";
 import type { DodoWebhookEnvelope } from "./client-contract.js";
 import { isExternalObject, type ExternalObject, type ExternalValue } from "../../shared/json.js";
+import { utcTimestamp } from "../../shared/timestamp.js";
 import { type ProviderLogger, normalizeProviderLogger } from "../types.js";
 import {
   callBillingEventSink,
@@ -32,6 +33,8 @@ const DISPUTE_OPEN_TYPES = new Set(["dispute.opened", "dispute.challenged"]);
 type DodoDateInput = ExternalValue;
 
 const DODO_DATE_ZONE_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2}|GMT(?:[+-]\d{4})?)$/i;
+const DODO_ISO_INSTANT =
+  /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/i;
 
 const DODO_SUBSCRIPTION_STATUS = new Map<string, BillingSubscriptionStatus>([
   ["pending", "incomplete"],
@@ -85,6 +88,29 @@ export function normalizeDate(raw: DodoDateInput): string | null {
   const value = parsedRaw.data.trim();
   const dateText = stripDateAnnotation(value);
   if (!DODO_DATE_ZONE_SUFFIX.test(dateText)) return null;
+  const instant = DODO_ISO_INSTANT.exec(dateText);
+  if (instant) {
+    try {
+      const fraction = instant[2] ?? "";
+      let micros = Number(fraction.slice(0, 6).padEnd(6, "0"));
+      const remainder = fraction.slice(6);
+      if (
+        remainder &&
+        (remainder[0]! > "5" ||
+          (remainder[0] === "5" && (/[1-9]/.test(remainder.slice(1)) || micros % 2 === 1)))
+      )
+        micros += 1;
+      let second = utcTimestamp(`${instant[1]}${instant[3]}`);
+      if (micros === 1_000_000) {
+        second = new Date(new Date(second).getTime() + 1_000).toISOString();
+        micros = 0;
+      }
+      const digits = String(micros).padStart(6, "0");
+      return `${second.slice(0, 19)}.${micros % 1_000 === 0 ? digits.slice(0, 3) : digits}Z`;
+    } catch {
+      return null;
+    }
+  }
   const d = new Date(dateText);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
@@ -121,8 +147,29 @@ export function dodoBillingEventId<TData>(payload: DodoWebhookEnvelope<TData>): 
           : "id";
   const sourceId = data[resourceKey] ?? data.id;
   const objectId = requireProviderString(sourceId, "Dodo webhook object identifier");
-  const occurredAt = requireDate(payload.timestamp, "Dodo webhook timestamp");
-  return `dodo:${payload.type}:${objectId}:${occurredAt}`;
+  const occurredAt = dodoExactIdentity(payload.timestamp).idTimestamp;
+  const eventId = `dodo:${payload.type}:${objectId}:${occurredAt}`;
+  if (eventId.length > 255) throw new RangeError("Dodo webhook event ID exceeds 255 characters");
+  return eventId;
+}
+
+interface DodoExactIdentity {
+  idTimestamp: string;
+  version?: 2 | 3;
+}
+
+function dodoExactIdentity(raw: DodoDateInput): DodoExactIdentity {
+  const normalized = requireDate(raw, "Dodo webhook timestamp");
+  if (typeof raw !== "string") return { idTimestamp: normalized };
+  const match = DODO_ISO_INSTANT.exec(raw.trim());
+  if (!match) return { idTimestamp: normalized };
+  const fraction = (match[2] ?? "").replace(/0+$/, "");
+  if (fraction.length <= 6) return { idTimestamp: normalized, version: 3 };
+  const second = utcTimestamp(`${match[1]}${match[3]}`);
+  return {
+    idTimestamp: `${second.slice(0, 19)}.${fraction}Z`,
+    version: 2,
+  };
 }
 
 function objectValue<T>(value: T): (T & ExternalObject) | undefined {
@@ -152,21 +199,22 @@ function customerFields(data: ExternalObject) {
 
 function productId(data: ExternalObject): string | undefined {
   const direct = optionalProviderString(data.product_id, "Dodo product_id");
-  if (direct) return direct;
-
-  if (data.product_cart === null || data.product_cart === undefined) return undefined;
+  if (data.product_cart === null || data.product_cart === undefined) return direct;
   if (!Array.isArray(data.product_cart)) {
     throw new TypeError("Dodo product_cart must be an array");
   }
+  let product = direct;
   for (const item of data.product_cart) {
     const cartItem = requireObject(item, "Dodo product_cart item");
     const cartProductId = optionalProviderString(
       cartItem.product_id,
       "Dodo product_cart item.product_id",
     );
-    if (cartProductId) return cartProductId;
+    if (cartProductId && product && product !== cartProductId)
+      throw new TypeError("Dodo payment must identify at most one product");
+    product ??= cartProductId;
   }
-  return undefined;
+  return product;
 }
 
 function subscriptionRefs(data: ExternalObject, metadata: Record<string, string>) {
@@ -184,6 +232,66 @@ function optionalSubscriptionRefs(data: ExternalObject, metadata: Record<string,
 
 function subscriptionId(data: ExternalObject): string {
   return requireProviderString(data.subscription_id, "Dodo subscription.subscription_id");
+}
+
+function paymentSubscriptionId(data: ExternalObject): string | undefined {
+  if (data.is_multi_subscription === true)
+    throw new TypeError("Dodo payment must identify at most one subscription");
+  let id = optionalProviderString(data.subscription_id, "Dodo payment.subscription_id");
+  if (data.subscription_ids !== undefined) {
+    if (!Array.isArray(data.subscription_ids) || data.subscription_ids.length > 1)
+      throw new TypeError("Dodo payment must identify at most one subscription");
+    const listed = data.subscription_ids[0];
+    if (listed !== undefined) {
+      const other = optionalProviderString(listed, "Dodo payment.subscription_ids");
+      if (id && other !== id) throw new TypeError("Dodo payment subscription IDs conflict");
+      id ??= other;
+    }
+  }
+  if (data.service_periods != null && !Array.isArray(data.service_periods))
+    throw new TypeError("Dodo payment.service_periods must be an array");
+  if (
+    !id &&
+    (data.is_update_payment_method === true ||
+      data.charge_type != null ||
+      (Array.isArray(data.service_periods) && data.service_periods.length > 0))
+  )
+    throw new TypeError("Dodo subscription payment requires a subscription ID");
+  return id;
+}
+
+function paymentCycle(
+  data: ExternalObject,
+  subscriptionId: string,
+  succeeded: boolean,
+): boolean | undefined {
+  if (
+    data.charge_type === undefined &&
+    data.is_update_payment_method === undefined &&
+    data.service_periods === undefined
+  )
+    return undefined;
+  return (
+    data.is_update_payment_method !== true &&
+    (data.charge_type === "new" || data.charge_type === "renewal") &&
+    (!succeeded ||
+      data.service_periods === undefined ||
+      (Array.isArray(data.service_periods) &&
+        data.service_periods.some(
+          (period) => objectValue(period)?.subscription_id === subscriptionId,
+        )))
+  );
+}
+
+function paymentAmounts(data: ExternalObject) {
+  const total = requireMinorUnits(data.total_amount, "Dodo payment.total_amount");
+  const tax = requireMinorUnits(data.tax ?? 0, "Dodo payment.tax");
+  if (tax > total) throw new TypeError("Dodo payment.tax must not exceed total_amount");
+  return {
+    amountMinor: total - tax,
+    taxMinor: tax,
+    currency: requireCurrency(data.currency, "Dodo payment.currency"),
+  };
 }
 
 interface DodoSubscriptionFields {
@@ -249,6 +357,7 @@ export async function handleDodoBillingEvent<TData>(
   metadata: Record<string, string>,
   sink: BillingEventSink,
   logger?: ProviderLogger | null,
+  exactRawTimestamp = false,
 ): Promise<void> {
   const log = normalizeProviderLogger(logger);
   const data = objectValue(payload.data);
@@ -263,6 +372,8 @@ export async function handleDodoBillingEvent<TData>(
       eventType,
       occurredAt: requireDate(payload.timestamp, "Dodo webhook timestamp"),
     };
+    const identity = dodoExactIdentity(payload.timestamp);
+    if (exactRawTimestamp && identity.version) event.dodoIdentityVersion = identity.version;
     if (accountId) event.accountId = accountId;
     if (customerInfo.providerCustomerId) event.customer = customerInfo;
     if (Object.keys(metadata).length) event.metadata = metadata;
@@ -416,42 +527,11 @@ export async function handleDodoBillingEvent<TData>(
 
     case "payment.succeeded": {
       const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
-      if (data.is_multi_subscription === true) {
-        throw new TypeError("Dodo payment must identify at most one subscription");
-      }
-      let subscriptionId = optionalProviderString(
-        data.subscription_id,
-        "Dodo payment.subscription_id",
-      );
-      if (data.subscription_ids !== undefined) {
-        if (!Array.isArray(data.subscription_ids) || data.subscription_ids.length > 1) {
-          throw new TypeError("Dodo payment must identify at most one subscription");
-        }
-        const listed = data.subscription_ids[0];
-        if (listed !== undefined) {
-          const id = optionalProviderString(listed, "Dodo payment.subscription_ids");
-          if (subscriptionId && id !== subscriptionId)
-            throw new TypeError("Dodo payment subscription IDs conflict");
-          subscriptionId ??= id;
-        }
-      }
-      if (data.service_periods != null && !Array.isArray(data.service_periods)) {
-        throw new TypeError("Dodo payment.service_periods must be an array");
-      }
-      if (
-        !subscriptionId &&
-        (data.is_update_payment_method === true ||
-          data.charge_type != null ||
-          (Array.isArray(data.service_periods) && data.service_periods.length > 0))
-      ) {
-        throw new TypeError("Dodo subscription payment requires a subscription ID");
-      }
+      const subscriptionId = paymentSubscriptionId(data);
       const providerProductId = productId(data);
       const payment: BillingPaymentInfo = {
         providerPaymentId: paymentId,
-        amountMinor: requireMinorUnits(data.settlement_amount, "Dodo payment.settlement_amount"),
-        taxMinor: requireMinorUnits(data.settlement_tax ?? 0, "Dodo payment.settlement_tax"),
-        currency: requireCurrency(data.settlement_currency, "Dodo payment.settlement_currency"),
+        ...paymentAmounts(data),
         purpose: subscriptionId ? "subscription" : "credit_topup",
         status: "succeeded",
       };
@@ -471,20 +551,8 @@ export async function handleDodoBillingEvent<TData>(
           ),
           periodEnd: optionalDate(data.next_billing_date, "Dodo payment.next_billing_date"),
         };
-        if (
-          data.charge_type !== undefined ||
-          data.is_update_payment_method !== undefined ||
-          data.service_periods !== undefined
-        ) {
-          event.subscription.cyclePayment =
-            data.is_update_payment_method !== true &&
-            (data.charge_type === "new" || data.charge_type === "renewal") &&
-            (data.service_periods === undefined ||
-              (Array.isArray(data.service_periods) &&
-                data.service_periods.some(
-                  (period) => objectValue(period)?.subscription_id === subscriptionId,
-                )));
-        }
+        const cyclePayment = paymentCycle(data, subscriptionId, true);
+        if (cyclePayment !== undefined) event.subscription.cyclePayment = cyclePayment;
         if (providerProductId) event.subscription.refs = { productId: providerProductId };
       }
       event.payment = payment;
@@ -494,16 +562,18 @@ export async function handleDodoBillingEvent<TData>(
 
     case "payment.failed":
     case "payment.cancelled": {
-      const subId = optionalProviderString(data.subscription_id, "Dodo payment.subscription_id");
+      const subId = paymentSubscriptionId(data);
       const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
       const providerProductId = productId(data);
       const event = baseEvent("payment.failed");
-      event.subscription = subId ? { providerSubscriptionId: subId } : undefined;
+      if (subId) {
+        event.subscription = { providerSubscriptionId: subId };
+        const cyclePayment = paymentCycle(data, subId, false);
+        if (cyclePayment !== undefined) event.subscription.cyclePayment = cyclePayment;
+      }
       event.payment = {
         providerPaymentId: paymentId,
-        amountMinor: requireMinorUnits(data.total_amount, "Dodo payment.total_amount"),
-        taxMinor: requireMinorUnits(data.tax ?? 0, "Dodo payment.tax"),
-        currency: requireCurrency(data.currency, "Dodo payment.currency"),
+        ...paymentAmounts(data),
         purpose: subId ? "subscription" : "credit_topup",
         status: type === "payment.cancelled" ? "canceled" : "failed",
       };

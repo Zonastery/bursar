@@ -1531,14 +1531,20 @@ func parseEntitlements(value any) (EntitlementsConfig, error) {
 			}
 			definition.Minimum, definition.Maximum = minimum, maximum
 		case "string":
-			if _, err := configString(definition.Default, path+".default"); err != nil {
+			defaultValue, err := configString(definition.Default, path+".default")
+			if err != nil {
 				return EntitlementsConfig{}, err
 			}
 			if pattern, err := configOptionalString(rawFeature, "pattern", path+".pattern"); err != nil {
 				return EntitlementsConfig{}, err
 			} else if pattern != nil {
-				if _, err := regexp2.Compile(*pattern, regexp2.ECMAScript); err != nil {
+				matcher, err := regexp2.Compile(*pattern, regexp2.ECMAScript)
+				if err != nil {
 					return EntitlementsConfig{}, newConfigError(path+".pattern must be a valid regular expression", err)
+				}
+				matches, err := matcher.MatchString(defaultValue)
+				if err != nil || !matches {
+					return EntitlementsConfig{}, newConfigError(path+".default does not match pattern", err)
 				}
 				definition.Pattern = pattern
 			}

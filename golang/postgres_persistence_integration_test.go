@@ -10,6 +10,63 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestPostgresPlanChangeReceiptRecovery(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	runID, accountID := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	periodEnd := now.Add(30 * 24 * time.Hour)
+	catalog := financialCatalogConfig(t)
+	offers := catalog["commerce"].(map[string]any)["offers"].(map[string]any)
+	offers["pro_year"] = map[string]any{"type": "subscription", "display_name": "Pro yearly", "plan": "pro", "billing_interval": map[string]any{"unit": "year", "count": 1}, "price": map[string]any{"amount_minor": 9000, "currency": "USD"}, "providers": map[string]any{"alpha": map[string]any{"type": "stripe_price", "price_id": "alpha-pro-year"}}}
+	if _, err := sdk.Catalog.PublishAndActivate(ctx, catalog, "go-receipt-test", newAssignmentsRollout(catalog)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdk.Billing.UpsertCustomer(ctx, "alpha", "cus-"+runID, accountID, "billing@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := sdk.Billing.ResolveOffer(ctx, "alpha", "", "alpha-pro-month")
+	if err != nil || offer == nil {
+		t.Fatalf("source offer = %+v, error = %v", offer, err)
+	}
+	target, err := sdk.Billing.ResolveOffer(ctx, "alpha", "", "alpha-pro-year")
+	if err != nil || target == nil {
+		t.Fatalf("target offer = %+v, error = %v", target, err)
+	}
+	subscriptionID := "sub-" + runID
+	if _, err = store.UpsertBillingSubscriptionState(ctx, CommerceSubscription{Provider: "alpha", ProviderSubscriptionID: subscriptionID, AccountID: accountID, ProviderCustomerID: "cus-" + runID, OfferID: offer.ID, Status: "active", CurrentPeriodStart: &now, CurrentPeriodEnd: &periodEnd, ProviderUpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	region := "US"
+	input := BillingSubscriptionChangeCreate{Provider: "alpha", ProviderSubscriptionID: subscriptionID, ToOfferID: target.ID, ToOfferKey: target.OfferKey, ToPlanKey: target.PlanKey, ToInterval: target.Interval, Effective: "renewal", EffectiveAt: periodEnd, ProrationBehavior: "none", OperationKey: "receipt-" + runID, QuoteFingerprint: "fingerprint", Region: &region}
+	change, err := store.CreateBillingSubscriptionChange(ctx, input)
+	if err != nil || !change.Created || change.ErrorMessage != "provider_outcome_unknown" {
+		t.Fatalf("create = %+v, error = %v", change, err)
+	}
+	confirmInput := ConfirmPlanChangeInput{AccountID: accountID, OfferKey: target.OfferKey, Region: &region, OperationKey: input.OperationKey, QuoteFingerprint: input.QuoteFingerprint}
+	pending, err := sdk.Commerce.ConfirmPlanChange(ctx, confirmInput)
+	if err != nil || !pending.Pending || !pending.ProviderOutcomeUnknown || pending.Scheduled {
+		t.Fatalf("public pending replay = %+v, error = %v", pending, err)
+	}
+	replay, err := store.CreateBillingSubscriptionChange(ctx, input)
+	if err != nil || replay.Created || replay.ID != change.ID {
+		t.Fatalf("replay = %+v, error = %v", replay, err)
+	}
+	applied := "applied"
+	if err := store.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: &applied}); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := store.FindBillingSubscriptionChange(ctx, "alpha", subscriptionID, input.OperationKey)
+	if err != nil || terminal == nil || terminal.State != applied || terminal.QuoteFingerprint != input.QuoteFingerprint || terminal.Region != region {
+		t.Fatalf("terminal = %+v, error = %v", terminal, err)
+	}
+	confirmed, err := sdk.Commerce.ConfirmPlanChange(ctx, confirmInput)
+	if err != nil || !confirmed.Success || !confirmed.Unchanged || confirmed.Pending {
+		t.Fatalf("public applied replay = %+v, error = %v", confirmed, err)
+	}
+}
+
 func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	ctx, cancel, config := financialContext(t)
 	defer cancel()
@@ -72,19 +129,23 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	}
 	allSubscriptions, err := sdk.Billing.GetUserSubscription(ctx, accountID)
 	if err != nil || allSubscriptions == nil || allSubscriptions.ProviderSubscriptionID != subscriptionID {
+		if typed, ok := AsBursarError(err); ok && typed.Unwrap() != nil {
+			t.Fatalf("user subscription: %v: %v", err, typed.Unwrap())
+		}
 		t.Fatalf("user subscription = %+v, error = %v", allSubscriptions, err)
 	}
 	targetOffer, err := sdk.Billing.ResolveOffer(ctx, "alpha", "", "alpha-pro-year")
 	if err != nil || targetOffer == nil || targetOffer.ID == offer.ID {
 		t.Fatalf("target offer = %+v, error = %v", targetOffer, err)
 	}
-	changeInput := BillingSubscriptionChangeCreate{Provider: "alpha", ProviderSubscriptionID: subscriptionID, ToOfferID: targetOffer.ID, ToOfferKey: targetOffer.OfferKey, ToPlanKey: targetOffer.PlanKey, ToInterval: targetOffer.Interval, Effective: "renewal", EffectiveAt: periodEnd, ProrationBehavior: "none", OperationKey: "persist-change-" + runID}
+	region := "US"
+	changeInput := BillingSubscriptionChangeCreate{Provider: "alpha", ProviderSubscriptionID: subscriptionID, ToOfferID: targetOffer.ID, ToOfferKey: targetOffer.OfferKey, ToPlanKey: targetOffer.PlanKey, ToInterval: targetOffer.Interval, Effective: "renewal", EffectiveAt: periodEnd, ProrationBehavior: "none", OperationKey: "persist-change-" + runID, QuoteFingerprint: "quote-fingerprint", Region: &region}
 	change, err := sdk.Billing.CreateBillingSubscriptionChange(ctx, changeInput)
-	if err != nil || change.ID == "" || change.State != "scheduled" {
+	if err != nil || change.ID == "" || change.State != "scheduled" || !change.Created || change.ErrorMessage != "provider_outcome_unknown" {
 		t.Fatalf("create subscription change = %+v, error = %v", change, err)
 	}
 	replayedChange, err := sdk.Billing.CreateBillingSubscriptionChange(ctx, changeInput)
-	if err != nil || replayedChange.ID != change.ID {
+	if err != nil || replayedChange.ID != change.ID || replayedChange.Created {
 		t.Fatalf("subscription change replay = %+v, error = %v", replayedChange, err)
 	}
 	openChange, err := sdk.Billing.GetOpenBillingSubscriptionChange(ctx, "alpha", subscriptionID)
@@ -114,6 +175,10 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	if openChange, err := sdk.Billing.GetOpenBillingSubscriptionChange(ctx, "alpha", subscriptionID); err != nil || openChange != nil {
 		t.Fatalf("open change after apply = %+v, error = %v", openChange, err)
 	}
+	terminalChange, err := store.FindBillingSubscriptionChange(ctx, "alpha", subscriptionID, changeInput.OperationKey)
+	if err != nil || terminalChange == nil || terminalChange.State != "applied" || terminalChange.QuoteFingerprint != changeInput.QuoteFingerprint || terminalChange.Region != region {
+		t.Fatalf("terminal change = %+v, error = %v", terminalChange, err)
+	}
 
 	preferences := BillingPreferences{AccountID: accountID, AutoRecharge: true, OverageProtection: true, EmailNotifications: true, UsageAlerts: true, InvoiceReminders: false}
 	if err := sdk.Billing.UpdateUserPreferences(ctx, preferences); err != nil {
@@ -128,8 +193,8 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	if err := store.UpsertBillingInvoiceState(ctx, BillingInvoiceUpsert{Provider: "alpha", ProviderInvoiceID: invoiceID, ProviderSubscriptionID: subscriptionID, AccountID: accountID, Status: "paid", AmountPaidMinor: 1000, AmountDueMinor: 1000, Currency: "USD", PeriodStart: &now, PeriodEnd: &periodEnd, ProviderUpdatedAt: now}); err != nil {
 		t.Fatalf("upsert invoice: %v", err)
 	}
-	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID)
-	if err != nil || len(invoices) != 1 || invoices[0].canonicalProviderInvoiceID() != invoiceID {
+	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
+	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].canonicalProviderInvoiceID() != invoiceID {
 		t.Fatalf("invoices = %+v, error = %v", invoices, err)
 	}
 

@@ -6,12 +6,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
+	"github.com/Zonastery/bursar/golang/v2/storage/s3"
 )
 
 type componentStub struct {
@@ -127,6 +129,62 @@ func TestNewBursarRuntimeRejectsInvalidTenantAndConnections(t *testing.T) {
 	})
 	if err == nil || err.Error() != "primary and operator database URLs must be distinct" {
 		t.Fatalf("expected distinct database URL error, got %v", err)
+	}
+}
+
+func TestOperatorIsRequiredOnlyForSlugOrLocalOutbox(t *testing.T) {
+	base := Options{TenantID: "00000000-0000-0000-0000-000000000001", DatabaseURL: "postgres://primary"}
+	if _, _, _, err := normalizeOptions(&base); err != nil {
+		t.Fatal(err)
+	}
+	withSlug := base
+	withSlug.TenantSlug = "tenant"
+	if _, _, _, err := normalizeOptions(&withSlug); err == nil {
+		t.Fatal("slug accepted without operator")
+	}
+	withProjection := base
+	withProjection.S3 = &s3.Options{Bucket: "bucket"}
+	if _, _, _, err := normalizeOptions(&withProjection); err == nil {
+		t.Fatal("local outbox accepted without operator")
+	}
+	withProjection.DisableOutbox = true
+	if _, _, _, err := normalizeOptions(&withProjection); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTenantOnlyRuntimePostgres(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("disposable PostgreSQL is not configured")
+	}
+	tenantID := os.Getenv("BURSAR_TENANT_ID")
+	if tenantID == "" {
+		t.Fatal("BURSAR_TENANT_ID is required")
+	}
+	runtime, err := NewBursarRuntime(context.Background(), Options{
+		TenantID: tenantID, DatabaseURL: dsn, ProviderEnvironment: bursar.ProviderEnvironmentTest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close(context.Background())
+	load := false
+	if err := runtime.Start(context.Background(), StartOptions{LoadCatalog: &load}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.PrimaryStore.GetActiveCatalog(context.Background()); err != nil {
+		t.Fatalf("tenant catalog read: %v", err)
+	}
+	diagnostics := runtime.CheckDependencies(context.Background())
+	if !diagnostics.Postgres.OK || diagnostics.Outbox.Status != DependencyUnsupported || runtime.OperatorClient != nil {
+		t.Fatalf("tenant-only diagnostics = %#v", diagnostics)
+	}
+	if _, err := runtime.Recovery.Stats(context.Background()); err == nil {
+		t.Fatal("outbox recovery unexpectedly available")
+	}
+	if result := runtime.OperatorMaintenance.RunOnce(context.Background(), bursar.OperatorMaintenanceRunOptions{}); result.Error == nil {
+		t.Fatal("operator maintenance unexpectedly available")
 	}
 }
 

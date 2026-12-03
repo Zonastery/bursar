@@ -33,7 +33,7 @@ uv sync --group dev
 
 ```bash
 cd bursar/javascript
-bun ci                        # Bun 1.4.4; installs the committed bun.lock
+bun ci                        # Bun 1.4.5; installs the committed bun.lock
 ```
 
 The published SDK remains ESM for Node.js 22 or newer. Bun manages development
@@ -47,13 +47,13 @@ go mod download
 go test ./...
 ```
 
-The Go SDK requires Go 1.26.11 or newer. It is a versioned source module; use
+The Go SDK requires Go 1.27.4 or newer. It is a versioned source module; use
 `github.com/Zonastery/bursar/golang/v2` from applications. It deliberately provides no
 CLI or schema migration command: use the Python `bursar` CLI for the shared SQL
 baseline and tenant administration.
 
 The optional Google ADK adapter is a separate module at
-`golang/integrations/googleadk`. Both modules require Go 1.26.11 or newer;
+`golang/integrations/googleadk`. Both modules require Go 1.27.4 or newer;
 the separate module keeps ADK dependencies optional.
 
 ## Running Tests
@@ -70,7 +70,9 @@ Store/manager/SQL **integration tests run against real PostgreSQL with
 pg_partman 5 and pg_jsonschema 0.3**. They read the connection string from
 `DATABASE_URL` or start a disposable PostgreSQL 17 testcontainer when Docker
 is available. Without either, local database tests skip with a visible reason;
-CI fails closed if the database cannot start. To run both SDK suites against
+CI fails closed if the database cannot start. PostgreSQL 18 is not yet supported:
+its generated NOT NULL constraints are rejected by the immutable bootstrap
+migration. To run both SDK suites against
 the repository's provider-neutral test image:
 
 ```bash
@@ -189,7 +191,7 @@ authoritative gate.** Install them with `lefthook install`.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
 6. CI runs lint → typecheck → test (Python 3.12–3.15 and Node 22/24/26 against
-   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.26.11 unit and
+   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.27.4 unit and
    race tests, plus the required Go PostgreSQL package-smoke suite) and the
    cross-SDK parity gate. The package-smoke job also runs `.github/package-smoke/team-parity.py` against a fresh tenant: the installed Python wheel, npm tarball and Go module alternate calls against the same team receipts, with direct PostgreSQL assertions. The runner accepts the npm script and Go executable paths as arguments and uses the invoking Python environment.
 

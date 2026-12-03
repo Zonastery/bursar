@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from bursar.providers.types import (
     CheckoutSessionStatus,
     CreateCustomerParams,
     CreateCustomerResult,
+    InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
     PortalParams,
@@ -201,7 +203,37 @@ class DodoProvider:
             )
 
         event_type = event.type
-        data_dict = event.data.model_dump(mode="json")
+        data_dict = event.data.model_dump(mode="json", exclude_unset=True)
+
+        # The SDK may convert the signed timestamp to datetime, discarding
+        # submicrosecond digits. Recover the original only after verification.
+        timestamp: object = event.timestamp
+        try:
+            raw_event = json.loads(req.raw_body)
+            raw_timestamp = raw_event.get("timestamp")
+            if raw_event.get("type") == str(event_type) and isinstance(raw_timestamp, str):
+                raw_instant = datetime.fromisoformat(raw_timestamp)
+                verified_instant = datetime.fromisoformat(str(event.timestamp))
+                if (
+                    raw_instant.tzinfo is not None
+                    and verified_instant.tzinfo is not None
+                    and raw_instant == verified_instant
+                ):
+                    timestamp = raw_timestamp
+                raw_data = raw_event.get("data")
+                if isinstance(raw_data, dict):
+                    for field in ("previous_billing_date", "next_billing_date"):
+                        source, verified = raw_data.get(field), data_dict.get(field)
+                        if isinstance(source, str) and isinstance(verified, str):
+                            try:
+                                source_time = datetime.fromisoformat(source)
+                                verified_time = datetime.fromisoformat(verified)
+                                if source_time.tzinfo and verified_time.tzinfo and source_time == verified_time:
+                                    data_dict[field] = source
+                            except ValueError:
+                                pass
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            pass
 
         metadata = _normalize_metadata(data_dict.get("metadata"))
 
@@ -210,7 +242,7 @@ class DodoProvider:
         await handle_dodo_billing_event(
             event_type=str(event_type),
             data=data_dict,
-            event_timestamp=event.timestamp,
+            event_timestamp=timestamp,
             account_id=account_id,
             metadata=metadata,
             sink=self._sink,
@@ -220,7 +252,7 @@ class DodoProvider:
             received=True,
             retryable=False,
             provider=self.provider,
-            event_id=dodo_billing_event_id(str(event_type), data_dict, event.timestamp),
+            event_id=dodo_billing_event_id(str(event_type), data_dict, timestamp),
             event_type=str(event_type) or None,
         )
 
@@ -447,15 +479,17 @@ class DodoProvider:
             customer_id=_require_provider_text(customer.customer_id, "create_customer", "customer_id")
         )
 
-    async def get_invoice_url(self, provider_payment_id: str) -> ProviderUrlResult | None:
+    async def get_invoice_url(self, document: InvoiceDocumentReference) -> ProviderUrlResult | None:
+        if not document.provider_payment_id:
+            return None
         client = self._get_client()
-        payment = await client.payments.retrieve(provider_payment_id)
+        payment = await client.payments.retrieve(document.provider_payment_id)
         if payment.invoice_url:
             return ProviderUrlResult(url=_require_provider_text(payment.invoice_url, "get_invoice_url", "invoice_url"))
         return None
 
     async def change_plan(self, params: ChangePlanParams) -> ChangePlanResult:
-        client = self._get_client()
+        client = self._get_client().with_options(max_retries=0)
         kwargs: dict[str, Any] = {
             "product_id": params.product_id,
             "proration_billing_mode": params.proration_billing_mode,

@@ -12,6 +12,7 @@ import type {
   BillingSubscriptionStatus,
   BillingTopupResult,
   CheckoutIntent,
+  ListBillingInvoicesOptions,
 } from "./types/index.js";
 import { SUBSCRIPTION_STATUS } from "./types/index.js";
 import type { JsonObject } from "../shared/json.js";
@@ -51,8 +52,8 @@ export class BillingManagement {
     return this.store.getBillingPreferences(userId);
   }
 
-  async listBillingInvoices(userId: string) {
-    return this.store.listBillingInvoices(userId);
+  async listBillingInvoices(userId: string, options?: ListBillingInvoicesOptions) {
+    return this.store.listBillingInvoices(userId, options);
   }
 
   async upsertBillingSubscription(state: BillingSubscriptionState): Promise<void> {
@@ -63,6 +64,14 @@ export class BillingManagement {
     input: BillingSubscriptionChangeInput,
   ): Promise<BillingSubscriptionChange> {
     return this.store.createBillingSubscriptionChange(input);
+  }
+
+  async findBillingSubscriptionChange(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null> {
+    return this.store.findBillingSubscriptionChange(provider, subscriptionId, operationKey);
   }
 
   async getOpenBillingSubscriptionChange(
@@ -159,10 +168,12 @@ export class BillingManagement {
   async updateAutoRechargeAttemptByProviderPayment(input: {
     provider: string;
     providerPaymentId: string;
+    expectedAttemptId?: string;
+    expectedUserId?: string;
     state: BillingAutoRechargeAttemptState;
     failureCode?: string | null;
     failureMessage?: string | null;
-  }): Promise<void> {
+  }): Promise<boolean> {
     return this.store.updateAutoRechargeAttemptByProviderPayment(input);
   }
 

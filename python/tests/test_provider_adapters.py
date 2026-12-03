@@ -31,6 +31,7 @@ from bursar.providers.types import (
     CheckoutSessionResult,
     CheckoutTrial,
     CreateCustomerParams,
+    InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
     PaymentProvider,
@@ -185,6 +186,10 @@ class DodoClient:
         self.subscriptions = self
         self.payments = self
         self.webhooks = self
+
+    def with_options(self, *, max_retries: int) -> DodoClient:
+        assert max_retries == 0
+        return self
 
     async def create(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(("create", kwargs))
@@ -580,7 +585,7 @@ def test_dodo_adapter_maps_requests_and_responses() -> None:
     )
     assert customer.customer_id == "cus_1"
     assert client.calls[-1][1]["extra_headers"] == {"Idempotency-Key": "dodo-customer-1"}
-    invoice = run(provider.get_invoice_url("pay_1"))
+    invoice = run(provider.get_invoice_url(InvoiceDocumentReference(provider_payment_id="pay_1")))
     assert invoice is not None
     assert invoice.url == "https://invoice.test/document.pdf"
     assert [p.id for p in run(provider.list_payment_methods("cus_1"))] == ["pm_1"]
@@ -1011,7 +1016,10 @@ def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operation
         )
     )
     assert charged.status == "requires_customer_action"
-    assert run(provider.get_invoice_url("in_transport")).url == "https://invoice.transport"
+    assert (
+        run(provider.get_invoice_url(InvoiceDocumentReference(provider_invoice_id="in_transport"))).url
+        == "https://invoice.transport"
+    )
     changed = run(
         provider.change_plan(
             ChangePlanParams(
@@ -1109,6 +1117,8 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             return SimpleNamespace(latest_invoice="in_1")
 
     class SubscriptionSchedule:
+        failure: Exception | None = None
+
         async def create_async(
             self,
             params: dict[str, Any],
@@ -1133,6 +1143,8 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             options: dict[str, str] | None = None,
         ) -> SimpleNamespace:
             schedule_updates.append((schedule_id, params, options))
+            if self.failure is not None:
+                raise self.failure
             return SimpleNamespace()
 
         async def release_async(
@@ -1144,11 +1156,12 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             schedule_releases.append((schedule_id, params, options))
             return SimpleNamespace()
 
+    schedule_api = SubscriptionSchedule()
     fake = SimpleNamespace(
         v1=SimpleNamespace(
             checkout=SimpleNamespace(sessions=Checkout()),
             subscriptions=Subscription(),
-            subscription_schedules=SubscriptionSchedule(),
+            subscription_schedules=schedule_api,
         ),
     )
     provider = StripeProvider(
@@ -1218,6 +1231,29 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
         ("sub_1", {"cancel_at_period_end": False}, {"idempotency_key": "reactivate_1"}),
     ]
     assert schedule_releases == [("sub_sched_1", {}, {"idempotency_key": "release_1"})]
+
+    from bursar.providers.types import ProviderOperationOutcomeUnknownError
+
+    decline = RuntimeError("declined")
+    decline.status_code = 402  # type: ignore[attr-defined]
+    schedule_api.failure = decline
+    request = ChangePlanParams(
+        provider_subscription_id="sub_1",
+        product_id="price_new",
+        proration_billing_mode="do_not_bill",
+        effective_at="next_billing_date",
+        idempotency_key="decline",
+    )
+    with pytest.raises(RuntimeError, match="declined"):
+        run(provider.change_plan(request))
+    assert schedule_releases[-1] == ("sub_sched_1", {}, {"idempotency_key": "decline:schedule-release"})
+
+    release_count = len(schedule_releases)
+    schedule_api.failure = TimeoutError("unknown")
+    with pytest.raises(ProviderOperationOutcomeUnknownError) as caught:
+        run(provider.change_plan(request.model_copy(update={"idempotency_key": "unknown"})))
+    assert caught.value.provider_operation_id == "sub_sched_1"
+    assert len(schedule_releases) == release_count
 
 
 def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts() -> None:
@@ -1418,6 +1454,6 @@ def test_mock_provider_is_a_complete_deterministic_test_double() -> None:
             idempotency_key="mock-release-1",
         )
     )
-    invoice = run(provider.get_invoice_url("pay"))
+    invoice = run(provider.get_invoice_url(InvoiceDocumentReference(provider_payment_id="pay")))
     assert invoice is not None
     assert invoice.url == "https://example.com/invoice"

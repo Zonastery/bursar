@@ -5,6 +5,9 @@ package bursar
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -33,9 +36,63 @@ func (s *PostgresStore) ProcessBillingEvent(ctx context.Context, event BillingEv
 	return service.Ingest(ctx, event)
 }
 
-func (s *PostgresStore) processBillingEvent(ctx context.Context, event BillingEvent, accountID string, provisioning BillingProvisioningPort, autoSelect bool, gracePeriod time.Duration) (BillingEventResult, error) {
+func (s *PostgresStore) processBillingEvent(ctx context.Context, event BillingEvent, accountID string, provisioning BillingProvisioningPort, autoSelect bool, gracePeriod time.Duration, claimToken string) (result BillingEventResult, err error) {
+	if credits, ok := provisioning.(*CreditsService); ok {
+		if creditStore, ok := credits.store.(*PostgresStore); ok && creditStore != s {
+			if !matchingBillingStores(s, creditStore) {
+				return result, NewStoreError("billing and credit stores must share database, tenant, and environment", ErrorOptions{})
+			}
+			// The billing transaction owns the snapshot for this same-database read.
+			provisioning = s
+		}
+	}
 	processor := postgresBillingLifecycle{store: s, provisioning: provisioning, autoSelectEntitlementSource: autoSelect, pastDueGracePeriod: gracePeriod}
-	return processor.process(ctx, event, accountID)
+	err = s.withTx(ctx, func(ctx context.Context, _ *PostgresTransaction) error {
+		ctx = context.WithValue(ctx, billingClaimContextKey{}, event.BillingEventID)
+		var processErr error
+		result, processErr = processor.process(ctx, event, accountID)
+		if processErr != nil {
+			return processErr
+		}
+		if !result.Handled {
+			return fmt.Errorf("billing lifecycle processor did not handle event %q", event.Type)
+		}
+		completed, completeErr := s.CompleteBillingEvent(ctx, event.Provider, event.canonicalEventID(), claimToken)
+		if completeErr != nil {
+			return completeErr
+		}
+		if !completed {
+			return fmt.Errorf("billing event %s completion claim was lost", event.canonicalEventID())
+		}
+		return nil
+	})
+	var conflict *billingSubscriptionConflictError
+	if errors.As(err, &conflict) {
+		if recordErr := s.RecordSubscriptionConflict(ctx, conflict.input); recordErr != nil {
+			return result, errors.Join(err, recordErr)
+		}
+		return result, NewError(conflict.Error(), ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryConflict, Cause: conflict})
+	}
+	return result, err
+}
+
+func matchingBillingStores(left, right *PostgresStore) bool {
+	if left == nil || right == nil || left.client == nil || right.client == nil || left.client.pool == nil || right.client.pool == nil {
+		return false
+	}
+	return left.tenantID == right.tenantID && left.providerEnvironment == right.providerEnvironment &&
+		left.client.options.AccessRole == right.client.options.AccessRole &&
+		left.client.pool.Config().ConnString() == right.client.pool.Config().ConnString()
+}
+
+type billingSubscriptionConflictError struct {
+	input BillingSubscriptionConflictCreate
+}
+
+type billingClaimContextKey struct{}
+
+func (e *billingSubscriptionConflictError) Error() string {
+	return "billing subscription conflicts with an existing current subscription"
 }
 
 type postgresBillingLifecycle struct {
@@ -54,6 +111,46 @@ func (p postgresBillingLifecycle) process(ctx context.Context, event BillingEven
 		return BillingEventResult{}, err
 	}
 	accountID = resolved
+	if event.Subscription == nil || isCyclePayment(event.Subscription) {
+		invoiceID, outcome := "", ""
+		if event.Invoice != nil {
+			invoiceID = event.Invoice.canonicalProviderInvoiceID()
+		}
+		if invoiceID == "" && event.Payment != nil && event.Payment.Purpose == "subscription" {
+			invoiceID = firstNonEmpty(event.Payment.InvoiceID, event.Payment.canonicalProviderPaymentID())
+		}
+		switch event.Type {
+		case BillingEventInvoicePaid, BillingEventPaymentSucceeded:
+			outcome = "paid"
+		case BillingEventInvoicePaymentFailed, BillingEventPaymentFailed:
+			outcome = "failed"
+		}
+		if invoiceID != "" && outcome != "" {
+			var accepted bool
+			err := p.store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+				rows, err := tx.Call(ctx, "observe_billing_invoice_outcome", event.Provider, invoiceID, outcome)
+				if err != nil {
+					return err
+				}
+				accepted, err = commerceStateRequiredBoolResult(rows, "observe_billing_invoice_outcome")
+				return err
+			})
+			if err != nil {
+				return BillingEventResult{}, err
+			}
+			if !accepted {
+				if event.Payment != nil && accountID != "" && event.Payment.canonicalProviderPaymentID() != invoiceID {
+					payment := event.Payment
+					if _, err := p.store.UpsertBillingPaymentState(ctx, BillingPaymentUpsert{Provider: event.Provider, ProviderPaymentID: payment.canonicalProviderPaymentID(), ProviderInvoiceID: invoiceID, AccountID: accountID, AmountMinor: payment.AmountMinor, TaxMinor: payment.TaxMinor, Currency: payment.Currency, Purpose: payment.Purpose, Status: payment.Status, ProviderUpdatedAt: event.OccurredAt, Metadata: event.Metadata}); err != nil {
+						return BillingEventResult{}, err
+					}
+				}
+				result := handledBilling(event.Type, accountID, subscriptionEventID(event))
+				result.Ignored, result.Action = true, "stale_payment_event"
+				return result, nil
+			}
+		}
+	}
 	switch event.Type {
 	case BillingEventCustomerCreated, BillingEventCustomerUpdated:
 		if event.Customer != nil && accountID != "" && event.Customer.canonicalProviderCustomerID() != "" {
@@ -73,12 +170,12 @@ func (p postgresBillingLifecycle) process(ctx context.Context, event BillingEven
 		if event.Subscription != nil {
 			return p.applySubscription(ctx, event, accountID, "subscription_created")
 		}
-		if err := p.updateCheckoutFromEvent(ctx, event, "completed"); err != nil {
+		if err := p.updateCheckoutFromEvent(ctx, event, accountID, "completed"); err != nil {
 			return BillingEventResult{}, err
 		}
 		return handledBilling(event.Type, accountID, ""), nil
 	case BillingEventCheckoutExpired:
-		if err := p.updateCheckoutFromEvent(ctx, event, "expired"); err != nil {
+		if err := p.updateCheckoutFromEvent(ctx, event, accountID, "expired"); err != nil {
 			return BillingEventResult{}, err
 		}
 		result := handledBilling(event.Type, accountID, "")
@@ -135,7 +232,24 @@ func (p postgresBillingLifecycle) process(ctx context.Context, event BillingEven
 			return BillingEventResult{}, err
 		}
 		return handledBilling(event.Type, accountID, subscriptionEventID(event)), nil
-	case BillingEventInvoiceCreated, BillingEventInvoiceUpdated, BillingEventInvoiceFinalized, BillingEventInvoiceFinalizationFailed, BillingEventInvoicePaymentFailed, BillingEventInvoicePaymentActionRequired, BillingEventInvoiceVoided:
+	case BillingEventInvoicePaymentFailed:
+		if accountID != "" && event.Subscription != nil && isCyclePayment(event.Subscription) {
+			event.Subscription.Status = "past_due"
+			subscriptionResult, err := p.applySubscription(ctx, event, accountID, "invoice_payment_failed")
+			if err != nil {
+				return BillingEventResult{}, err
+			}
+			if subscriptionResult.Ignored {
+				return subscriptionResult, nil
+			}
+		}
+		if accountID != "" {
+			if err := p.persistInvoice(ctx, event, accountID); err != nil {
+				return BillingEventResult{}, err
+			}
+		}
+		return handledBilling(event.Type, accountID, subscriptionEventID(event)), nil
+	case BillingEventInvoiceCreated, BillingEventInvoiceUpdated, BillingEventInvoiceFinalized, BillingEventInvoiceFinalizationFailed, BillingEventInvoicePaymentActionRequired, BillingEventInvoiceVoided:
 		if accountID != "" {
 			if err := p.persistInvoice(ctx, event, accountID); err != nil {
 				return BillingEventResult{}, err
@@ -279,11 +393,7 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 		}
 		for _, other := range all {
 			if other.Provider == event.Provider && other.ProviderSubscriptionID != providerSubscriptionID && oneOf(other.Status, "active", "trialing", "past_due", "incomplete") {
-				conflictErr := p.store.RecordSubscriptionConflict(ctx, BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.canonicalEventID(), Metadata: event.Metadata})
-				if conflictErr != nil {
-					return BillingEventResult{}, conflictErr
-				}
-				return BillingEventResult{}, NewError("billing subscription conflicts with an existing current subscription", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryConflict})
+				return BillingEventResult{}, &billingSubscriptionConflictError{input: BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.canonicalEventID(), Metadata: event.Metadata}}
 			}
 		}
 	}
@@ -327,10 +437,7 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 			if listErr == nil {
 				for _, other := range all {
 					if other.Provider == event.Provider && other.ProviderSubscriptionID != providerSubscriptionID && oneOf(other.Status, "active", "trialing", "past_due", "incomplete") {
-						if conflictErr := p.store.RecordSubscriptionConflict(ctx, BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.canonicalEventID(), Metadata: event.Metadata}); conflictErr != nil {
-							return BillingEventResult{}, conflictErr
-						}
-						return BillingEventResult{}, NewError("billing subscription conflicts with an existing current subscription", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryConflict})
+						return BillingEventResult{}, &billingSubscriptionConflictError{input: BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.canonicalEventID(), Metadata: event.Metadata}}
 					}
 				}
 			}
@@ -382,7 +489,7 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 			}
 		}
 		if oneOf(status, "active", "trialing") {
-			if err := p.updateCheckoutFromEvent(ctx, event, "completed"); err != nil {
+			if err := p.updateCheckoutFromEvent(ctx, event, accountID, "completed"); err != nil {
 				return BillingEventResult{}, err
 			}
 		}
@@ -454,6 +561,10 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		}
 	}
 	metadata := cloneAnyMap(event.Metadata)
+	if event.Provider == "dodo" {
+		// Dodo payment metadata is a catalog projection, not provider metadata.
+		metadata = nil
+	}
 	var topup *BillingTopupResult
 	var err error
 	if payment.Purpose == "credit_topup" && payment.Refs != nil {
@@ -506,12 +617,20 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		if topup == nil {
 			return BillingEventResult{}, NewStoreError("billing top-up reference could not be resolved", ErrorOptions{Retryable: true})
 		}
-		if payment.AmountMinor < topup.MinAmountMinor || payment.AmountMinor > topup.MaxAmountMinor || topup.AmountMinor <= 0 || payment.AmountMinor%topup.AmountMinor != 0 {
-			result := handledBilling(event.Type, accountID, "")
-			result.Action = "payment_succeeded_out_of_bounds"
-			return result, nil
+		if payment.Currency != topup.Currency {
+			return BillingEventResult{}, NewStoreError("billing top-up currency does not match catalog", ErrorOptions{})
 		}
-		quantity := payment.AmountMinor / topup.AmountMinor
+		chargeAmount := payment.AmountMinor
+		if topup.TaxBehavior == "inclusive" {
+			if payment.TaxMinor > math.MaxInt64-chargeAmount {
+				return BillingEventResult{}, NewStoreError("billing top-up amount overflows minor units", ErrorOptions{})
+			}
+			chargeAmount += payment.TaxMinor
+		}
+		if chargeAmount < topup.MinAmountMinor || chargeAmount > topup.MaxAmountMinor || topup.AmountMinor <= 0 || chargeAmount%topup.AmountMinor != 0 {
+			return BillingEventResult{}, NewStoreError("billing top-up amount does not match catalog quantity", ErrorOptions{})
+		}
+		quantity := chargeAmount / topup.AmountMinor
 		if quantity > int64(^uint(0)>>1) {
 			return BillingEventResult{}, NewStoreError("billing top-up quantity overflows this platform", ErrorOptions{})
 		}
@@ -538,7 +657,7 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		}
 	}
 	if event.Subscription == nil || isCyclePayment(event.Subscription) {
-		if err := p.updateCheckoutFromEvent(ctx, event, "completed"); err != nil {
+		if err := p.updateCheckoutFromEvent(ctx, event, accountID, "completed"); err != nil {
 			return BillingEventResult{}, err
 		}
 	}
@@ -548,7 +667,22 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 }
 
 func (p postgresBillingLifecycle) paymentFailed(ctx context.Context, event BillingEvent, accountID string) (BillingEventResult, error) {
-	if accountID != "" && event.Subscription != nil {
+	if accountID != "" {
+		payment := event.Payment
+		if _, err := p.store.UpsertBillingPaymentState(ctx, BillingPaymentUpsert{Provider: event.Provider, ProviderPaymentID: payment.canonicalProviderPaymentID(), ProviderInvoiceID: payment.InvoiceID, AccountID: accountID, AmountMinor: payment.AmountMinor, TaxMinor: payment.TaxMinor, Currency: payment.Currency, Purpose: payment.Purpose, Status: payment.Status, ProviderUpdatedAt: event.OccurredAt, Metadata: event.Metadata}); err != nil {
+			return BillingEventResult{}, err
+		}
+		stored, err := p.store.GetBillingPaymentByProvider(ctx, event.Provider, payment.canonicalProviderPaymentID())
+		if err != nil {
+			return BillingEventResult{}, err
+		}
+		if stored != nil && stored.Status == "succeeded" {
+			result := handledBilling(event.Type, accountID, subscriptionEventID(event))
+			result.Ignored, result.Action = true, "stale_payment_event"
+			return result, nil
+		}
+	}
+	if accountID != "" && event.Subscription != nil && isCyclePayment(event.Subscription) {
 		event.Subscription.Status = "past_due"
 		subscriptionResult, err := p.applySubscription(ctx, event, accountID, "payment_failed_recorded")
 		if err != nil {
@@ -558,17 +692,13 @@ func (p postgresBillingLifecycle) paymentFailed(ctx context.Context, event Billi
 			return subscriptionResult, nil
 		}
 	}
-	if accountID != "" {
-		payment := event.Payment
-		if _, err := p.store.UpsertBillingPaymentState(ctx, BillingPaymentUpsert{Provider: event.Provider, ProviderPaymentID: payment.canonicalProviderPaymentID(), ProviderInvoiceID: payment.InvoiceID, AccountID: accountID, AmountMinor: payment.AmountMinor, TaxMinor: payment.TaxMinor, Currency: payment.Currency, Purpose: payment.Purpose, Status: payment.Status, ProviderUpdatedAt: event.OccurredAt, Metadata: event.Metadata}); err != nil {
-			return BillingEventResult{}, err
-		}
-	}
 	if err := p.store.UpdateAutoRechargeAttemptByProviderPayment(ctx, AutoRechargeProviderPaymentUpdate{Provider: event.Provider, ProviderPaymentID: event.Payment.canonicalProviderPaymentID(), State: AutoRechargeAttemptFailed, FailureCode: "provider_payment_failed"}); err != nil {
 		return BillingEventResult{}, err
 	}
-	if err := p.updateCheckoutFromEvent(ctx, event, "failed"); err != nil {
-		return BillingEventResult{}, err
+	if event.Subscription == nil || isCyclePayment(event.Subscription) {
+		if err := p.updateCheckoutFromEvent(ctx, event, accountID, "failed"); err != nil {
+			return BillingEventResult{}, err
+		}
 	}
 	result := handledBilling(event.Type, accountID, subscriptionEventID(event))
 	result.Action = "payment_failed_recorded"
@@ -628,20 +758,30 @@ func isCyclePayment(subscription *BillingSubscription) bool {
 	return subscription != nil && (subscription.CyclePayment == nil || *subscription.CyclePayment)
 }
 
-func (p postgresBillingLifecycle) updateCheckoutFromEvent(ctx context.Context, event BillingEvent, status string) error {
+func (p postgresBillingLifecycle) updateCheckoutFromEvent(ctx context.Context, event BillingEvent, accountID, status string) error {
 	value, ok := event.Metadata["checkout_intent_id"].(string)
 	if !ok || strings.TrimSpace(value) == "" {
 		return nil
 	}
 	intentID := strings.TrimSpace(value)
+	return p.store.AdvanceCheckoutForBillingEvent(ctx, intentID, event.Provider, accountID, status)
+}
+
+// AdvanceCheckoutForBillingEvent only advances an intent owned by the
+// verified event's provider and financial account in the bound environment.
+func (s *PostgresStore) AdvanceCheckoutForBillingEvent(ctx context.Context, intentID, provider, accountID, status string) error {
 	typedIntentID, err := postgresUUID(intentID, "checkout intent ID")
+	if err != nil {
+		return err
+	}
+	typedAccountID, err := postgresUUID(accountID, "checkout account ID")
 	if err != nil {
 		return err
 	}
 	// The SQL transition is deliberately internal here: a verified webhook does
 	// not carry the authenticated SubjectID required by the public store method.
-	return p.store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "advance_checkout_intent", typedIntentID, status, nil, nil)
+	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Call(ctx, "advance_checkout_intent", typedIntentID, status, nil, nil, provider, typedAccountID)
 		if err != nil {
 			return err
 		}

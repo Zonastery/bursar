@@ -132,12 +132,6 @@ async function main(args: string[]): Promise<void> {
   console.log(
     JSON.stringify(
       {
-        model_credits: result.modelCredits.toFixed(6),
-        tool_credits: result.toolCredits.toFixed(6),
-        search_credits: result.searchCredits.toFixed(6),
-        cache_savings: result.cacheSavings.toFixed(6),
-        fixed_credits: result.fixedCredits.toFixed(6),
-        operation_credits: result.operationCredits.toFixed(6),
         total: result.total.toFixed(6),
         breakdown: result.breakdown,
       },

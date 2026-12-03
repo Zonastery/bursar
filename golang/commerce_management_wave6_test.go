@@ -46,8 +46,10 @@ type commerceWaveState struct {
 	offers               map[string]*BillingOffer
 	openChange           *BillingSubscriptionChange
 	createdChange        *BillingSubscriptionChangeCreate
+	existingOnCreate     *BillingSubscriptionChange
 	updatedChange        *BillingSubscriptionChangeUpdate
 	invoices             []BillingInvoice
+	invoiceListCalls     int
 	createChangeErr      error
 	getSubscriptionErr   error
 	listSubscriptionsErr error
@@ -107,14 +109,28 @@ func (s *commerceWaveState) CreateBillingSubscriptionChange(_ context.Context, i
 		return BillingSubscriptionChange{}, s.createChangeErr
 	}
 	s.createdChange = &input
+	if s.existingOnCreate != nil {
+		return *s.existingOnCreate, nil
+	}
 	state := "awaiting_payment"
 	if input.Effective == "renewal" {
 		state = "scheduled"
 	}
-	change := BillingSubscriptionChange{ID: "change-1", Provider: input.Provider, SubscriptionID: "subscription-1", ToOfferID: input.ToOfferID, ToOfferKey: input.ToOfferKey, ToPlanKey: input.ToPlanKey, ToInterval: input.ToInterval, Effective: input.Effective, EffectiveAt: input.EffectiveAt, ProrationBehavior: input.ProrationBehavior, State: state, ProviderOperationID: "provider-operation"}
+	change := BillingSubscriptionChange{ID: "change-1", Provider: input.Provider, SubscriptionID: "subscription-1", ToOfferID: input.ToOfferID, ToOfferKey: input.ToOfferKey, ToPlanKey: input.ToPlanKey, ToInterval: input.ToInterval, Effective: input.Effective, EffectiveAt: input.EffectiveAt, ProrationBehavior: input.ProrationBehavior, State: state, OperationKey: input.OperationKey, ProviderOperationID: "provider-operation", Region: strings.ToUpper(strings.TrimSpace(pointerText(input.Region))), QuoteFingerprint: input.QuoteFingerprint, Created: true, ErrorMessage: "provider_outcome_unknown"}
 	s.openChange = &change
 	copy := change
 	return copy, nil
+}
+
+func (s *commerceWaveState) FindBillingSubscriptionChange(_ context.Context, _, _, key string) (*BillingSubscriptionChange, error) {
+	if s.getChangeErr != nil {
+		return nil, s.getChangeErr
+	}
+	if s.openChange == nil || s.openChange.OperationKey != key {
+		return nil, nil
+	}
+	copy := *s.openChange
+	return &copy, nil
 }
 
 func (s *commerceWaveState) GetOpenBillingSubscriptionChange(context.Context, string, string) (*BillingSubscriptionChange, error) {
@@ -144,15 +160,29 @@ func (s *commerceWaveState) UpdateBillingSubscriptionChange(_ context.Context, i
 	}
 	if update.ErrorMessage != nil {
 		s.openChange.ErrorMessage = *update.ErrorMessage
+	} else if update.State != nil && (*update.State == "scheduled" || *update.State == "awaiting_payment") {
+		s.openChange.ErrorMessage = ""
 	}
 	return nil
 }
 
-func (s *commerceWaveState) ListBillingInvoices(context.Context, string) ([]BillingInvoice, error) {
+func (s *commerceWaveState) ListBillingInvoices(context.Context, string, ListBillingInvoicesOptions) (BillingInvoicePage, error) {
+	s.invoiceListCalls++
 	if s.listInvoicesErr != nil {
-		return nil, s.listInvoicesErr
+		return BillingInvoicePage{}, s.listInvoicesErr
 	}
-	return append([]BillingInvoice(nil), s.invoices...), nil
+	return BillingInvoicePage{Items: append([]BillingInvoice(nil), s.invoices...)}, nil
+}
+func (s *commerceWaveState) HasBillingInvoice(_ context.Context, account, provider, id string) (bool, error) {
+	if s.listInvoicesErr != nil {
+		return false, s.listInvoicesErr
+	}
+	for _, invoice := range s.invoices {
+		if invoice.AccountID == account && invoice.Provider == provider && invoice.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type commerceWaveProvider struct {
@@ -160,6 +190,7 @@ type commerceWaveProvider struct {
 	preview        PlanChangePreview
 	previewErr     error
 	changeErr      error
+	onChange       func()
 	changeRequests []ProviderPlanChangeRequest
 	cancelErr      error
 	cancelKeys     []string
@@ -180,6 +211,9 @@ func (p *commerceWaveProvider) PreviewPlanChange(context.Context, ProviderPlanCh
 
 func (p *commerceWaveProvider) ChangePlan(_ context.Context, request ProviderPlanChangeRequest) (ProviderPlanChangeResult, error) {
 	p.changeRequests = append(p.changeRequests, request)
+	if p.onChange != nil {
+		p.onChange()
+	}
 	return ProviderPlanChangeResult{ProviderOperationID: "provider-change"}, p.changeErr
 }
 
@@ -210,7 +244,7 @@ func (p *commerceWaveProvider) CreatePaymentMethodSetupSession(context.Context, 
 	return p.setupURL, nil
 }
 
-func (p *commerceWaveProvider) GetInvoiceURL(context.Context, string) (string, error) {
+func (p *commerceWaveProvider) GetInvoiceURL(context.Context, InvoiceReference) (string, error) {
 	return p.invoiceURL, p.invoiceErr
 }
 
@@ -229,6 +263,16 @@ type commerceWavePlanProvider struct {
 	checkoutProviderStub
 	preview   PlanChangePreview
 	changeErr error
+}
+
+type commerceWaveReactivationOnlyProvider struct {
+	commerceWavePlanProvider
+	called bool
+}
+
+func (p *commerceWaveReactivationOnlyProvider) ReactivateSubscription(context.Context, string, string) error {
+	p.called = true
+	return nil
 }
 
 func (p *commerceWavePlanProvider) PreviewPlanChange(context.Context, ProviderPlanChangeRequest) (PlanChangePreview, error) {
@@ -270,6 +314,26 @@ func commerceWavePlanFixture(t *testing.T) (*CommerceService, *commerceWaveState
 
 func timePtr(value time.Time) *time.Time { return &value }
 
+func TestInvoiceLinkPropagatesOwnershipAndProviderErrors(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, account := commerceWavePlanFixture(t)
+	input := GetInvoiceLinkInput{AccountID: account, Document: InvoiceDocumentLocator{Kind: "provider_invoice", Provider: "stripe", ProviderDocumentID: "invoice"}}
+	state.listInvoicesErr = errors.New("ownership unavailable")
+	if _, err := service.GetInvoiceLink(ctx, input); err == nil || err.Error() != "ownership unavailable" {
+		t.Fatalf("ownership failure = %v", err)
+	}
+	state.listInvoicesErr = nil
+	state.invoices = []BillingInvoice{{ID: "invoice", Provider: "stripe", AccountID: account}}
+	provider.invoiceErr = errors.New("provider unavailable")
+	if _, err := service.GetInvoiceLink(ctx, input); err == nil || err.Error() != "provider unavailable" {
+		t.Fatalf("provider failure = %v", err)
+	}
+	provider.invoiceErr, provider.invoiceURL = nil, ""
+	if _, err := service.GetInvoiceLink(ctx, input); err == nil {
+		t.Fatal("empty invoice URL accepted")
+	}
+}
+
 func TestCommercePlanChangeQuoteAndProviderLifecycle(t *testing.T) {
 	ctx := context.Background()
 	service, state, provider, accountID := commerceWavePlanFixture(t)
@@ -290,19 +354,218 @@ func TestCommercePlanChangeQuoteAndProviderLifecycle(t *testing.T) {
 	if state.createdChange == nil || state.createdChange.Effective != "renewal" || state.createdChange.EffectiveAt != *confirmed.EffectiveAt {
 		t.Fatalf("durable scheduled change = %+v, result = %+v", state.createdChange, confirmed)
 	}
+	if state.openChange.ProviderOperationID != "provider-change" {
+		t.Fatalf("provider operation ID was not retained: %+v", state.openChange)
+	}
 
 	state.openChange = &BillingSubscriptionChange{ID: "pending", State: "scheduled", Effective: "renewal"}
 	if _, err := service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: fingerprint, OperationKey: "wave6-conflict"}); err == nil {
 		t.Fatal("pending plan change conflict was ignored")
 	}
 	state.openChange = nil
-	provider.changeErr = errors.New("provider declined plan change")
+	provider.changeErr = NewError("provider declined plan change", ErrorOptions{Code: ErrorCodeProviderResponseInvalid, Category: ErrorCategoryPaymentRequired})
 	state.subscription.CancelAtPeriodEnd = true
 	if _, err := service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: fingerprint, OperationKey: "wave6-provider-failure"}); err == nil || len(provider.reactivateKeys) != 1 || len(provider.cancelKeys) != 1 {
 		t.Fatalf("provider failure restoration: error=%v reactivate=%v cancel=%v", err, provider.reactivateKeys, provider.cancelKeys)
 	}
 	if state.updatedChange == nil || state.openChange == nil || state.openChange.State != "failed" {
 		t.Fatalf("failed durable change = %+v update=%+v", state.openChange, state.updatedChange)
+	}
+}
+
+func TestCommerceUnknownPlanChangeIsNotRestoredOrMarkedFailed(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	state.subscription.CancelAtPeriodEnd = true
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.changeErr = errors.New("connection lost after provider acceptance")
+	_, err = service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "unknown-change"})
+	if err == nil || len(provider.changeRequests) != 1 || len(provider.cancelKeys) != 0 || state.openChange.State != "scheduled" || state.openChange.ErrorMessage != "provider_outcome_unknown" {
+		t.Fatalf("unknown result: error=%v change=%+v cancel=%v", err, state.openChange, provider.cancelKeys)
+	}
+	if err := service.CancelScheduledPlanChange(ctx, accountID, "cancel-unknown"); err == nil || len(provider.scheduledCalls) != 0 {
+		t.Fatalf("unknown scheduled change should not be cancelled: error=%v calls=%v", err, provider.scheduledCalls)
+	}
+	replay, err := service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "unknown-change"})
+	if err != nil || !replay.Pending || !replay.ProviderOutcomeUnknown || len(provider.changeRequests) != 1 {
+		t.Fatalf("unknown change must remain fenced: result=%+v error=%v calls=%d", replay, err, len(provider.changeRequests))
+	}
+}
+
+func TestCommercePlanChangeReplaysAppliedReceiptBeforeRepricing(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "replay-applied"}
+	if _, err := service.ConfirmPlanChange(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	state.openChange.State = "applied"
+	state.subscription.OfferID = state.openChange.ToOfferID
+	provider.preview.TotalAmount = MustAmount("100")
+	replayed, err := service.ConfirmPlanChange(ctx, input)
+	if err != nil || !replayed.Success || replayed.Pending || !replayed.Unchanged || replayed.Scheduled || len(provider.changeRequests) != 1 {
+		t.Fatalf("applied replay = %+v, error = %v, provider calls = %d", replayed, err, len(provider.changeRequests))
+	}
+	input.QuoteFingerprint = "different"
+	if _, err := service.ConfirmPlanChange(ctx, input); err == nil {
+		t.Fatal("changed quote was accepted for an existing operation")
+	}
+	input.QuoteFingerprint = preview.QuoteFingerprint
+	region := "US"
+	input.Region = &region
+	if _, err := service.ConfirmPlanChange(ctx, input); err == nil {
+		t.Fatal("changed region was accepted for an existing operation")
+	}
+	state.openChange.State = "failed"
+	input.Region = nil
+	if _, err := service.ConfirmPlanChange(ctx, input); err == nil {
+		t.Fatal("failed operation was replayed as success")
+	}
+}
+
+func TestCommercePlanChangeCreateRaceDoesNotCallProvider(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.existingOnCreate = &BillingSubscriptionChange{ToOfferKey: "starter_year", ToPlanKey: "starter", ToInterval: "year", QuoteFingerprint: preview.QuoteFingerprint, State: "scheduled", Effective: "renewal", ErrorMessage: "provider_outcome_unknown"}
+	result, err := service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "race"})
+	if err != nil || !result.Pending || !result.ProviderOutcomeUnknown || len(provider.changeRequests) != 0 {
+		t.Fatalf("create race result = %+v, error = %v, calls = %d", result, err, len(provider.changeRequests))
+	}
+}
+
+func TestCommercePlanChangeWebhookWinsOverLateProviderFailure(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	state.subscription.CancelAtPeriodEnd = true
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.changeErr = NewError("declined", ErrorOptions{Code: ErrorCodeProviderResponseInvalid, Category: ErrorCategoryPaymentRequired})
+	provider.onChange = func() { state.openChange.State = "applied" }
+	result, err := service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "webhook-wins"})
+	if err != nil || !result.Unchanged || result.Pending || len(provider.cancelKeys) != 0 || state.openChange.State != "applied" {
+		t.Fatalf("webhook race result = %+v, error = %v, cancellation = %v", result, err, provider.cancelKeys)
+	}
+}
+
+func TestCommercePlanChangeProviderKeysAreSubscriptionScoped(t *testing.T) {
+	ctx := context.Background()
+	first, firstState, firstProvider, firstAccount := commerceWavePlanFixture(t)
+	second, secondState, secondProvider, secondAccount := commerceWavePlanFixture(t)
+	firstState.subscription.ProviderSubscriptionID = "subscription-one"
+	secondState.subscription.ProviderSubscriptionID = "subscription-two"
+	for _, fixture := range []struct {
+		service *CommerceService
+		account string
+	}{{first, firstAccount}, {second, secondAccount}} {
+		preview, err := fixture.service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: fixture.account, OfferKey: "starter_year"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: fixture.account, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "same-caller-key"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstKey, secondKey := firstProvider.changeRequests[0].IdempotencyKey, secondProvider.changeRequests[0].IdempotencyKey
+	if firstKey == "" || secondKey == "" || firstKey == secondKey {
+		t.Fatalf("provider keys collide: %q, %q", firstKey, secondKey)
+	}
+}
+
+func TestCommercePlanChangeRestorationFailureRemainsOpen(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	state.subscription.CancelAtPeriodEnd = true
+	provider.changeErr = NewError("declined", ErrorOptions{Code: ErrorCodeProviderResponseInvalid, Category: ErrorCategoryPaymentRequired})
+	provider.cancelErr = errors.New("connection lost restoring cancellation")
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "restore-fails"})
+	if err == nil || len(provider.cancelKeys) != 1 || state.openChange.State != "scheduled" || state.openChange.ErrorMessage != "provider_outcome_unknown" {
+		t.Fatalf("restoration failure: error=%v change=%+v cancel=%v", err, state.openChange, provider.cancelKeys)
+	}
+}
+
+func TestCommercePlanChangeReactivationFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		providerErr error
+		wantState   string
+		wantMessage string
+	}{
+		{"definitive decline", NewError("declined", ErrorOptions{Code: ErrorCodeProviderResponseInvalid, Category: ErrorCategoryPaymentRequired}), "failed", "declined"},
+		{"timeout after acceptance", context.DeadlineExceeded, "scheduled", "provider_outcome_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			service, state, provider, accountID := commerceWavePlanFixture(t)
+			state.subscription.CancelAtPeriodEnd = true
+			provider.reactivateErr = tc.providerErr
+			preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "reactivation-failure"})
+			if !errors.Is(err, tc.providerErr) || len(provider.changeRequests) != 0 || len(provider.cancelKeys) != 0 || state.openChange.State != tc.wantState || state.openChange.ErrorMessage != tc.wantMessage {
+				t.Fatalf("reactivation error=%v change=%+v provider=%+v", err, state.openChange, provider)
+			}
+		})
+	}
+}
+
+func TestCommercePlanChangeProviderSuccessWithPersistenceFailureRemainsOpen(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	state.subscription.CancelAtPeriodEnd = true
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.updateChangeErr = errors.New("database unavailable")
+	input := ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "operation-persistence-failure"}
+	if _, err := service.ConfirmPlanChange(ctx, input); err == nil || len(provider.changeRequests) != 1 || len(provider.cancelKeys) != 0 || state.openChange.State != "scheduled" {
+		t.Fatalf("provider success persistence error=%v change=%+v", err, state.openChange)
+	}
+	state.updateChangeErr = nil
+	result, err := service.ConfirmPlanChange(ctx, input)
+	if err != nil || !result.Pending || len(provider.changeRequests) != 1 {
+		t.Fatalf("replay result=%+v error=%v calls=%d", result, err, len(provider.changeRequests))
+	}
+}
+
+func TestCommercePlanChangeRequiresCancellationRestoreCapability(t *testing.T) {
+	ctx := context.Background()
+	service, state, provider, accountID := commerceWavePlanFixture(t)
+	state.subscription.CancelAtPeriodEnd = true
+	reactivationOnly := &commerceWaveReactivationOnlyProvider{commerceWavePlanProvider: commerceWavePlanProvider{checkoutProviderStub: checkoutProviderStub{name: "stripe"}, preview: provider.preview}}
+	registry, err := NewProviderRegistry(ProviderFactoryContext{ProviderEnvironment: ProviderEnvironmentTest}, map[string]ProviderFactory{
+		"stripe": func(context.Context, ProviderFactoryContext) (PaymentProvider, error) { return reactivationOnly, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.providers = registry
+	preview, err := service.PreviewPlanChange(ctx, PreviewPlanChangeInput{AccountID: accountID, OfferKey: "starter_year"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.ConfirmPlanChange(ctx, ConfirmPlanChangeInput{AccountID: accountID, OfferKey: "starter_year", QuoteFingerprint: preview.QuoteFingerprint, OperationKey: "no-restoration-capability"})
+	if err == nil || reactivationOnly.called || state.openChange == nil || state.openChange.State != "failed" {
+		t.Fatalf("unsafe reactivation: error=%v called=%v change=%+v", err, reactivationOnly.called, state.openChange)
 	}
 }
 
@@ -359,6 +622,10 @@ func TestCommerceBulkCancellationScheduledCancellationPortalsAndInvoiceLinks(t *
 	}
 	entry := &LedgerEntry{EntryID: "ledger-1", AccountID: accountID, Metadata: CreditMetadata{"provider": "stripe", "provider_invoice_id": "invoice-2"}}
 	service.credits.store.(*commerceWaveCreditStore).entry = entry
+	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err == nil {
+		t.Fatal("metadata-only invoice accepted")
+	}
+	state.invoices = append(state.invoices, BillingInvoice{ID: "invoice-2", Provider: "stripe", AccountID: accountID, Status: "paid"})
 	if url, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err != nil || url != provider.invoiceURL {
 		t.Fatalf("ledger invoice link = %q, error = %v", url, err)
 	}

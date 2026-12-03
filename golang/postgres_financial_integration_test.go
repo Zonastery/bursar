@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -311,16 +312,292 @@ func TestPostgresNonCycleFinancialDocumentsPreserveSubscription(t *testing.T) {
 	if err != nil || syntheticPayment == nil || syntheticPayment.ProviderInvoiceID != syntheticID {
 		t.Fatalf("synthetic payment = %+v, %v", syntheticPayment, err)
 	}
-	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID)
-	if err != nil || len(invoices) != 2 {
+	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
+	if err != nil || len(invoices.Items) != 2 {
 		t.Fatalf("invoices = %+v, %v", invoices, err)
 	}
 	seen := map[string]bool{}
-	for _, invoice := range invoices {
+	for _, invoice := range invoices.Items {
 		seen[invoice.canonicalProviderInvoiceID()] = true
 	}
 	if !seen[invoiceID] || !seen[syntheticID] {
 		t.Fatalf("missing linked invoices: %+v", invoices)
+	}
+}
+
+func TestPostgresPaymentProjectionRollsBackWhenInvoiceFails(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	callbacks := 0
+	if err := sdk.Billing.OnEvent(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) { callbacks++ }); err != nil {
+		t.Fatal(err)
+	}
+	name := "test_invoice_fail_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	fn := "bursar." + name
+	if _, err := store.client.pool.Exec(ctx, "CREATE FUNCTION "+fn+"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected invoice failure'; END $$"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.client.pool.Exec(ctx, "CREATE TRIGGER "+name+" BEFORE INSERT ON bursar.billing_invoices FOR EACH ROW EXECUTE FUNCTION "+fn+"()"); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		_, _ = store.client.pool.Exec(context.Background(), "DROP TRIGGER IF EXISTS "+name+" ON bursar.billing_invoices")
+		_, _ = store.client.pool.Exec(context.Background(), "DROP FUNCTION IF EXISTS "+fn+"()")
+	}
+	defer cleanup()
+	accountID := uuid.NewString()
+	providerPaymentID := "pay-atomic-" + uuid.NewString()
+	providerSubscriptionID := "sub-atomic-" + uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	periodEnd := now.Add(30 * 24 * time.Hour)
+	event := BillingEvent{EventID: "evt-atomic-" + uuid.NewString(), Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now, AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: providerPaymentID, AmountMinor: 2000, Currency: "USD", Purpose: "subscription", Status: "succeeded"}, Subscription: &BillingSubscription{ProviderSubscriptionID: providerSubscriptionID, Status: "active", PeriodStart: &now, PeriodEnd: &periodEnd, Refs: &ProviderRef{PriceID: "alpha-pro-month"}}}
+	if result, err := sdk.IngestBillingEvent(ctx, event); err == nil && result.Handled {
+		t.Fatalf("injected invoice failure handled: %+v", result)
+	}
+	if callbacks != 0 {
+		t.Fatalf("callback fired for rolled-back event: %d", callbacks)
+	}
+	if payment, err := store.GetBillingPaymentByProvider(ctx, "alpha", providerPaymentID); err != nil || payment != nil {
+		t.Fatalf("payment persisted after rollback: %+v, error=%v", payment, err)
+	}
+	if subscription, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", providerSubscriptionID); err != nil || subscription != nil {
+		t.Fatalf("subscription persisted after rollback: %+v, error=%v", subscription, err)
+	}
+	if balance, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !balance.Balance.IsZero() {
+		t.Fatalf("credits persisted after rollback: %+v, error=%v", balance, err)
+	}
+	cleanup()
+	result, err := sdk.IngestBillingEvent(ctx, event)
+	if err != nil || !result.Handled {
+		t.Fatalf("retry after rollback: %+v, error=%v", result, err)
+	}
+	if callbacks != 1 {
+		t.Fatalf("callback after successful retry = %d", callbacks)
+	}
+	if balance, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !balance.Balance.Equal(MustAmount("12.345678")) {
+		t.Fatalf("retry balance = %+v, error=%v", balance, err)
+	}
+}
+
+func TestPostgresNestedBillingTransactionRejectsOtherStore(t *testing.T) {
+	first := &PostgresClient{}
+	second := &PostgresStore{client: &PostgresClient{}}
+	ctx := context.WithValue(context.Background(), postgresStoreTxKey{}, postgresStoreTxContext{client: first, tx: &PostgresTransaction{}})
+	called := false
+	err := second.withTx(ctx, func(context.Context, *PostgresTransaction) error { called = true; return nil })
+	if err == nil || called {
+		t.Fatalf("cross-store transaction: called=%v error=%v", called, err)
+	}
+	otherTenant := &PostgresStore{client: first, tenantID: "other-tenant"}
+	err = otherTenant.withTx(ctx, func(context.Context, *PostgresTransaction) error { called = true; return nil })
+	if err == nil || called {
+		t.Fatalf("cross-tenant transaction: called=%v error=%v", called, err)
+	}
+}
+
+func TestPostgresBillingUsesSeparateSameDatabaseCreditStore(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, billingStore := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	creditStore := openPostgresIntegrationStore(t, ctx, config, config.tenantID)
+	defer creditStore.Close()
+	credits, err := NewCreditsService(creditStore, CreditsServiceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	billing, err := NewBillingService(billingStore, BillingServiceOptions{Provisioning: credits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID, runID := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(30 * 24 * time.Hour)
+	subscription := &BillingSubscription{ProviderSubscriptionID: "sub-separated-" + runID, Status: "active", PeriodStart: &now, PeriodEnd: &end, Refs: &ProviderRef{PriceID: "alpha-pro-month"}}
+	if result, err := sdk.IngestBillingEvent(ctx, BillingEvent{EventID: "create-separated-" + runID, Provider: "alpha", Type: BillingEventSubscriptionCreated, OccurredAt: now, AccountID: accountID, Subscription: subscription}); err != nil || !result.Handled {
+		t.Fatalf("create = %+v, %v", result, err)
+	}
+	result, err := billing.Ingest(ctx, BillingEvent{EventID: "change-separated-" + runID, Provider: "alpha", Type: BillingEventSubscriptionPlanChanged, OccurredAt: now.Add(time.Minute), AccountID: accountID, Subscription: subscription})
+	if err != nil || !result.Handled {
+		t.Fatalf("plan change with separate same-database stores = %+v, %v", result, err)
+	}
+}
+
+func TestPostgresSettledPaymentOverridesLaterTimestampFailure(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	accountID, runID := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(30 * 24 * time.Hour)
+	subscription := &BillingSubscription{ProviderSubscriptionID: "sub-paid-race-" + runID, Status: "active", PeriodStart: &now, PeriodEnd: &end, Refs: &ProviderRef{PriceID: "alpha-pro-month"}}
+	if _, err := sdk.IngestBillingEvent(ctx, BillingEvent{EventID: "create-paid-race-" + runID, Provider: "alpha", Type: BillingEventSubscriptionCreated, OccurredAt: now, AccountID: accountID, Subscription: subscription}); err != nil {
+		t.Fatal(err)
+	}
+	invoiceID, paymentID := "invoice-paid-race-"+runID, "payment-paid-race-"+runID
+	payment := &BillingPayment{ProviderPaymentID: paymentID, InvoiceID: invoiceID, AmountMinor: 2000, Currency: "USD", Purpose: "subscription", Status: "failed"}
+	failed := BillingEvent{EventID: "failed-paid-race-" + runID, Provider: "alpha", Type: BillingEventPaymentFailed, OccurredAt: now.Add(2 * time.Minute), AccountID: accountID, Payment: payment, Subscription: subscription}
+	if _, err := sdk.IngestBillingEvent(ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+	paidPayment := *payment
+	paidPayment.Status = "succeeded"
+	paid := BillingEvent{EventID: "success-paid-race-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(time.Minute), AccountID: accountID, Payment: &paidPayment, Subscription: subscription}
+	result, err := sdk.IngestBillingEvent(ctx, paid)
+	if err != nil || !result.Handled {
+		t.Fatalf("paid event = %+v, error = %v", result, err)
+	}
+	actual, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || actual == nil || actual.Status != "active" {
+		t.Fatalf("settled subscription = %+v, error = %v", actual, err)
+	}
+	late := failed
+	late.EventID = "late-failure-paid-race-" + runID
+	late.OccurredAt = now.Add(3 * time.Minute)
+	if _, err := sdk.IngestBillingEvent(ctx, late); err != nil {
+		t.Fatal(err)
+	}
+	actual, err = store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || actual == nil || actual.Status != "active" {
+		t.Fatalf("subscription after late failure = %+v, error = %v", actual, err)
+	}
+	invoiceSub := *subscription
+	newInvoiceID := "invoice-next-" + runID
+	invoiceFailed := BillingEvent{EventID: "invoice-failed-" + runID, Provider: "alpha", Type: BillingEventInvoicePaymentFailed, OccurredAt: now.Add(5 * time.Minute), AccountID: accountID, Invoice: &BillingInvoice{ProviderInvoiceID: newInvoiceID, Status: "open", Currency: "USD", AmountDueMinor: 2000}, Subscription: &invoiceSub}
+	if _, err := sdk.IngestBillingEvent(ctx, invoiceFailed); err != nil {
+		t.Fatal(err)
+	}
+	actual, err = store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || actual == nil || actual.Status != "past_due" {
+		t.Fatalf("invoice failure subscription = %+v, error = %v", actual, err)
+	}
+	invoiceSub.Status = "active"
+	invoicePaid := BillingEvent{EventID: "invoice-paid-" + runID, Provider: "alpha", Type: BillingEventInvoicePaid, OccurredAt: now.Add(4 * time.Minute), AccountID: accountID, Invoice: &BillingInvoice{ProviderInvoiceID: newInvoiceID, Status: "paid", Currency: "USD", AmountPaidMinor: 2000}, Subscription: &invoiceSub}
+	if _, err := sdk.IngestBillingEvent(ctx, invoicePaid); err != nil {
+		t.Fatal(err)
+	}
+	actual, err = store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+	if err != nil || actual == nil || actual.Status != "active" {
+		t.Fatalf("settled invoice subscription = %+v, error = %v", actual, err)
+	}
+}
+
+func TestPostgresConcurrentPaidAndFailedPaymentRemainEntitled(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	for i := 0; i < 3; i++ {
+		accountID, runID := uuid.NewString(), uuid.NewString()
+		now := time.Now().UTC().Truncate(time.Second)
+		end := now.Add(30 * 24 * time.Hour)
+		subscription := BillingSubscription{ProviderSubscriptionID: "sub-race-" + runID, Status: "active", PeriodStart: &now, PeriodEnd: &end, Refs: &ProviderRef{PriceID: "alpha-pro-month"}}
+		if _, err := sdk.IngestBillingEvent(ctx, BillingEvent{EventID: "create-race-" + runID, Provider: "alpha", Type: BillingEventSubscriptionCreated, OccurredAt: now, AccountID: accountID, Subscription: &subscription}); err != nil {
+			t.Fatal(err)
+		}
+		invoiceID, paymentID := "in-race-"+runID, "pay-race-"+runID
+		successSub, failedSub := subscription, subscription
+		successPayment := BillingPayment{ProviderPaymentID: paymentID, InvoiceID: invoiceID, AmountMinor: 2000, Currency: "USD", Purpose: "subscription", Status: "succeeded"}
+		failedPayment := successPayment
+		failedPayment.Status = "failed"
+		events := []BillingEvent{
+			{EventID: "success-race-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(time.Minute), AccountID: accountID, Payment: &successPayment, Subscription: &successSub},
+			{EventID: "failure-race-" + runID, Provider: "alpha", Type: BillingEventPaymentFailed, OccurredAt: now.Add(2 * time.Minute), AccountID: accountID, Payment: &failedPayment, Subscription: &failedSub},
+		}
+		start := make(chan struct{})
+		errorsOut := make(chan error, 2)
+		for _, event := range events {
+			go func(event BillingEvent) { <-start; _, err := sdk.IngestBillingEvent(ctx, event); errorsOut <- err }(event)
+		}
+		close(start)
+		for range events {
+			if err := <-errorsOut; err != nil {
+				t.Fatalf("concurrent event: %v", err)
+			}
+		}
+		actual, err := store.GetBillingSubscriptionByProvider(ctx, "alpha", subscription.ProviderSubscriptionID)
+		if err != nil || actual == nil || actual.Status != "active" {
+			t.Fatalf("concurrent settled subscription = %+v, error = %v", actual, err)
+		}
+	}
+}
+
+func TestPostgresTopupRetryKeepsClaimedCatalogAcrossRevisions(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	name := "test_payment_fail_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	fn := "bursar." + name
+	if _, err := store.client.pool.Exec(ctx, "CREATE FUNCTION "+fn+"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected payment failure'; END $$"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.client.pool.Exec(ctx, "CREATE TRIGGER "+name+" BEFORE INSERT ON bursar.billing_payments FOR EACH ROW EXECUTE FUNCTION "+fn+"()"); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		_, _ = store.client.pool.Exec(context.Background(), "DROP TRIGGER IF EXISTS "+name+" ON bursar.billing_payments")
+		_, _ = store.client.pool.Exec(context.Background(), "DROP FUNCTION IF EXISTS "+fn+"()")
+	}
+	defer cleanup()
+	accountID, runID := uuid.NewString(), uuid.NewString()
+	event := BillingEvent{EventID: "evt-pinned-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: time.Now().UTC(), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-pinned-" + runID, AmountMinor: 500, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}}
+	if result, err := sdk.IngestBillingEvent(ctx, event); err == nil && result.Handled {
+		t.Fatalf("injected failure handled: %+v", result)
+	}
+	cleanup()
+	catalog := financialCatalogConfig(t)
+	catalog["commerce"].(map[string]any)["offers"].(map[string]any)["credit_pack"].(map[string]any)["credits_per_unit"] = "4321"
+	if _, err := sdk.Catalog.PublishAndActivate(ctx, catalog, "changed-topup-test", newAssignmentsRollout(catalog)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := sdk.IngestBillingEvent(ctx, event); err != nil || !result.Handled {
+		t.Fatalf("pinned retry = %+v, error=%v", result, err)
+	}
+	redelivery := event
+	redelivery.EventID = "evt-pinned-redelivery-" + runID
+	if result, err := sdk.IngestBillingEvent(ctx, redelivery); err != nil || !result.Handled {
+		t.Fatalf("payment redelivery = %+v, error=%v", result, err)
+	}
+	if balance, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !balance.Balance.Equal(MustAmount("1234.567891")) {
+		t.Fatalf("pinned balance = %+v, error=%v", balance, err)
+	}
+	ledger, err := sdk.Credits.ListLedgerEntries(ctx, accountID, ListLedgerEntriesOptions{Limit: 10})
+	if err != nil || len(ledger.Items) != 1 {
+		t.Fatalf("pinned ledger = %+v, error=%v", ledger, err)
+	}
+}
+
+func TestPostgresInclusiveTopupUsesGrossCustomerAmount(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	catalog := financialCatalogConfig(t)
+	price := catalog["commerce"].(map[string]any)["offers"].(map[string]any)["credit_pack"].(map[string]any)["price"].(map[string]any)
+	price["tax_behavior"] = "inclusive"
+	if _, err := sdk.Catalog.PublishAndActivate(ctx, catalog, "inclusive-topup-test", newAssignmentsRollout(catalog)); err != nil {
+		t.Fatal(err)
+	}
+	accountID := uuid.NewString()
+	event := BillingEvent{EventID: "evt-inclusive-" + uuid.NewString(), Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: time.Now().UTC(), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-inclusive-" + uuid.NewString(), AmountMinor: 400, TaxMinor: 100, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}}
+	result, err := sdk.IngestBillingEvent(ctx, event)
+	if err != nil || !result.Handled {
+		t.Fatalf("inclusive payment = %+v, error = %v", result, err)
+	}
+	balance, err := sdk.Credits.GetBalance(ctx, accountID)
+	if err != nil || !balance.Balance.Equal(MustAmount("1234.567891")) {
+		t.Fatalf("inclusive balance = %+v, error = %v", balance, err)
+	}
+	wrong := event
+	wrong.EventID = "evt-wrong-currency-" + uuid.NewString()
+	wrong.Payment = &BillingPayment{ProviderPaymentID: "pay-wrong-currency-" + uuid.NewString(), AmountMinor: 400, TaxMinor: 100, Currency: "EUR", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{PriceID: "alpha-credit-pack"}}
+	wrongResult, wrongErr := sdk.IngestBillingEvent(ctx, wrong)
+	if wrongErr == nil && wrongResult.Handled {
+		t.Fatalf("wrong currency was handled: %+v", wrongResult)
+	}
+	if after, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !after.Balance.Equal(balance.Balance) {
+		t.Fatalf("wrong currency changed balance: %+v, error = %v", after, err)
+	}
+	if persisted, err := store.GetBillingPaymentByProvider(ctx, "alpha", wrong.Payment.ProviderPaymentID); err != nil || persisted != nil {
+		t.Fatalf("rejected payment persisted = %+v, error = %v", persisted, err)
 	}
 }
 
@@ -396,6 +673,20 @@ func TestPostgresCheckoutTopupRefundFinancialInvariants(t *testing.T) {
 	}
 	if !balance.Balance.Equal(MustAmount("2469.135782")) {
 		t.Fatalf("top-up balance = %s, want 2469.135782", balance.Balance)
+	}
+	lateFailure := payment
+	lateFailure.EventID = "evt-" + runID + "-late-topup-failure"
+	lateFailure.Type = BillingEventPaymentFailed
+	lateFailure.OccurredAt = payment.OccurredAt.Add(time.Minute)
+	failedPayment := *payment.Payment
+	failedPayment.Status = "failed"
+	lateFailure.Payment = &failedPayment
+	lateResult, err := sdk.IngestBillingEvent(ctx, lateFailure)
+	if err != nil || !lateResult.Ignored || lateResult.Action != "stale_payment_event" {
+		t.Fatalf("settled top-up later failure = %+v, error=%v", lateResult, err)
+	}
+	if after, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !after.Balance.Equal(balance.Balance) {
+		t.Fatalf("late failure changed settled balance = %+v, error=%v", after, err)
 	}
 	// Providers can redeliver the same payment under a new event ID. Event-level
 	// deduplication alone must not issue a second credit grant.
@@ -624,8 +915,8 @@ func TestPostgresSubscriptionLifecycleAndAccountProjection(t *testing.T) {
 	if err != nil || !invoiceResult.Handled {
 		t.Fatalf("invoice event = %+v, error = %v", invoiceResult, err)
 	}
-	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID)
-	if err != nil || len(invoices) != 1 || invoices[0].canonicalProviderInvoiceID() != invoiceID || invoices[0].Status != "paid" {
+	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
+	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].canonicalProviderInvoiceID() != invoiceID || invoices.Items[0].Status != "paid" {
 		t.Fatalf("persisted invoices = %+v, error = %v", invoices, err)
 	}
 

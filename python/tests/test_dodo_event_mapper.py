@@ -5,12 +5,13 @@ Mirrors JavaScript tests/dodo-event-mapper.test.ts.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
 
 from bursar.billing.types import BillingEventResult, BillingEventType, BillingSubscriptionStatus
-from bursar.providers.dodo.event_mapper import _normalize_date
+from bursar.providers.dodo.event_mapper import _base_event, _normalize_date
 from tests.dodo_fixtures import (
     DODO_DISPUTE_OPENED,
     DODO_DISPUTE_WON_CLOSED,
@@ -32,6 +33,33 @@ from tests.dodo_fixtures import (
     dodo_event_id,
     map_dodo_event,
 )
+
+
+def test_dodo_precision_marker_excludes_submicrosecond_sources():
+    data = {"payment_id": "pay"}
+    precise = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.123456Z")
+    ambiguous = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.1234567Z")
+    trailing_zeros = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.123456000Z")
+    assert precise["dodo_precise_identity"] is True
+    assert ambiguous["dodo_precise_identity"] is False
+    assert ambiguous["dodo_exact_identity"] is True
+    assert trailing_zeros["dodo_precise_identity"] is True
+
+
+def test_dodo_exact_source_identity_and_rounding():
+    data = {"payment_id": "pay"}
+    first = _base_event(data, None, "payment.succeeded", "2026-09-01T02:00:00.1234567001+02:00")
+    second = _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00.1234567002Z")
+    assert first["event_id"] == "dodo:payment.succeeded:pay:2026-09-01T00:00:00.1234567001Z"
+    assert first["event_id"] != second["event_id"]
+    assert first["occurred_at"] == second["occurred_at"] == "2026-09-01T00:00:00.123457+00:00"
+    carry = _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00.9999999999Z")
+    assert carry["event_id"].endswith("00:00:00.9999999999Z")
+    assert carry["occurred_at"] == "2026-09-01T00:00:01+00:00"
+    unverified = _base_event(data, None, "payment.succeeded", datetime(2026, 9, 1, tzinfo=UTC))
+    assert not unverified["dodo_precise_identity"] and not unverified["dodo_exact_identity"]
+    with pytest.raises(ValueError, match="255 bytes"):
+        _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00." + "1" * 240 + "Z")
 
 
 @pytest.fixture
@@ -265,7 +293,7 @@ async def test_payment_succeeded(sink):
     assert call is not None
     assert call[0][0].event_type == BillingEventType.payment_succeeded
     assert call[0][0].payment.provider_payment_id == "pay_dodo_success_001"
-    assert call[0][0].payment.amount_minor == 2999
+    assert call[0][0].payment.amount_minor == 2759
     assert call[0][0].subscription.refs.product_id == "prod_monk"
 
 
@@ -416,6 +444,35 @@ async def test_undefined_when_no_refs(sink):
     call = sink.ingest_billing_event.call_args
     assert call is not None
     assert call[0][0].subscription.refs is None
+
+
+@pytest.mark.asyncio
+async def test_payment_uses_customer_amount_and_rejects_ambiguous_products(sink):
+    payload = {
+        **DODO_PAYMENT_SUCCEEDED,
+        "total_amount": 1200,
+        "tax": 200,
+        "currency": "EUR",
+        "settlement_amount": 7,
+        "settlement_currency": "USD",
+    }
+    await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    payment = sink.ingest_billing_event.call_args.args[0].payment
+    assert (payment.amount_minor, payment.tax_minor, payment.currency) == (1000, 200, "EUR")
+    sink.reset_mock()
+    payload["product_cart"] = [{"product_id": "other"}]
+    with pytest.raises(ValueError, match="at most one product"):
+        await map_dodo_event("payment.succeeded", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_failed_noncycle_payment_does_not_claim_subscription_cycle(sink):
+    payload = {**DODO_PAYMENT_FAILED, "charge_type": "plan_change"}
+    await map_dodo_event("payment.failed", payload, "user_1", {}, sink)
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.subscription.cycle_payment is False
+    assert (event.payment.amount_minor, event.payment.tax_minor) == (2759, 240)
 
 
 @pytest.mark.asyncio

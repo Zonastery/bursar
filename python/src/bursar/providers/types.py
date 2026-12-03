@@ -14,6 +14,14 @@ from bursar.shared.numbers import NonNegativeSafeInteger, PositiveSafeInteger
 ProviderEnvironment = Literal["live", "test", "sandbox"]
 
 
+class ProviderOperationOutcomeUnknownError(RuntimeError):
+    """A provider resource exists but its requested mutation is unconfirmed."""
+
+    def __init__(self, provider_operation_id: str) -> None:
+        super().__init__("Provider operation outcome is unknown")
+        self.provider_operation_id = provider_operation_id
+
+
 @runtime_checkable
 class ProviderLogger(Protocol):
     def debug(self, msg: str, ctx: dict | None = None) -> None: ...
@@ -196,6 +204,11 @@ class CheckoutSessionResult(_ProviderModel):
 
 class ProviderUrlResult(_ProviderModel):
     url: NonEmptyString
+
+
+class InvoiceDocumentReference(_ProviderModel):
+    provider_invoice_id: NonEmptyString | None = None
+    provider_payment_id: NonEmptyString | None = None
 
 
 class CreateCustomerResult(_ProviderModel):
@@ -426,7 +439,7 @@ class SavedPaymentChargeProvider(Protocol):
 
 @runtime_checkable
 class InvoiceUrlProvider(Protocol):
-    async def get_invoice_url(self, provider_payment_id: str) -> ProviderUrlResult | None: ...
+    async def get_invoice_url(self, document: InvoiceDocumentReference) -> ProviderUrlResult | None: ...
 
 
 @runtime_checkable

@@ -9,7 +9,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.16"
 dependencies = [
     "pydantic>=2.13.4,<3",
-    "ruamel-yaml>=0.18,<0.19",
+    "ruamel-yaml>=0.19.1,<0.20",
     "tenacity>=9.1.4,<10",
 ]
 keywords = [
@@ -52,7 +52,7 @@ Changelog = "https://github.com/Zonastery/bursar/releases"
 Security = "https://github.com/Zonastery/bursar/security/policy"
 
 [build-system]
-requires = ["uv_build==0.13.8"]
+requires = ["uv_build==0.13.12"]
 build-backend = "uv_build"
 
 [project.scripts]
@@ -72,13 +72,13 @@ postgres = [
     "psycopg2-binary>=2.9.12",
 ]
 clickhouse = [
-    "clickhouse-connect>=0.8,<1",
+    "clickhouse-connect>=1.14.0,<2",
 ]
 s3 = [
     "boto3>=1.43.72,<2",
 ]
 google-adk = [
-    "google-adk>=2.7.0,<2.15.0",
+    "google-adk>=2.15.1,<3.0.0",
 ]
 opentelemetry = [
     "opentelemetry-api>=1.43.0,<2",
@@ -99,7 +99,7 @@ test = [
     "stripe>=16.0.0,<18",
     "dodopayments[webhooks]>=1.112.0,<2",
     "boto3>=1.43.72,<2",
-    "google-adk>=2.7.0,<2.15.0",
+    "google-adk>=2.15.1,<3.0.0",
     "opentelemetry-api>=1.43.0,<2",
 ]
 
@@ -244,6 +244,6 @@ test-deps = [
     "stripe>=16.0.0,<18",
     "dodopayments[webhooks]>=1.112.0,<2",
     "boto3>=1.43.72,<2",
-    "google-adk>=2.7.0,<2.15.0",
+    "google-adk>=2.15.1,<3.0.0",
     "opentelemetry-api>=1.43.0,<2",
 ]

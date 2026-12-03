@@ -15,6 +15,32 @@ import (
 )
 
 var dodoCurrencyPattern = regexp.MustCompile(`^[A-Za-z]{3}$`)
+var dodoTimestampFractionPattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$`)
+
+func dodoSourceIdentity(occurredAt time.Time, raw []byte) (time.Time, string, int) {
+	var envelope struct {
+		Timestamp string `json:"timestamp"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &envelope) != nil {
+		return dodoMicrosecondInstant(occurredAt), "", 0
+	}
+	parts := dodoTimestampFractionPattern.FindStringSubmatch(envelope.Timestamp)
+	parsed, err := time.Parse(time.RFC3339Nano, envelope.Timestamp)
+	if len(parts) != 4 || err != nil || !parsed.Equal(occurredAt) {
+		return dodoMicrosecondInstant(occurredAt), "", 0
+	}
+	fraction := strings.TrimRight(parts[2], "0")
+	if len(fraction) <= 6 {
+		return dodoMicrosecondInstant(occurredAt), "", 1
+	}
+	micros, _ := strconv.Atoi(fraction[:6])
+	tail := fraction[6:]
+	if tail[0] > '5' || (tail[0] == '5' && (strings.Trim(tail[1:], "0") != "" || micros%2 == 1)) {
+		micros++
+	}
+	second := parsed.UTC().Truncate(time.Second)
+	return second.Add(time.Duration(micros) * time.Microsecond), second.Format("2006-01-02T15:04:05") + "." + fraction + "Z", 2
+}
 
 var dodoBursarMetadataKeys = map[string]struct{}{
 	"bursar_account_id":  {},
@@ -31,6 +57,7 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 	if occurredAt.IsZero() {
 		return nil, dodoWebhookMappingError("Dodo webhook timestamp must be a valid instant")
 	}
+	occurredAt, exactTimestamp, identityVersion := dodoSourceIdentity(occurredAt, raw)
 	metadata, err := dodoWebhookMetadata(data["metadata"])
 	if err != nil {
 		return nil, err
@@ -42,12 +69,15 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 	}
 
 	base := &bursar.BillingEvent{
-		Provider:   ProviderName,
-		OccurredAt: occurredAt.UTC(),
-		AccountID:  accountID,
-		Customer:   customer,
-		Metadata:   metadataAny(metadata),
-		RawPayload: append(json.RawMessage(nil), raw...),
+		Provider:            ProviderName,
+		OccurredAt:          occurredAt.UTC(),
+		AccountID:           accountID,
+		Customer:            customer,
+		Metadata:            metadataAny(metadata),
+		RawPayload:          append(json.RawMessage(nil), raw...),
+		DodoPreciseIdentity: identityVersion == 1,
+		DodoExactIdentity:   identityVersion == 2,
+		DodoTrustedIdentity: identityVersion == 1,
 	}
 
 	var resourceID string
@@ -112,6 +142,12 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 		return nil, err
 	}
 	base.EventID = dodoCanonicalEventID(providerType, resourceID, occurredAt)
+	if exactTimestamp != "" {
+		base.EventID = "dodo:" + providerType + ":" + resourceID + ":" + exactTimestamp
+	}
+	if len(base.EventID) > 255 {
+		return nil, dodoWebhookMappingError("Dodo webhook event ID exceeds 255 bytes")
+	}
 	base.ID = base.EventID
 	base.BillingEventID = base.EventID
 	if err := base.Validate(); err != nil {
@@ -121,7 +157,37 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 }
 
 func dodoCanonicalEventID(providerType, resourceID string, occurredAt time.Time) string {
-	return "dodo:" + providerType + ":" + resourceID + ":" + occurredAt.UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	instant := dodoMicrosecondInstant(occurredAt)
+	layout := "2006-01-02T15:04:05.000Z07:00"
+	if instant.Nanosecond()%int(time.Millisecond) != 0 {
+		layout = "2006-01-02T15:04:05.000000Z07:00"
+	}
+	return "dodo:" + providerType + ":" + resourceID + ":" + instant.Format(layout)
+}
+
+// PostgreSQL rounds timestamps to microseconds, using ties-to-even.
+func dodoMicrosecondInstant(instant time.Time) time.Time {
+	instant = instant.UTC()
+	nanos := instant.Nanosecond()
+	micros, remainder := nanos/1000, nanos%1000
+	if remainder > 500 || (remainder == 500 && micros%2 == 1) {
+		micros++
+	}
+	return instant.Truncate(time.Second).Add(time.Duration(micros) * time.Microsecond)
+}
+
+// Preserve digits beyond time.Time's nanosecond precision when rounding ties.
+func dodoSourceMicrosecondInstant(instant time.Time, source string) time.Time {
+	parts := dodoTimestampFractionPattern.FindStringSubmatch(source)
+	if len(parts) != 4 || len(parts[2]) <= 6 {
+		return dodoMicrosecondInstant(instant)
+	}
+	micros, _ := strconv.Atoi(parts[2][:6])
+	tail := parts[2][6:]
+	if tail[0] > '5' || (tail[0] == '5' && (strings.Trim(tail[1:], "0") != "" || micros%2 == 1)) {
+		micros++
+	}
+	return instant.UTC().Truncate(time.Second).Add(time.Duration(micros) * time.Microsecond)
 }
 
 func dodoEventResourceID(providerType string, data map[string]any) (string, error) {
@@ -199,20 +265,21 @@ func dodoSubscription(data map[string]any, metadata map[string]string, accountID
 		return nil, err
 	}
 	return &bursar.BillingSubscription{
-		ProviderSubscriptionID: subscriptionID,
-		ID:                     subscriptionID,
-		Provider:               ProviderName,
-		AccountID:              accountID,
-		Status:                 status,
-		Interval:               interval,
-		IntervalCount:          intervalCount,
-		CurrentPeriodStart:     periodStart,
-		CurrentPeriodEnd:       periodEnd,
-		PeriodStart:            periodStart,
-		PeriodEnd:              periodEnd,
-		CancelAtPeriodEnd:      cancelAtPeriodEnd != nil && *cancelAtPeriodEnd,
-		Refs:                   refs,
-		Metadata:               metadataAny(metadata),
+		ProviderSubscriptionID:   subscriptionID,
+		ID:                       subscriptionID,
+		Provider:                 ProviderName,
+		AccountID:                accountID,
+		Status:                   status,
+		Interval:                 interval,
+		IntervalCount:            intervalCount,
+		CurrentPeriodStart:       periodStart,
+		CurrentPeriodEnd:         periodEnd,
+		PeriodStart:              periodStart,
+		PeriodEnd:                periodEnd,
+		CancelAtPeriodEnd:        cancelAtPeriodEnd != nil && *cancelAtPeriodEnd,
+		CancelAtPeriodEndPresent: cancelAtPeriodEnd != nil,
+		Refs:                     refs,
+		Metadata:                 metadataAny(metadata),
 	}, nil
 }
 
@@ -225,7 +292,7 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if succeeded {
+	{
 		if data["is_multi_subscription"] == true {
 			return "", nil, nil, dodoWebhookMappingError("Dodo multi-subscription payments are not supported")
 		}
@@ -247,15 +314,15 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 				}
 			}
 		}
-		periods, _ := data["service_periods"].([]any)
+		periods, validPeriods := data["service_periods"].([]any)
+		if data["service_periods"] != nil && !validPeriods {
+			return "", nil, nil, dodoWebhookMappingError("Dodo payment.service_periods must be an array")
+		}
 		if subscriptionID == "" && (data["is_update_payment_method"] == true || len(periods) > 0 || data["charge_type"] != nil) {
 			return "", nil, nil, dodoWebhookMappingError("Dodo subscription payment requires one subscription ID")
 		}
 	}
 	amountField, currencyField, taxField := "total_amount", "currency", "tax"
-	if succeeded {
-		amountField, currencyField, taxField = "settlement_amount", "settlement_currency", "settlement_tax"
-	}
 	amount, err := dodoMinorUnits(data[amountField], "Dodo payment."+amountField, false)
 	if err != nil {
 		return "", nil, nil, err
@@ -268,6 +335,10 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	if err != nil {
 		return "", nil, nil, err
 	}
+	if tax > amount {
+		return "", nil, nil, dodoWebhookMappingError("Dodo payment.tax must not exceed total_amount")
+	}
+	amount -= tax
 	currency, err := dodoCurrency(data[currencyField], "Dodo payment."+currencyField)
 	if err != nil {
 		return "", nil, nil, err
@@ -311,8 +382,8 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 			AccountID:              accountID,
 			Metadata:               metadataAny(metadata),
 		}
+		subscription.CyclePayment = dodoCyclePayment(data, subscriptionID, succeeded)
 		if succeeded {
-			subscription.CyclePayment = dodoCyclePayment(data, subscriptionID)
 			subscription.Refs = payment.Refs
 			subscription.Status = "active"
 			if value, exists := data["subscription_status"]; exists && value != nil {
@@ -336,7 +407,7 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	return paymentID, payment, subscription, nil
 }
 
-func dodoCyclePayment(data map[string]any, subscriptionID string) *bool {
+func dodoCyclePayment(data map[string]any, subscriptionID string, succeeded bool) *bool {
 	chargeType, hasChargeType := data["charge_type"]
 	update, hasUpdate := data["is_update_payment_method"]
 	periods, hasPeriods := data["service_periods"]
@@ -347,7 +418,7 @@ func dodoCyclePayment(data map[string]any, subscriptionID string) *bool {
 	if update == true {
 		cycle = false
 	}
-	if hasPeriods {
+	if hasPeriods && succeeded {
 		matched := false
 		if list, ok := periods.([]any); ok {
 			for _, value := range list {
@@ -517,12 +588,12 @@ func dodoSubscriptionRefs(data map[string]any, metadata map[string]string) (*bur
 
 func dodoProductID(data map[string]any) (string, error) {
 	direct, err := dodoOptionalText(data["product_id"], "Dodo product_id")
-	if err != nil || direct != "" {
+	if err != nil {
 		return direct, err
 	}
 	value, exists := data["product_cart"]
 	if !exists || value == nil {
-		return "", nil
+		return direct, nil
 	}
 	items, ok := value.([]any)
 	if !ok {
@@ -537,11 +608,14 @@ func dodoProductID(data map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if productID != "" {
-			return productID, nil
+		if productID != "" && direct != "" && productID != direct {
+			return "", dodoWebhookMappingError("Dodo payment must identify at most one product")
+		}
+		if direct == "" {
+			direct = productID
 		}
 	}
-	return "", nil
+	return direct, nil
 }
 
 func dodoSubscriptionStatus(value any) (string, error) {
@@ -719,7 +793,7 @@ func dodoOptionalTime(value any, field string) (*time.Time, error) {
 		}
 		parsed, err := time.Parse(layout, candidate)
 		if err == nil {
-			parsed = parsed.UTC()
+			parsed = dodoSourceMicrosecondInstant(parsed, candidate)
 			return &parsed, nil
 		}
 	}

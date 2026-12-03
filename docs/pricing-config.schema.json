@@ -20,7 +20,7 @@
         "max_in_flight": {
           "anyOf": [
             {
-              "maximum": 9007199254740991,
+              "maximum": 2147483647,
               "minimum": 1,
               "type": "integer"
             },
@@ -85,9 +85,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Rearm Above",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         },
         "quantity": {
           "$ref": "#/$defs/IntegerRange"
@@ -110,7 +113,7 @@
       "additionalProperties": false,
       "properties": {
         "max_purchases": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Max Purchases",
           "type": "integer"
@@ -137,7 +140,7 @@
         },
         "max_consecutive_failures": {
           "default": 3,
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Max Consecutive Failures",
           "type": "integer"
@@ -213,7 +216,7 @@
         },
         "count": {
           "default": 1,
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Count",
           "type": "integer"
@@ -249,7 +252,7 @@
       "additionalProperties": false,
       "properties": {
         "priority": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 0,
           "title": "Priority",
           "type": "integer"
@@ -301,7 +304,7 @@
         },
         "count": {
           "default": 1,
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Count",
           "type": "integer"
@@ -460,13 +463,13 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Amount",
           "type": "string"
         },
         "priority": {
           "description": "Spend priority shared with credit buckets. Lower values are used first.",
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 0,
           "title": "Priority",
           "type": "integer"
@@ -506,9 +509,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Units Per Major",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         }
       },
       "required": [
@@ -530,9 +536,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Limit",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         }
       },
       "required": [
@@ -551,8 +560,11 @@
               "examples": [
                 "10.500000"
               ],
-              "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
-              "type": "string"
+              "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+              "type": "string",
+              "not": {
+                "pattern": "^-?0(?:\\.0+)?$"
+              }
             },
             {
               "type": "null"
@@ -695,9 +707,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Amount",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         },
         "bucket": {
           "title": "Bucket",
@@ -747,7 +762,7 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Minimum",
           "type": "string"
         },
@@ -755,13 +770,13 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Maximum",
           "type": "string"
         },
         "default": {
           "type": "string",
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "examples": [
             "10.500000"
           ],
@@ -871,7 +886,7 @@
           "type": "string"
         },
         "count": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Count",
           "type": "integer"
@@ -1051,7 +1066,7 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Amount",
           "type": "string"
         }
@@ -1102,8 +1117,11 @@
                 "10.500000"
               ],
               "gt": 0,
-              "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
-              "type": "string"
+              "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+              "type": "string",
+              "not": {
+                "pattern": "^-?0(?:\\.0+)?$"
+              }
             },
             {
               "type": "null"
@@ -1116,7 +1134,7 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Rate",
           "type": "string"
         }
@@ -1143,9 +1161,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Amount",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         },
         "bucket": {
           "title": "Bucket",
@@ -1256,7 +1277,7 @@
         "max_awards_per_subject": {
           "default": 1,
           "description": "Account-created programs must award at most once per subject.",
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Max Awards Per Subject",
           "type": "integer"
@@ -1377,20 +1398,20 @@
       "additionalProperties": false,
       "properties": {
         "minimum": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Minimum",
           "type": "integer"
         },
         "maximum": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Maximum",
           "type": "integer"
         },
         "default": {
           "type": "integer",
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Default"
         }
@@ -1507,7 +1528,7 @@
       "additionalProperties": false,
       "properties": {
         "max_in_flight": {
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Max In Flight",
           "type": "integer"
@@ -1619,15 +1640,18 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Units",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         },
         "amount": {
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Amount",
           "type": "string"
         },
@@ -1668,7 +1692,7 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Rate",
           "type": "string"
         },
@@ -1678,9 +1702,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
           "title": "Unit Size",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         }
       },
       "required": [
@@ -2010,21 +2037,21 @@
       "properties": {
         "minimum": {
           "default": 1,
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Minimum",
           "type": "integer"
         },
         "maximum": {
           "default": 1,
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "title": "Maximum",
           "type": "integer"
         },
         "default": {
           "type": "integer",
-          "maximum": 9007199254740991,
+          "maximum": 2147483647,
           "minimum": 1,
           "default": 1,
           "title": "Default"
@@ -2048,7 +2075,7 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Limit",
           "type": "string"
         },
@@ -2443,8 +2470,8 @@
         },
         "sort_order": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": -9007199254740991,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "title": "Sort Order",
           "type": "integer"
         },
@@ -2594,8 +2621,8 @@
         },
         "sort_order": {
           "default": 0,
-          "maximum": 9007199254740991,
-          "minimum": -9007199254740991,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "title": "Sort Order",
           "type": "integer"
         },
@@ -2640,9 +2667,12 @@
           "examples": [
             "10.500000"
           ],
-          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
           "title": "Credits Per Unit",
-          "type": "string"
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
         },
         "quantity": {
           "$ref": "#/$defs/QuantityBounds"

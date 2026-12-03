@@ -26,6 +26,15 @@ from bursar.credits.postgres.repositories._utils import (
 from bursar.errors import StoreError
 
 
+def _subscription_with_offer(source: str) -> str:
+    # Sources are fixed internal RPC expressions, never caller input.
+    return (
+        "SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, "  # noqa: S608
+        "offer.billing_count, offer.cycle_grant_amount FROM " + source + " s "
+        "LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true"
+    )
+
+
 class BillingSubscriptionRepository:
     def __init__(self, execute: DbQuery) -> None:
         self._execute = execute
@@ -74,7 +83,7 @@ class BillingSubscriptionRepository:
         rows = self._execute(
             "SELECT bursar.upsert_billing_subscription("
             "%s::uuid,%s,%s,%s,%s::uuid,%s::bursar.billing_subscription_status,"
-            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s) AS id",
+            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s::uuid) AS id",
             [
                 user_id,
                 provider,
@@ -91,8 +100,13 @@ class BillingSubscriptionRepository:
                 state.ended_at,
                 state.provider_updated_at,
                 state.grace_ends_at,
+                state.billing_event_id,
             ],
         )
+        if len(rows) == 1 and isinstance(rows[0], dict) and rows[0].get("id", object()) is None:
+            raise StoreError(
+                "A blocking subscription already exists", details={"reason": "blocking_subscription_conflict"}
+            )
         require_identifier_result(rows, "id", "BillingSubscriptionRepository.upsert")
 
     @staticmethod
@@ -122,13 +136,8 @@ class BillingSubscriptionRepository:
             context,
         )
 
-    def _offer_context(self, row: PersistedSubscriptionRow) -> CatalogOfferContextRow:
-        context_rows = self._execute(
-            "SELECT * FROM bursar.get_catalog_offer_context(%s::uuid,%s::uuid)",
-            [row.offer_id, row.catalog_revision_id],
-        )
-        context = optional_mapping_row(context_rows, "BillingSubscriptionRepository.offer_context")
-        if context is None:
+    def _offer_context(self, row: PersistedSubscriptionRow, context: dict[str, Any]) -> CatalogOfferContextRow:
+        if context.get("offer_key") is None:
             raise StoreError(
                 "billing subscription offer context is missing",
                 details={
@@ -149,8 +158,8 @@ class BillingSubscriptionRepository:
             "BillingSubscriptionRepository.offer_context",
         )
 
-    def _map(self, row: PersistedSubscriptionRow) -> SubscriptionRow:
-        context = self._offer_context(row)
+    def _map(self, row: PersistedSubscriptionRow, raw: dict[str, Any]) -> SubscriptionRow:
+        context = self._offer_context(row, raw)
         return validate_row(
             SubscriptionRow,
             {
@@ -183,45 +192,50 @@ class BillingSubscriptionRepository:
 
     def get(self, provider: str, provider_subscription_id: str) -> SubscriptionRow | None:
         rows = self._execute(
-            "SELECT * FROM bursar.get_billing_subscription_by_provider(%s,%s)", [provider, provider_subscription_id]
+            _subscription_with_offer("bursar.get_billing_subscription_by_provider(%s,%s)"),
+            [provider, provider_subscription_id],
         )
         row = optional_mapping_row(rows, "BillingSubscriptionRepository.get")
-        return None if row is None else self._map(self._persisted(row, "BillingSubscriptionRepository.get"))
+        return None if row is None else self._map(self._persisted(row, "BillingSubscriptionRepository.get"), row)
 
     def get_user_subscription(self, user_id: str, statuses: list[str] | None = None) -> SubscriptionRow | None:
-        allowed = set(statuses or ["active", "trialing"])
-        rows = self._execute("SELECT * FROM bursar.list_billing_subscriptions(%s::uuid)", [user_id])
-        if any(not isinstance(row, dict) for row in rows):
-            raise StoreError("BillingSubscriptionRepository.get_user_subscription: expected object rows")
-        candidates = [
-            persisted
-            for row in rows
-            if isinstance(row, dict)
-            and (persisted := self._persisted(row, "BillingSubscriptionRepository.get_user_subscription")).status
-            in allowed
-        ]
-        selected = max(candidates, key=lambda row: row.provider_updated_at) if candidates else None
-        return self._map(selected) if selected is not None else None
+        rows = self._execute(
+            _subscription_with_offer("bursar.list_billing_subscriptions(%s::uuid)")
+            + " WHERE s.status::text = ANY(%s::text[]) ORDER BY CASE WHEN s.status::text IN "
+            "('canceled','expired','incomplete_expired') THEN 1 ELSE 0 END, "
+            "s.provider_updated_at DESC, s.id DESC LIMIT 1",
+            [user_id, statuses if statuses is not None else ["active", "trialing"]],
+        )
+        row = optional_mapping_row(rows, "BillingSubscriptionRepository.get_user_subscription")
+        return (
+            None
+            if row is None
+            else self._map(self._persisted(row, "BillingSubscriptionRepository.get_user_subscription"), row)
+        )
 
     def get_user_subscriptions(self, user_id: str) -> list[SubscriptionRow]:
-        rows = self._execute("SELECT * FROM bursar.list_billing_subscriptions(%s::uuid)", [user_id])
+        rows = self._execute(
+            _subscription_with_offer("bursar.list_billing_subscriptions(%s::uuid)") + " ORDER BY s.created_at, s.id",
+            [user_id],
+        )
         if any(not isinstance(row, dict) for row in rows):
             raise StoreError("BillingSubscriptionRepository.get_user_subscriptions: expected object rows")
         return [
-            self._map(self._persisted(row, "BillingSubscriptionRepository.get_user_subscriptions"))
+            self._map(self._persisted(row, "BillingSubscriptionRepository.get_user_subscriptions"), row)
             for row in rows
             if isinstance(row, dict)
         ]
 
     def list_expired_grace_subscriptions(self, now: datetime, limit: int = 100) -> list[SubscriptionRow]:
         rows = self._execute(
-            "SELECT * FROM bursar.list_expired_grace_subscriptions(%s::timestamptz,%s)",
+            _subscription_with_offer("bursar.list_expired_grace_subscriptions(%s::timestamptz,%s)")
+            + " ORDER BY s.grace_ends_at, s.id",
             [now, limit],
         )
         if any(not isinstance(row, dict) for row in rows):
             raise StoreError("BillingSubscriptionRepository.list_expired_grace_subscriptions: expected object rows")
         return [
-            self._map(self._persisted(row, "BillingSubscriptionRepository.list_expired_grace_subscriptions"))
+            self._map(self._persisted(row, "BillingSubscriptionRepository.list_expired_grace_subscriptions"), row)
             for row in rows
             if isinstance(row, dict)
         ]

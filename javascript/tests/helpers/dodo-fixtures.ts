@@ -102,6 +102,9 @@ export const DODO_PAYMENT_SUCCEEDED = {
   settlement_amount: 2999,
   settlement_currency: "USD",
   settlement_tax: 240,
+  total_amount: 2999,
+  currency: "USD",
+  tax: 240,
   product_id: "prod_monk",
 };
 

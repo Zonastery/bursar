@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { PostgresPool } from "../src/shared/postgres-client.js";
-import type { UsageAnalyticsStore } from "../src/credits/types/index.js";
+import type { UsageAnalyticsStore, UsageChargeStore } from "../src/credits/types/index.js";
 import type { UsageEventSink } from "../src/storage/ports.js";
 import {
   RuntimeDiagnosticsTracker,
@@ -134,6 +134,37 @@ describe("Bursar maintenance", () => {
 });
 
 describe("Bursar runtime diagnostics", () => {
+  it("checks financial PostgreSQL using the tenant connection when the operator is unavailable", async () => {
+    const tenantQuery = vi.fn(async (sql: string) => ({
+      rows: sql.includes("bursar_reachable") ? [{ bursar_reachable: 1 }] : [],
+    }));
+    const tenant: PostgresPool = {
+      query: tenantQuery,
+      connect: vi.fn().mockResolvedValue({ query: tenantQuery, release: vi.fn() }),
+      end: vi.fn(),
+    };
+    const operator: PostgresPool = {
+      query: vi.fn(),
+      connect: vi.fn().mockRejectedValue(new Error("offline")),
+      end: vi.fn(),
+    };
+    const runtime = await createBursarRuntime({
+      postgres: tenant,
+      operatorPostgres: operator,
+      tenantId: TENANT_ID,
+      providerEnvironment: "test",
+      outbox: false,
+    });
+    try {
+      await runtime.start({ loadCatalog: false });
+      await expect(runtime.checkDependencies()).resolves.toMatchObject({
+        postgres: { status: "ok" },
+        outbox: { status: "error" },
+      });
+    } finally {
+      await runtime.close();
+    }
+  });
   it("keeps state local and reports exact outbox counts", async () => {
     const getOutboxStatus = vi.fn(async (): Promise<OutboxStatusSnapshot> => ({
       pendingCount: 2,
@@ -251,10 +282,11 @@ describe("Bursar runtime diagnostics", () => {
         spendByModel: async () => [],
         topUsers: async () => [],
         dailySpend: async () => [],
+        listUsageCharges: async () => ({ items: [], nextCursor: null }),
         aggregateStats: async () => {
           throw new Error("not used");
         },
-      } satisfies UsageEventSink & UsageAnalyticsStore,
+      } satisfies UsageEventSink & UsageAnalyticsStore & UsageChargeStore,
       outbox: false,
     });
 

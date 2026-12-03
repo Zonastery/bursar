@@ -11,6 +11,7 @@ export interface OutboxEvent {
   payload: JsonObject;
   /** Exact SQL-projected fragments used internally by projection adapters. */
   rawUsage?: RawUsageJson;
+  rawEnvelope?: string;
   claimToken: string;
   attemptCount: number;
   createdAt: string;
@@ -120,6 +121,8 @@ export interface BillingEventPayloadExport {
   receivedAt: string;
   completedAt: string | null;
   envelope: JsonObject | null;
+  /** Exact PostgreSQL JSON text, when available. */
+  rawEnvelope?: string;
   objectKey: string | null;
   objectVersion: string | null;
   archivedAt: string | null;

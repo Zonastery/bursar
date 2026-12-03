@@ -13,6 +13,7 @@ import type {
   BillingSubscriptionState,
   BillingTopupResult,
   CheckoutIntent,
+  ListBillingInvoicesOptions,
 } from "./types/index.js";
 import { SUBSCRIPTION_STATUS } from "./types/index.js";
 import { AutoRechargeService } from "./auto-recharge-service.js";
@@ -76,8 +77,39 @@ export class BillingService {
     return this.management.getUserPreferences(userId);
   }
 
-  async listBillingInvoices(userId: string) {
-    return this.management.listBillingInvoices(userId);
+  async listBillingInvoices(userId: string, options?: ListBillingInvoicesOptions) {
+    return this.management.listBillingInvoices(userId, options);
+  }
+
+  async hasBillingInvoice(userId: string, provider: string, providerInvoiceId: string) {
+    return this.store.hasBillingInvoice(userId, provider, providerInvoiceId);
+  }
+
+  async getOwnedBillingPaymentDocument(
+    userId: string,
+    provider: string,
+    providerPaymentId: string,
+    providerDocumentId: string,
+    options?: { requireInvoiceLink?: boolean },
+  ): Promise<{
+    providerPaymentId: string;
+    providerInvoiceId: string | null;
+  } | null> {
+    const payment = await this.store.getBillingPayment(provider, providerPaymentId);
+    if (
+      payment !== null &&
+      payment.userId === userId &&
+      payment.provider === provider &&
+      payment.providerPaymentId === providerPaymentId &&
+      (payment.providerInvoiceId === providerDocumentId ||
+        (!options?.requireInvoiceLink && payment.providerPaymentId === providerDocumentId))
+    ) {
+      return {
+        providerPaymentId: payment.providerPaymentId,
+        providerInvoiceId: payment.providerInvoiceId,
+      };
+    }
+    return null;
   }
 
   async upsertBillingSubscription(state: BillingSubscriptionState): Promise<void> {
@@ -88,6 +120,14 @@ export class BillingService {
     input: BillingSubscriptionChangeInput,
   ): Promise<BillingSubscriptionChange> {
     return this.management.createBillingSubscriptionChange(input);
+  }
+
+  async findBillingSubscriptionChange(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null> {
+    return this.management.findBillingSubscriptionChange(provider, subscriptionId, operationKey);
   }
 
   async getOpenBillingSubscriptionChange(
@@ -118,7 +158,10 @@ export class BillingService {
     return this.management.getAutoRechargeProfile(userId);
   }
 
-  async getActiveCatalogRevision(): Promise<{ id: string; config: JsonObject } | null> {
+  async getActiveCatalogRevision(): Promise<{
+    id: string;
+    config: JsonObject;
+  } | null> {
     return this.store.getActiveCatalogRevision();
   }
 
@@ -159,6 +202,12 @@ export class BillingService {
     return this.management.claimAutoRechargeAttempt(input);
   }
 
+  /**
+   * Advance a recharge attempt. To reconcile an unknown provider outcome,
+   * first independently verify the provider payment and its attempt, subject,
+   * amount and currency; bind its ID with state `processing`, then replay the
+   * verified payment webhook. Never infer the payment solely from metadata.
+   */
   async updateAutoRechargeAttempt(input: {
     id: string;
     state: BillingAutoRechargeAttemptState;
@@ -173,11 +222,13 @@ export class BillingService {
   async updateAutoRechargeAttemptByProviderPayment(input: {
     provider: string;
     providerPaymentId: string;
+    expectedAttemptId?: string;
+    expectedUserId?: string;
     state: BillingAutoRechargeAttemptState;
     failureCode?: string | null;
     failureMessage?: string | null;
-  }): Promise<void> {
-    await this.management.updateAutoRechargeAttemptByProviderPayment(input);
+  }): Promise<boolean> {
+    return this.management.updateAutoRechargeAttemptByProviderPayment(input);
   }
 
   async getAutoRechargeOperationalWindow(userId: string): Promise<{
@@ -240,13 +291,15 @@ export class BillingService {
   }
 
   async getUserSubscription(userId: string): Promise<BillingSubscriptionState | null> {
+    // Keep an older active subscription visible when a historical provider
+    // reports its cancellation later. Only fall back to canceled history when
+    // no current subscription exists.
     const subscription = await this.store.getUserSubscription(userId, [
       SUBSCRIPTION_STATUS.ACTIVE,
       SUBSCRIPTION_STATUS.TRIALING,
-      SUBSCRIPTION_STATUS.CANCELED,
       SUBSCRIPTION_STATUS.PAST_DUE,
       SUBSCRIPTION_STATUS.INCOMPLETE,
-      // EXPIRED excluded — expired subscriptions are not "current" for billing purposes.
+      SUBSCRIPTION_STATUS.CANCELED,
     ]);
     return this.expireGraceIfNeeded(subscription);
   }

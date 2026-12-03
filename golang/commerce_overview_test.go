@@ -97,11 +97,14 @@ func (s *overviewStoreStub) UpsertBillingPreferences(context.Context, BillingPre
 	return nil
 }
 
-func (s *overviewStoreStub) ListBillingInvoices(context.Context, string) ([]BillingInvoice, error) {
+func (s *overviewStoreStub) ListBillingInvoices(context.Context, string, ListBillingInvoicesOptions) (BillingInvoicePage, error) {
 	if s.invoicesErr != nil {
-		return nil, s.invoicesErr
+		return BillingInvoicePage{}, s.invoicesErr
 	}
-	return s.invoices, nil
+	return BillingInvoicePage{Items: s.invoices}, nil
+}
+func (s *overviewStoreStub) HasBillingInvoice(context.Context, string, string, string) (bool, error) {
+	return false, nil
 }
 
 type overviewProviderStub struct {

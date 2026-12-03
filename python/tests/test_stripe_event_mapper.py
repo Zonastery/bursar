@@ -304,6 +304,8 @@ async def test_failed_invoice_maps_to_canonical_failed_payment(sink: MagicMock) 
             },
             "customer": "cus_1",
             "subtotal": 1000,
+            "amount_paid": 0,
+            "amount_due": 1180,
             "total_taxes": [{"amount": 180}],
             "currency": "usd",
             "payments": {
@@ -327,6 +329,30 @@ async def test_failed_invoice_maps_to_canonical_failed_payment(sink: MagicMock) 
     assert event.payment.tax_minor == 180
     assert event.payment.currency == "USD"
     assert event.payment.refs.price_id == "price_pro"
+    assert event.invoice.provider_invoice_id == "in_failed"
+
+
+@pytest.mark.asyncio
+async def test_failed_invoice_without_payment_intent_does_not_invent_payment(sink: MagicMock) -> None:
+    await emit(
+        "invoice.payment_failed",
+        {
+            "id": "in_unexpanded",
+            "parent": {"type": "subscription_details", "subscription_details": {"subscription": "sub_1"}},
+            "customer": "cus_1",
+            "amount_paid": 0,
+            "amount_due": 1000,
+            "currency": "usd",
+            "billing_reason": "subscription_cycle",
+        },
+        sink,
+        stripe_client(),
+    )
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_type == "invoice.payment_failed"
+    assert event.invoice.provider_invoice_id == "in_unexpanded"
+    assert event.payment is None
+    assert event.subscription.cycle_payment is True
 
 
 @pytest.mark.asyncio

@@ -172,6 +172,28 @@ describe("OutboxWorker", () => {
 });
 
 describe("PostgresStorageRepository", () => {
+  it("keeps the raw billing envelope text returned by PostgreSQL", async () => {
+    const query = vi.fn().mockResolvedValue([
+      {
+        event_id: "42",
+        tenant_id: TEST_TENANT_ID,
+        topic: "billing.webhook_received",
+        aggregate_type: "billing_event",
+        aggregate_id: "event",
+        payload_version: 1,
+        payload: { envelope: { large: 9007199254740992 } },
+        envelope_raw: '{"large":9007199254740993}',
+        claim_token: "token",
+        attempt_count: 1,
+        created_at: "2026-07-29T00:00:00.000Z",
+      },
+    ]);
+    const repository = new PostgresStorageRepository(query, TEST_TENANT_ID);
+    await expect(repository.claim(["billing.webhook_received"], 1, 60)).resolves.toMatchObject([
+      { rawEnvelope: '{"large":9007199254740993}' },
+    ]);
+    expect(query.mock.calls[0]?.[0]).toContain("(claimed.payload->'envelope')::text");
+  });
   it("rejects malformed outbox rows instead of coercing them", async () => {
     const query = vi.fn().mockResolvedValue([
       {
@@ -544,14 +566,6 @@ describe("BursarRuntime", () => {
     };
 
     await expect(
-      // SAFETY: This intentionally incomplete runtime input exercises composition-root validation.
-      createRuntime({
-        postgres: pool,
-        tenantId: TEST_TENANT_ID,
-        providerEnvironment: "test",
-      } as never),
-    ).rejects.toThrow("operatorPostgres is required");
-    await expect(
       // SAFETY: This intentionally nested option exercises composition-root ownership validation.
       createBursarRuntime({
         postgres: pool,
@@ -559,6 +573,59 @@ describe("BursarRuntime", () => {
         bursar: { creditsOptions: { analytics: {} } } as never,
       }),
     ).rejects.toThrow(/owns creditsOptions/);
+  });
+
+  it("supports tenant-only runtimes with externally delivered outbox events", async () => {
+    const query = vi.fn(async (sql: string) => ({
+      rows: sql.includes("bursar_reachable") ? [{ bursar_reachable: 1 }] : [],
+    }));
+    const pool: PostgresPool = {
+      query,
+      connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+      end: vi.fn(),
+    };
+    const runtime = await createRuntime({
+      postgres: pool,
+      tenantId: TEST_TENANT_ID,
+      providerEnvironment: "test",
+      s3: { archive: vi.fn() },
+      outbox: false,
+    });
+    await runtime.start({ loadCatalog: false });
+    expect(runtime.worker).toBeNull();
+    expect(() => runtime.operatorMaintenance).toThrow(/operatorPostgres is required/);
+    expect(() => runtime.outboxRecovery).toThrow(/operatorPostgres is required/);
+    await expect(runtime.checkDependencies()).resolves.toMatchObject({
+      postgres: { status: "ok" },
+      outbox: { status: "unsupported", reason: "operatorPostgres is not configured" },
+    });
+    expect(query.mock.calls.every(([sql]) => !sql.includes("bursar_operator"))).toBe(true);
+    await runtime.close();
+    expect(pool.end).not.toHaveBeenCalled();
+  });
+
+  it("requires operator access for slug verification and local delivery", async () => {
+    const pool: PostgresPool = { query: vi.fn(), connect: vi.fn(), end: vi.fn() };
+    const base = { postgres: pool, tenantId: TEST_TENANT_ID, providerEnvironment: "test" as const };
+    await expect(createRuntime({ ...base, tenantSlug: "tenant" })).rejects.toThrow(
+      /verify tenantSlug/,
+    );
+    await expect(createRuntime({ ...base, s3: { archive: vi.fn() } })).rejects.toThrow(
+      /local outbox delivery/,
+    );
+    expect(pool.connect).not.toHaveBeenCalled();
+  });
+
+  it("rejects an injected projection without receipt history", async () => {
+    const pool: PostgresPool = { query: vi.fn(), connect: vi.fn(), end: vi.fn() };
+    await expect(
+      createBursarRuntime({
+        postgres: pool,
+        tenantId: TEST_TENANT_ID,
+        // SAFETY: Deliberately incomplete JavaScript adapter exercises runtime validation.
+        clickhouse: { writeUsage: async () => {} } as never,
+      }),
+    ).rejects.toThrow(/listUsageCharges/);
   });
 
   it("retries a catalog that has not been published yet", async () => {
@@ -785,6 +852,7 @@ describe("BursarRuntime", () => {
       spendByModel: vi.fn().mockResolvedValue([]),
       topUsers: vi.fn().mockResolvedValue([]),
       dailySpend: vi.fn().mockResolvedValue([]),
+      listUsageCharges: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
       aggregateStats: vi.fn().mockResolvedValue({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -922,6 +990,7 @@ describe("BursarRuntime", () => {
       spendByModel: vi.fn().mockResolvedValue([]),
       topUsers: vi.fn().mockResolvedValue([]),
       dailySpend: vi.fn().mockResolvedValue([]),
+      listUsageCharges: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
       aggregateStats: vi.fn().mockResolvedValue({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,

@@ -1,7 +1,6 @@
 package bursar
 
 import (
-	"container/list"
 	"context"
 	"errors"
 
@@ -28,20 +27,14 @@ type CreditsService struct {
 	analytics       UsageAnalyticsStore
 	usageStore      UsageChargeStore
 
-	policy               CreditPolicyPreset
-	overdraftFloor       Amount
-	maxConcurrent        *int
-	defaultLeaseTTL      time.Duration
-	events               CreditEventSink
-	lowBalance           []Amount
-	lowBalanceHandler    CreditEventHandler
-	lowBalanceMaxTracked int
-	lazyExpiry           bool
-
-	lowBalanceMu    sync.Mutex
-	lowBalanceState map[string]map[string]struct{}
-	lowBalanceOrder *list.List
-	lowBalanceUsers map[string]*list.Element
+	policy            CreditPolicyPreset
+	overdraftFloor    Amount
+	maxConcurrent     *int
+	defaultLeaseTTL   time.Duration
+	events            CreditEventSink
+	lowBalance        []Amount
+	lowBalanceHandler CreditEventHandler
+	lazyExpiry        bool
 
 	postDeductionMu     sync.RWMutex
 	postDeductionHooks  map[uint64]PostDeductionHook
@@ -82,16 +75,9 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 	}
 	lowBalance := append([]Amount(nil), options.LowBalance...)
 	lowBalanceHandler := CreditEventHandler(nil)
-	lowBalanceMaxTracked := 100_000
 	if options.LowBalanceConfig != nil {
 		lowBalance = append([]Amount(nil), options.LowBalanceConfig.Thresholds...)
 		lowBalanceHandler = options.LowBalanceConfig.OnTrigger
-		if options.LowBalanceConfig.MaxTrackedUsers != 0 {
-			lowBalanceMaxTracked = options.LowBalanceConfig.MaxTrackedUsers
-		}
-	}
-	if lowBalanceMaxTracked < 1 {
-		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "low balance max tracked users must be positive")
 	}
 	for _, threshold := range lowBalance {
 		if threshold.IsNegative() {
@@ -126,25 +112,21 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 		usageStore = store
 	}
 	return &CreditsService{
-		store:                store,
-		catalog:              catalog,
-		instrumentation:      instrumentation,
-		analytics:            analytics,
-		usageStore:           usageStore,
-		policy:               policy,
-		overdraftFloor:       overdraftFloor,
-		maxConcurrent:        options.MaxConcurrent,
-		defaultLeaseTTL:      defaultTTL,
-		events:               options.EventSink,
-		lowBalance:           lowBalance,
-		lowBalanceHandler:    lowBalanceHandler,
-		lowBalanceMaxTracked: lowBalanceMaxTracked,
-		lazyExpiry:           options.LazyExpiry,
-		lowBalanceState:      make(map[string]map[string]struct{}),
-		lowBalanceOrder:      list.New(),
-		lowBalanceUsers:      make(map[string]*list.Element),
-		postDeductionHooks:   postDeductionHooks,
-		nextPostDeductionID:  nextPostDeductionID,
+		store:               store,
+		catalog:             catalog,
+		instrumentation:     instrumentation,
+		analytics:           analytics,
+		usageStore:          usageStore,
+		policy:              policy,
+		overdraftFloor:      overdraftFloor,
+		maxConcurrent:       options.MaxConcurrent,
+		defaultLeaseTTL:     defaultTTL,
+		events:              options.EventSink,
+		lowBalance:          lowBalance,
+		lowBalanceHandler:   lowBalanceHandler,
+		lazyExpiry:          options.LazyExpiry,
+		postDeductionHooks:  postDeductionHooks,
+		nextPostDeductionID: nextPostDeductionID,
 	}, nil
 }
 
@@ -271,7 +253,6 @@ func (s *CreditsService) AddCredits(ctx context.Context, userID string, amount A
 			"type":        options.Type,
 			"idempotent":  result.Idempotent,
 		})
-		s.rearmLowBalance(userID, result.NewBalance)
 		return result, nil
 	})
 }
@@ -564,9 +545,23 @@ func (s *CreditsService) Settle(ctx context.Context, userID, leaseID string, amo
 		if _, err := requireStableKey(options.IdempotencyKey, "settle idempotency key"); err != nil {
 			return DeductionResult{}, err
 		}
+		legacyMetadata := options.Metadata
+		_, hadKey := legacyMetadata["idempotency_key"]
+		options.Metadata = callerMetadata(options.Metadata, false)
+		options.Metadata["idempotency_key"] = options.IdempotencyKey
 		result, err := s.store.SettleLease(ctx, userID, leaseID, QuantizeMoney(amount), SettleLeaseOptions(options))
 		if err != nil {
 			return DeductionResult{}, err
+		}
+		// Older Go releases omitted this system field from raw settlements.
+		// Retry that exact historical payload only after a digest conflict; the
+		// database still compares every other request field before replaying.
+		if result.ErrorCode == "settlement_conflict" && !hadKey {
+			options.Metadata = legacyMetadata
+			result, err = s.store.SettleLease(ctx, userID, leaseID, QuantizeMoney(amount), SettleLeaseOptions(options))
+			if err != nil {
+				return DeductionResult{}, err
+			}
 		}
 		if result.ErrorCode != "" {
 			emitCreditEvent(ctx, s.events, CreditEventDeductFailed, userID, CreditMetadata{
@@ -913,7 +908,10 @@ func (s *CreditsService) RevokeCreditsByEntryType(ctx context.Context, userID, e
 	if err != nil {
 		return RevokeCreditsResult{}, err
 	}
-	emitCreditEvent(ctx, s.events, CreditEventRevoked, userID, CreditMetadata{"entry_type": entryType, "revoked": result.Revoked, "balance_after": result.BalanceAfter})
+	if result.Revoked.GreaterThan(DecimalZero) {
+		emitCreditEvent(ctx, s.events, CreditEventRevoked, userID, CreditMetadata{"entry_type": entryType, "revoked": result.Revoked, "balance_after": result.BalanceAfter})
+		s.emitLowBalance(ctx, userID, result.BalanceAfter.Add(result.Revoked), result.BalanceAfter)
+	}
 	return result, nil
 }
 
@@ -1245,6 +1243,9 @@ func (s *CreditsService) DeductTeam(ctx context.Context, teamID, userID string, 
 			return result, NewStoreError("team deduct succeeded without a committed balance", ErrorOptions{})
 		}
 		emitCreditEvent(ctx, s.events, CreditEventDeducted, userID, CreditMetadata{"entry_id": result.EntryID, "amount": result.Amount, "team_balance_after": *result.TeamBalanceAfter, "team_id": teamID, "deduct_type": "team"})
+		if !result.Idempotent {
+			s.emitLowBalanceWithContext(ctx, userID, result.TeamBalanceAfter.Add(result.Amount), *result.TeamBalanceAfter, CreditMetadata{"team_id": teamID})
+		}
 		return result, nil
 	})
 }
@@ -1746,7 +1747,7 @@ func metricDimensionString(dimensions map[string]any, key string) string {
 }
 
 func (s *CreditsService) emitQuotaEvents(ctx context.Context, userID, idempotencyKey string) {
-	if s == nil || s.store == nil || strings.TrimSpace(idempotencyKey) == "" {
+	if s == nil || s.store == nil || s.events == nil || strings.TrimSpace(idempotencyKey) == "" {
 		return
 	}
 	events, err := s.store.ListQuotaEvents(ctx, userID, ListQuotaEventsOptions{IdempotencyKey: idempotencyKey, Limit: 100})
@@ -1826,7 +1827,7 @@ func (s *CreditsService) emitPostDeduction(ctx context.Context, userID string, s
 		return
 	}
 	balanceAfter := *result.BalanceAfter
-	if balanceAfter.IsNegative() {
+	if source == PostDeductionSourceSettle && balanceAfter.IsNegative() {
 		emitCreditEvent(ctx, s.events, CreditEventOverdraft, userID, CreditMetadata{"balance": balanceAfter, "amount": result.Amount})
 	}
 	s.emitLowBalance(ctx, userID, balanceAfter.Add(result.Amount), balanceAfter)
@@ -1876,40 +1877,37 @@ func (s *CreditsService) runPostDeductionHooks(ctx context.Context, deductionCon
 }
 
 func (s *CreditsService) emitLowBalance(ctx context.Context, userID string, balanceBefore, balanceAfter Amount) {
+	s.emitLowBalanceWithContext(ctx, userID, balanceBefore, balanceAfter, nil)
+}
+
+func (s *CreditsService) emitLowBalanceWithContext(ctx context.Context, userID string, balanceBefore, balanceAfter Amount, eventContext CreditMetadata) {
 	if s == nil {
 		return
 	}
 	if len(s.lowBalance) == 0 {
 		if balanceBefore.GreaterThan(DecimalZero) && balanceAfter.LessThanOrEqual(DecimalZero) {
-			s.fireLowBalance(ctx, userID, balanceAfter, DecimalZero)
+			s.fireLowBalance(ctx, userID, balanceAfter, DecimalZero, eventContext)
 		}
 		return
 	}
-	s.lowBalanceMu.Lock()
-	below := s.lowBalanceStateForUserLocked(userID)
 	var fire *Amount
 	for _, threshold := range s.lowBalance {
-		key := threshold.StringFixed(MoneyDecimalPlaces)
-		if balanceAfter.LessThanOrEqual(threshold) {
-			if _, alreadyBelow := below[key]; !alreadyBelow {
-				below[key] = struct{}{}
-				candidate := threshold
-				if fire == nil || candidate.LessThan(*fire) {
-					fire = &candidate
-				}
+		if balanceBefore.GreaterThan(threshold) && balanceAfter.LessThanOrEqual(threshold) {
+			candidate := threshold
+			if fire == nil || candidate.LessThan(*fire) {
+				fire = &candidate
 			}
-		} else {
-			delete(below, key)
 		}
 	}
-	s.lowBalanceMu.Unlock()
 	if fire != nil {
-		s.fireLowBalance(ctx, userID, balanceAfter, *fire)
+		s.fireLowBalance(ctx, userID, balanceAfter, *fire, eventContext)
 	}
 }
 
-func (s *CreditsService) fireLowBalance(ctx context.Context, userID string, balance, threshold Amount) {
-	data := CreditMetadata{"balance": balance, "threshold": threshold}
+func (s *CreditsService) fireLowBalance(ctx context.Context, userID string, balance, threshold Amount, eventContext CreditMetadata) {
+	data := eventContext.Clone()
+	data["balance"] = balance
+	data["threshold"] = threshold
 	emitCreditEvent(ctx, s.events, CreditEventLowBalance, userID, data)
 	if s.lowBalanceHandler == nil {
 		return
@@ -1919,48 +1917,6 @@ func (s *CreditsService) fireLowBalance(ctx context.Context, userID string, bala
 		defer func() { _ = recover() }()
 		s.lowBalanceHandler(ctx, event)
 	}()
-}
-
-func (s *CreditsService) lowBalanceStateForUserLocked(userID string) map[string]struct{} {
-	if element := s.lowBalanceUsers[userID]; element != nil {
-		s.lowBalanceOrder.MoveToBack(element)
-		return s.lowBalanceState[userID]
-	}
-	below := make(map[string]struct{})
-	s.lowBalanceState[userID] = below
-	s.lowBalanceUsers[userID] = s.lowBalanceOrder.PushBack(userID)
-	for s.lowBalanceOrder.Len() > s.lowBalanceMaxTracked {
-		oldest := s.lowBalanceOrder.Front()
-		oldestUser, _ := oldest.Value.(string)
-		s.lowBalanceOrder.Remove(oldest)
-		delete(s.lowBalanceUsers, oldestUser)
-		delete(s.lowBalanceState, oldestUser)
-	}
-	return below
-}
-
-func (s *CreditsService) rearmLowBalance(userID string, balance Amount) {
-	if s == nil || len(s.lowBalance) == 0 {
-		return
-	}
-	s.lowBalanceMu.Lock()
-	defer s.lowBalanceMu.Unlock()
-	below := s.lowBalanceState[userID]
-	if below == nil {
-		return
-	}
-	for _, threshold := range s.lowBalance {
-		if balance.GreaterThan(threshold) {
-			delete(below, threshold.StringFixed(MoneyDecimalPlaces))
-		}
-	}
-	if len(below) == 0 {
-		delete(s.lowBalanceState, userID)
-		if element := s.lowBalanceUsers[userID]; element != nil {
-			s.lowBalanceOrder.Remove(element)
-			delete(s.lowBalanceUsers, userID)
-		}
-	}
 }
 
 func firstNonEmpty(values ...string) string {

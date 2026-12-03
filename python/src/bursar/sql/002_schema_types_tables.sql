@@ -333,7 +333,6 @@ CREATE TABLE bursar.catalog_buckets (
     allow_overdraft boolean NOT NULL DEFAULT false,
     is_default boolean NOT NULL DEFAULT false,
     UNIQUE (catalog_revision_id, bucket_key),
-    UNIQUE (id, catalog_revision_id),
     UNIQUE (catalog_revision_id, priority),
     CHECK (
         (
@@ -594,8 +593,6 @@ CREATE TABLE bursar.catalog_plans (
         )
     ),
     UNIQUE (catalog_revision_id, plan_key),
-    UNIQUE (id, catalog_revision_id),
-    UNIQUE (id, catalog_revision_id, plan_key),
     CHECK (
         (
             credit_allowance_amount IS null
@@ -720,8 +717,7 @@ CREATE TABLE bursar.catalog_grant_programs (
             'GrantProgram'
         )
     ),
-    UNIQUE (catalog_revision_id, program_key),
-    UNIQUE (id, catalog_revision_id)
+    UNIQUE (catalog_revision_id, program_key)
 );
 
 -- Expand ordered awards into exact, bucket-bound rows; subscription-end expiry
@@ -754,7 +750,6 @@ CREATE TABLE bursar.catalog_grant_awards (
         AND bursar.matches_catalog_definitions(definition, 'GrantAward')
     ),
     UNIQUE (grant_program_id, award_index),
-    UNIQUE (id, catalog_revision_id),
     CHECK (
         expiry_policy IS null
         OR expiry_policy ->> 'type' <> 'subscription_end'
@@ -838,7 +833,6 @@ CREATE TABLE bursar.catalog_offers (
         )
     ),
     UNIQUE (catalog_revision_id, offer_key),
-    UNIQUE (id, catalog_revision_id),
     CHECK (
         (
             cycle_grant_amount IS null
@@ -917,7 +911,6 @@ CREATE TABLE bursar.catalog_topups (
         AND bursar.matches_catalog_definitions(definition, 'TopupOffer')
     ),
     UNIQUE (catalog_revision_id, topup_key),
-    UNIQUE (id, catalog_revision_id),
     CHECK (
         expiry_policy IS null
         OR expiry_policy ->> 'type' <> 'subscription_end'

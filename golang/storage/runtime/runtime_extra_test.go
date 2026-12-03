@@ -161,15 +161,15 @@ func TestRuntimeNormalizationAndLifecycleErrors(t *testing.T) {
 	if _, _, _, err := normalizeOptions(&Options{TenantID: id}); err == nil || !strings.Contains(err.Error(), "primary database") {
 		t.Fatal("missing primary database error = nil")
 	}
-	if _, _, _, err := normalizeOptions(&Options{TenantID: id, DatabaseURL: "postgres://primary"}); err == nil || !strings.Contains(err.Error(), "operator database") {
-		t.Fatal("missing operator database error = nil")
+	if _, _, _, err := normalizeOptions(&Options{TenantID: id, DatabaseURL: "postgres://primary"}); err != nil {
+		t.Fatalf("tenant-only configuration rejected: %v", err)
 	}
 	pool := &pgxpool.Pool{}
 	if _, _, _, err := normalizeOptions(&Options{TenantID: id, Pool: pool, OperatorPool: pool}); err == nil || !strings.Contains(err.Error(), "pools must be distinct") {
 		t.Fatal("same pool error = nil")
 	}
-	if _, _, _, err := normalizeOptions(&Options{TenantID: id, Pool: pool}); err == nil || !strings.Contains(err.Error(), "operator database") {
-		t.Fatal("missing operator pool error = nil")
+	if _, _, _, err := normalizeOptions(&Options{TenantID: id, Pool: pool}); err != nil {
+		t.Fatalf("tenant-only pool rejected: %v", err)
 	}
 
 	flushErr := errors.New("flush failed")

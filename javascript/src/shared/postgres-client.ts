@@ -353,88 +353,142 @@ export class PostgresClient {
           }
         }
 
-        let client: PostgresPoolClient;
-        try {
-          client = await pool.connect();
-        } catch (cause) {
-          throw normalizePostgresError(cause, {
-            operation: "query",
-            phase: "connect",
-          });
-        }
-
-        let phase: PostgresOperationPhase = "begin";
-        let transactionStarted = false;
-        let discardConnection: Error | undefined;
-        try {
-          await client.query("BEGIN");
-          transactionStarted = true;
-          phase = "configure";
-          if (this.accessRole) await client.query(`SET LOCAL ROLE ${this.accessRole}`);
-          const settings = [
-            `set_config('statement_timeout', $1, true)`,
-            `set_config('idle_in_transaction_session_timeout', $2, true)`,
-          ];
-          const values: PostgresParams = [
-            String(this.connectionOptions.statementTimeoutMs),
-            String(this.connectionOptions.idleTransactionTimeoutMs),
-          ];
-          if (this.tenantId) {
-            settings.push(
-              `bursar.bind_tenant_context($3::uuid, $4::text)`,
-              `set_config('bursar.usage_backend', $5, true)`,
-              `set_config('bursar.billing_payload_backend', $6, true)`,
-            );
-            values.push(
-              this.tenantId,
-              this.providerEnvironment,
-              this.usageBackend,
-              this.billingPayloadBackend,
-            );
-          }
-          await client.query(`SELECT ${settings.join(", ")}`, values);
-          phase = "query";
-          const result = await client.query(text, params);
-          phase = "commit";
-          await client.query("COMMIT");
-          transactionStarted = false;
-          return result.rows;
-        } catch (cause) {
-          const failedPhase = phase;
-          let rollbackFailed = false;
-          if (transactionStarted) {
-            try {
-              phase = "rollback";
-              await client.query("ROLLBACK");
-              transactionStarted = false;
-            } catch (rollbackError) {
-              rollbackFailed = true;
-              discardConnection =
-                rollbackError instanceof Error
-                  ? rollbackError
-                  : new Error("PostgreSQL rollback failed", { cause: rollbackError });
-            }
-          }
-          const normalized = normalizePostgresError(cause, {
-            operation: "query",
-            phase: failedPhase,
-            indeterminate: failedPhase === "query" || failedPhase === "commit",
-            rollbackFailed,
-          });
-          throw normalized;
-        } finally {
-          try {
-            client.release(discardConnection);
-          } catch (cause) {
-            const normalized = normalizePostgresError(cause, {
-              operation: "release connection",
-              phase: "pool",
-            });
-            notifyPoolError(this.connectionOptions.onPoolError, normalized);
-          }
-        }
+        return this.runTransaction(
+          pool,
+          "query",
+          async (client) => (await client.query(text, params)).rows,
+        );
       },
     );
+
+  private async runTransaction<T>(
+    pool: PostgresPool,
+    operation: string,
+    action: (client: PostgresPoolClient, markExternal: () => void) => Promise<T>,
+  ): Promise<T> {
+    let external = false;
+    let client: PostgresPoolClient;
+    try {
+      client = await pool.connect();
+    } catch (cause) {
+      throw normalizePostgresError(cause, {
+        operation,
+        phase: "connect",
+      });
+    }
+
+    let phase: PostgresOperationPhase = "begin";
+    let transactionStarted = false;
+    let discardConnection: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+      phase = "configure";
+      if (this.accessRole) await client.query(`SET LOCAL ROLE ${this.accessRole}`);
+      const settings = [
+        `set_config('statement_timeout', $1, true)`,
+        `set_config('idle_in_transaction_session_timeout', $2, true)`,
+      ];
+      const values: PostgresParams = [
+        String(this.connectionOptions.statementTimeoutMs),
+        String(this.connectionOptions.idleTransactionTimeoutMs),
+      ];
+      if (this.tenantId) {
+        settings.push(
+          `bursar.bind_tenant_context($3::uuid, $4::text)`,
+          `set_config('bursar.usage_backend', $5, true)`,
+          `set_config('bursar.billing_payload_backend', $6, true)`,
+        );
+        values.push(
+          this.tenantId,
+          this.providerEnvironment,
+          this.usageBackend,
+          this.billingPayloadBackend,
+        );
+      }
+      await client.query(`SELECT ${settings.join(", ")}`, values);
+      phase = "query";
+      const result = await action(client, () => {
+        external = true;
+      });
+      phase = "commit";
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return result;
+    } catch (cause) {
+      const failedPhase = phase;
+      // BEGIN or COMMIT can fail after the server has processed it (for
+      // example, a client-side timeout). Never return that session to the pool.
+      if (failedPhase === "begin" || failedPhase === "commit") {
+        discardConnection =
+          cause instanceof Error
+            ? cause
+            : new Error("PostgreSQL transaction state is uncertain", { cause });
+      }
+      let rollbackFailed = false;
+      if (transactionStarted) {
+        try {
+          phase = "rollback";
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+        } catch (rollbackError) {
+          rollbackFailed = true;
+          discardConnection =
+            rollbackError instanceof Error
+              ? rollbackError
+              : new Error("PostgreSQL rollback failed", { cause: rollbackError });
+        }
+      }
+      const normalized = normalizePostgresError(cause, {
+        operation,
+        phase: failedPhase,
+        indeterminate: failedPhase === "query" || failedPhase === "commit",
+        rollbackFailed,
+      });
+      if (external && failedPhase === "query") throw cause;
+      throw normalized;
+    } finally {
+      try {
+        client.release(discardConnection);
+      } catch (cause) {
+        const normalized = normalizePostgresError(cause, {
+          operation: "release connection",
+          phase: "pool",
+        });
+        notifyPoolError(this.connectionOptions.onPoolError, normalized);
+      }
+    }
+  }
+
+  /** Run related repository operations on one tenant-bound connection. */
+  async withTransaction<T>(action: (query: QueryFn) => Promise<T>): Promise<T> {
+    let pool: PostgresPool;
+    try {
+      pool = await this.getPool();
+    } catch (cause) {
+      if (this.closed) throw cause;
+      throw normalizePostgresError(cause, { operation: "transaction", phase: "connect" });
+    }
+    return this.runTransaction(pool, "transaction", async (client, markExternal) => {
+      markExternal();
+      return action((text, params) =>
+        this.connectionOptions.instrumentation.run(
+          postgresTelemetryOperation(text),
+          { "bursar.backend": "postgres" },
+          async () => {
+            try {
+              return (await client.query(text, params)).rows;
+            } catch (cause) {
+              throw normalizePostgresError(cause, {
+                operation: "query",
+                phase: "query",
+              });
+            }
+          },
+        ),
+      );
+    });
+  }
 
   /** Hold the database cutover fence until an external usage read finishes. */
   async withUsageBackend<T>(
@@ -442,48 +496,21 @@ export class PostgresClient {
     action: () => Promise<T>,
   ): Promise<T> {
     if (!this.tenantId) throw new TypeError("a tenant is required for usage access");
-    const pool = await this.getPool();
-    const client = await pool.connect();
-    let started = false;
-    let discard: Error | undefined;
+    let pool: PostgresPool;
     try {
-      await client.query("BEGIN");
-      started = true;
-      if (this.accessRole) await client.query(`SET LOCAL ROLE ${this.accessRole}`);
-      await client.query(
-        "SELECT bursar.bind_tenant_context($1::uuid, $2::text), " +
-          "set_config('statement_timeout', $3, true), " +
-          "set_config('idle_in_transaction_session_timeout', $4, true)",
-        [
-          this.tenantId,
-          this.providerEnvironment,
-          String(this.connectionOptions.statementTimeoutMs),
-          String(this.connectionOptions.idleTransactionTimeoutMs),
-        ],
-      );
-      try {
-        await client.query("SELECT bursar.check_usage_backend($1::text)", [expected]);
-      } catch (cause) {
-        throw normalizePostgresError(cause, {
-          operation: "usage backend validation",
-          phase: "query",
-        });
-      }
-      const result = await action();
-      await client.query("COMMIT");
-      return result;
+      pool = await this.getPool();
     } catch (cause) {
-      if (started) {
-        try {
-          await client.query("ROLLBACK");
-        } catch (error) {
-          discard = error instanceof Error ? error : new Error("PostgreSQL rollback failed");
-        }
-      }
-      throw cause;
-    } finally {
-      client.release(discard);
+      if (this.closed) throw cause;
+      throw normalizePostgresError(cause, {
+        operation: "usage backend validation",
+        phase: "connect",
+      });
     }
+    return this.runTransaction(pool, "usage backend validation", async (client, markExternal) => {
+      await client.query("SELECT bursar.check_usage_backend($1::text)", [expected]);
+      markExternal();
+      return action();
+    });
   }
 
   close(): Promise<void> {

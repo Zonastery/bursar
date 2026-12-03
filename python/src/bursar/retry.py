@@ -13,8 +13,8 @@ from tenacity import (
     Retrying,
     retry_if_exception,
     stop_after_attempt,
-    stop_after_delay,
     stop_any,
+    stop_before_delay,
     wait_exponential,
     wait_random_exponential,
 )
@@ -89,7 +89,7 @@ def _retrying(options: BursarRetryOptions) -> Retrying:
     return Retrying(
         retry=retry_if_exception(_retry_decider(options)),
         wait=wait,
-        stop=stop_any(stop_after_attempt(options.max_attempts), stop_after_delay(options.max_elapsed_seconds)),
+        stop=stop_any(stop_after_attempt(options.max_attempts), stop_before_delay(options.max_elapsed_seconds)),
         before_sleep=lambda state: _before_sleep(options, state),
         reraise=True,
     )
@@ -112,7 +112,7 @@ def _async_retrying(options: BursarRetryOptions) -> AsyncRetrying:
     return AsyncRetrying(
         retry=retry_if_exception(_retry_decider(options)),
         wait=wait,
-        stop=stop_any(stop_after_attempt(options.max_attempts), stop_after_delay(options.max_elapsed_seconds)),
+        stop=stop_any(stop_after_attempt(options.max_attempts), stop_before_delay(options.max_elapsed_seconds)),
         before_sleep=lambda state: _before_sleep(options, state),
         reraise=True,
     )

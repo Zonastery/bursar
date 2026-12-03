@@ -235,6 +235,19 @@ func TestPostgresCommerceStateProjectionHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("current subscription outranks newer canceled and ties use ID", func(t *testing.T) {
+		now := time.Date(2026, 8, 19, 1, 2, 3, 0, time.UTC)
+		rows := []map[string]any{
+			{"id": "a", "status": "active", "provider_updated_at": now},
+			{"id": "b", "status": "active", "provider_updated_at": now},
+			{"id": "c", "status": "canceled", "provider_updated_at": now.Add(time.Hour)},
+		}
+		got, err := commerceStateSelectSubscriptionRow(rows, map[string]bool{"active": true, "canceled": true}, "selection")
+		if err != nil || optionalRowText(got, "id") != "b" {
+			t.Fatalf("selected = %#v, %v", got, err)
+		}
+	})
+
 	t.Run("required bool", func(t *testing.T) {
 		for _, test := range []struct {
 			name    string

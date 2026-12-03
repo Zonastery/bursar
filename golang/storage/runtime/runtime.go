@@ -129,6 +129,32 @@ type OutboxDependencyCheck struct {
 	Limit    int
 }
 
+// unavailableRecovery keeps privileged operations explicit when no operator
+// connection was configured; it never falls back to the tenant connection.
+type unavailableRecovery struct{}
+
+func (unavailableRecovery) Claim(context.Context, []string, int, int) ([]bursar.OutboxEvent, error) {
+	return nil, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) Renew(context.Context, bursar.OutboxEvent, int) (bool, error) {
+	return false, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) Complete(context.Context, bursar.OutboxEvent) (bool, error) {
+	return false, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) Fail(context.Context, bursar.OutboxEvent, string, int, int) (bool, error) {
+	return false, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) Stats(context.Context) (bursar.OutboxStats, error) {
+	return bursar.OutboxStats{}, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) ListDeadLetters(context.Context, bursar.OutboxDeadLetterListOptions) (bursar.OutboxDeadLetterPage, error) {
+	return bursar.OutboxDeadLetterPage{}, errors.New("operator connection is required for outbox recovery")
+}
+func (unavailableRecovery) Requeue(context.Context, string) (bool, error) {
+	return false, errors.New("operator connection is required for outbox recovery")
+}
+
 // Diagnostics combines state with dependency outcomes.
 type Diagnostics struct {
 	CheckedAt       time.Time
@@ -230,24 +256,32 @@ func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
 	operatorOptions.ProviderEnvironment = environment
 	operatorOptions.UsageBackend = usageBackend
 	operatorOptions.BillingPayloadBackend = payloadBackend
-	operator, err := newOperatorClient(ctx, strings.TrimSpace(options.OperatorDatabaseURL), options.OperatorPool, operatorOptions)
-	if err != nil {
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create operator PostgreSQL client: %w", err)
+	var operator, tenantOperator *bursar.PostgresClient
+	if strings.TrimSpace(options.OperatorDatabaseURL) != "" || options.OperatorPool != nil {
+		operator, err = newOperatorClient(ctx, strings.TrimSpace(options.OperatorDatabaseURL), options.OperatorPool, operatorOptions)
+		if err != nil {
+			_ = primary.Close()
+			cleanupProjections()
+			return nil, fmt.Errorf("create operator PostgreSQL client: %w", err)
+		}
+		tenantOperator, err = operator.ForTenant(tenantID)
+		if err != nil {
+			_ = operator.Close()
+			_ = primary.Close()
+			cleanupProjections()
+			return nil, fmt.Errorf("create tenant operator PostgreSQL client: %w", err)
+		}
 	}
-	tenantOperator, err := operator.ForTenant(tenantID)
-	if err != nil {
-		_ = operator.Close()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create tenant operator PostgreSQL client: %w", err)
+	closeOperator := func() {
+		if operator != nil {
+			_ = operator.Close()
+		}
 	}
 	creditsOptions := options.CreditsOptions
 	if usageSink != nil {
 		analytics, _ := usageSink.(bursar.UsageAnalyticsStore)
 		if creditsOptions.Analytics != nil {
-			_ = operator.Close()
+			closeOperator()
 			_ = primary.Close()
 			cleanupProjections()
 			return nil, errors.New("configure usage analytics through the runtime usage sink")
@@ -256,7 +290,7 @@ func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
 		guarded := guardedUsage{store: primary, analytics: analytics, charges: charges}
 		creditsOptions.Analytics = guarded
 		if creditsOptions.UsageStore != nil {
-			_ = operator.Close()
+			closeOperator()
 			_ = primary.Close()
 			cleanupProjections()
 			return nil, errors.New("configure usage receipts through the runtime usage sink")
@@ -273,39 +307,39 @@ func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
 		CommerceOptions: options.CommerceOptions,
 	})
 	if err != nil {
-		_ = operator.Close()
+		closeOperator()
 		_ = primary.Close()
 		cleanupProjections()
 		return nil, fmt.Errorf("create Bursar facade: %w", err)
 	}
 
-	recovery, err := bursar.NewPostgresStorageRepository(tenantOperator)
-	if err != nil {
-		_ = operator.Close()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create storage repository: %w", err)
-	}
-	projectionRepository, ok := any(recovery).(bursar.StorageProjectionRepository)
-	if !ok {
-		_ = operator.Close()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, errors.New("storage repository does not implement projection export")
+	var recovery bursar.OutboxRecoveryStore = unavailableRecovery{}
+	var projectionRepository bursar.StorageProjectionRepository
+	var operatorMaintenance *bursar.BursarOperatorMaintenance
+	if tenantOperator != nil {
+		storageRepository, createErr := bursar.NewPostgresStorageRepository(tenantOperator)
+		if createErr != nil {
+			closeOperator()
+			_ = primary.Close()
+			cleanupProjections()
+			return nil, fmt.Errorf("create storage repository: %w", createErr)
+		}
+		recovery = storageRepository
+		projectionRepository = storageRepository
+		operatorMaintenance, err = bursar.NewBursarOperatorMaintenance(operator)
+		if err != nil {
+			closeOperator()
+			_ = primary.Close()
+			cleanupProjections()
+			return nil, fmt.Errorf("create operator maintenance: %w", err)
+		}
 	}
 	maintenance, err := newMaintenance(primary, facade)
 	if err != nil {
-		_ = operator.Close()
+		closeOperator()
 		_ = primary.Close()
 		cleanupProjections()
 		return nil, fmt.Errorf("create maintenance: %w", err)
-	}
-	operatorMaintenance, err := bursar.NewBursarOperatorMaintenance(operator)
-	if err != nil {
-		_ = operator.Close()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create operator maintenance: %w", err)
 	}
 
 	runtime := &Runtime{
@@ -377,8 +411,9 @@ func normalizeOptions(options *Options) (string, string, bursar.ProviderEnvironm
 	if strings.TrimSpace(options.DatabaseURL) == "" && options.Pool == nil {
 		return "", "", "", errors.New("primary database URL or pool is required")
 	}
-	if strings.TrimSpace(options.OperatorDatabaseURL) == "" && options.OperatorPool == nil {
-		return "", "", "", errors.New("operator database URL or pool is required")
+	if strings.TrimSpace(options.OperatorDatabaseURL) == "" && options.OperatorPool == nil &&
+		(tenantSlug != "" || (!options.DisableOutbox && (options.UsageSink != nil || options.ClickHouse != nil || options.BillingArchive != nil || options.S3 != nil))) {
+		return "", "", "", errors.New("operator database URL or pool is required for tenant slug verification or local outbox delivery")
 	}
 	if options.Pool != nil && options.OperatorPool != nil && options.Pool == options.OperatorPool {
 		return "", "", "", errors.New("primary and operator PostgreSQL pools must be distinct")
@@ -703,7 +738,8 @@ func (r *Runtime) CheckDependencies(ctx context.Context) Diagnostics {
 			diagnostics.Catalog.CurrentRevision = revision.Version
 		}
 	}
-	if r.Recovery == nil {
+	_, unavailable := r.Recovery.(unavailableRecovery)
+	if r.Recovery == nil || unavailable {
 		diagnostics.Outbox = OutboxDependencyCheck{DependencyCheck: DependencyCheck{Name: "outbox", Status: DependencyUnsupported, Reason: "the configured outbox store does not expose bounded status"}, Limit: 100}
 	} else {
 		start := time.Now()

@@ -1,7 +1,9 @@
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
+from bursar.errors import StoreError
 from bursar.shared.postgres_client import PostgresClient, create_pool
 
 
@@ -85,3 +87,20 @@ def test_closing_unused_owned_pool_does_not_open_a_connection(monkeypatch) -> No
     pool = create_pool("postgresql://database.test/bursar")
 
     pool.closeall()
+
+
+@pytest.mark.parametrize("failure_phase", ["configure", "commit"])
+def test_uncertain_transaction_boundary_discards_connection(failure_phase: str) -> None:
+    pool = MagicMock()
+    connection = pool.getconn.return_value
+    connection.autocommit = False
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.description = None
+    if failure_phase == "configure":
+        cursor.execute.side_effect = OSError("connection lost")
+    else:
+        connection.commit.side_effect = OSError("connection lost")
+    client = PostgresClient.from_pool(pool)
+    with pytest.raises(StoreError):
+        client.query("SELECT 1")
+    pool.putconn.assert_called_once_with(connection, close=True)

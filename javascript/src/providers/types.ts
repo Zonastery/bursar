@@ -1,3 +1,14 @@
+/** A provider operation may have committed and needs reconciliation. */
+export class ProviderOperationOutcomeUnknownError extends Error {
+  constructor(
+    readonly providerOperationId: string,
+    cause: unknown,
+  ) {
+    super("Provider operation outcome is unknown", { cause });
+    this.name = "ProviderOperationOutcomeUnknownError";
+  }
+}
+
 export interface WebhookRequest {
   rawBody: string;
   headers: Record<string, string>;
@@ -207,6 +218,12 @@ export interface ChangePlanResult {
   providerOperationId?: string;
 }
 
+/** Provider document identifiers independently verified against the billing account. */
+export interface ProviderInvoiceReference {
+  providerInvoiceId: string | null;
+  providerPaymentId: string | null;
+}
+
 export interface PaymentProvider {
   readonly provider: string;
 
@@ -242,7 +259,7 @@ export interface PaymentProvider {
 
   chargeSavedPaymentMethod?(params: SavedPaymentChargeParams): Promise<SavedPaymentChargeResult>;
 
-  getInvoiceUrl?(providerPaymentId: string): Promise<ProviderUrlResult | null>;
+  getInvoiceUrl?(document: ProviderInvoiceReference): Promise<ProviderUrlResult | null>;
 
   changePlan?(params: ChangePlanParams): Promise<ChangePlanResult | void>;
 

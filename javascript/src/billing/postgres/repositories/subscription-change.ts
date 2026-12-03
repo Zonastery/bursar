@@ -35,11 +35,13 @@ const OpenChangeResultSchema = z
   .object({
     change_id: positiveBigint.nullable(),
     state: changeState.nullable(),
+    created: z.boolean(),
     error_code: z
       .enum([
         "invalid_request",
         "missing_subscription",
         "invalid_target_offer",
+        "offer_unavailable",
         "idempotency_conflict",
         "open_change_exists",
       ])
@@ -69,6 +71,8 @@ const ChangeRowSchema = z
     state: changeState,
     proration_behavior: prorationBehavior,
     idempotency_key: z.string().min(1),
+    region: z.string().nullable(),
+    quote_fingerprint: z.string().nullable(),
     provider_operation_id: z.string().min(1).nullable(),
     error_message: z.string().min(1).max(8192).nullable(),
   })
@@ -103,6 +107,8 @@ function projectChange(row: PostgresRow) {
     state: row.state,
     proration_behavior: row.proration_behavior,
     idempotency_key: row.idempotency_key,
+    region: row.region,
+    quote_fingerprint: row.quote_fingerprint,
     provider_operation_id: row.provider_operation_id,
     error_message: row.error_message,
   };
@@ -141,7 +147,7 @@ export class BillingSubscriptionChangeRepository {
   ): Promise<BillingSubscriptionChange> {
     const rows = await this.query(
       `SELECT * FROM bursar.open_subscription_change(
-         $1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7
+         $1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7, $8
        )`,
       [
         subscriptionId,
@@ -151,12 +157,18 @@ export class BillingSubscriptionChangeRepository {
         input.idempotencyKey,
         input.prorationBehavior ?? "provider_default",
         input.region ?? null,
+        input.quoteFingerprint ?? null,
       ],
     );
     const raw = requireRecordRow(rows, "BillingSubscriptionChangeRepository.create");
     const result = safeParse(
       OpenChangeResultSchema,
-      { change_id: raw.change_id, state: raw.state, error_code: raw.error_code },
+      {
+        change_id: raw.change_id,
+        state: raw.state,
+        error_code: raw.error_code,
+        created: raw.created,
+      },
       "BillingSubscriptionChangeRepository.create",
       { indeterminate: true },
     );
@@ -166,7 +178,9 @@ export class BillingSubscriptionChangeRepository {
       });
     }
     if (result.change_id === null) {
-      throw new StoreError("subscription change returned no identifier", { indeterminate: true });
+      throw new StoreError("subscription change returned no identifier", {
+        indeterminate: true,
+      });
     }
     const change = await this.getById(result.change_id);
     if (change === null) {
@@ -175,7 +189,7 @@ export class BillingSubscriptionChangeRepository {
         details: { subscriptionChangeId: result.change_id },
       });
     }
-    return change;
+    return { ...change, created: result.created };
   }
 
   async getById(id: string): Promise<BillingSubscriptionChange | null> {
@@ -184,6 +198,18 @@ export class BillingSubscriptionChangeRepository {
       [id],
     );
     return this.parseOptional(rows, "BillingSubscriptionChangeRepository.getById");
+  }
+
+  async find(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null> {
+    const rows = await this.query(
+      "SELECT * FROM bursar.find_billing_subscription_change($1, $2, $3)",
+      [provider, subscriptionId, operationKey],
+    );
+    return this.parseOptional(rows, "BillingSubscriptionChangeRepository.find");
   }
 
   async getOpen(
@@ -237,6 +263,8 @@ export class BillingSubscriptionChangeRepository {
       state: row.state,
       prorationBehavior: row.proration_behavior,
       idempotencyKey: row.idempotency_key,
+      region: row.region,
+      quoteFingerprint: row.quote_fingerprint,
       providerOperationId: row.provider_operation_id,
       errorMessage: row.error_message,
     };

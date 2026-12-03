@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from bursar.billing.types import BillingInvoiceRecord
+from bursar.billing.types import BillingInvoiceCursor, BillingInvoicePage, BillingInvoiceRecord
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import require_identifier_result, validate_non_empty
 from bursar.errors import StoreError
@@ -31,14 +31,21 @@ class BillingInvoiceRepository:
     def __init__(self, execute: DbQuery) -> None:
         self._execute = execute
 
-    def list_for_user(self, user_id: str) -> list[BillingInvoiceRecord]:
+    def list_for_user(
+        self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage:
         validate_non_empty(user_id, "user_id")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("invoice limit must be an integer between 1 and 100")
         rows = self._execute(
-            "SELECT * FROM bursar.list_billing_invoices(%s::uuid)",
-            [user_id],
+            "SELECT i.*, to_char(COALESCE(i.period_end, i.created_at) AT TIME ZONE 'UTC', "
+            '\'YYYY-MM-DD"T"HH24:MI:SS.US"Z"\') AS cursor_sort_at '
+            "FROM bursar.list_billing_invoices(%s::uuid,%s::timestamptz,%s::uuid,%s) i "
+            "ORDER BY COALESCE(i.period_end,i.created_at) DESC,i.id DESC",
+            [user_id, cursor.sort_at if cursor else None, cursor.id if cursor else None, limit + 1],
         )
         invoices: list[BillingInvoiceRecord] = []
-        for index, row in enumerate(rows):
+        for index, row in enumerate(rows[:limit]):
             if not isinstance(row, dict):
                 raise StoreError(
                     "BillingInvoiceRepository.list_for_user: expected an object row",
@@ -62,7 +69,21 @@ class BillingInvoiceRepository:
                     cause=exc,
                     details={"row_index": index},
                 ) from exc
-        return invoices
+        next_cursor = None
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            if not isinstance(last, dict):
+                raise StoreError("BillingInvoiceRepository.list_for_user: malformed cursor")
+            next_cursor = BillingInvoiceCursor(sort_at=last["cursor_sort_at"], id=str(last["id"]))
+        return BillingInvoicePage(items=invoices, next_cursor=next_cursor)
+
+    def has_for_user(self, user_id: str, provider: str, invoice_id: str) -> bool:
+        from bursar.credits.postgres.repositories._utils import require_boolean_result
+
+        rows = self._execute(
+            "SELECT bursar.has_billing_invoice(%s::uuid,%s,%s) AS found", [user_id, provider, invoice_id]
+        )
+        return require_boolean_result(rows, "found", "BillingInvoiceRepository.has_for_user")
 
     def upsert(
         self,

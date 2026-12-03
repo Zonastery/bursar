@@ -2,6 +2,17 @@ package bursar
 
 import "testing"
 
+func TestPerUnitHalfMicroRoundsUp(t *testing.T) {
+	engine := &PricingEngine{}
+	amount, err := engine.evaluateCharge(Charge{Type: "per_unit", Measure: "units", UnitSize: MustAmount("11"), Rate: MustAmount("0.0000165")}, map[string]Amount{"units": MustAmount("5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := QuantizeMoney(amount).StringFixed(MoneyDecimalPlaces); got != "0.000008" {
+		t.Fatalf("total = %s, want 0.000008", got)
+	}
+}
+
 func TestPricingEnginePerUnitAndRateCardInheritance(t *testing.T) {
 	config, err := LoadConfigFromMap(map[string]any{
 		"version": 1,

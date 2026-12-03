@@ -211,3 +211,13 @@ export function positiveDecimal(value: ConfigValue, path: string): Decimal {
   if (result.lte(0)) semanticError(`${path} must be greater than zero`);
   return result;
 }
+
+/** Validate values projected into the six-decimal credit domain. */
+export function storedCredit(value: ConfigValue, path: string, positive = false): Decimal {
+  const result = positive ? positiveDecimal(value, path) : nonNegativeDecimal(value, path);
+  const rounded = result.toDecimalPlaces(6, Decimal.ROUND_HALF_UP);
+  if (!result.eq(rounded) || rounded.gte("100000000000000") || (positive && rounded.isZero())) {
+    semanticError(`${path} must fit the stored credit range with at most six decimal places`);
+  }
+  return result;
+}

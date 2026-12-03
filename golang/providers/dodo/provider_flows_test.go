@@ -4,6 +4,7 @@
 package dodo
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,24 @@ import (
 	"github.com/dodopayments/dodopayments-go/option"
 )
 
+func TestDodoPlanMutationDoesNotRetryServerErrors(t *testing.T) {
+	fixture := &dodoFixture{status: http.StatusInternalServerError}
+	server := httptest.NewServer(http.HandlerFunc(fixture.handler))
+	defer server.Close()
+	client := dodopayments.NewClient(option.WithBearerToken("test"), option.WithBaseURL(server.URL), option.WithHTTPClient(server.Client()))
+	provider, err := New(Options{Client: client, WebhookKey: dodoTestWebhookKey, Environment: bursar.ProviderEnvironmentTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = provider.ChangePlan(context.Background(), bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub", ProductID: "prod", Quantity: 1, IdempotencyKey: "key"})
+	fixture.mu.Lock()
+	count := len(fixture.requests)
+	fixture.mu.Unlock()
+	if err == nil || count != 1 {
+		t.Fatalf("error = %v, requests = %d; want exactly one", err, count)
+	}
+}
+
 type dodoFixture struct {
 	mu                    sync.Mutex
 	requests              []string
@@ -26,6 +45,22 @@ type dodoFixture struct {
 	chargeSessionResponse string
 	paymentResponse       string
 	checkoutBody          string
+}
+
+func TestDodoInvoiceReferenceUsesPaymentID(t *testing.T) {
+	fixture := &dodoFixture{}
+	provider := newDodoFixtureProvider(t, fixture)
+	if _, err := provider.GetInvoiceURL(t.Context(), bursar.InvoiceReference{ProviderInvoiceID: "inv_distinct", ProviderPaymentID: "pay_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := provider.GetInvoiceURL(t.Context(), bursar.InvoiceReference{ProviderInvoiceID: "inv_distinct"}); err != nil || got != "" {
+		t.Fatalf("missing payment reference = %q, %v", got, err)
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if len(fixture.requests) != 1 || fixture.requests[0] != "GET /payments/pay_1" {
+		t.Fatalf("requests = %v", fixture.requests)
+	}
 }
 
 func (f *dodoFixture) handler(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +177,7 @@ func TestDodoProviderRejectsIncompleteOfficialResponses(t *testing.T) {
 	if _, err := p.ChargeSavedPaymentMethod(ctx, charge); err == nil {
 		t.Fatal("expected incomplete saved charge error")
 	}
-	if invoiceURL, err := p.GetInvoiceURL(ctx, "pay"); err != nil || invoiceURL != "" {
+	if invoiceURL, err := p.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderPaymentID: "pay"}); err != nil || invoiceURL != "" {
 		t.Fatalf("incomplete invoice = %q, err = %v", invoiceURL, err)
 	}
 	if _, err := p.PreviewPlanChange(ctx, bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub", ProductID: "prod", Quantity: 1}); err == nil {
@@ -228,7 +263,7 @@ func TestDodoProviderRejectsMissingOfficialServices(t *testing.T) {
 	}
 	p = newDodoFixtureProvider(t, &dodoFixture{})
 	p.client.Payments = nil
-	if _, err := p.GetInvoiceURL(ctx, "pay"); err == nil {
+	if _, err := p.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderPaymentID: "pay"}); err == nil {
 		t.Fatal("expected missing payment service error")
 	}
 	p = newDodoFixtureProvider(t, &dodoFixture{})
@@ -323,7 +358,7 @@ func TestDodoProviderRealWorldHTTPFlows(t *testing.T) {
 	if result, err := provider.ChargeSavedPaymentMethod(ctx, charge); err != nil || result.ProviderPaymentID != "pay_1" || result.Status != bursar.SavedPaymentChargeSucceeded || result.ActionURL == "" {
 		t.Fatalf("saved payment charge = %#v, err = %v", result, err)
 	}
-	if invoiceURL, err := provider.GetInvoiceURL(ctx, "pay_1"); err != nil || invoiceURL == "" {
+	if invoiceURL, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderPaymentID: "pay_1"}); err != nil || invoiceURL == "" {
 		t.Fatalf("invoice URL = %q, err = %v", invoiceURL, err)
 	}
 	plan := bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub_1", ProductID: "prod_2", Quantity: 2, IdempotencyKey: "plan-1", ProrationBillingMode: "difference_immediately", PaymentFailure: "apply_change", Metadata: map[string]string{"plan": "pro"}}
@@ -376,7 +411,10 @@ func TestDodoProviderValidationAndOfficialErrors(t *testing.T) {
 			_, err := provider.PreviewPlanChange(ctx, bursar.ProviderPlanChangeRequest{})
 			return err
 		},
-		func() error { _, err := provider.GetInvoiceURL(ctx, ""); return err },
+		func() error {
+			_, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderPaymentID: " "})
+			return err
+		},
 	}
 	for _, call := range invalid {
 		if err := call(); err == nil {
@@ -433,7 +471,7 @@ func TestDodoProviderValidationAndOfficialErrors(t *testing.T) {
 			if _, err := p.ChargeSavedPaymentMethod(ctx, charge); err == nil {
 				t.Fatal("expected provider charge error")
 			}
-			if _, err := p.GetInvoiceURL(ctx, "pay"); err == nil {
+			if _, err := p.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderPaymentID: "pay"}); err == nil {
 				t.Fatal("expected provider invoice error")
 			}
 			plan := bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub", ProductID: "prod", Quantity: 1, IdempotencyKey: "plan"}

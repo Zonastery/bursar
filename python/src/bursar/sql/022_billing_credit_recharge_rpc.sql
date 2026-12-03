@@ -119,7 +119,7 @@ BEGIN
           AND p.purpose = 'credit_topup'
           AND p.status = 'succeeded'
           AND p.currency = t.currency
-          AND p.amount_minor::numeric =
+          AND (p.amount_minor::numeric + CASE WHEN t.tax_behavior = 'inclusive' THEN p.tax_minor::numeric ELSE 0 END) =
               t.amount_minor::numeric * p_quantity;
 
         IF NOT FOUND
@@ -366,6 +366,7 @@ BEGIN
     WHERE billing_refunds.payment_id=EXCLUDED.payment_id
       AND billing_refunds.currency=EXCLUDED.currency
       AND billing_refunds.amount_minor=EXCLUDED.amount_minor
+      AND NOT (billing_refunds.status = 'succeeded' AND EXCLUDED.status <> 'succeeded')
       AND EXCLUDED.provider_updated_at > billing_refunds.provider_updated_at
     RETURNING id INTO v_id;
 
@@ -392,6 +393,7 @@ BEGIN
         END IF;
 
         IF v_existing.provider_updated_at = p_provider_updated_at
+           AND NOT (v_existing.status = 'succeeded' AND p_status <> 'succeeded')
            AND ROW(v_existing.status, v_existing.reason, v_existing.metadata)
                IS DISTINCT FROM ROW(p_status, v_reason, v_metadata)
         THEN

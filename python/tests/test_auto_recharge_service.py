@@ -38,7 +38,7 @@ def test_calendar_policy_windows_preserve_local_boundaries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_attempt_resumes_with_its_original_provider_idempotency_key(
+async def test_unknown_attempt_does_not_submit_another_charge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     billing = MagicMock()
@@ -135,16 +135,9 @@ async def test_unknown_attempt_resumes_with_its_original_provider_idempotency_ke
         return_url="https://example.test/return",
     )
 
-    assert result.outcome == "submitted"
-    assert provider.keys == [existing.idempotency_key]
-    assert provider.metadata == [
-        {
-            "auto_recharge_attempt_id": existing.id,
-            "bursar_account_id": "user-1",
-            "purpose": "credit_topup",
-        }
-    ]
-    assert billing.update_auto_recharge_attempt.call_args.args[0].state == "processing"
+    assert result.outcome == "already_processing"
+    assert provider.keys == []
+    billing.update_auto_recharge_attempt.assert_not_called()
 
 
 @pytest.mark.asyncio

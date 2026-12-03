@@ -42,6 +42,7 @@ class BillingTopupRow(_BillingRow):
     credits_per_unit: Decimal = Field(gt=0)
     bucket_key: str = Field(min_length=1)
     amount_minor: int = Field(ge=0)
+    tax_behavior: Literal["inclusive", "exclusive", "unspecified"]
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     min_quantity: int = Field(gt=0)
     max_quantity: int = Field(gt=0)

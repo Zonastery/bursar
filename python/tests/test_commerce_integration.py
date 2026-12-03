@@ -11,7 +11,11 @@ from typing import Any
 import psycopg2
 import pytest
 
-from bursar.billing.contracts import AutoRechargeProviderPaymentUpdate, CheckoutIntentUpdate
+from bursar.billing.contracts import (
+    AutoRechargeProviderPaymentUpdate,
+    BillingSubscriptionChangeUpdate,
+    CheckoutIntentUpdate,
+)
 from bursar.billing.postgres.store import PostgresBillingStore
 from bursar.billing.types import (
     BillingCustomerInfo,
@@ -117,7 +121,9 @@ class IntegrationMockProvider(MockPaymentProvider):
     async def change_plan(self, params: ChangePlanParams) -> None:
         self.change_plan_params.append(params)
         if self.fail_change_plan:
-            raise RuntimeError("injected plan change failure")
+            error = RuntimeError("injected plan change failure")
+            error.status_code = 402  # type: ignore[attr-defined]
+            raise error
 
     async def get_checkout_session_status(self, provider_session_id: str) -> CheckoutSessionStatus | None:
         del provider_session_id
@@ -517,12 +523,12 @@ async def test_checkout_operation_key_replays_once_and_conflicts_before_provider
             assert cursor.fetchall() == [
                 (
                     "checkout-operation-independent",
-                    "685d7d08850ce95a0ce0a59dacba601f7b1dcaea192d215aa147319a74c628f3",
+                    "47df0f1f6a7f87205e1bbf6ab0157816a218691d35420e678bc860e29cd857d2",
                     1,
                 ),
                 (
                     "checkout-operation-replay",
-                    "685d7d08850ce95a0ce0a59dacba601f7b1dcaea192d215aa147319a74c628f3",
+                    "47df0f1f6a7f87205e1bbf6ab0157816a218691d35420e678bc860e29cd857d2",
                     1,
                 ),
             ]
@@ -863,7 +869,9 @@ async def test_cancel_all_then_reactivate_preserves_subscription_state(
         reactivated = await commerce.reactivate_subscription(USER_ID, "keep-account")
         assert reactivated.ok is True
         assert reactivated.pending is True
-        assert provider.reactivate_calls == [(subscription_id, "keep-account")]
+        assert provider.reactivate_calls == [
+            (subscription_id, f"keep-account:reactivate-subscription:6#stripe:{len(subscription_id)}#{subscription_id}")
+        ]
         active = billing_store.get_billing_subscription("stripe", subscription_id)
         assert active is not None
         assert active.cancel_at_period_end is False
@@ -872,6 +880,68 @@ async def test_cancel_all_then_reactivate_preserves_subscription_state(
         assert already_active.ok is True
         assert already_active.pending is None
         assert len(provider.reactivate_calls) == 1
+    finally:
+        billing_store.close()
+
+
+@pytest.mark.asyncio
+async def test_plan_change_lost_response_replays_after_settlement(pg_database_url: str, pg_store: object) -> None:
+    bursar, billing_store, provider = _bursar(pg_database_url, pg_store)
+    try:
+        commerce = bursar.commerce
+        assert commerce is not None
+        customer = BillingCustomerInfo(provider_customer_id=CUSTOMER_ID2)
+        bursar.ingest_billing_event(
+            BillingEvent(
+                provider="stripe",
+                event_id="evt_lost_customer",
+                event_type=BillingEventType.customer_created,
+                occurred_at=_now(),
+                account_id=USER_ID2,
+                customer=customer,
+            )
+        )
+        bursar.ingest_billing_event(
+            BillingEvent(
+                provider="stripe",
+                event_id="evt_lost_subscription",
+                event_type=BillingEventType.subscription_created,
+                occurred_at=_now(),
+                account_id=USER_ID2,
+                customer=customer,
+                subscription=BillingSubscriptionInfo(
+                    provider_subscription_id="sub_lost",
+                    status=BillingSubscriptionStatus.active,
+                    refs=ProviderRef(price_id="price_pro_month"),
+                    interval="month",
+                    interval_count=1,
+                ),
+            )
+        )
+        preview = await commerce.preview_plan_change(USER_ID2, offer_key="starter_month")
+        assert preview.quote_fingerprint is not None
+
+        async def lost_response(params: ChangePlanParams) -> None:
+            provider.change_plan_params.append(params)
+            raise TimeoutError("lost response after acceptance")
+
+        provider.change_plan = lost_response  # type: ignore[method-assign]
+        args = {"offer_key": "starter_month", "quote_fingerprint": preview.quote_fingerprint}
+        with pytest.raises(TimeoutError):
+            await commerce.confirm_plan_change(USER_ID2, "lost-change", **args)
+        receipt = billing_store.find_billing_subscription_change("stripe", "sub_lost", "lost-change")
+        assert receipt is not None and receipt.error_message == "provider_outcome_unknown"
+        replay = await commerce.confirm_plan_change(USER_ID2, "lost-change", **args)
+        assert replay.pending and replay.provider_outcome_unknown and not replay.scheduled
+        with pytest.raises(CheckoutConflictError):
+            await commerce.confirm_plan_change(
+                USER_ID2, "lost-change", offer_key="starter_month", quote_fingerprint="changed"
+            )
+        assert len(provider.change_plan_params) == 1 and not provider.cancel_calls
+        billing_store.update_billing_subscription_change(receipt.id, BillingSubscriptionChangeUpdate(state="applied"))
+        replay = await commerce.confirm_plan_change(USER_ID2, "lost-change", **args)
+        assert replay.success and replay.unchanged and not replay.pending and replay.plan_id == "starter"
+        assert len(provider.change_plan_params) == 1
     finally:
         billing_store.close()
 
@@ -926,18 +996,20 @@ async def test_commerce_plan_change_provider_failure_persists_failed_change(
             )
 
         assert len(provider.change_plan_params) == 1
-        assert provider.reactivate_calls == [("sub_plan_failure", "plan-change-provider-failure:keep")]
-        assert provider.cancel_calls == [("sub_plan_failure", "plan-change-provider-failure:restore-cancellation")]
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT state, error_message
+                SELECT id::text, state, error_message
                 FROM bursar.billing_subscription_changes
                 WHERE idempotency_key = %s
                 """,
                 ("plan-change-provider-failure",),
             )
-            assert cursor.fetchone() == ("failed", "subscription_change_failed:RuntimeError")
+            row = cursor.fetchone()
+            assert row is not None and row[1:] == ("failed", "subscription_change_failed:RuntimeError")
+            base = f"{row[0]}:plan-change:6#stripe:16#sub_plan_failure"
+            assert provider.reactivate_calls == [("sub_plan_failure", f"{base}:keep")]
+            assert provider.cancel_calls == [("sub_plan_failure", f"{base}:restore-cancellation")]
     finally:
         billing_store.close()
 

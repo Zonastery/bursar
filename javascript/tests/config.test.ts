@@ -55,6 +55,65 @@ interface MutableGiftedBucket {
 }
 
 describe("typed v1 config", () => {
+  it("rejects SQL integer overflow without narrowing JSON-only plan integers", () => {
+    const config = baseConfig();
+    config.credits.buckets.gifted.priority = 2147483648;
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+    config.credits.buckets.gifted.priority = 10;
+    config.admission.policies.interactive.max_in_flight = 2147483648;
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+    config.admission.policies.interactive.max_in_flight = 5;
+    config.plans.pro.rank = 2147483648;
+    expect(() => loadConfigFromDict(config)).not.toThrow();
+  });
+
+  it("checks stored credit rounding and retains fine pricing rates", () => {
+    const config = baseConfig();
+    config.credits.policies.invoice.limit = "0.0000001";
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+    config.credits.policies.invoice.limit = "99999999999999.9999995";
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+    config.credits.policies.invoice.limit = "0.000001";
+    config.pricing.rate_cards.standard.operations.completion.rules[0]!.charge.rate = "0.0000001";
+    expect(() => loadConfigFromDict(config)).not.toThrow();
+  });
+
+  it("rejects top-up precision and cooldown seconds that cannot be stored", () => {
+    const config = {
+      ...baseConfig(),
+      commerce: {
+        providers: { stripe: { type: "stripe" } },
+        offers: {
+          pack: {
+            type: "topup",
+            display_name: "Pack",
+            price: { amount_minor: 500, currency: "USD" },
+            providers: { stripe: { price_id: "price_pack" } },
+            credits_per_unit: "0.0000001",
+            bucket: "purchased",
+          },
+        },
+        auto_recharge: {
+          eligible_topups: ["pack"],
+          balance_below: { minimum: "0", maximum: "1", default: "1" },
+          rearm_above: "2",
+          quantity: { minimum: 1, maximum: 1, default: 1 },
+          limits: {
+            max_purchases: 1,
+            max_charge_minor: 500,
+            window: { type: "rolling", duration: { unit: "day", count: 1 } },
+            cooldown: { unit: "week", count: 3551 },
+          },
+        },
+      },
+    };
+    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
+    config.commerce.offers.pack.credits_per_unit = "1";
+    expect(() => loadConfigFromDict(config)).toThrow(/cooldown/);
+    config.commerce.auto_recharge.limits.cooldown.count = 3550;
+    expect(() => loadConfigFromDict(config)).not.toThrow();
+  });
+
   it.each([Number.NaN, Number.POSITIVE_INFINITY])(
     "rejects non-finite programmatic numbers (%s)",
     (value) => {
@@ -145,6 +204,32 @@ describe("typed v1 config", () => {
     expect(canonical).toMatchObject({
       credits: { policies: { invoice: { type: "credit_line", limit: "500" } } },
     });
+  });
+
+  it("preserves rule and rate-card defaults through canonical publication", () => {
+    const canonical = canonicalBursarConfigDict(baseConfig());
+    expect(canonical.pricing).toMatchObject({
+      operations: {
+        completion: {
+          measures: { input_tokens: { required: true }, output_tokens: { required: false } },
+          dimensions: { model: { required: true } },
+        },
+      },
+      rate_cards: {
+        standard: {
+          operations: {
+            completion: {
+              rules: [{ charge: { type: "per_unit", unit_size: "1" } }],
+              unmatched: {
+                action: "charge",
+                charge: { components: [{ unit_size: "1" }, { unit_size: "1" }] },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(canonicalBursarConfigDict(canonical)).toEqual(canonical);
   });
 
   it("supports new-assignments-only defaults and strict release overrides", () => {
@@ -390,6 +475,20 @@ describe("typed v1 config", () => {
     expect(() => loadConfigFromDict(config)).toThrow(/agent_limit.*maximum/);
     planFeatures.agent_limit = 5;
     expect(() => loadConfigFromDict(config)).toThrow(/support_tier.*pattern/);
+  });
+
+  it("requires a string feature default to match its declared pattern", () => {
+    const config = baseConfig();
+    // SAFETY: This fixture adds a feature absent from the narrowly inferred base fixture type.
+    const features = config.entitlements.features as TestFeatureDefinitions;
+    features.support_tier = {
+      type: "string",
+      default: "standard",
+      pattern: "^(standard|priority)$",
+    };
+    expect(() => loadConfigFromDict(config)).not.toThrow();
+    features.support_tier.default = "unsupported";
+    expect(() => loadConfigFromDict(config)).toThrow(/support_tier\.default.*pattern/);
   });
 
   it("validates default-bucket, policy, and allowance references", () => {

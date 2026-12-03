@@ -310,20 +310,16 @@ class CreditsService:
             else None
         )
         self._on_low_balance = low_balance.on_trigger if low_balance is not None else None
-        # Edge-trigger state: per-user set of thresholds currently breached ("below").
-        # A level re-arms only after the balance climbs back above it (a top-up).
-        self._lb_below: OrderedDict[str, set[Decimal]] = OrderedDict()
-        self._lb_max_tracked_users = low_balance.max_tracked_users if low_balance is not None else 100_000
-        self._lb_lock = threading.RLock()
         # Catalog staleness tracking. Public options use milliseconds while
         # monotonic timestamps use seconds internally.
         self._catalog_cache_ttl_seconds = catalog_cache_ttl_ms / 1_000
         self._lazy_expiry = lazy_expiry
         self._catalog_loaded_at: float = time.monotonic() if engine is not None else 0.0
+        self._catalog_invalidated = False
         # Guards refresh_catalog_if_stale() so only one thread loads the catalog
         # at a time. Double-checked locking (the time check runs before AND after
         # acquiring the lock) prevents stampede when the TTL expires concurrently.
-        self._catalog_refresh_lock = threading.Lock()
+        self._catalog_refresh_lock = threading.RLock()
         self._version_engines: OrderedDict[int, PricingEngine] = OrderedDict()
         self._version_engines_lock = threading.RLock()
         self._post_deduction_hooks: set[Callable[[PostDeductionContext], None | Awaitable[None]]] = set()
@@ -480,6 +476,8 @@ class CreditsService:
             )
 
     def _emit_quota_events(self, user_id: str, idempotency_key: str) -> None:
+        if self._emitter is None:
+            return
         try:
             events = self._store.list_quota_events(
                 user_id,
@@ -536,19 +534,21 @@ class CreditsService:
 
     def load_catalog_from_store(self) -> None:
         """Load the active catalog revision from the store."""
-        active = self._store.get_active_catalog()
-        if active is None:
-            raise CatalogNotLoadedError("No active catalog revision is available")
-        engine_dict = active.config if isinstance(active.config, dict) else {}
-        engine = PricingEngine.from_dict(engine_dict, getattr(self._store, "provider_environment", None))
-        self._engine = engine
-        self._active_pricing = (engine, active.version)
-        with self._version_engines_lock:
-            self._version_engines[active.version] = engine
-            self._version_engines.move_to_end(active.version)
-            if len(self._version_engines) > 128:
-                self._version_engines.popitem(last=False)
-        self._catalog_loaded_at = time.monotonic()
+        with self._catalog_refresh_lock:
+            active = self._store.get_active_catalog()
+            if active is None:
+                raise CatalogNotLoadedError("No active catalog revision is available")
+            engine_dict = active.config if isinstance(active.config, dict) else {}
+            engine = PricingEngine.from_dict(engine_dict, getattr(self._store, "provider_environment", None))
+            self._engine = engine
+            self._active_pricing = (engine, active.version)
+            with self._version_engines_lock:
+                self._version_engines[active.version] = engine
+                self._version_engines.move_to_end(active.version)
+                if len(self._version_engines) > 128:
+                    self._version_engines.popitem(last=False)
+            self._catalog_loaded_at = time.monotonic()
+            self._catalog_invalidated = False
 
     def publish_and_activate_catalog(
         self,
@@ -609,19 +609,22 @@ class CreditsService:
 
     def refresh_catalog_if_stale(self) -> None:
         """If the cached ``PricingEngine`` is stale (TTL expired), reload it
-        from the store. When ``catalog_cache_ttl_ms`` is ``0`` this is a no-op.
+        from the store. A ``catalog_cache_ttl_ms`` of ``0`` disables automatic
+        refresh, but explicit invalidation still causes a reload.
 
         Double-checked locking prevents stampede when multiple threads observe
         the TTL expiring concurrently — only the first thread past the lock
         calls ``load_catalog_from_store()``; the rest see the updated timestamp
         on re-check and skip.
         """
-        if self._catalog_cache_ttl_seconds == 0:
+        if self._catalog_cache_ttl_seconds == 0 and not self._catalog_invalidated:
             return
         now = time.monotonic()
         if self._catalog_loaded_at > 0 and now - self._catalog_loaded_at < self._catalog_cache_ttl_seconds:
             return
         with self._catalog_refresh_lock:
+            if self._catalog_cache_ttl_seconds == 0 and not self._catalog_invalidated:
+                return
             now = time.monotonic()
             if self._catalog_loaded_at > 0 and now - self._catalog_loaded_at < self._catalog_cache_ttl_seconds:
                 return
@@ -629,7 +632,9 @@ class CreditsService:
 
     def invalidate_catalog(self) -> None:
         """Force the next ``refresh_catalog_if_stale()`` call to reload from the store."""
-        self._catalog_loaded_at = 0.0
+        with self._catalog_refresh_lock:
+            self._catalog_loaded_at = 0.0
+            self._catalog_invalidated = True
 
     @property
     def pricing_engine(self) -> PricingEngine | None:
@@ -651,13 +656,6 @@ class CreditsService:
     def _maybe_lazy_expire(self, user_id: str) -> None:
         if self._lazy_expiry:
             self._run_sweep(False, user_id)
-
-    def _low_balance_state(self, user_id: str) -> set[Decimal]:
-        below = self._lb_below.pop(user_id, set())
-        self._lb_below[user_id] = below
-        while len(self._lb_below) > self._lb_max_tracked_users:
-            self._lb_below.popitem(last=False)
-        return below
 
     def get_balance(self, user_id: str) -> BalanceResult:
         """Get a user's current credit balance."""
@@ -728,14 +726,6 @@ class CreditsService:
                 "idempotent": result.idempotent,
             },
         )
-        # Re-arm multi-level low_balance: any level the topped-up balance is now back
-        # above can fire again on the next descent.
-        if self._low_balance_thresholds:
-            with self._lb_lock:
-                below = self._low_balance_state(user_id)
-                for t in self._low_balance_thresholds:
-                    if result.new_balance > t:
-                        below.discard(t)
         return result
 
     def deduct_credits(
@@ -785,6 +775,7 @@ class CreditsService:
             },
         )
         if not result.idempotent:
+            self._emit_low_balance(user_id, result.new_balance + abs(result.amount), result.new_balance)
             self._after_deduction(
                 user_id,
                 "raw",
@@ -1005,6 +996,7 @@ class CreditsService:
                     "balance_after": result.balance_after,
                 },
             )
+            self._emit_low_balance(user_id, result.balance_after + result.revoked, result.balance_after)
         return result
 
     def execute_grant_program(
@@ -1337,20 +1329,32 @@ class CreditsService:
             measures = {}
             dimensions = {}
 
+        settle_options = SettleLeaseOptions(
+            idempotency_key=effective_idempotency_key,
+            model=model,
+            metadata=tx_meta,
+            feature=options.feature,
+            region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
+            measures=measures,
+            dimensions=dimensions,
+        )
         result = self._store.settle_lease(
             user_id,
             lease_id,
             amount,
-            SettleLeaseOptions(
-                idempotency_key=effective_idempotency_key,
-                model=model,
-                metadata=tx_meta,
-                feature=options.feature,
-                region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
-                measures=measures,
-                dimensions=dimensions,
-            ),
+            settle_options,
         )
+        # Older Go SDKs omitted the system idempotency field for raw amounts.
+        # The database still compares all other fields on this legacy replay.
+        if (
+            result.error == "settlement_conflict"
+            and not isinstance(metrics_or_amount, UsageMetrics)
+            and "idempotency_key" not in _caller_metadata(options.metadata)
+        ):
+            legacy = CreditMetadata(**_caller_metadata(options.metadata))
+            result = self._store.settle_lease(
+                user_id, lease_id, amount, settle_options.model_copy(update={"metadata": legacy})
+            )
 
         if result.error:
             self._emit(
@@ -1672,31 +1676,26 @@ class CreditsService:
         balance_before = balance_after + result.amount
         self._emit_low_balance(user_id, balance_before, balance_after)
 
-    def _emit_low_balance(self, user_id: str, balance_before: Decimal, balance_after: Decimal) -> None:
+    def _emit_low_balance(
+        self, user_id: str, balance_before: Decimal, balance_after: Decimal, context: dict[str, Any] | None = None
+    ) -> None:
         """Emit an edge-triggered low-balance event at the deepest crossed level."""
         if self._low_balance_thresholds:
-            with self._lb_lock:
-                below = self._low_balance_state(user_id)
-                newly_crossed: list[Decimal] = []
-                for t in self._low_balance_thresholds:  # high → low
-                    if balance_after <= t:
-                        if t not in below:
-                            below.add(t)
-                            newly_crossed.append(t)
-                    else:
-                        below.discard(t)
-                fire_level = min(newly_crossed) if newly_crossed else None
+            newly_crossed = [t for t in self._low_balance_thresholds if balance_before > t >= balance_after]
+            fire_level = min(newly_crossed) if newly_crossed else None
             if fire_level is not None:
-                self._fire_low_balance(user_id, balance_after, fire_level)
+                self._fire_low_balance(user_id, balance_after, fire_level, context)
             return
 
         threshold = self._resolve_low_balance_threshold()
         if balance_before > threshold >= balance_after:
-            self._fire_low_balance(user_id, balance_after, threshold)
+            self._fire_low_balance(user_id, balance_after, threshold, context)
 
-    def _fire_low_balance(self, user_id: str, balance: Decimal, threshold: Decimal) -> None:
+    def _fire_low_balance(
+        self, user_id: str, balance: Decimal, threshold: Decimal, context: dict[str, Any] | None = None
+    ) -> None:
         """Emit ``credits.low_balance`` and invoke the non-blocking ``on_low_balance``."""
-        data = {"balance": balance, "threshold": threshold}
+        data = {**(context or {}), "balance": balance, "threshold": threshold}
         self._emit("credits.low_balance", user_id, data)
         if self._on_low_balance is not None:
             event = CreditEvent(type="credits.low_balance", timestamp=datetime.now(UTC), user_id=user_id, data=data)
@@ -2178,6 +2177,10 @@ class CreditsService:
                 "deduct_type": "team",
             },
         )
+        if not result.idempotent:
+            self._emit_low_balance(
+                user_id, result.team_balance_after + result.amount, result.team_balance_after, {"team_id": team_id}
+            )
         return result
 
     def _run_sweep(self, dry_run: bool, user_id: str | None = None) -> SweepResult:

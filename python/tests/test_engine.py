@@ -61,6 +61,20 @@ def base_config() -> dict:
     }
 
 
+def test_per_unit_half_micro_rounds_up() -> None:
+    config = base_config()
+    price = config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]
+    price["rules"] = []
+    price["unmatched"] = {
+        "action": "charge",
+        "charge": {"type": "per_unit", "measure": "input_tokens", "unit_size": "11", "rate": "0.0000165"},
+    }
+    result = PricingEngine.from_dict(config).calculate(
+        UsageMetrics(operation="completion", measures={"input_tokens": Decimal("5")}, dimensions={"model": "other"})
+    )
+    assert result.total == Decimal("0.000008")
+
+
 def test_typed_match_rule_wins() -> None:
     engine = PricingEngine.from_dict(base_config())
     result = engine.calculate(

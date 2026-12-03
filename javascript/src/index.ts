@@ -1,6 +1,8 @@
+/** Confirmed plan changes can be retried using the same operation key and request. */
+export const PLAN_CHANGE_REPLAY_SAFE = true;
+
 export { PricingEngine } from "./engine.js";
 export type { CostBreakdown } from "./breakdown.js";
-export { makeCostBreakdown } from "./breakdown.js";
 export type { UsageMetrics } from "./metrics.js";
 export type {
   BursarConfigData,
@@ -242,6 +244,9 @@ export type {
   BillingEventResult,
   BillingInvoiceInfo,
   BillingInvoiceRecord,
+  BillingInvoiceCursor,
+  BillingInvoicePage,
+  ListBillingInvoicesOptions,
   BillingOfferInterval,
   BillingPaymentInfo,
   BillingPaymentRecord,

@@ -133,7 +133,7 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
     leaseSeconds: number,
   ): Promise<OutboxEvent[]> {
     const rows = await this.query(
-      "SELECT claimed.*, jsonb_build_object('measures', (claimed.payload->'measures')::text, 'dimensions', (claimed.payload->'dimensions')::text, 'metadata', (claimed.payload->'metadata')::text, 'pricing_snapshot', (claimed.payload->'pricing_snapshot')::text) AS payload_raw, claimed.created_at::text AS created_at FROM bursar.claim_outbox_events($1::uuid, $2::integer, $3::integer, $4::text[]) AS claimed",
+      "SELECT claimed.*, jsonb_build_object('measures', (claimed.payload->'measures')::text, 'dimensions', (claimed.payload->'dimensions')::text, 'metadata', (claimed.payload->'metadata')::text, 'pricing_snapshot', (claimed.payload->'pricing_snapshot')::text) AS payload_raw, (claimed.payload->'envelope')::text AS envelope_raw, claimed.created_at::text AS created_at FROM bursar.claim_outbox_events($1::uuid, $2::integer, $3::integer, $4::text[]) AS claimed",
       [this.tenantId, limit, leaseSeconds, [...topics]],
     );
     return rows.map((raw) => {
@@ -152,6 +152,7 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
       };
       const exact = rawUsageJson(row.payload_raw);
       if (exact) event.rawUsage = exact;
+      if (typeof row.envelope_raw === "string") event.rawEnvelope = row.envelope_raw;
       return event;
     });
   }
@@ -314,13 +315,13 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
 
   async getBillingEventPayload(eventId: string): Promise<BillingEventPayloadExport | null> {
     const rows = await this.query(
-      "SELECT bursar.export_billing_event_payload($1::uuid) AS payload",
+      "SELECT payload, (payload->'envelope')::text AS envelope_raw FROM (SELECT bursar.export_billing_event_payload($1::uuid) AS payload) AS result",
       [eventId],
     );
     const value = rows.length > 0 ? asRow(rows[0], "export_billing_event_payload").payload : null;
     if (value === null || value === undefined) return null;
     const row = asRow(value, "export_billing_event_payload payload");
-    return {
+    const result: BillingEventPayloadExport = {
       tenantId: requiredString(row, "tenant_id", "billing payload export"),
       eventId: requiredString(row, "event_id", "billing payload export"),
       provider: requiredString(row, "provider", "billing payload export"),
@@ -338,6 +339,10 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
       objectVersion: optionalString(row, "object_version", "billing payload export"),
       archivedAt: optionalTimestamp(row, "archived_at", "billing payload export"),
     };
+    const rawEnvelope = rows[0]?.envelope_raw;
+    if (typeof rawEnvelope === "string" && result.envelope !== null)
+      result.rawEnvelope = rawEnvelope;
+    return result;
   }
 
   async archiveBillingEventPayload(

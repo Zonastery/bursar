@@ -503,22 +503,19 @@ def test_get_user_subscription_uses_subsecond_timestamps() -> None:
             provider_updated_at=datetime(2026, 7, 29, 12, 0, 0, 900_000, tzinfo=UTC),
         ),
     ]
-    repository = BillingSubscriptionRepository(
-        MagicMock(
-            side_effect=[
-                rows,
-                [
-                    {
-                        "offer_key": "pro_monthly",
-                        "plan_id": "00000000-0000-0000-0000-000000000023",
-                        "plan_key": "pro",
-                        "billing_unit": "month",
-                        "billing_count": 1,
-                    }
-                ],
-            ]
-        )
+    execute = MagicMock(
+        return_value=[
+            {
+                **rows[1],
+                "offer_key": "pro_monthly",
+                "plan_id": "00000000-0000-0000-0000-000000000023",
+                "plan_key": "pro",
+                "billing_unit": "month",
+                "billing_count": 1,
+            }
+        ]
     )
+    repository = BillingSubscriptionRepository(execute)
 
     result = repository.get_user_subscription(
         "00000000-0000-0000-0000-000000000001",
@@ -527,6 +524,8 @@ def test_get_user_subscription_uses_subsecond_timestamps() -> None:
 
     assert result is not None
     assert result.provider_subscription_id == "sub_newer"
+    assert "s.provider_updated_at DESC, s.id DESC LIMIT 1" in execute.call_args.args[0]
+    assert execute.call_count == 1
 
 
 def test_get_user_subscription_rejects_invalid_provider_timestamp() -> None:
@@ -579,7 +578,7 @@ def test_subscription_change_uses_current_rpc_and_offer_context_shape() -> None:
     to_revision_id = "00000000-0000-0000-0000-000000000016"
     store._execute = MagicMock(
         side_effect=[
-            [{"change_id": change_id, "state": "scheduled", "error_code": None}],
+            [{"change_id": change_id, "state": "scheduled", "error_code": None, "created": True}],
             [
                 {
                     "id": change_id,
@@ -955,7 +954,7 @@ def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() 
     assert "resolve_active_catalog_offer" in execute.call_args_list[1].args[0]
     upsert_sql, upsert_params = execute.call_args_list[2].args
     assert "bursar.upsert_billing_subscription" in upsert_sql
-    assert len(upsert_params) == 15
+    assert len(upsert_params) == 16
     assert upsert_params[0] == "00000000-0000-0000-0000-000000000001"
     assert upsert_params[3] == "cus_1"
     assert upsert_params[4] == "00000000-0000-0000-0000-000000000002"
@@ -972,6 +971,7 @@ def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() 
 @pytest.mark.parametrize("provider", ["stripe", "dodo"])
 def test_noncycle_financial_document_is_recorded_without_subscription_mutation(provider: str) -> None:
     store = MagicMock()
+    store.get_billing_payment.return_value = SimpleNamespace(status="succeeded")
     service = BillingService(store)
     service._handle_subscription_renewed = MagicMock()
     common = {

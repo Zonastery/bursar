@@ -110,6 +110,7 @@ export interface NormalizedPendingPlanChange {
   intervalCount: number;
   effectiveAt: string;
   scheduled: boolean;
+  providerOutcomeUnknown?: boolean;
   providerOperationId: string | null;
 }
 
@@ -189,6 +190,7 @@ export interface ConfirmPlanChangeResult {
   unchanged?: boolean;
   pending?: boolean;
   scheduled?: boolean;
+  providerOutcomeUnknown?: boolean;
   effectiveAt?: string;
   planId: string;
   interval: "day" | "week" | "month" | "year";

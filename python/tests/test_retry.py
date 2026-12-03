@@ -8,6 +8,7 @@ from bursar import (
     StoreUnavailableError,
     is_retryable_bursar_error,
     retry_bursar_operation,
+    retry_bursar_operation_async,
 )
 
 
@@ -45,3 +46,40 @@ def test_retry_taxonomy_and_executor() -> None:
             retry_options=BursarRetryOptions(max_attempts=3, base_delay_seconds=0),
         )
     assert permanent_attempts == 1
+
+
+def test_retry_does_not_schedule_a_delay_beyond_elapsed_budget() -> None:
+    attempts = 0
+
+    def operation() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise StoreUnavailableError("temporary")
+
+    with pytest.raises(StoreUnavailableError):
+        retry_bursar_operation(
+            operation,
+            retry_options=BursarRetryOptions(
+                max_attempts=2, base_delay_seconds=10, max_delay_seconds=10, max_elapsed_seconds=1, jitter=False
+            ),
+        )
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_async_retry_does_not_schedule_a_delay_beyond_elapsed_budget() -> None:
+    attempts = 0
+
+    async def operation() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise StoreUnavailableError("temporary")
+
+    with pytest.raises(StoreUnavailableError):
+        await retry_bursar_operation_async(
+            operation,
+            retry_options=BursarRetryOptions(
+                max_attempts=2, base_delay_seconds=10, max_delay_seconds=10, max_elapsed_seconds=1, jitter=False
+            ),
+        )
+    assert attempts == 1

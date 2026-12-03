@@ -66,6 +66,8 @@ export interface BillingEvent {
   metadata?: JsonObject | null;
   raw?: unknown;
   billingEventId?: string;
+  /** Internal identity version set only for a verified, exact Dodo timestamp. */
+  dodoIdentityVersion?: 1 | 2 | 3;
 }
 
 const BILLING_EVENT_TYPES = new Set<string>(Object.values(BillingEventType));
@@ -103,6 +105,7 @@ const billingEventEnvelopeSchema = z
     metadata: z.json().nullable().optional(),
     raw: z.unknown().optional(),
     billingEventId: z.json().optional(),
+    dodoIdentityVersion: z.json().optional(),
   })
   .passthrough();
 
@@ -225,6 +228,7 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
       "metadata",
       "raw",
       "billingEventId",
+      "dodoIdentityVersion",
     ],
     "billing event",
   );
@@ -232,6 +236,14 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
   requireNonEmptyString(record.eventId, "billing event id");
   requireOptionalNonEmptyString(record.accountId, "billing event accountId");
   requireOptionalNonEmptyString(record.billingEventId, "billing event billingEventId");
+  if (
+    record.dodoIdentityVersion !== undefined &&
+    record.dodoIdentityVersion !== 1 &&
+    record.dodoIdentityVersion !== 2 &&
+    record.dodoIdentityVersion !== 3
+  ) {
+    throw new TypeError("invalid Dodo identity version");
+  }
   if (record.metadata !== null && record.metadata !== undefined) {
     requireObject(record.metadata, "billing event metadata");
   }
@@ -342,6 +354,9 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
     );
     requireNonEmptyString(invoice.providerInvoiceId, `${eventName} invoice.providerInvoiceId`);
     requireOneOf(invoice.status, INVOICE_STATUSES, `${eventName} invoice.status`);
+    if (eventName === "invoice.paid" && invoice.status !== "paid") {
+      throw new TypeError("invoice.paid invoice.status must be paid");
+    }
     requireMinorUnits(invoice.amountPaidMinor, `${eventName} invoice.amountPaidMinor`);
     requireMinorUnits(invoice.amountDueMinor, `${eventName} invoice.amountDueMinor`);
     requireCurrency(invoice.currency, `${eventName} invoice.currency`);

@@ -101,6 +101,17 @@ document:
 await bursar.catalog.publishAndActivate(config);
 ```
 
+Low-balance notifications are emitted when a committed debit crosses a configured
+threshold from above. They use the balance change for that operation, including
+the net debit after allowance, and need no process-local rearming after grants or
+refunds. Team deductions include `teamId` in the notification data. These are
+in-process notifications, so durable delivery requires an application-owned
+mechanism.
+
+Successful usage deductions and lease settlements report `amount` as the net
+credit balance debit after allowance; `allowanceConsumed` reports the portion
+covered by allowance separately. An allowance-only charge has an `amount` of zero.
+
 ## Framework integrations
 
 Framework integrations are optional subpaths; the credits, metering, and
@@ -249,7 +260,7 @@ for the full S3 and ClickHouse setup.
 
 ```bash
 cd javascript
-bun ci                        # Bun 1.4.4; installs the committed bun.lock
+bun ci                        # Bun 1.4.5; installs the committed bun.lock
 bun run typecheck
 bun run test                  # full suite; requires disposable PostgreSQL
 bun run test:unit             # database-free suites only

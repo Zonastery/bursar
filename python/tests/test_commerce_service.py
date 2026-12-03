@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 from copy import deepcopy
@@ -19,9 +20,12 @@ from bursar.billing.types import (
     BillingCustomerRecord,
     BillingEvent,
     BillingEventResult,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingInvoiceRecord,
     BillingOfferInterval,
     BillingOfferResult,
+    BillingPaymentRecord,
     BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionOfferContext,
@@ -47,6 +51,7 @@ from bursar.commerce import (
     QuoteChangedError,
     UnknownOfferError,
 )
+from bursar.commerce.service import _js_decimal_string, _js_json_bytes
 from bursar.credits.types import (
     AllowanceResult,
     AvailableResult,
@@ -68,17 +73,45 @@ from bursar.providers.types import (
     CheckoutPaymentStatus,
     CheckoutSessionResult,
     CheckoutSessionStatus,
+    InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
     PaymentProvider,
     PortalParams,
     PreviewChangePlanParams,
+    ProviderOperationOutcomeUnknownError,
     ProviderUrlResult,
     SubscriptionCancellationProvider,
     UpdatePaymentMethodParams,
     WebhookRequest,
     WebhookResult,
 )
+
+
+def test_checkout_digest_matches_javascript_unicode_and_decimal_encoding() -> None:
+    metadata = {"\ue000": "y", "😀": "x", "a": "é"}
+    value = {
+        "accountId": "acct",
+        "cancelUrl": "https://cancel",
+        "checkoutKind": "topup",
+        "email": None,
+        "metadata": sorted(metadata.items(), key=lambda item: item[0].encode("utf-16-be")),
+        "offerKey": "pack",
+        "provider": "stripe",
+        "quantity": 2,
+        "returnUrl": "https://return",
+    }
+    assert (
+        hashlib.sha256(_js_json_bytes(value)).hexdigest()
+        == "4c5e4c8989fd96bdc7f186efe5b979b58e031c52db95b0e8955e111250411316"
+    )
+    assert _js_decimal_string(Decimal("10.00")) == "10"
+    assert _js_decimal_string(Decimal("0.0000001")) == "1e-7"
+    assert (
+        _js_decimal_string(Decimal("111199989798467573426931476197.784896"))
+        == "1.11199989798467573426931476197784896e+29"
+    )
+
 
 CATALOG = json.loads((Path(__file__).parents[2] / "common" / "commerce-parity.json").read_text())["catalog"]
 
@@ -176,9 +209,11 @@ class RecordingProvider:
             )
         ]
 
-    async def get_invoice_url(self, provider_payment_id: str) -> ProviderUrlResult:
-        self.invoice_ids.append(provider_payment_id)
-        return ProviderUrlResult(url=f"https://invoice.example/{provider_payment_id}")
+    async def get_invoice_url(self, document: InvoiceDocumentReference) -> ProviderUrlResult:
+        document_id = document.provider_payment_id if self.provider == "dodo" else document.provider_invoice_id
+        assert document_id is not None
+        self.invoice_ids.append(document_id)
+        return ProviderUrlResult(url=f"https://invoice.example/{document_id}")
 
     async def create_customer_portal_session(self, params: PortalParams) -> ProviderUrlResult:
         self.portal_params.append(params)
@@ -206,7 +241,9 @@ class RecordingProvider:
     async def change_plan(self, params: ChangePlanParams) -> ChangePlanResult:
         self.change_params.append(params)
         if self.fail_change:
-            raise RuntimeError("change failed")
+            error = RuntimeError("change failed")
+            error.status_code = 402  # type: ignore[attr-defined]
+            raise error
         return ChangePlanResult(provider_operation_id="change-1")
 
 
@@ -318,6 +355,7 @@ class FakeBilling:
         self.preferences: BillingPreferences | None = None
         self.saved_preferences: BillingPreferences | None = None
         self.invoices: list[BillingInvoiceRecord] = []
+        self.payments: dict[tuple[str, str], BillingPaymentRecord] = {}
         self.open_change: BillingSubscriptionChange | None = None
         self.created_changes: list[Any] = []
         self.change_updates: list[tuple[str, dict[str, Any]]] = []
@@ -354,6 +392,7 @@ class FakeBilling:
             checkout_kind=input.checkout_kind,
             product_key=input.product_key,
             request_digest=input.request_digest,
+            provider_customer_id=input.provider_customer_id,
             status=CheckoutIntentStatus.open,
             expires_at=input.expires_at,
         )
@@ -420,6 +459,12 @@ class FakeBilling:
             grant=None,
         )
 
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str
+    ) -> BillingSubscriptionChange | None:
+        del provider, provider_subscription_id, operation_key
+        return None
+
     def get_open_billing_subscription_change(
         self,
         provider: str,
@@ -432,6 +477,7 @@ class FakeBilling:
         self.created_changes.append(value)
         return BillingSubscriptionChange(
             id="change-row",
+            created=True,
             subscription_id="subscription-row",
             from_offer_id="offer-starter",
             to_offer_id=value.to_offer_id,
@@ -456,6 +502,8 @@ class FakeBilling:
             state="scheduled" if value.effective == "renewal" else "awaiting_payment",
             proration_behavior=value.proration_behavior,
             idempotency_key=value.idempotency_key,
+            quote_fingerprint=value.quote_fingerprint,
+            region=value.region,
         )
 
     def update_billing_subscription_change(self, change_id: str, update: Any) -> None:
@@ -468,9 +516,18 @@ class FakeBilling:
     def update_user_preferences(self, preferences: BillingPreferences) -> None:
         self.saved_preferences = preferences
 
-    def list_billing_invoices(self, account_id: str) -> list[BillingInvoiceRecord]:
+    def get_billing_payment(self, provider: str, provider_payment_id: str) -> BillingPaymentRecord | None:
+        return self.payments.get((provider, provider_payment_id))
+
+    def list_billing_invoices(
+        self, account_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage:
         del account_id
-        return self.invoices
+        return BillingInvoicePage(items=self.invoices[:limit], next_cursor=None)
+
+    def has_billing_invoice(self, account_id: str, provider: str, invoice_id: str) -> bool:
+        del account_id
+        return any(item.provider == provider and item.provider_invoice_id == invoice_id for item in self.invoices)
 
     def get_auto_recharge_profile(self, account_id: str) -> BillingAutoRechargeProfile | None:
         del account_id
@@ -831,6 +888,75 @@ async def test_checkout_replay_returns_the_persisted_provider_session() -> None:
 
 
 @pytest.mark.asyncio
+async def test_checkout_expired_without_url_does_not_contact_provider() -> None:
+    provider = RecordingProvider()
+    commerce, billing, _credits, _provider = make_harness(provider)
+
+    def expired(value: CheckoutIntentCreate) -> CheckoutIntent:
+        return CheckoutIntent(
+            id="intent-1",
+            subject_id=value.subject_id,
+            provider=value.provider,
+            checkout_kind=value.checkout_kind,
+            product_key=value.product_key,
+            request_digest=value.request_digest,
+            status=CheckoutIntentStatus.open,
+            expires_at="2020-01-01T00:00:00Z",
+        )
+
+    billing.intent_factory = expired
+    with pytest.raises(CheckoutConflictError, match="expired"):
+        await commerce.create_checkout(
+            CreateCheckoutInput(
+                subject_id="subject-1",
+                account_id="account-1",
+                offer_key="pack",
+                return_url="https://return",
+                cancel_url="https://cancel",
+                operation_key="expired-intent",
+            )
+        )
+    assert provider.checkout_params == []
+
+
+@pytest.mark.asyncio
+async def test_checkout_retry_uses_original_customer_after_session_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = RecordingProvider()
+    commerce, billing, _credits, _provider = make_harness(provider)
+    original_create = billing.create_or_get_checkout_intent
+    saved: list[CheckoutIntent] = []
+
+    def save_intent(value: CheckoutIntentCreate) -> CheckoutIntent:
+        billing.intent_factory = None
+        intent = original_create(value)
+        saved.append(intent)
+        return intent
+
+    billing.intent_factory = save_intent
+    billing.checkout_update_error = RuntimeError("database unavailable")
+    checkout = CreateCheckoutInput(
+        subject_id="subject-1",
+        account_id="account-1",
+        offer_key="pack",
+        return_url="https://return",
+        cancel_url="https://cancel",
+        operation_key="retry-snapshot",
+    )
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await commerce.create_checkout(checkout)
+    assert saved[0].provider_customer_id is None
+    billing.customers[("account-1", "alpha")] = BillingCustomerRecord(
+        provider="alpha", provider_customer_id="new-customer"
+    )
+    monkeypatch.setattr(billing, "find_checkout_intent", lambda *_args: (saved[0], billing.catalog))
+    billing.checkout_update_error = None
+    await commerce.create_checkout(checkout)
+    assert [params.customer_id for params in provider.checkout_params] == [None, None]
+
+
+@pytest.mark.asyncio
 async def test_checkout_persistence_failure_remains_replayable_not_terminal() -> None:
     provider = RecordingProvider()
     commerce, billing, _credits, _provider = make_harness(provider)
@@ -1030,7 +1156,7 @@ async def test_subscription_commands_and_cancel_all_emit_provider_neutral_events
 
     result = await commerce.cancel_subscription("user-1", "cancel-1")
     assert result.pending is True
-    assert provider.cancelled == [("subscription-1", "cancel-1")]
+    assert provider.cancelled == [("subscription-1", "cancel-1:cancel-subscription:5#alpha:14#subscription-1")]
     subscription = billing.events[-1].subscription
     assert subscription is not None
     assert subscription.cancel_at_period_end is True
@@ -1038,7 +1164,9 @@ async def test_subscription_commands_and_cancel_all_emit_provider_neutral_events
     billing.subscription = active_subscription(cancel_at_period_end=True)
     result = await commerce.reactivate_subscription("user-1", "reactivate-1")
     assert result.pending is True
-    assert provider.reactivated == [("subscription-1", "reactivate-1")]
+    assert provider.reactivated == [
+        ("subscription-1", "reactivate-1:reactivate-subscription:5#alpha:14#subscription-1")
+    ]
     subscription = billing.events[-1].subscription
     assert subscription is not None
     assert subscription.cancel_at_period_end is False
@@ -1102,7 +1230,7 @@ async def test_plan_change_confirmation_requires_explicit_replacement_cancellati
     preview = await commerce.preview_plan_change("user-1", offer_key="pro_month")
     assert preview.classification == "upgrade"
     assert preview.quote_fingerprint is not None
-    with pytest.raises(CheckoutConflictError, match="Cancel the existing plan change"):
+    with pytest.raises(CheckoutConflictError, match="awaiting reconciliation"):
         await commerce.confirm_plan_change(
             "user-1",
             "change-conflicts",
@@ -1121,11 +1249,14 @@ async def test_plan_change_confirmation_requires_explicit_replacement_cancellati
         quote_fingerprint=preview.quote_fingerprint,
     )
     assert confirmed.pending is True
-    assert provider.reactivated == [("subscription-1", "change-1:keep")]
+    assert provider.reactivated == [("subscription-1", "change-row:plan-change:5#alpha:14#subscription-1:keep")]
     change_metadata = provider.change_params[0].metadata
     assert change_metadata is not None
     assert change_metadata["plan_slug"] == "pro"
-    assert billing.change_updates[-1] == ("change-row", {"provider_operation_id": "change-1"})
+    assert billing.change_updates[-1] == (
+        "change-row",
+        {"state": "awaiting_payment", "provider_operation_id": "change-1"},
+    )
 
     provider.fail_change = True
     preview = await commerce.preview_plan_change("user-1", offer_key="pro_month")
@@ -1140,7 +1271,85 @@ async def test_plan_change_confirmation_requires_explicit_replacement_cancellati
         "change-row",
         {"state": "failed", "error_message": "subscription_change_failed:RuntimeError"},
     )
-    assert provider.cancelled[-1] == ("subscription-1", "change-fails:restore-cancellation")
+    assert provider.cancelled[-1] == (
+        "subscription-1",
+        "change-row:plan-change:5#alpha:14#subscription-1:restore-cancellation",
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_change_provider_key_scopes_same_local_key_by_subscription() -> None:
+    provider = RecordingProvider()
+    commerce, billing, _credits, _provider = make_harness(provider)
+    for subscription_id in ("subscription-1", "subscription-2"):
+        billing.active_subscription = active_subscription(provider_subscription_id=subscription_id)
+        preview = await commerce.preview_plan_change("user-1", offer_key="pro_month")
+        await commerce.confirm_plan_change(
+            "user-1", "upgrade-1", offer_key="pro_month", quote_fingerprint=preview.quote_fingerprint or ""
+        )
+    assert provider.change_params[0].idempotency_key != provider.change_params[1].idempotency_key
+    assert all(params.idempotency_key.startswith("change-row:plan-change:") for params in provider.change_params)
+
+
+@pytest.mark.asyncio
+async def test_uncertain_schedule_retains_id_for_cancellation_and_retry() -> None:
+    class UnknownScheduleProvider(RecordingProvider):
+        async def change_plan(self, params: ChangePlanParams) -> ChangePlanResult:
+            self.change_params.append(params)
+            raise ProviderOperationOutcomeUnknownError("schedule-1")
+
+    provider = UnknownScheduleProvider()
+    commerce, billing, _credits, _provider = make_harness(provider)
+    billing.catalog["commerce"]["subscription_changes"]["upgrade"]["effective"] = "renewal"
+    billing.active_subscription = active_subscription()
+    preview = await commerce.preview_plan_change("user-1", offer_key="pro_month")
+    with pytest.raises(ProviderOperationOutcomeUnknownError):
+        await commerce.confirm_plan_change(
+            "user-1", "unknown", offer_key="pro_month", quote_fingerprint=preview.quote_fingerprint or ""
+        )
+    assert billing.change_updates[-1] == (
+        "change-row",
+        {"state": "scheduled", "provider_operation_id": "schedule-1", "error_message": "provider_outcome_unknown"},
+    )
+    billing.open_change = billing.create_billing_subscription_change(billing.created_changes[-1]).model_copy(
+        update={"provider_operation_id": "schedule-1", "error_message": "provider_outcome_unknown"}
+    )
+    result = await commerce.confirm_plan_change(
+        "user-1", "unknown", offer_key="pro_month", quote_fingerprint=preview.quote_fingerprint or ""
+    )
+    assert result.pending is True and result.scheduled is False and result.provider_outcome_unknown is True
+    await commerce.cancel_scheduled_plan_change("user-1", "cancel")
+    assert provider.cancelled_changes[-1][1] == "schedule-1"
+
+
+@pytest.mark.asyncio
+async def test_plan_change_timeout_preserves_fence_and_same_key_replays_unconfirmed() -> None:
+    class TimeoutProvider(RecordingProvider):
+        async def change_plan(self, params: ChangePlanParams) -> ChangePlanResult:
+            self.change_params.append(params)
+            raise TimeoutError("unknown outcome")
+
+    provider = TimeoutProvider()
+    commerce, billing, _credits, _provider = make_harness(provider)
+    billing.active_subscription = active_subscription(cancel_at_period_end=True)
+    preview = await commerce.preview_plan_change("user-1", offer_key="pro_month")
+    with pytest.raises(TimeoutError):
+        await commerce.confirm_plan_change(
+            "user-1", "timeout", offer_key="pro_month", quote_fingerprint=preview.quote_fingerprint or ""
+        )
+    assert provider.cancelled == []
+    assert billing.change_updates[-1] == (
+        "change-row",
+        {"state": "awaiting_payment", "error_message": "provider_outcome_unknown"},
+    )
+    billing.open_change = billing.create_billing_subscription_change(billing.created_changes[-1]).model_copy(
+        update={"error_message": "provider_outcome_unknown"}
+    )
+    retry = await commerce.confirm_plan_change(
+        "user-1", "timeout", offer_key="pro_month", quote_fingerprint=preview.quote_fingerprint or ""
+    )
+    assert retry.pending is True and retry.scheduled is False and retry.provider_outcome_unknown is True
+    assert len(provider.change_params) == 1
 
 
 @pytest.mark.asyncio
@@ -1161,7 +1370,9 @@ async def test_plan_change_quote_mismatch_and_cancel_scheduled_change() -> None:
 
     billing.open_change = scheduled_change()
     assert await commerce.cancel_scheduled_plan_change("user-1", "cancel-scheduled") == {"success": True}
-    assert provider.cancelled_changes == [("subscription-1", "provider-old-change", "cancel-scheduled")]
+    assert provider.cancelled_changes == [
+        ("subscription-1", "provider-old-change", "cancel-scheduled:cancel-plan-change:5#alpha:15#change-existing")
+    ]
     assert billing.change_updates[-1] == ("change-existing", {"state": "canceled"})
 
 
@@ -1450,6 +1661,7 @@ async def test_invoice_links_are_authorized_for_invoice_and_ledger_documents() -
         metadata={"provider": "alpha", "provider_document_id": "document-1"},
         created_at="2026-07-29T00:00:00Z",
     )
+    billing.invoices.append(billing.invoices[0].model_copy(update={"provider_invoice_id": "document-1"}))
     assert (
         await commerce.get_invoice_link(
             "user-1",
@@ -1547,3 +1759,93 @@ def test_custom_provider_only_requires_the_js_core_contract() -> None:
 
     assert isinstance(provider, PaymentProvider)
     assert not isinstance(provider, SubscriptionCancellationProvider)
+
+
+@pytest.mark.asyncio
+async def test_dodo_invoice_requires_owned_payment_and_persisted_invoice_relationship() -> None:
+    provider = RecordingProvider()
+    provider.provider = "dodo"
+    commerce, billing, credits, _ = make_harness(provider)
+    billing.invoices = [
+        BillingInvoiceRecord(
+            provider="dodo",
+            provider_invoice_id="pay-1",
+            status="paid",
+            amount_paid_minor=100,
+            amount_due_minor=0,
+            currency="USD",
+        )
+    ]
+    document = BillingDocumentInvoiceRef(kind="provider_invoice", provider="dodo", provider_document_id="pay-1")
+    payment = BillingPaymentRecord(
+        id="payment-row",
+        provider="dodo",
+        provider_payment_id="pay-1",
+        provider_invoice_id="pay-1",
+        user_id="user-1",
+        amount_minor=100,
+        tax_minor=0,
+        currency="USD",
+        purpose="subscription",
+        status="succeeded",
+        provider_updated_at="2026-01-01T00:00:00Z",
+        metadata={},
+    )
+    for invalid in (
+        None,
+        payment.model_copy(update={"user_id": "user-2"}),
+        payment.model_copy(update={"provider": "stripe"}),
+        payment.model_copy(update={"provider_payment_id": "other"}),
+        payment.model_copy(update={"provider_invoice_id": None}),
+        payment.model_copy(update={"provider_invoice_id": "other"}),
+    ):
+        billing.payments = {} if invalid is None else {("dodo", "pay-1"): invalid}
+        with pytest.raises(CommerceResourceNotFoundError):
+            await commerce.get_invoice_link("user-1", document)
+    assert provider.invoice_ids == []
+    billing.payments[("dodo", "pay-1")] = payment
+    assert (await commerce.get_invoice_link("user-1", document)).url.endswith("/pay-1")
+    assert provider.invoice_ids == ["pay-1"]
+
+    # An older direct invoice ID must not be treated as a payment ID by coincidence.
+    billing.invoices = [billing.invoices[0].model_copy(update={"provider_invoice_id": "invoice-old"})]
+    billing.payments[("dodo", "invoice-old")] = payment.model_copy(
+        update={"provider_payment_id": "invoice-old", "provider_invoice_id": None}
+    )
+    with pytest.raises(CommerceResourceNotFoundError):
+        await commerce.get_invoice_link("user-1", document.model_copy(update={"provider_document_id": "invoice-old"}))
+
+    credits.ledger_entry = LedgerEntry(
+        entry_id="ledger-1",
+        account_id="user-1",
+        actor_user_id=None,
+        amount=Decimal("12"),
+        entry_type="purchase",
+        operation="credit_topup",
+        reference_entry_id=None,
+        idempotency_key="ledger-1",
+        metadata={"provider": "dodo", "provider_document_id": "invoice-old", "provider_payment_id": "pay-1"},
+        created_at="2026-07-29T00:00:00Z",
+    )
+    ledger_document = BillingDocumentLedgerRef(
+        kind="ledger_entry",
+        ledger_entry_id="ledger-1",
+        provider=None,
+        provider_document_id=None,
+        created_at="2026-07-29T00:00:00Z",
+        entry_type="purchase",
+        amount=Decimal("12"),
+    )
+    billing.payments[("dodo", "pay-1")] = payment.model_copy(update={"provider_invoice_id": "invoice-old"})
+    assert (await commerce.get_invoice_link("user-1", ledger_document)).url.endswith("/pay-1")
+    billing.payments[("dodo", "pay-1")] = payment.model_copy(update={"provider_invoice_id": None})
+    with pytest.raises(CommerceResourceNotFoundError):
+        await commerce.get_invoice_link("user-1", ledger_document)
+    billing.invoices = []
+    credits.ledger_entry = credits.ledger_entry.model_copy(
+        update={"metadata": {"provider": "dodo", "provider_payment_id": "pay-1"}}
+    )
+    assert (await commerce.get_invoice_link("user-1", ledger_document)).url.endswith("/pay-1")
+    billing.payments[("dodo", "pay-1")] = payment.model_copy(update={"user_id": "user-2"})
+    with pytest.raises(CommerceResourceNotFoundError):
+        await commerce.get_invoice_link("user-1", ledger_document)

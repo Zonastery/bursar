@@ -131,7 +131,10 @@ export class DodoWebhookProcessor {
     this.logger = normalizeProviderLogger(options.logger);
   }
 
-  async handle<TData>(payload: DodoWebhookEnvelope<TData>): Promise<WebhookResult> {
+  async handle<TData>(
+    payload: DodoWebhookEnvelope<TData>,
+    exactRawTimestamp = false,
+  ): Promise<WebhookResult> {
     if (!isExternalObject(payload.data)) {
       throw new TypeError("Dodo webhook data must be an object");
     }
@@ -140,7 +143,14 @@ export class DodoWebhookProcessor {
     const metadata = normalizeMetadata(data.metadata);
     const accountId = metadata.bursar_account_id ?? null;
 
-    await handleDodoBillingEvent(payload, accountId, metadata, this.sink, this.logger);
+    await handleDodoBillingEvent(
+      payload,
+      accountId,
+      metadata,
+      this.sink,
+      this.logger,
+      exactRawTimestamp,
+    );
     return {
       received: true,
       retryable: false,
@@ -240,7 +250,7 @@ export class DodoProvider implements PaymentProvider {
   }
 
   async handleWebhook(req: WebhookRequest): Promise<WebhookResult> {
-    let payload: DodoWebhookPayload;
+    let payload: DodoWebhookEnvelope<DodoWebhookPayload["data"]>;
     try {
       payload = this.getClient().webhooks.unwrap(req.rawBody, {
         headers: req.headers,
@@ -259,7 +269,31 @@ export class DodoProvider implements PaymentProvider {
       };
     }
 
-    return this.handleVerifiedWebhook<DodoWebhookPayload["data"]>(payload);
+    // Only the verified raw body proves the source timestamp's precision.
+    let exactRawTimestamp = false;
+    try {
+      const raw = z.json().safeParse(JSON.parse(req.rawBody));
+      if (
+        raw.success &&
+        isExternalObject(raw.data) &&
+        raw.data.type === payload.type &&
+        JSON.stringify(raw.data.data) === JSON.stringify(payload.data)
+      ) {
+        const timestamp = z.string().safeParse(raw.data.timestamp);
+        const sameInstant =
+          timestamp.success &&
+          (payload.timestamp instanceof Date
+            ? new Date(timestamp.data).getTime() === payload.timestamp.getTime()
+            : new Date(timestamp.data).getTime() === new Date(payload.timestamp).getTime());
+        if (timestamp.success && sameInstant) {
+          payload = { ...payload, timestamp: timestamp.data };
+          exactRawTimestamp = true;
+        }
+      }
+    } catch {
+      /* Keep the verified payload authoritative. */
+    }
+    return this.webhookProcessor.handle(payload, exactRawTimestamp);
   }
 
   /** Process a payload already verified and parsed by an official Dodo adapter. */
@@ -473,9 +507,13 @@ export class DodoProvider implements PaymentProvider {
     };
   }
 
-  async getInvoiceUrl(providerPaymentId: string): Promise<{ url: string } | null> {
+  async getInvoiceUrl(document: {
+    providerInvoiceId: string | null;
+    providerPaymentId: string | null;
+  }): Promise<{ url: string } | null> {
+    if (!document.providerPaymentId) return null;
     const client = this.getClient();
-    const payment = await client.payments.retrieve(providerPaymentId);
+    const payment = await client.payments.retrieve(document.providerPaymentId);
     return payment.invoice_url
       ? {
           url: requireProviderText(payment.invoice_url, "getInvoiceUrl", "invoice_url"),
@@ -484,7 +522,10 @@ export class DodoProvider implements PaymentProvider {
   }
 
   async changePlan(params: ChangePlanParams): Promise<{ providerOperationId?: string }> {
-    const requestOptions = dodoIdempotencyOptions(params.idempotencyKey);
+    const requestOptions = {
+      ...dodoIdempotencyOptions(params.idempotencyKey),
+      maxRetries: 0,
+    };
     const client = this.getClient();
     const body: DodoChangePlanParams = {
       product_id: params.productId,

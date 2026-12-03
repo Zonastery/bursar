@@ -7,6 +7,35 @@ import (
 	"time"
 )
 
+type billingReceiptLookupStore struct{ *billingManagementStore }
+
+func (s *billingReceiptLookupStore) FindBillingSubscriptionChange(_ context.Context, provider, subscription, key string) (*BillingSubscriptionChange, error) {
+	if provider != "stripe" || subscription != "sub" || key != "operation" {
+		return nil, errors.New("unexpected receipt lookup")
+	}
+	return &BillingSubscriptionChange{ID: "change"}, nil
+}
+
+func TestBillingFindSubscriptionChangeRequiresAndUsesLookup(t *testing.T) {
+	ctx := context.Background()
+	store := &billingManagementStore{billingLifecycleStoreStub: &billingLifecycleStoreStub{environment: ProviderEnvironmentTest}}
+	service, err := NewBillingService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.FindBillingSubscriptionChange(ctx, "stripe", "sub", "operation"); err == nil {
+		t.Fatal("missing lookup accepted")
+	}
+	service, err = NewBillingService(&billingReceiptLookupStore{store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := service.FindBillingSubscriptionChange(ctx, "stripe", "sub", "operation")
+	if err != nil || got == nil || got.ID != "change" {
+		t.Fatalf("receipt = %#v, %v", got, err)
+	}
+}
+
 func TestBillingManagementDelegatesOptionalStoreCapabilities(t *testing.T) {
 	store := &billingManagementStore{
 		billingLifecycleStoreStub: &billingLifecycleStoreStub{environment: ProviderEnvironmentTest},
@@ -52,7 +81,7 @@ func TestBillingManagementDelegatesOptionalStoreCapabilities(t *testing.T) {
 	if err := service.UpdateUserPreferences(ctx, BillingPreferences{AccountID: "a"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ListBillingInvoices(ctx, "a"); err != nil {
+	if _, err := service.ListBillingInvoices(ctx, "a", ListBillingInvoicesOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.CreateBillingSubscriptionChange(ctx, BillingSubscriptionChangeCreate{}); err != nil {
@@ -208,7 +237,10 @@ func TestBillingManagementNilFacadeFailsClosedAcrossOptionalCapabilities(t *test
 		{"subscription conflict", func() error { return service.RecordSubscriptionConflict(ctx, BillingSubscriptionConflictCreate{}) }},
 		{"subscription upsert", func() error { _, err := service.UpsertBillingSubscription(ctx, CommerceSubscription{}); return err }},
 		{"preferences update", func() error { return service.UpdateUserPreferences(ctx, BillingPreferences{}) }},
-		{"invoices", func() error { _, err := service.ListBillingInvoices(ctx, "account"); return err }},
+		{"invoices", func() error {
+			_, err := service.ListBillingInvoices(ctx, "account", ListBillingInvoicesOptions{})
+			return err
+		}},
 		{"create change", func() error {
 			_, err := service.CreateBillingSubscriptionChange(ctx, BillingSubscriptionChangeCreate{})
 			return err
@@ -271,8 +303,11 @@ func (s *billingManagementStore) GetOpenBillingSubscriptionChange(context.Contex
 func (s *billingManagementStore) UpdateBillingSubscriptionChange(context.Context, string, BillingSubscriptionChangeUpdate) error {
 	return nil
 }
-func (s *billingManagementStore) ListBillingInvoices(context.Context, string) ([]BillingInvoice, error) {
-	return nil, nil
+func (s *billingManagementStore) ListBillingInvoices(context.Context, string, ListBillingInvoicesOptions) (BillingInvoicePage, error) {
+	return BillingInvoicePage{}, nil
+}
+func (s *billingManagementStore) HasBillingInvoice(context.Context, string, string, string) (bool, error) {
+	return false, nil
 }
 func (s *billingManagementStore) ListBillingSubscriptions(context.Context, string) ([]CommerceSubscription, error) {
 	if s.subscription == nil {

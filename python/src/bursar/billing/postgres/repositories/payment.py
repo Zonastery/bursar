@@ -30,6 +30,7 @@ class BillingPaymentRepository:
         status: Literal["pending", "succeeded", "failed", "canceled"],
         provider_updated_at: str,
         topup_id: str | None = None,
+        billing_event_id: str | None = None,
     ) -> str:
         validate_non_empty(provider, "provider")
         validate_non_empty(provider_payment_id, "provider_payment_id")
@@ -39,7 +40,7 @@ class BillingPaymentRepository:
             raise ValueError("billing payment requires a known purpose")
         rows = self._execute(
             "SELECT bursar.upsert_billing_payment("
-            "%s::uuid,%s,%s,%s,%s,%s,%s,%s::bursar.billing_payment_status,%s,%s,%s::jsonb,%s::uuid"
+            "%s::uuid,%s,%s,%s,%s,%s,%s,%s::bursar.billing_payment_status,%s,%s,%s::jsonb,%s::uuid,%s::uuid"
             ") AS id",
             [
                 user_id,
@@ -54,6 +55,7 @@ class BillingPaymentRepository:
                 provider_invoice_id,
                 metadata or "{}",
                 topup_id,
+                billing_event_id,
             ],
         )
         return require_identifier_result(rows, "id", "BillingPaymentRepository.upsert")

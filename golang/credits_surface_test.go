@@ -417,6 +417,27 @@ func TestCreditsServiceDelegatesPersistenceAndReadSurfaces(t *testing.T) {
 	}
 }
 
+func TestSettleUsesCanonicalMetadataAndReplaysLegacyReceipt(t *testing.T) {
+	var payloads []CreditMetadata
+	store := &creditsSurfaceStore{settleLease: func(_ context.Context, user, _ string, amount Amount, options SettleLeaseOptions) (DeductionResult, error) {
+		payloads = append(payloads, options.Metadata)
+		if len(payloads) == 1 {
+			return DeductionResult{ErrorCode: "settlement_conflict"}, nil
+		}
+		balance := MustAmount("8")
+		return DeductionResult{EntryID: "legacy", UserID: user, Amount: amount, BalanceAfter: &balance, Idempotent: true}, nil
+	}}
+	service := newCreditsSurfaceService(t, store)
+	caller := CreditMetadata{"note": "same"}
+	result, err := service.Settle(context.Background(), "user-1", "lease-1", MustAmount("2"), SettleOptions{IdempotencyKey: "final", Metadata: caller})
+	if err != nil || !result.Idempotent || len(payloads) != 2 {
+		t.Fatalf("legacy replay = %+v, calls=%d, err=%v", result, len(payloads), err)
+	}
+	if payloads[0]["idempotency_key"] != "final" || payloads[1]["idempotency_key"] != nil || caller["idempotency_key"] != nil {
+		t.Fatalf("unexpected settlement metadata: %+v, caller: %+v", payloads, caller)
+	}
+}
+
 func TestCreditsServiceLeaseAndBilledOperationInvariants(t *testing.T) {
 	ctx := context.Background()
 	var settleCalls int

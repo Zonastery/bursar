@@ -50,6 +50,8 @@ import type {
   TeamDeductionResult,
   TopUserRow,
   UsageChargePage,
+  UsageAnalyticsStore,
+  UsageChargeStore,
   UsageRecordResult,
   OperationReceipt,
 } from "./types/index.js";
@@ -58,7 +60,6 @@ import type { CreditEventEmitter, CreditEventType } from "./events.js";
 import type { UsageMetrics } from "../metrics.js";
 import { raiseDeductError } from "./service-errors.js";
 import { LowBalanceMonitor } from "./low-balance-monitor.js";
-import { CreditQueries } from "./queries.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
 import { toDecimal } from "./amount.js";
 import { ratedMeasures, ratedDimensions, callerMetadata } from "./rated-wire.js";
@@ -154,7 +155,8 @@ export class CreditsService {
   get providerEnvironment() {
     return this.store.providerEnvironment;
   }
-  private readonly queries: CreditQueries;
+  private readonly analytics: UsageAnalyticsStore;
+  private readonly usageStore: UsageChargeStore;
   private readonly catalogRuntime: CatalogRuntime;
   private readonly leases: CreditLeaseWorkflow;
   private emitter: CreditEventEmitter | null = null;
@@ -176,11 +178,8 @@ export class CreditsService {
   ) {
     this.store = store;
     this.instrumentation = options?.instrumentation ?? getDefaultInstrumentation();
-    this.queries = new CreditQueries(
-      store,
-      options?.analytics ?? store,
-      options?.usageStore ?? store,
-    );
+    this.analytics = options?.analytics ?? store;
+    this.usageStore = options?.usageStore ?? store;
     const policy = options?.policy ?? "strict_prepaid";
     if (!POLICY_PRESETS.has(policy)) {
       throw new ConfigError(
@@ -246,41 +245,41 @@ export class CreditsService {
   }
 
   async getActiveCatalog(): Promise<CatalogRevision | null> {
-    return this.queries.getActiveCatalog();
+    return this.store.getActiveCatalog();
   }
 
   async getUserPlan(userId: string): Promise<GetUserPlanResult> {
-    return this.queries.getUserPlan(userId);
+    return this.store.getUserPlan(userId);
   }
 
   async checkFeature(userId: string, feature: string): Promise<CheckFeatureResult> {
-    return this.queries.checkFeature(userId, feature);
+    return this.store.checkFeature(userId, feature);
   }
 
   async getQuotaState(userId: string, quotaKey?: string | null): Promise<QuotaState[]> {
-    return this.queries.getQuotaState(userId, quotaKey);
+    return this.store.getQuotaState(userId, quotaKey);
   }
 
   async listQuotaEvents(userId: string, options?: ListQuotaEventsOptions): Promise<QuotaEvent[]> {
-    return this.queries.listQuotaEvents(userId, options);
+    return this.store.listQuotaEvents(userId, options);
   }
 
   async startPlanMigration(
     fromPlanId: string | null,
     toPlanId: string,
   ): Promise<PlanMigrationStartResult> {
-    return this.queries.startPlanMigration(fromPlanId, toPlanId);
+    return this.store.startPlanMigration(fromPlanId, toPlanId);
   }
 
   async migratePlanBatch(
     migrationId: string,
     batchSize?: number,
   ): Promise<PlanMigrationBatchResult> {
-    return this.queries.migratePlanBatch(migrationId, batchSize);
+    return this.store.migratePlanBatch(migrationId, batchSize);
   }
 
   async revokeCreditsByEntryType(userId: string, entryType: string): Promise<RevokeCreditsResult> {
-    const result = await this.queries.revokeCreditsByEntryType(userId, entryType);
+    const result = await this.store.revokeCreditsByEntryType(userId, entryType);
     if (result.revoked.gt(0)) {
       this.emit("credits.revoked", userId, {
         userId,
@@ -288,6 +287,11 @@ export class CreditsService {
         amount: result.revoked,
         balanceAfter: result.balanceAfter,
       });
+      await this.balanceMonitor.signalCrossing(
+        userId,
+        result.balanceAfter.plus(result.revoked),
+        result.balanceAfter,
+      );
     }
     return result;
   }
@@ -302,46 +306,46 @@ export class CreditsService {
   }
 
   async getLedgerEntry(userId: string, entryId: string): Promise<LedgerEntry | null> {
-    return this.queries.getLedgerEntry(userId, entryId);
+    return this.store.getLedgerEntry(userId, entryId);
   }
 
   async getAvailable(userId: string): Promise<AvailableResult> {
-    return this.queries.getAvailable(userId);
+    return this.store.getAvailable(userId);
   }
 
   async aggregateStats(start: Date, end: Date): Promise<AggregateStats> {
-    return this.queries.aggregateStats(start, end);
+    return this.analytics.aggregateStats(start, end);
   }
 
   async spendByUser(start: Date, end: Date): Promise<SpendByUserRow[]> {
-    return this.queries.spendByUser(start, end);
+    return this.analytics.spendByUser(start, end);
   }
 
   async spendByModel(start: Date, end: Date): Promise<SpendByModelRow[]> {
-    return this.queries.spendByModel(start, end);
+    return this.analytics.spendByModel(start, end);
   }
 
   async listLedgerEntries(userId: string, options?: ListLedgerEntriesOptions): Promise<LedgerPage> {
-    return this.queries.listLedgerEntries(userId, options);
+    return this.store.listLedgerEntries(userId, options);
   }
 
   async listUsageEntries(userId: string, options?: ListUsageEntriesOptions): Promise<LedgerPage> {
-    return this.queries.listUsageEntries(userId, options);
+    return this.store.listUsageEntries(userId, options);
   }
 
   async listUsageCharges(
     userId: string,
     options?: ListUsageChargesOptions,
   ): Promise<UsageChargePage> {
-    return this.queries.listUsageCharges(userId, options);
+    return this.usageStore.listUsageCharges(userId, options);
   }
 
   async topUsers(limit: number, start: Date, end: Date): Promise<TopUserRow[]> {
-    return this.queries.topUsers(limit, start, end);
+    return this.analytics.topUsers(limit, start, end);
   }
 
   async dailySpend(start: Date, end: Date): Promise<DailySpendRow[]> {
-    return this.queries.dailySpend(start, end);
+    return this.analytics.dailySpend(start, end);
   }
 
   /** Emit a credit lifecycle event. No-op if no emitter is configured. */
@@ -350,6 +354,7 @@ export class CreditsService {
   }
 
   private async emitQuotaEvents(userId: string, idempotencyKey: string): Promise<void> {
+    if (!this.emitter) return;
     let events: Awaited<ReturnType<CreditStore["listQuotaEvents"]>>;
     try {
       events = await this.store.listQuotaEvents(userId, {
@@ -532,7 +537,6 @@ export class CreditsService {
       type,
       idempotent: result.idempotent ?? false,
     });
-    this.balanceMonitor.rearmAfterCredit(userId, result.newBalance);
     return result;
   }
 
@@ -574,6 +578,11 @@ export class CreditsService {
       idempotent: result.idempotent ?? false,
     });
     if (!result.idempotent) {
+      await this.balanceMonitor.signalCrossing(
+        userId,
+        result.newBalance.plus(result.amount.abs()),
+        result.newBalance,
+      );
       await this.afterDeduction(userId, "raw", {
         entryId: result.entryId,
         userId,
@@ -824,7 +833,7 @@ export class CreditsService {
 
     // low_balance is edge-triggered: only fire when this deduction crossed
     // the threshold. A replayed (idempotent) result did not move the balance, so
-    // it never crosses. balanceBefore = balanceAfter + amount charged.
+    // it never crosses. The store's amount is already net of allowance.
     if (!result.idempotent) {
       const balanceBefore = result.balanceAfter.plus(result.amount);
       await this.balanceMonitor.signalCrossing(userId, balanceBefore, result.balanceAfter);
@@ -1044,6 +1053,14 @@ export class CreditsService {
         teamId,
         deductType: "team",
       });
+      if (!result.idempotent) {
+        await this.balanceMonitor.signalCrossing(
+          userId,
+          result.teamBalanceAfter.plus(result.amount),
+          result.teamBalanceAfter,
+          { teamId },
+        );
+      }
       return result;
     });
   }

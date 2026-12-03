@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { normalizeDate } from "../src/providers/dodo/event-mapper.js";
+import {
+  dodoBillingEventId,
+  handleDodoBillingEvent,
+  normalizeDate,
+} from "../src/providers/dodo/event-mapper.js";
 import type { BillingEventSink } from "../src/bursar.js";
 import { assertBillingEvent, type BillingEvent } from "../src/billing/types/index.js";
 import type { ExternalObject } from "../src/shared/json.js";
@@ -62,6 +66,15 @@ describe("normalizeDate", () => {
     expect(normalizeDate("2026-07-18T02:00:00+0200")).toBe("2026-07-18T00:00:00.000Z");
   });
 
+  it("rounds nanosecond RFC 3339 timestamps to PostgreSQL microseconds", () => {
+    expect(normalizeDate("2026-09-01T00:00:00.123456789Z")).toBe("2026-09-01T00:00:00.123457Z");
+    expect(normalizeDate("2026-09-01T02:00:00.9999999+02:00")).toBe("2026-09-01T00:00:01.000Z");
+    expect(normalizeDate("2026-09-01T00:00:00.1234565Z")).toBe("2026-09-01T00:00:00.123456Z");
+    expect(normalizeDate("2026-09-01T00:00:00.1234555Z")).toBe("2026-09-01T00:00:00.123456Z");
+    expect(normalizeDate("2026-09-01T00:00:00")).toBeNull();
+    expect(normalizeDate("2026-09-01T00:00Z")).toBe("2026-09-01T00:00:00.000Z");
+  });
+
   it("rejects a long malformed suffix without pathological backtracking", () => {
     const malformed = `Sat Jul 18 2026 05:15:24 GMT${" ".repeat(10_000)}${"(".repeat(10_000)}`;
     expect(normalizeDate(malformed)).toBeNull();
@@ -87,6 +100,40 @@ describe("normalizeDate", () => {
 // ── Canonical event IDs ─────────────────────────────────────────────
 
 describe("canonical event IDs", () => {
+  it("keeps legacy millisecond IDs while distinguishing sub-millisecond events", async () => {
+    const data = DODO_SUBSCRIPTION_ACTIVE;
+    const envelope = { type: "subscription.active", data, timestamp: "2026-09-01T00:00:00.123Z" };
+    const legacy = "dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123Z";
+    expect(dodoBillingEventId(envelope)).toBe(legacy);
+    expect(dodoBillingEventId({ ...envelope, timestamp: "2026-09-01T00:00:00.123000Z" })).toBe(
+      legacy,
+    );
+    const precise = { ...envelope, timestamp: "2026-09-01T00:00:00.123400123Z" };
+    expect(dodoBillingEventId(precise)).toBe(
+      "dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123400123Z",
+    );
+    expect(
+      dodoBillingEventId({ ...precise, timestamp: "2026-09-01T02:00:00.1234001240+02:00" }),
+    ).toBe("dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123400124Z");
+    const sink = makeSink();
+    await handleDodoBillingEvent(precise, "user_1", {}, sink, undefined, true);
+    expect(recordedEvent(sink).occurredAt).toBe("2026-09-01T00:00:00.123400Z");
+    expect(recordedEvent(sink).dodoIdentityVersion).toBe(2);
+    await handleDodoBillingEvent(
+      { ...envelope, timestamp: new Date(envelope.timestamp) },
+      "user_1",
+      {},
+      sink,
+    );
+    expect(recordedEvent(sink, 1).dodoIdentityVersion).toBeUndefined();
+    const longer = { ...envelope, timestamp: "2026-09-01T00:00:00.123400123456Z" };
+    expect(dodoBillingEventId(longer)).toContain(".123400123456Z");
+    await handleDodoBillingEvent(longer, "user_1", {}, sink, undefined, true);
+    expect(recordedEvent(sink, 2).dodoIdentityVersion).toBe(2);
+    expect(() =>
+      dodoBillingEventId({ ...envelope, timestamp: `2026-09-01T00:00:00.${"1".repeat(230)}Z` }),
+    ).toThrow(/255/);
+  });
   it.each([
     [{}, undefined],
     [{ charge_type: "new" }, true],
@@ -451,7 +498,7 @@ describe("event type routing", () => {
         eventType: "payment.succeeded",
         payment: expect.objectContaining({
           providerPaymentId: "pay_dodo_success_001",
-          amountMinor: 2999,
+          amountMinor: 2759,
           currency: "USD",
         }),
         subscription: expect.objectContaining({
@@ -484,6 +531,73 @@ describe("event type routing", () => {
         payment: expect.objectContaining({ status: "canceled" }),
       }),
     );
+  });
+
+  it.each(["payment.failed", "payment.cancelled"])(
+    "marks failed noncycle %s payments",
+    async (type) => {
+      const sink = makeSink();
+      await mapDodoEvent(
+        type,
+        { ...DODO_PAYMENT_FAILED, charge_type: "plan_change" },
+        "user_1",
+        {},
+        sink,
+      );
+      expect(recordedEvent(sink).subscription?.cyclePayment).toBe(false);
+    },
+  );
+
+  it("recognizes failed renewal despite the empty service period list", async () => {
+    const sink = makeSink();
+    await mapDodoEvent(
+      "payment.failed",
+      { ...DODO_PAYMENT_FAILED, charge_type: "renewal", service_periods: [] },
+      "user_1",
+      {},
+      sink,
+    );
+    expect(recordedEvent(sink).subscription?.cyclePayment).toBe(true);
+  });
+
+  it("uses customer currency and pre-tax amount instead of settlement proceeds", async () => {
+    const sink = makeSink();
+    await mapDodoEvent(
+      "payment.succeeded",
+      {
+        ...DODO_PAYMENT_SUCCEEDED,
+        total_amount: 1200,
+        tax: 200,
+        currency: "EUR",
+        settlement_amount: 750,
+        settlement_currency: "USD",
+      },
+      "user_1",
+      {},
+      sink,
+    );
+    expect(recordedEvent(sink).payment).toMatchObject({
+      amountMinor: 1000,
+      taxMinor: 200,
+      currency: "EUR",
+    });
+  });
+
+  it("rejects carts with different products instead of crediting the first", async () => {
+    const sink = makeSink();
+    await expect(
+      mapDodoEvent(
+        "payment.succeeded",
+        {
+          ...DODO_PAYMENT_SUCCEEDED,
+          product_cart: [{ product_id: "prod_monk" }, { product_id: "prod_other" }],
+        },
+        "user_1",
+        {},
+        sink,
+      ),
+    ).rejects.toThrow(/at most one product/);
+    expect(sink.ingestBillingEvent).not.toHaveBeenCalled();
   });
 
   it("refund.succeeded → refund.created", async () => {

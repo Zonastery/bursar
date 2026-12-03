@@ -15,7 +15,13 @@ const timestamp = z
   .transform((value) => (value instanceof Date ? value.toISOString() : utcTimestamp(value)));
 const calendarDate = z.union([
   z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  z.date().transform((value) => value.toISOString().slice(0, 10)),
+  // node-postgres parses DATE as local midnight, not as a UTC timestamp.
+  z
+    .date()
+    .transform(
+      (value) =>
+        `${String(value.getFullYear()).padStart(4, "0")}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`,
+    ),
 ]);
 
 const SpendByUserRowSchema = z
@@ -113,7 +119,11 @@ export class AnalyticsRepository {
       const row = requireAnalyticsRow(raw, "AnalyticsRepository.spendByUser");
       return safeParse(
         SpendByUserRowSchema,
-        { user_id: row.subject_id, total_spend: row.total_spend, entry_count: row.charge_count },
+        {
+          user_id: row.subject_id,
+          total_spend: row.total_spend,
+          entry_count: row.charge_count,
+        },
         "AnalyticsRepository.spendByUser",
       );
     });
@@ -125,15 +135,19 @@ export class AnalyticsRepository {
       const row = requireAnalyticsRow(raw, "AnalyticsRepository.spendByModel");
       return safeParse(
         SpendByModelRowSchema,
-        { model: row.model, total_spend: row.total_spend, entry_count: row.charge_count },
+        {
+          model: row.model,
+          total_spend: row.total_spend,
+          entry_count: row.charge_count,
+        },
         "AnalyticsRepository.spendByModel",
       );
     });
   }
 
   async topUsers(limit: number, start: string, end: string): Promise<TopUserRow[]> {
-    const rows = await this.callproc("spend_by_user", [start, end]);
-    return (rows ?? []).slice(0, limit).map((raw) => {
+    const rows = await this.callproc("spend_by_user", [start, end, limit]);
+    return (rows ?? []).map((raw) => {
       const row = requireAnalyticsRow(raw, "AnalyticsRepository.topUsers");
       return safeParse(
         TopUserRowSchema,
@@ -149,7 +163,11 @@ export class AnalyticsRepository {
       const row = requireAnalyticsRow(raw, "AnalyticsRepository.dailySpend");
       return safeParse(
         DailySpendRowSchema,
-        { date: row.day, total_spend: row.total_spend, entry_count: row.charge_count },
+        {
+          date: row.day,
+          total_spend: row.total_spend,
+          entry_count: row.charge_count,
+        },
         "AnalyticsRepository.dailySpend",
       );
     });

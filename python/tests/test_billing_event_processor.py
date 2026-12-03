@@ -75,10 +75,34 @@ def test_rejected_completion_is_reported_and_requeued() -> None:
     )
 
 
+def test_customer_callback_runs_only_after_completion() -> None:
+    store = _claimed_store()
+    store.complete_billing_event.side_effect = [False, True]
+    callback = MagicMock()
+    service = BillingService(store, event_handlers={BillingEventType.customer_created: callback})
+    event = _event("evt_callback", BillingEventType.customer_created).model_copy(update={"account_id": USER_ID})
+    assert not service.ingest_billing_event(event).handled
+    callback.assert_not_called()
+    assert service.ingest_billing_event(event).handled
+    callback.assert_called_once()
+
+
+def test_checkout_completion_passes_expected_provider_and_account() -> None:
+    store = _claimed_store()
+    service = BillingService(store)
+    event = _event("evt_checkout_owner", BillingEventType.checkout_completed).model_copy(
+        update={"account_id": USER_ID, "metadata": {"checkout_intent_id": "intent"}}
+    )
+    assert service.ingest_billing_event(event).handled
+    update = store.update_checkout_intent.call_args.args[1]
+    assert update.expected_provider == "stripe"
+    assert update.expected_account_id == USER_ID
+
+
 def test_unhandled_event_is_failed_instead_of_completed() -> None:
     store = _claimed_store()
     service = BillingService(store)
-    event = _event("evt_unhandled", BillingEventType.invoice_created)
+    event = _event("evt_unhandled", BillingEventType.payment_method_updated)
 
     result = service.ingest_billing_event(event)
 

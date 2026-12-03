@@ -1,6 +1,7 @@
 import {
   asArray,
   positiveDecimal,
+  storedCredit,
   asInteger,
   asObject,
   asString,
@@ -63,7 +64,7 @@ export function parseCredits(value: JsonValue): CreditsConfig {
       policy.type === "credit_line"
         ? {
             type: "credit_line",
-            limit: positiveDecimal(policy.limit, `credits.policies.${key}.limit`),
+            limit: storedCredit(policy.limit, `credits.policies.${key}.limit`, true),
           }
         : { type: "prepaid" };
   }
@@ -87,9 +88,10 @@ export function parseCredits(value: JsonValue): CreditsConfig {
         }
         const parsedAward: GrantProgram["awards"][number] = {
           recipient: recipientSchema.parse(award.recipient ?? "subject"),
-          amount: positiveDecimal(
+          amount: storedCredit(
             award.amount,
             `credits.grant_programs.${key}.awards[${index}].amount`,
+            true,
           ),
           bucket,
         };

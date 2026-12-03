@@ -79,7 +79,7 @@ func TestManagementCoverageCheckoutAndSubscriptionBoundaries(t *testing.T) {
 
 func TestManagementCoveragePreferencesDocumentsAndSummary(t *testing.T) {
 	ctx := context.Background()
-	service, state, provider, accountID := commerceWavePlanFixture(t)
+	service, state, _, accountID := commerceWavePlanFixture(t)
 	allFalse := false
 	allTrue := true
 	got, err := service.UpdatePreferences(ctx, accountID, PreferencePatch{AutoRecharge: &allTrue, OverageProtection: &allFalse, EmailNotifications: &allFalse, UsageAlerts: &allFalse, InvoiceReminders: &allTrue})
@@ -116,8 +116,8 @@ func TestManagementCoveragePreferencesDocumentsAndSummary(t *testing.T) {
 	state.invoices = []BillingInvoice{{ID: "invoice-1", Provider: "stripe", AccountID: accountID, ProviderInvoiceID: "provider-invoice-1"}}
 	entry := &LedgerEntry{EntryID: "payment-entry", AccountID: accountID, Metadata: CreditMetadata{"provider": "stripe", "provider_payment_id": "payment-1"}}
 	service.credits.store.(*commerceWaveCreditStore).entry = entry
-	if url, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err != nil || url != provider.invoiceURL {
-		t.Fatalf("payment ledger invoice = %q, %v", url, err)
+	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err == nil {
+		t.Fatal("metadata-only payment accepted")
 	}
 	service.credits.store.(*commerceWaveCreditStore).entry = &LedgerEntry{EntryID: "empty-entry", AccountID: accountID}
 	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: "empty-entry"}}); err == nil {

@@ -6,6 +6,7 @@ import type {
 } from "../../types/subscriptions.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import type { JsonObject, PostgresRow } from "../../../shared/json.js";
+import { utcTimestamp } from "../../../shared/timestamp.js";
 import { StoreError } from "../../../errors.js";
 import {
   optionalRecordRow,
@@ -20,7 +21,11 @@ const timestamp = z
     z.date().refine((value) => !Number.isNaN(value.getTime())),
     z.string().datetime({ offset: true }),
   ])
-  .transform((value) => (value instanceof Date ? value : new Date(value)).toISOString());
+  .transform((value) =>
+    value instanceof Date
+      ? value.toISOString()
+      : utcTimestamp(value).replace(/(\.\d{3})000Z$/, "$1Z"),
+  );
 const SubscriptionStatusSchema = z.enum([
   "incomplete",
   "incomplete_expired",
@@ -53,12 +58,6 @@ const PersistedSubscriptionRowSchema = z
     provider_updated_at: timestamp,
     cancel_at_period_end: pgBoolean,
     metadata: z.record(z.string(), z.json()),
-  })
-  .strict();
-const CatalogReferenceSchema = z
-  .object({
-    offer_id: postgresUuid,
-    catalog_revision_id: postgresUuid,
   })
   .strict();
 const OfferContextSchema = z
@@ -142,6 +141,13 @@ function persistedSubscription(row: PostgresRow, context: string): PersistedSubs
   );
 }
 
+function subscriptionWithOfferSql(source: string): string {
+  return `SELECT s.*, to_char(s.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at,
+    offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count, offer.cycle_grant_amount
+    FROM ${source} s
+    LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true`;
+}
+
 export class BillingSubscriptionRepository {
   constructor(private query: QueryFn) {}
 
@@ -159,7 +165,7 @@ export class BillingSubscriptionRepository {
     }
 
     const existing = await this.query(
-      `SELECT * FROM bursar.get_billing_subscription_by_provider($1, $2)`,
+      `SELECT s.*, to_char(s.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at FROM bursar.get_billing_subscription_by_provider($1, $2) s`,
       [provider, providerSubscriptionId],
     );
     const rawExisting = optionalRecordRow(
@@ -202,7 +208,7 @@ export class BillingSubscriptionRepository {
     );
 
     const rows = await this.query(
-      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15) AS id",
+      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::uuid) AS id",
       [
         userId,
         provider,
@@ -219,8 +225,14 @@ export class BillingSubscriptionRepository {
         state.endedAt ?? null,
         providerUpdatedAt,
         state.graceEndsAt ?? null,
+        state.billingEventId ?? null,
       ],
     );
+    if (rows.length === 1 && rows[0]?.id === null) {
+      throw new StoreError("A blocking subscription already exists for this provider", {
+        details: { reason: "blocking_subscription_conflict" },
+      });
+    }
     requireResultField(rows, "id", postgresUuid, "BillingSubscriptionRepository.upsert");
   }
 
@@ -257,27 +269,13 @@ export class BillingSubscriptionRepository {
     );
   }
 
-  private async withOfferContext(
-    value: PersistedSubscriptionRow,
-  ): Promise<EnrichedSubscriptionRow> {
-    const reference = safeParse(
-      CatalogReferenceSchema,
-      { offer_id: value.offer_id, catalog_revision_id: value.catalog_revision_id },
-      "BillingSubscriptionRepository.withOfferContext.reference",
-    );
-    const contextRows = await this.query(
-      `SELECT * FROM bursar.get_catalog_offer_context($1::uuid, $2::uuid)`,
-      [reference.offer_id, reference.catalog_revision_id],
-    );
-    const rawContext = optionalRecordRow(
-      contextRows,
-      "BillingSubscriptionRepository.withOfferContext",
-    );
-    if (rawContext === null) {
+  private withOfferContext(rawContext: PostgresRow): EnrichedSubscriptionRow {
+    const value = persistedSubscription(rawContext, "BillingSubscriptionRepository.subscription");
+    if (rawContext.offer_key == null) {
       throw new StoreError("Billing subscription offer context is missing", {
         details: {
-          offerId: reference.offer_id,
-          catalogRevisionId: reference.catalog_revision_id,
+          offerId: value.offer_id,
+          catalogRevisionId: value.catalog_revision_id,
         },
       });
     }
@@ -304,60 +302,42 @@ export class BillingSubscriptionRepository {
 
   async get(provider: string, providerSubscriptionId: string): Promise<SubscriptionRow | null> {
     const rows = await this.query(
-      `SELECT * FROM bursar.get_billing_subscription_by_provider($1, $2)`,
+      `${subscriptionWithOfferSql("bursar.get_billing_subscription_by_provider($1, $2)")}`,
       [provider, providerSubscriptionId],
     );
     const row = optionalRecordRow(rows, "BillingSubscriptionRepository.get");
-    return row === null
-      ? null
-      : this.map(
-          await this.withOfferContext(
-            persistedSubscription(row, "BillingSubscriptionRepository.get"),
-          ),
-        );
+    return row === null ? null : this.map(this.withOfferContext(row));
   }
   async getUserSubscription(userId: string, statuses?: string[]): Promise<SubscriptionRow | null> {
-    const allowed = new Set(
-      safeParse(
-        z.array(SubscriptionStatusSchema),
-        statuses ?? ["active", "trialing"],
-        "BillingSubscriptionRepository.getUserSubscription.statuses",
-      ),
+    const allowed = safeParse(
+      z.array(SubscriptionStatusSchema),
+      statuses ?? ["active", "trialing"],
+      "BillingSubscriptionRepository.getUserSubscription.statuses",
     );
-    const rows = await this.query(`SELECT * FROM bursar.list_billing_subscriptions($1::uuid)`, [
-      userId,
-    ]);
-    const candidates = rows
-      .map((row) => persistedSubscription(row, "BillingSubscriptionRepository.getUserSubscription"))
-      .filter((row) => allowed.has(row.status))
-      .sort(
-        (left, right) =>
-          Date.parse(right.provider_updated_at) - Date.parse(left.provider_updated_at),
-      );
-    const selected = candidates[0];
-    return selected === undefined ? null : this.map(await this.withOfferContext(selected));
+    const rows = await this.query(
+      `${subscriptionWithOfferSql("bursar.list_billing_subscriptions($1::uuid)")}
+       WHERE s.status::text = ANY($2::text[])
+       ORDER BY CASE WHEN s.status::text IN ('canceled', 'expired', 'incomplete_expired') THEN 1 ELSE 0 END,
+                s.provider_updated_at DESC, s.id DESC LIMIT 1`,
+      [userId, allowed],
+    );
+    const row = optionalRecordRow(rows, "BillingSubscriptionRepository.getUserSubscription");
+    return row === null ? null : this.map(this.withOfferContext(row));
   }
   async getUserSubscriptions(userId: string): Promise<SubscriptionRow[]> {
-    const rows = await this.query(`SELECT * FROM bursar.list_billing_subscriptions($1::uuid)`, [
-      userId,
-    ]);
-    const persisted = rows.map((row) =>
-      persistedSubscription(row, "BillingSubscriptionRepository.getUserSubscriptions"),
+    const rows = await this.query(
+      `${subscriptionWithOfferSql("bursar.list_billing_subscriptions($1::uuid)")} ORDER BY s.created_at, s.id`,
+      [userId],
     );
-    const enriched = await Promise.all(persisted.map((row) => this.withOfferContext(row)));
-    return enriched.map((row) => this.map(row));
+    return rows.map((row) => this.map(this.withOfferContext(row)));
   }
 
   async listExpiredGraceSubscriptions(now: string, limit = 100): Promise<SubscriptionRow[]> {
-    const rows = await this.query(`SELECT * FROM bursar.list_expired_grace_subscriptions($1, $2)`, [
-      now,
-      limit,
-    ]);
-    const persisted = rows.map((row) =>
-      persistedSubscription(row, "BillingSubscriptionRepository.listExpiredGraceSubscriptions"),
+    const rows = await this.query(
+      `${subscriptionWithOfferSql("bursar.list_expired_grace_subscriptions($1, $2)")} ORDER BY s.grace_ends_at, s.id`,
+      [now, limit],
     );
-    const enriched = await Promise.all(persisted.map((row) => this.withOfferContext(row)));
-    return enriched.map((row) => this.map(row));
+    return rows.map((row) => this.map(this.withOfferContext(row)));
   }
 
   async reconcileEntitlement(

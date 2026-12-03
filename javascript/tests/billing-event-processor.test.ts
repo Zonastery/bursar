@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { Decimal } from "decimal.js";
 import type { BillingStore } from "../src/billing/billing-store.js";
+import type { CheckoutIntentUpdate } from "../src/billing/contracts.js";
 import {
   boundedDiagnosticMessage,
   optionalBoundedDiagnosticMessage,
@@ -24,7 +25,9 @@ const BILLING_EVENT_ID = "00000000-0000-0000-0000-000000000004";
 
 function testStore(value: Partial<BillingStore>): BillingStore {
   // SAFETY: Each fixture implements the BillingStore methods exercised by its scenario.
-  return value as BillingStore;
+  const store = value as BillingStore;
+  store.withBillingEventTransaction ??= async (action) => action(store);
+  return store;
 }
 
 interface InvalidEventFields {
@@ -63,8 +66,271 @@ function event(eventId: string, eventType: BillingEventType): BillingEvent {
 }
 
 describe("BillingEventProcessor lifecycle acknowledgements", () => {
+  it.each([
+    ["stripe", "owner", true],
+    ["stripe", "other", false],
+    ["dodo", "owner", false],
+  ] as const)(
+    "binds checkout completion to provider %s and account %s",
+    async (provider, accountId, matches) => {
+      const store = {
+        ...claimedStore(),
+        updateCheckoutIntent: vi.fn(async (_id: string, update: CheckoutIntentUpdate) => {
+          if (
+            update.expectedOwner?.provider !== "stripe" ||
+            update.expectedOwner.accountId !== "owner"
+          ) {
+            throw new Error("checkout intent transition rejected");
+          }
+        }),
+      };
+      const processor = new BillingEventProcessor(testStore(store));
+      const result = await processor.ingestBillingEvent({
+        ...event("evt_checkout_owner", BillingEventType.CHECKOUT_COMPLETED),
+        provider,
+        accountId,
+        metadata: { checkout_intent_id: "intent" },
+      });
+      expect(result.handled).toBe(matches);
+      expect(store.updateCheckoutIntent).toHaveBeenCalledWith("intent", {
+        status: "completed",
+        expectedOwner: { provider, accountId },
+      });
+      expect(store.completeBillingEvent).toHaveBeenCalledTimes(matches ? 1 : 0);
+    },
+  );
+  it.each([1, 2, 3] as const)(
+    "sends Dodo identity version %s only in the claim envelope",
+    async (version) => {
+      const store = claimedStore();
+      store.claimBillingEvent.mockResolvedValue({ status: "duplicate" });
+      const processor = new BillingEventProcessor(testStore(store));
+      await processor.ingestBillingEvent({
+        ...event("dodo-event", BillingEventType.CHECKOUT_EXPIRED),
+        provider: "dodo",
+        dodoIdentityVersion: version,
+      });
+      expect(store.claimBillingEvent.mock.calls[0]?.[3]).toMatchObject({
+        __bursarDodoIdentity: version,
+      });
+      expect(store.claimBillingEvent.mock.calls[0]?.[3]).not.toHaveProperty("dodoIdentityVersion");
+    },
+  );
+  it.each([
+    ["pending", true],
+    ["requires_action", true],
+    ["succeeded", false],
+    ["refunded", false],
+    ["disputed", false],
+    ["canceled", false],
+  ])("records a late invoice failure for an existing %s attempt: %s", async (status, updates) => {
+    const store = {
+      ...claimedStore(),
+      observeBillingInvoiceOutcome: vi.fn().mockResolvedValue(false),
+      getBillingPayment: vi.fn().mockResolvedValue({ status }),
+      upsertBillingPayment: vi.fn().mockResolvedValue("payment"),
+      upsertBillingSubscription: vi.fn(),
+      updateCheckoutIntent: vi.fn(),
+    };
+    const processor = new BillingEventProcessor(testStore(store));
+    const result = await processor.ingestBillingEvent({
+      ...event(`evt_late_${status}`, BillingEventType.PAYMENT_FAILED),
+      accountId: "account",
+      invoice: {
+        providerInvoiceId: "in_settled",
+        status: "open",
+        amountPaidMinor: 0,
+        amountDueMinor: 1000,
+        currency: "USD",
+      },
+      payment: {
+        providerPaymentId: "pi_failed_attempt",
+        amountMinor: 1000,
+        taxMinor: 0,
+        currency: "USD",
+        purpose: "subscription",
+        status: "failed",
+      },
+      subscription: { providerSubscriptionId: "sub" },
+      metadata: { checkout_intent_id: "intent" },
+    });
+    expect(result).toEqual({ handled: true, action: "stale_payment_event" });
+    if (updates) {
+      expect(store.upsertBillingPayment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerPaymentId: "pi_failed_attempt",
+          providerInvoiceId: "in_settled",
+          userId: "account",
+          status: "failed",
+          providerUpdatedAt: "2026-08-05T00:00:00Z",
+        }),
+      );
+    } else {
+      expect(store.upsertBillingPayment).not.toHaveBeenCalled();
+    }
+    expect(store.upsertBillingSubscription).not.toHaveBeenCalled();
+    expect(store.updateCheckoutIntent).not.toHaveBeenCalled();
+    expect(store.completeBillingEvent).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a paid invoice with a non-paid status before claiming it", async () => {
+    const store = claimedStore();
+    const processor = new BillingEventProcessor(testStore(store));
+    await expect(
+      processor.ingestBillingEvent({
+        ...event("evt_invalid_invoice_paid", BillingEventType.INVOICE_PAID),
+        accountId: "account",
+        invoice: {
+          providerInvoiceId: "in_invalid",
+          status: "open",
+          amountPaidMinor: 0,
+          amountDueMinor: 1000,
+          currency: "USD",
+        },
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(store.claimBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invoice failure without an invoice before claiming it", async () => {
+    const store = claimedStore();
+    const processor = new BillingEventProcessor(testStore(store));
+    await expect(
+      processor.ingestBillingEvent({
+        ...event("evt_missing_failed_invoice", BillingEventType.INVOICE_PAYMENT_FAILED),
+        accountId: "account",
+        subscription: { providerSubscriptionId: "sub" },
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(store.claimBillingEvent).not.toHaveBeenCalled();
+  });
+
+  it("does not mark a subscription past due for a failed noncycle payment", async () => {
+    const store = {
+      ...claimedStore(),
+      upsertBillingPayment: vi.fn().mockResolvedValue("payment"),
+      getBillingPayment: vi.fn().mockResolvedValue({
+        status: "failed",
+        providerUpdatedAt: "2026-08-05T00:00:00Z",
+      }),
+      updateAutoRechargeAttemptByProviderPayment: vi.fn().mockResolvedValue(false),
+      upsertBillingSubscription: vi.fn(),
+    };
+    const processor = new BillingEventProcessor(testStore(store));
+    await expect(
+      processor.ingestBillingEvent({
+        ...event("evt_noncycle_failed", BillingEventType.PAYMENT_FAILED),
+        accountId: "account",
+        subscription: { providerSubscriptionId: "sub", cyclePayment: false },
+        payment: {
+          providerPaymentId: "pay",
+          amountMinor: 100,
+          taxMinor: 0,
+          currency: "USD",
+          purpose: "subscription",
+          status: "failed",
+        },
+      }),
+    ).resolves.toEqual({ handled: true, action: "payment_failed_recorded" });
+    expect(store.upsertBillingSubscription).not.toHaveBeenCalled();
+  });
+
+  it.each(["succeeded", "failed"] as const)(
+    "retries an early recharge %s webhook until its provider payment is bound",
+    async (status) => {
+      const store = {
+        ...claimedStore(),
+        resolveCreditTopup: vi.fn().mockResolvedValue({
+          topupId: "topup",
+          topupKey: "pack",
+          creditsPerUnit: new Decimal(10),
+          amountMinor: 100,
+          currency: "USD",
+          taxBehavior: "unspecified",
+          minQuantity: 1,
+          maxQuantity: 1,
+          minAmountMinor: 100,
+          maxAmountMinor: 100,
+        }),
+        upsertBillingPayment: vi.fn().mockResolvedValue("payment"),
+        getBillingPayment: vi.fn().mockResolvedValue({
+          status,
+          providerUpdatedAt: "2026-08-05T00:00:00Z",
+        }),
+        createBillingCreditGrant: vi.fn().mockResolvedValue("grant"),
+        grantBillingCredit: vi.fn().mockResolvedValue({ errorCode: null }),
+        updateAutoRechargeAttemptByProviderPayment: vi.fn().mockResolvedValue(false),
+      };
+      const processor = new BillingEventProcessor(testStore(store));
+      const result = await processor.ingestBillingEvent({
+        ...event(
+          `evt_recharge_${status}`,
+          status === "succeeded"
+            ? BillingEventType.PAYMENT_SUCCEEDED
+            : BillingEventType.PAYMENT_FAILED,
+        ),
+        accountId: "account",
+        metadata: { auto_recharge_attempt_id: "attempt" },
+        payment: {
+          providerPaymentId: "pay_1",
+          amountMinor: 100,
+          taxMinor: 0,
+          currency: "USD",
+          purpose: "credit_topup",
+          status,
+          refs: { priceId: "price_1" },
+        },
+      });
+      expect(result).toEqual({
+        handled: false,
+        error: "recharge_payment_not_bound",
+      });
+      expect(store.updateAutoRechargeAttemptByProviderPayment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          expectedAttemptId: "attempt",
+          expectedUserId: "account",
+        }),
+      );
+      expect(store.completeBillingEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["account", "catalog"] as const)(
+    "does not acknowledge a paid top-up without its %s mapping",
+    async (missing) => {
+      const store = {
+        ...claimedStore(),
+        getBillingPayment: vi.fn().mockResolvedValue(null),
+        resolveCreditTopup: vi.fn().mockResolvedValue(null),
+        upsertBillingPayment: vi.fn().mockResolvedValue("payment"),
+      };
+      const processor = new BillingEventProcessor(testStore(store));
+      const result = await processor.ingestBillingEvent({
+        ...event(`evt_missing_${missing}`, BillingEventType.PAYMENT_SUCCEEDED),
+        accountId: missing === "catalog" ? "account" : undefined,
+        payment: {
+          providerPaymentId: "pay_1",
+          amountMinor: 100,
+          taxMinor: 0,
+          currency: "USD",
+          purpose: "credit_topup",
+          status: "succeeded",
+          refs: { priceId: "price_missing" },
+        },
+      });
+      expect(result).toEqual({
+        handled: false,
+        error: missing === "account" ? "account_not_found" : "topup_reference_unresolved",
+      });
+      expect(store.completeBillingEvent).not.toHaveBeenCalled();
+    },
+  );
+
   it("retries a refund arriving before its payment identifies the account", async () => {
-    const store = { ...claimedStore(), getBillingPayment: vi.fn().mockResolvedValue(null) };
+    const store = {
+      ...claimedStore(),
+      getBillingPayment: vi.fn().mockResolvedValue(null),
+    };
     const processor = new BillingEventProcessor(testStore(store));
     const result = await processor.ingestBillingEvent({
       ...event("evt_early_refund", BillingEventType.REFUND_CREATED),
@@ -183,12 +449,37 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
       },
     });
 
-    expect(result).toEqual({ handled: false, error: "billing_event_completion_rejected" });
+    expect(result).toEqual({
+      handled: false,
+      error: "billing_event_completion_rejected",
+    });
     expect(store.failBillingEvent).toHaveBeenCalledWith(
       "stripe",
       "evt_completion_rejected",
       CLAIM_TOKEN,
       "billing_event_completion_rejected",
+    );
+  });
+
+  it("fires non-payment callbacks only after the event is completed", async () => {
+    const store = claimedStore();
+    store.completeBillingEvent.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const callback = vi.fn();
+    const processor = new BillingEventProcessor(testStore(store), {
+      eventHandlers: { [BillingEventType.CUSTOMER_CREATED]: callback },
+    });
+    const customerEvent: BillingEvent = {
+      ...event("evt_customer_callback", BillingEventType.CUSTOMER_CREATED),
+      accountId: "account",
+      customer: { providerCustomerId: "cus_callback" },
+    };
+
+    expect((await processor.ingestBillingEvent(customerEvent)).handled).toBe(false);
+    expect(callback).not.toHaveBeenCalled();
+    expect((await processor.ingestBillingEvent(customerEvent)).handled).toBe(true);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(store.completeBillingEvent.mock.invocationCallOrder[1]).toBeLessThan(
+      callback.mock.invocationCallOrder[0]!,
     );
   });
 
@@ -245,6 +536,25 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
 });
 
 describe("billing diagnostic and repository boundaries", () => {
+  it("maps only the explicit atomic subscription conflict sentinel", async () => {
+    const repository = new BillingSubscriptionRepository(
+      vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: null }]),
+    );
+    await expect(
+      repository.upsert({
+        userId: "00000000-0000-0000-0000-000000000001",
+        provider: "stripe",
+        providerSubscriptionId: "sub-new",
+        offerId: "00000000-0000-0000-0000-000000000002",
+        status: "active",
+        providerUpdatedAt: "2026-08-05T00:00:00Z",
+        cancelAtPeriodEnd: false,
+      }),
+    ).rejects.toMatchObject({ details: { reason: "blocking_subscription_conflict" } });
+  });
   it("preserves absent diagnostics and removes NUL characters", () => {
     expect(optionalBoundedDiagnosticMessage(null)).toBeNull();
     expect(boundedDiagnosticMessage("  failed\0message  ")).toBe("failed\uFFFDmessage");
@@ -328,6 +638,57 @@ describe("billing diagnostic and repository boundaries", () => {
 });
 
 describe("subscription plan-change provisioning", () => {
+  it.each([true, false])(
+    "only classifies the atomic blocking-subscription conflict: %s",
+    async (blocking) => {
+      const winner = {
+        userId: "user-1",
+        provider: "stripe",
+        providerSubscriptionId: "winner",
+        status: "active" as const,
+      };
+      const conflict = new StoreError("upsert failed", {
+        details: blocking ? { reason: "blocking_subscription_conflict" } : { sqlState: "23505" },
+      });
+      const recordSubscriptionConflict = vi.fn();
+      const handlers = new BillingEventHandlers(
+        testStore({
+          getBillingSubscription: vi.fn().mockResolvedValue(null),
+          getUserSubscriptions: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([winner]),
+          resolveBillingOffer: vi
+            .fn()
+            .mockResolvedValue({ offerId: "offer", offerKey: "pro", plan: "pro" }),
+          upsertBillingSubscription: vi.fn().mockRejectedValue(conflict),
+          recordSubscriptionConflict,
+        }),
+      );
+      const handler = handlers.getHandler(BillingEventType.SUBSCRIPTION_CREATED)!;
+      const input: BillingEvent = {
+        ...event("evt_race", BillingEventType.SUBSCRIPTION_CREATED),
+        accountId: "user-1",
+        subscription: {
+          providerSubscriptionId: "loser",
+          status: "active",
+          refs: { priceId: "price" },
+        },
+      };
+      if (blocking) {
+        await expect(handler(input)).resolves.toEqual({
+          handled: false,
+          error: "subscription_conflict",
+        });
+        expect(recordSubscriptionConflict).toHaveBeenCalledWith(
+          expect.objectContaining({
+            existingSubscriptionId: "winner",
+            duplicateSubscriptionId: "loser",
+          }),
+        );
+      } else {
+        await expect(handler(input)).rejects.toBe(conflict);
+        expect(recordSubscriptionConflict).not.toHaveBeenCalled();
+      }
+    },
+  );
   it("reconciles terminal creation through the atomic entitlement boundary", async () => {
     const reconcileSubscriptionEntitlement = vi.fn().mockResolvedValue("revoked");
     const upsertBillingSubscription = vi.fn().mockResolvedValue(undefined);
@@ -470,6 +831,9 @@ describe("subscription plan-change provisioning", () => {
         intervalCount: 1,
       }),
       upsertBillingPayment: vi.fn().mockResolvedValue("payment-1"),
+      getBillingPayment: vi
+        .fn()
+        .mockResolvedValue({ status: "succeeded", providerUpdatedAt: "2026-08-05T00:00:00Z" }),
       upsertBillingSubscription: vi.fn().mockResolvedValue(undefined),
       reconcileSubscriptionEntitlement: vi.fn().mockResolvedValue("stale"),
       updateCheckoutIntent,
@@ -491,7 +855,9 @@ describe("subscription plan-change provisioning", () => {
         eventType: BillingEventType.PAYMENT_SUCCEEDED,
         occurredAt: "2026-08-05T00:00:00Z",
         accountId: "user-1",
-        metadata: { checkout_intent_id: "00000000-0000-0000-0000-000000000020" },
+        metadata: {
+          checkout_intent_id: "00000000-0000-0000-0000-000000000020",
+        },
         subscription: {
           providerSubscriptionId: "sub-stale-payment",
           status: "active",

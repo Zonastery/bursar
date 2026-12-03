@@ -37,6 +37,7 @@ class CheckoutIntentCreate(_BillingContract):
     checkout_kind: Literal["subscription", "credit_topup"]
     product_key: str
     request_digest: str
+    provider_customer_id: str | None = None
     expires_at: str
     region: str | None = None
     expected_revision_id: str | None = None
@@ -46,6 +47,8 @@ class CheckoutIntentUpdate(_BillingContract):
     status: Literal["open", "completed", "failed", "expired"] | None = None
     provider_session_id: str | None = None
     checkout_url: str | None = None
+    expected_provider: str | None = None
+    expected_account_id: str | None = None
 
 
 class BillingSubscriptionChangeUpdate(_BillingContract):
@@ -64,6 +67,7 @@ class BillingSubscriptionConflictCreate(_BillingContract):
 
 
 class BillingPaymentUpsert(_BillingContract):
+    billing_event_id: str | None = None
     provider: str
     provider_payment_id: str
     provider_invoice_id: str | None = None

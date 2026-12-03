@@ -126,6 +126,9 @@ export class BillingEventHandlers {
         this.financial,
       ),
       [BillingEventType.PAYMENT_FAILED]: this.financial.handlePaymentFailed.bind(this.financial),
+      [BillingEventType.INVOICE_PAYMENT_FAILED]: this.financial.handlePaymentFailed.bind(
+        this.financial,
+      ),
       [BillingEventType.REFUND_CREATED]: this.financial.handleRefundCreated.bind(this.financial),
       [BillingEventType.REFUND_UPDATED]: this.financial.handleRefundCreated.bind(this.financial),
       [BillingEventType.REFUND_FAILED]: this.financial.handleRefundCreated.bind(this.financial),
@@ -140,6 +143,10 @@ export class BillingEventHandlers {
     return this.handlerMap[eventType];
   }
 
+  async recordStaleInvoicePayment(event: BillingEvent): Promise<BillingEventResult> {
+    return this.financial.recordStaleInvoicePayment(event);
+  }
+
   invalidateOfferCache(): void {
     this.offerCache.clear();
   }
@@ -150,7 +157,12 @@ export class BillingEventHandlers {
   ): Promise<void> {
     const intentId = z.string().safeParse(event.metadata?.checkout_intent_id).data;
     if (!intentId) return;
-    await this.store.updateCheckoutIntent(intentId, { status });
+    const accountId = await this.resolveAccountId(event);
+    if (!accountId) throw new Error("checkout_intent_account_unresolved");
+    await this.store.updateCheckoutIntent(intentId, {
+      status,
+      expectedOwner: { provider: event.provider, accountId },
+    });
   }
 
   /**
@@ -287,6 +299,7 @@ export class BillingEventHandlers {
     const status = overrides?.status ?? sub.status ?? existing?.status ?? "incomplete";
     return {
       userId,
+      billingEventId: event.billingEventId ?? null,
       provider: event.provider,
       providerSubscriptionId: sub.providerSubscriptionId,
       providerCustomerId:
@@ -566,12 +579,14 @@ export class BillingEventHandlers {
     const subscriptionId = event.subscription.providerSubscriptionId;
     const existing = await this.getExistingSubscription(event);
     const blockingStatuses = new Set(["active", "trialing", "past_due", "incomplete"]);
-    const existingForProvider = (await this.store.getUserSubscriptions(uid)).find(
-      (candidate) =>
-        candidate.provider === event.provider &&
-        candidate.providerSubscriptionId !== subscriptionId &&
-        blockingStatuses.has(candidate.status ?? ""),
-    );
+    const existingForProvider =
+      blockingStatuses.has(event.subscription.status ?? "incomplete") &&
+      (await this.store.getUserSubscriptions(uid)).find(
+        (candidate) =>
+          candidate.provider === event.provider &&
+          candidate.providerSubscriptionId !== subscriptionId &&
+          blockingStatuses.has(candidate.status ?? ""),
+      );
     if (existingForProvider) {
       await this.store.recordSubscriptionConflict({
         userId: uid,
@@ -609,11 +624,13 @@ export class BillingEventHandlers {
       });
       await this.store.upsertBillingSubscription(subscriptionState);
     } catch (error) {
-      // The partial unique index is the final arbiter under concurrent
-      // webhooks. Convert its race loser into the same manual-review path as
-      // the preflight check instead of retrying a permanently invalid event.
-      const code = z.object({ code: z.string().optional() }).safeParse(error).data?.code;
-      if (code !== "23505") throw error;
+      // The store serializes the account and identifies only the blocking
+      // subscription conflict. Other uniqueness failures remain errors.
+      if (
+        !(error instanceof StoreError) ||
+        error.details?.reason !== "blocking_subscription_conflict"
+      )
+        throw error;
       const concurrent = (await this.store.getUserSubscriptions(uid)).find(
         (candidate) =>
           candidate.provider === event.provider &&

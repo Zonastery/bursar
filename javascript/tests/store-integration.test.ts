@@ -362,6 +362,28 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   }, 60_000);
   afterAll(async () => pool.end());
 
+  it("rejects negative amounts before six-decimal rounding", async () => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT bursar.bind_tenant_context($1::uuid, 'test')", [TEST_TENANT_ID]);
+      const statements = [
+        "SELECT error_code FROM bursar.create_lease($1::uuid, 'chat', -0.0000001, 'negative-lease')",
+        "SELECT error_code FROM bursar.settle_lease($1::uuid, $2::uuid, -0.0000001, 'negative-settlement')",
+        "SELECT error_code FROM bursar.charge_usage_for_operation($1::uuid, 'chat', -0.0000001, 'negative-charge')",
+        "SELECT error_code FROM bursar.record_usage($1::uuid, 'chat', -0.0000001, 'negative-record')",
+        "SELECT error_code FROM bursar.create_team($1::uuid, 'negative team', 'negative-team', -0.0000001)",
+      ];
+      for (const sql of statements) {
+        const params = sql.includes("$2") ? [USER_ID, USER_ID] : [USER_ID];
+        expect((await client.query(sql, params)).rows[0]?.error_code).toBe("invalid_request");
+      }
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
   it("finds charge and lease receipts by subject and key", async () => {
     const service = new CreditsService(receiptStore);
     await service.publishAndActivateCatalog(CONFIG);
@@ -417,7 +439,9 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       type: "purchase",
       idempotencyKey: "lifetime-limit:first",
     });
-    await service.deductCredits(user, amount, { idempotencyKey: "lifetime-limit:spend" });
+    await service.deductCredits(user, amount, {
+      idempotencyKey: "lifetime-limit:spend",
+    });
     const later = await service.addCredits(user, new Decimal("0.000001"), {
       type: "purchase",
       idempotencyKey: "lifetime-limit:later",
@@ -766,7 +790,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
        WHERE account.subject_id = $1::uuid`,
       [USER_ID],
     );
-    expect(migratedSource.rows[0]).toMatchObject({ source_type: "migration", source_id: null });
+    expect(migratedSource.rows[0]).toMatchObject({
+      source_type: "migration",
+      source_id: null,
+    });
   });
 
   it("maps durable usage into financial reporting views", async () => {
@@ -1153,14 +1180,20 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const replay = await store.deductWithAllowance(assigned, new Decimal(1), {
       operation: "completion",
       idempotencyKey: "stale-assigned",
-      expectedPricing: { planId: oldPlan.planId, catalogVersion: oldPlan.catalogVersion! },
+      expectedPricing: {
+        planId: oldPlan.planId,
+        catalogVersion: oldPlan.catalogVersion!,
+      },
     });
     expect(replay.idempotent).toBe(true);
     expect(replay.usageChargeId).toBe(retry.usageChargeId);
     const conflict = await store.deductWithAllowance(assigned, new Decimal(2), {
       operation: "completion",
       idempotencyKey: "stale-assigned",
-      expectedPricing: { planId: oldPlan.planId, catalogVersion: oldPlan.catalogVersion! },
+      expectedPricing: {
+        planId: oldPlan.planId,
+        catalogVersion: oldPlan.catalogVersion!,
+      },
     });
     expect(conflict.error).toBe("idempotency_conflict");
 
@@ -1207,23 +1240,35 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     expect(planlessRetry.error).toBeNull();
     const recorded = await store.recordUsage(planless, "completion", new Decimal(2), {
       idempotencyKey: "planless-record-provenance",
-      expectedPricing: { planId: null, catalogVersion: currentCatalog!.version },
+      expectedPricing: {
+        planId: null,
+        catalogVersion: currentCatalog!.version,
+      },
     });
     expect(recorded.error).toBeNull();
     const recordReplay = await store.recordUsage(planless, "completion", new Decimal(2), {
       idempotencyKey: "planless-record-provenance",
-      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+      expectedPricing: {
+        planId: null,
+        catalogVersion: oldCatalog!.version,
+      },
     });
     expect(recordReplay.idempotent).toBe(true);
     const recordConflict = await store.recordUsage(planless, "completion", new Decimal(3), {
       idempotencyKey: "planless-record-provenance",
-      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+      expectedPricing: {
+        planId: null,
+        catalogVersion: oldCatalog!.version,
+      },
     });
     expect(recordConflict.error).toBe("idempotency_conflict");
     const planlessReplay = await store.deductWithAllowance(planless, new Decimal(1), {
       operation: "completion",
       idempotencyKey: "stale-planless",
-      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+      expectedPricing: {
+        planId: null,
+        catalogVersion: oldCatalog!.version,
+      },
     });
     expect(planlessReplay.idempotent).toBe(true);
     const receipts = await pool.query(
@@ -1235,7 +1280,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const planlessConflict = await store.deductWithAllowance(planless, new Decimal(2), {
       operation: "completion",
       idempotencyKey: "stale-planless",
-      expectedPricing: { planId: null, catalogVersion: oldCatalog!.version },
+      expectedPricing: {
+        planId: null,
+        catalogVersion: oldCatalog!.version,
+      },
     });
     expect(planlessConflict.error).toBe("idempotency_conflict");
     const unguarded = await store.recordUsage(planless, "completion", new Decimal(2), {
@@ -1269,7 +1317,9 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       dimensions: {},
     };
     try {
-      const result = await service.deduct(userId, metrics, { idempotencyKey: "stale-public" });
+      const result = await service.deduct(userId, metrics, {
+        idempotencyKey: "stale-public",
+      });
       expect(result.error).toBeNull();
       expect(result.balanceAfter?.toString()).toBe("19");
       expect(calls).toBe(2);
@@ -1680,7 +1730,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       ttlSeconds: 60,
       floor: new Decimal(0),
     });
-    expect(expiredReplay).toMatchObject({ leaseId: null, error: "expired_lease" });
+    expect(expiredReplay).toMatchObject({
+      leaseId: null,
+      error: "expired_lease",
+    });
     await expect(
       service.reserve(userId, new Decimal("3"), {
         idempotencyKey: "lease-expiry-reserve",
@@ -1926,7 +1979,11 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
         service.deductTeam(
           team.teamId,
           USER_ID,
-          { operation: "free_export", measures: { calls: 1 }, dimensions: {} },
+          {
+            operation: "free_export",
+            measures: { calls: 1 },
+            dimensions: {},
+          },
           { idempotencyKey: "team:quote:twice" },
         ),
       ).rejects.toBeInstanceOf(StaleQuoteError);
@@ -2082,6 +2139,155 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       dryRun: false,
       expiredCount: 1,
     });
+  });
+
+  it("serializes rolling quota publication against retention changes", async () => {
+    const publication = await pool.connect();
+    const maintenance = await pool.connect();
+    const rollingConfig = {
+      ...CONFIG,
+      plans: {
+        ...CONFIG.plans,
+        pro: {
+          ...CONFIG.plans.pro,
+          quotas: {
+            input_budget: {
+              ...CONFIG.plans.pro.quotas.input_budget,
+              window: { type: "rolling", duration: { unit: "day", count: 30 } },
+            },
+          },
+        },
+      },
+    } satisfies BursarConfigData;
+    try {
+      // Retention first: an in-flight configuration excludes quota writers,
+      // and publication validates against the newly committed horizon.
+      await maintenance.query("BEGIN");
+      await maintenance.query(
+        "SELECT bursar.configure_storage(p_quota_event_retention_days => 44)",
+      );
+      await publication.query("BEGIN");
+      const sharedLock = await publication.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('bursar.quota.retention', 0)) AS acquired",
+      );
+      expect(sharedLock.rows[0]?.acquired).toBe(false);
+      await publication.query("ROLLBACK");
+      await maintenance.query("COMMIT");
+      await publication.query("BEGIN");
+      await publication.query("SELECT set_config('bursar.tenant_id', $1, true)", [TEST_TENANT_ID]);
+      await publication.query("SELECT set_config('bursar.provider_environment', 'test', true)");
+      await expect(
+        publication.query(
+          "SELECT * FROM bursar.publish_and_activate_catalog(1, $1::jsonb, 'retention-too-short', false)",
+          [JSON.stringify(rollingConfig)],
+        ),
+      ).rejects.toThrow("rolling quota exceeds configured event retention horizon");
+      await publication.query("ROLLBACK");
+      await maintenance.query(
+        "SELECT bursar.configure_storage(p_quota_event_retention_days => 45)",
+      );
+
+      // Publication first: retain its shared lock until commit.
+      await publication.query("BEGIN");
+      await publication.query("SELECT set_config('bursar.tenant_id', $1, true)", [TEST_TENANT_ID]);
+      await publication.query("SELECT set_config('bursar.provider_environment', 'test', true)");
+      await publication.query(
+        "SELECT * FROM bursar.publish_and_activate_catalog(1, $1::jsonb, 'retention-race', false)",
+        [JSON.stringify(rollingConfig)],
+      );
+      await maintenance.query("BEGIN");
+      const lock = await maintenance.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('bursar.quota.retention', 0)) AS acquired",
+      );
+      expect(lock.rows[0]?.acquired).toBe(false);
+      await maintenance.query("ROLLBACK");
+      await publication.query("COMMIT");
+      await expect(
+        maintenance.query("SELECT bursar.configure_storage(p_quota_event_retention_days => 20)"),
+      ).rejects.toThrow("configured quota retention is shorter");
+      for (const isolation of ["REPEATABLE READ", "SERIALIZABLE"]) {
+        await maintenance.query(`BEGIN ISOLATION LEVEL ${isolation}`);
+        await expect(maintenance.query("SELECT bursar.configure_storage()")).rejects.toThrow(
+          "requires read committed isolation",
+        );
+        await maintenance.query("ROLLBACK");
+        const differentQuota = structuredClone(rollingConfig);
+        differentQuota.plans.pro.quotas.input_budget.window.duration.count = 31;
+        await publication.query(`BEGIN ISOLATION LEVEL ${isolation}`);
+        await publication.query("SELECT set_config('bursar.tenant_id', $1, true)", [
+          TEST_TENANT_ID,
+        ]);
+        await publication.query("SELECT set_config('bursar.provider_environment', 'test', true)");
+        await expect(
+          publication.query(
+            "SELECT * FROM bursar.publish_and_activate_catalog(1, $1::jsonb, 'unsupported-isolation', false)",
+            [JSON.stringify(differentQuota)],
+          ),
+        ).rejects.toThrow("requires read committed isolation");
+        await publication.query("ROLLBACK");
+      }
+    } finally {
+      await publication.query("ROLLBACK");
+      await maintenance.query("ROLLBACK");
+      publication.release();
+      maintenance.release();
+    }
+  });
+
+  it("publishes matching string feature defaults and rejects mismatches", async () => {
+    const config = {
+      ...CONFIG,
+      entitlements: {
+        features: {
+          ...CONFIG.entitlements.features,
+          support_tier: { type: "string", default: "standard", pattern: "^(standard|priority)$" },
+        },
+      },
+    } satisfies BursarConfigData;
+    await expect(store.publishCatalogDraft(config, "matching feature default")).resolves.toEqual(
+      expect.any(String),
+    );
+    const invalid = {
+      ...config,
+      entitlements: {
+        features: {
+          ...config.entitlements.features,
+          support_tier: { ...config.entitlements.features.support_tier, default: "unknown" },
+        },
+      },
+    };
+    await expect(store.publishCatalogDraft(invalid)).rejects.toThrow(
+      /support_tier\.default.*pattern/,
+    );
+  });
+
+  it("revokes restored credits on a later operation revocation", async () => {
+    const service = new CreditsService(store);
+    const userId = randomUUID();
+    await service.publishAndActivateCatalog(CONFIG);
+    await service.addCredits(userId, new Decimal(8), {
+      type: "purchase",
+      idempotencyKey: "revocation-restoration-grant",
+    });
+    const debit = await service.deductCredits(userId, new Decimal(4), {
+      idempotencyKey: "revocation-restoration-debit",
+    });
+    const initial = await Promise.all([
+      service.revokeCreditsByEntryType(userId, "purchase"),
+      service.revokeCreditsByEntryType(userId, "purchase"),
+    ]);
+    expect(
+      initial.reduce((sum, result) => sum.plus(result.revoked), new Decimal(0)).toString(),
+    ).toBe("4");
+    await service.refundCredits(debit.entryId, {
+      idempotencyKey: "revocation-restoration-refund",
+    });
+    const restored = await service.revokeCreditsByEntryType(userId, "purchase");
+    expect(restored.revoked.toString()).toBe("4");
+    expect(restored.balanceAfter.toString()).toBe("0");
+    const retry = await service.revokeCreditsByEntryType(userId, "purchase");
+    expect(retry.revoked.toString()).toBe("0");
+    expect(retry.balanceAfter.toString()).toBe("0");
   });
 
   it("keeps credit events observable while post-commit and team failures stay isolated", async () => {

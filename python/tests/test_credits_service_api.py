@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -80,6 +82,26 @@ def test_service_options_reject_unsafe_financial_and_concurrency_values() -> Non
     assert options.overdraft_floor == Decimal("-10.25")
     assert options.low_balance is not None
     assert options.low_balance.thresholds == [Decimal("10"), Decimal("2.5")]
+
+
+def test_string_feature_default_must_match_pattern() -> None:
+    from bursar.config.types import StringFeature
+
+    assert StringFeature(type="string", default="gpt-4", pattern="^gpt-").default == "gpt-4"
+    with pytest.raises(ValueError, match="default does not match pattern"):
+        StringFeature(type="string", default="other", pattern="^gpt-")
+
+
+def test_constructor_is_a_valid_pricing_operation() -> None:
+    from copy import deepcopy
+
+    config = deepcopy(CONFIG)
+    pricing = config["pricing"]
+    pricing["operations"]["constructor"] = pricing["operations"].pop("completion")
+    operations = pricing["rate_cards"]["standard"]["operations"]
+    operations["constructor"] = operations.pop("completion")
+    result = PricingEngine.from_dict(config).calculate(UsageMetrics(operation="constructor", measures={"tokens": 1}))
+    assert result.total == 1
 
 
 def test_catalog_is_installed_only_after_publication_succeeds() -> None:
@@ -411,6 +433,103 @@ def test_planless_pricing_snapshot_reuses_catalog_and_refreshes_after_stale_quot
     assert store.get_user_plan.call_count == 3
 
 
+def test_invalidation_refreshes_planless_catalog_even_with_zero_ttl() -> None:
+    from bursar.credits.types import CatalogRevision
+
+    store = SimpleNamespace(
+        get_user_plan=MagicMock(return_value=SimpleNamespace(plan_id=None, catalog_version=None)),
+        get_active_catalog=MagicMock(
+            side_effect=[
+                CatalogRevision(id="one", version=1, config=CONFIG),
+                CatalogRevision(id="two", version=2, config=CONFIG),
+            ]
+        ),
+    )
+    service = CreditsService(store=cast(Any, store), options=CreditsServiceOptions(catalog_cache_ttl_ms=0))
+    assert service._pricing_snapshot("user")[2] == 1
+    service.invalidate_catalog()
+    assert service._pricing_snapshot("user")[2] == 2
+
+
+def test_zero_ttl_concurrent_invalidated_refreshes_coalesce() -> None:
+    from bursar.credits.types import CatalogRevision
+
+    entered, release = Event(), Event()
+
+    def fetch() -> CatalogRevision:
+        entered.set()
+        assert release.wait(5)
+        return CatalogRevision(id="one", version=1, config=CONFIG)
+
+    store = SimpleNamespace(get_active_catalog=MagicMock(side_effect=fetch))
+    service = CreditsService(
+        store=cast(Any, store),
+        engine=PricingEngine.from_dict(CONFIG),
+        options=CreditsServiceOptions(catalog_cache_ttl_ms=0),
+    )
+    service.invalidate_catalog()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(service.refresh_catalog_if_stale)
+        assert entered.wait(5)
+        second = executor.submit(service.refresh_catalog_if_stale)
+        release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    store.get_active_catalog.assert_called_once()
+
+
+def test_low_balance_uses_actual_crossings_not_cached_user_state() -> None:
+    callback = MagicMock()
+    service = CreditsService(
+        store=cast(Any, SimpleNamespace()),
+        options=CreditsServiceOptions(low_balance=LowBalanceConfig(thresholds=[5, 10], on_trigger=callback)),
+    )
+    service._emit_low_balance("user", Decimal(20), Decimal(4))
+    service._emit_low_balance("user", Decimal(4), Decimal(3))
+    service._emit_low_balance("user", Decimal(12), Decimal(8))
+    assert [call.args[0].data["threshold"] for call in callback.call_args_list] == [Decimal(5), Decimal(10)]
+
+
+def test_team_and_revocation_crossings_skip_replays() -> None:
+    from bursar.credits.types import RevokeCreditsResult, TeamDeductionResult
+
+    callback = MagicMock()
+    team = TeamDeductionResult(
+        entry_id="entry",
+        team_id="team",
+        user_id="user",
+        amount=Decimal(3),
+        team_balance_after=Decimal(4),
+        idempotent=False,
+    )
+    store = SimpleNamespace(
+        deduct_team=MagicMock(side_effect=[team, team.model_copy(update={"idempotent": True})]),
+        revoke_credits_by_entry_type=MagicMock(
+            return_value=RevokeCreditsResult(
+                user_id="user", entry_type="grant", revoked=Decimal(3), balance_after=Decimal(4)
+            )
+        ),
+    )
+    service = CreditsService(
+        store=cast(Any, store),
+        options=CreditsServiceOptions(low_balance=LowBalanceConfig(thresholds=[5], on_trigger=callback)),
+    )
+    service._pricing_snapshot = MagicMock(
+        return_value=(  # type: ignore[method-assign]
+            SimpleNamespace(rate_card="standard", plan_id=None),
+            PricingEngine.from_dict(CONFIG),
+            None,
+        )
+    )
+    metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
+    service.deduct_team("team", "user", metrics, idempotency_key="team-key")
+    service.deduct_team("team", "user", metrics, idempotency_key="team-key")
+    service.revoke_credits_by_entry_type("user", "grant")
+    assert len(callback.call_args_list) == 2
+    assert callback.call_args_list[0].args[0].data["team_id"] == "team"
+    assert "team_id" not in callback.call_args_list[1].args[0].data
+
+
 def test_historical_catalog_cache_is_bounded() -> None:
     from bursar.credits.types import CatalogRevision
 
@@ -540,6 +659,9 @@ def test_metadata_aliases_coalesce_and_reject_conflicts() -> None:
 def test_failed_quota_poll_does_not_fail_committed_operation() -> None:
     store = SimpleNamespace(list_quota_events=MagicMock(side_effect=RuntimeError("quota service unavailable")))
     service = _service(store)
+    service._emit_quota_events("user", "receipt")
+    store.list_quota_events.assert_not_called()
+    service._emitter = MagicMock()
     service._emit_quota_events("user", "receipt")
     store.list_quota_events.assert_called_once()
 

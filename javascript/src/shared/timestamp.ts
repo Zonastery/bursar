@@ -12,3 +12,15 @@ export function utcTimestamp(value: string): string {
   const fraction = match[2] ?? "";
   return `${parsed.toISOString().slice(0, 19)}.${fraction.padEnd(fraction.length > 3 ? 6 : 3, "0")}Z`;
 }
+
+/** Compare provider instants at PostgreSQL's microsecond precision. */
+export function compareTimestamps(left: string, right: string): number {
+  const comparable = (value: string) =>
+    utcTimestamp(value).replace(
+      /\.(\d+)Z$/,
+      (_, fraction: string) => `.${fraction.padEnd(6, "0")}Z`,
+    );
+  const a = comparable(left);
+  const b = comparable(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}

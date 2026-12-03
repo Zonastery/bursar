@@ -573,12 +573,25 @@ BEGIN
       AND subscription.subject_id = p_subject_id
       AND subscription.provider_environment = v_environment
       AND subscription.status = p_expected_status
-      AND subscription.provider_updated_at IS NOT DISTINCT FROM
-          p_expected_provider_updated_at;
+      AND (
+          subscription.provider_updated_at IS NOT DISTINCT FROM
+              p_expected_provider_updated_at
+          OR (
+              subscription.provider_updated_at > p_expected_provider_updated_at
+              AND p_expected_status = 'active'
+              AND bursar.is_settled_subscription_receipt(
+                  p_subscription_id, p_billing_event_id
+              )
+          )
+      );
 
     IF NOT FOUND THEN
         RETURN 'stale';
     END IF;
+
+    -- A late settled receipt retains the newer failure timestamp as its
+    -- watermark; reconcile against the version actually persisted above.
+    p_expected_provider_updated_at := v_subscription.provider_updated_at;
 
     IF p_apply_entitlement
        AND p_expected_status IN ('active', 'trialing')
@@ -635,7 +648,13 @@ BEGIN
         IF v_subscription.entitlement_billing_event_id = p_billing_event_id THEN
             RETURN v_subscription.entitlement_reconciliation_outcome;
         END IF;
-        RETURN 'stale';
+        IF p_expected_status <> 'active'
+           OR NOT bursar.is_settled_subscription_receipt(
+               p_subscription_id, p_billing_event_id
+           )
+        THEN
+            RETURN 'stale';
+        END IF;
     END IF;
 
     IF v_subscription.entitlement_provider_updated_at IS NOT NULL
@@ -1723,13 +1742,15 @@ CREATE FUNCTION bursar.open_subscription_change(
     p_effective_at timestamptz,
     p_effective_behavior text,
     p_idempotency_key text,
-    p_proration_behavior text DEFAULT 'provider_default',
-    p_region text DEFAULT NULL
+    p_proration_behavior text,
+    p_region text,
+    p_quote_fingerprint text
 )
 RETURNS TABLE (
     change_id bigint,
     state text,
-    error_code text
+    error_code text,
+    created boolean
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -1747,6 +1768,7 @@ BEGIN
        OR p_effective_behavior IS NULL
        OR p_effective_behavior NOT IN ('immediate', 'renewal')
        OR (p_region IS NOT NULL AND (octet_length(p_region) > 16 OR upper(btrim(p_region)) !~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$'))
+       OR (p_quote_fingerprint IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_quote_fingerprint, 255))
        OR p_proration_behavior IS NULL
        OR p_proration_behavior NOT IN (
            'provider_default',
@@ -1754,7 +1776,7 @@ BEGIN
            'none'
        )
     THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_request';
+        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_request', false;
         RETURN;
     END IF;
 
@@ -1765,7 +1787,7 @@ BEGIN
     FOR UPDATE;
 
     IF NOT FOUND THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'missing_subscription';
+        RETURN QUERY SELECT NULL::bigint, NULL::text, 'missing_subscription', false;
         RETURN;
     END IF;
 
@@ -1777,19 +1799,20 @@ BEGIN
     FOR UPDATE;
 
     IF FOUND THEN
-        IF change_row.from_offer_id <> subscription_row.offer_id
-           OR change_row.to_offer_id <> p_to_offer_id
+        IF change_row.to_offer_id <> p_to_offer_id
            OR change_row.region IS DISTINCT FROM upper(btrim(p_region))
-           OR change_row.effective_at IS DISTINCT FROM p_effective_at
-           OR change_row.effective_behavior <> p_effective_behavior
-           OR change_row.proration_behavior <>
-              p_proration_behavior
+           OR change_row.quote_fingerprint IS DISTINCT FROM p_quote_fingerprint
+           OR (p_quote_fingerprint IS NULL AND (
+               change_row.effective_at IS DISTINCT FROM p_effective_at
+               OR change_row.effective_behavior <> p_effective_behavior
+               OR change_row.proration_behavior <> p_proration_behavior
+           ))
         THEN
             RETURN QUERY
-            SELECT NULL::bigint, NULL::text, 'idempotency_conflict';
+            SELECT NULL::bigint, NULL::text, 'idempotency_conflict', false;
         ELSE
             RETURN QUERY
-            SELECT change_row.id, change_row.state, NULL::text;
+            SELECT change_row.id, change_row.state, NULL::text, false;
         END IF;
         RETURN;
     END IF;
@@ -1803,12 +1826,12 @@ BEGIN
     WHERE offer.id = p_to_offer_id;
 
     IF NOT FOUND OR subscription_row.offer_id = p_to_offer_id THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_target_offer';
+        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_target_offer', false;
         RETURN;
     END IF;
 
     IF NOT bursar.offer_is_available(target_offer.availability, p_region) THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'offer_unavailable';
+        RETURN QUERY SELECT NULL::bigint, NULL::text, 'offer_unavailable', false;
         RETURN;
     END IF;
 
@@ -1819,7 +1842,7 @@ BEGIN
           AND billing_subscription_changes.state IN ('awaiting_payment', 'scheduled')
     )
     THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'open_change_exists';
+        RETURN QUERY SELECT NULL::bigint, NULL::text, 'open_change_exists', false;
         RETURN;
     END IF;
 
@@ -1834,7 +1857,9 @@ BEGIN
         effective_behavior,
         proration_behavior,
         idempotency_key,
-        region
+        region,
+        quote_fingerprint,
+        error_message
     )
     VALUES (
         p_subscription_id,
@@ -1850,11 +1875,13 @@ BEGIN
         p_effective_behavior,
         p_proration_behavior,
         p_idempotency_key,
-        upper(btrim(p_region))
+        upper(btrim(p_region)),
+        p_quote_fingerprint,
+        CASE WHEN p_quote_fingerprint IS NOT NULL THEN 'provider_outcome_unknown' ELSE NULL END
     )
     RETURNING * INTO change_row;
 
-    RETURN QUERY SELECT change_row.id, change_row.state, NULL::text;
+    RETURN QUERY SELECT change_row.id, change_row.state, NULL::text, true;
 END
 $$;
 
@@ -1932,7 +1959,10 @@ BEGIN
             ),
             error_message = CASE
                 WHEN p_state = 'failed'
+                     OR (p_state IN ('awaiting_payment', 'scheduled')
+                         AND v_error_message = 'provider_outcome_unknown')
                     THEN COALESCE(v_error_message, error_message)
+                WHEN p_state IN ('awaiting_payment', 'scheduled') AND v_error_message IS NULL THEN NULL
                 ELSE error_message
             END
         WHERE id = p_change_id;
@@ -1999,6 +2029,8 @@ BEGIN
         error_message = CASE
             WHEN p_state = 'failed'
                 THEN COALESCE(v_error_message, error_message)
+            WHEN p_state IN ('applied', 'canceled') OR (p_state IN ('awaiting_payment', 'scheduled') AND v_error_message IS NULL) THEN NULL
+            WHEN p_state IN ('awaiting_payment', 'scheduled') AND v_error_message = 'provider_outcome_unknown' THEN v_error_message
             ELSE error_message
         END
     WHERE id = p_change_id;

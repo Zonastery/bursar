@@ -560,11 +560,14 @@ func (p *Provider) ChargeSavedPaymentMethod(ctx context.Context, params bursar.S
 // Dodo payment. Dodo's invoice retrieval endpoint returns PDF bytes and
 // requires API authentication, so this URL-valued contract uses the hosted
 // invoice URL from the payment response.
-func (p *Provider) GetInvoiceURL(ctx context.Context, paymentID string) (string, error) {
+func (p *Provider) GetInvoiceURL(ctx context.Context, ref bursar.InvoiceReference) (string, error) {
 	if p == nil || p.client == nil || p.client.Payments == nil {
 		return "", dodoUninitializedError()
 	}
-	paymentID, err := requireDodoInputText(paymentID, "Dodo payment ID")
+	if ref.ProviderPaymentID == "" {
+		return "", nil
+	}
+	paymentID, err := requireDodoInputText(ref.ProviderPaymentID, "Dodo payment ID")
 	if err != nil {
 		return "", err
 	}
@@ -616,7 +619,7 @@ func (p *Provider) ChangePlan(ctx context.Context, request bursar.ProviderPlanCh
 	}
 	if _, err := p.client.Subscriptions.ChangePlan(ctx, subscriptionID, dodopayments.SubscriptionChangePlanParams{
 		UpdateSubscriptionPlanReq: body,
-	}, dodoIdempotencyOption(request.IdempotencyKey)); err != nil {
+	}, dodoIdempotencyOption(request.IdempotencyKey), option.WithMaxRetries(0)); err != nil {
 		return bursar.ProviderPlanChangeResult{}, dodoRequestError("change plan", err, true)
 	}
 	return bursar.ProviderPlanChangeResult{}, nil
@@ -657,7 +660,14 @@ func (p *Provider) HandleWebhook(_ context.Context, request bursar.WebhookReques
 		if resourceErr != nil {
 			return bursar.WebhookResult{}, resourceErr
 		}
-		eventID = dodoCanonicalEventID(string(verified.Type), resourceID, verified.Timestamp)
+		instant, exact, _ := dodoSourceIdentity(verified.Timestamp, request.RawBody)
+		eventID = dodoCanonicalEventID(string(verified.Type), resourceID, instant)
+		if exact != "" {
+			eventID = "dodo:" + string(verified.Type) + ":" + resourceID + ":" + exact
+		}
+		if len(eventID) > 255 {
+			return bursar.WebhookResult{}, dodoWebhookMappingError("Dodo webhook event ID exceeds 255 bytes")
+		}
 	}
 	return bursar.WebhookResult{
 		Received:  true,

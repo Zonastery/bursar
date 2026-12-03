@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
-	stripego "github.com/stripe/stripe-go/v84"
+	stripego "github.com/stripe/stripe-go/v87"
 )
 
 type stripeFixture struct {
@@ -189,7 +189,7 @@ func TestStripeProviderRealWorldHTTPFlows(t *testing.T) {
 	if err != nil || result.ProviderPaymentID != "pi_1" || result.Status != bursar.SavedPaymentChargeSucceeded || result.AmountMinor == nil || *result.AmountMinor != 2000 {
 		t.Fatalf("charge = %#v, err = %v", result, err)
 	}
-	if got, err := provider.GetInvoiceURL(ctx, "in_1"); err != nil || got == "" {
+	if got, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: "in_1"}); err != nil || got == "" {
 		t.Fatalf("invoice URL = %q, err = %v", got, err)
 	}
 	plan := bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub_1", ProductID: "price_1", Quantity: 1, IdempotencyKey: "plan-1", EffectiveAt: "immediately"}
@@ -221,6 +221,22 @@ func TestStripeProviderRealWorldHTTPFlows(t *testing.T) {
 	}
 }
 
+func TestStripeInvoiceReferenceUsesInvoiceID(t *testing.T) {
+	fixture := &stripeFixture{}
+	provider := newStripeFixtureProvider(t, fixture)
+	if _, err := provider.GetInvoiceURL(t.Context(), bursar.InvoiceReference{ProviderInvoiceID: "in_1", ProviderPaymentID: "pi_distinct"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := provider.GetInvoiceURL(t.Context(), bursar.InvoiceReference{ProviderPaymentID: "pi_distinct"}); err != nil || got != "" {
+		t.Fatalf("missing invoice reference = %q, %v", got, err)
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if len(fixture.requests) != 1 || fixture.requests[0] != "GET /v1/invoices/in_1" {
+		t.Fatalf("requests = %v", fixture.requests)
+	}
+}
+
 func TestStripeProviderValidationAndResponseErrors(t *testing.T) {
 	provider := newStripeFixtureProvider(t, &stripeFixture{})
 	ctx := t.Context()
@@ -230,7 +246,10 @@ func TestStripeProviderValidationAndResponseErrors(t *testing.T) {
 			return err
 		},
 		func() error { _, err := provider.GetCheckoutSessionStatus(ctx, ""); return err },
-		func() error { _, err := provider.GetInvoiceURL(ctx, ""); return err },
+		func() error {
+			_, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: " "})
+			return err
+		},
 		func() error { _, err := provider.CreateCustomerPortalSession(ctx, "", "return"); return err },
 		func() error { _, err := provider.CreateCustomerPortalSession(ctx, "cus", ""); return err },
 		func() error {
@@ -299,7 +318,7 @@ func TestStripeProviderValidationAndResponseErrors(t *testing.T) {
 	if nilProvider.ProviderEnvironment() != "" {
 		t.Fatal("nil provider environment should be empty")
 	}
-	if _, err := nilProvider.GetInvoiceURL(ctx, "invoice"); err == nil {
+	if _, err := nilProvider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: "invoice"}); err == nil {
 		t.Fatal("expected nil invoice error")
 	}
 	if _, err := nilProvider.GetCheckoutSessionStatus(ctx, "session"); err == nil {
@@ -383,7 +402,7 @@ func TestStripeProviderMapsOfficialClientFailures(t *testing.T) {
 			if _, err := provider.ChargeSavedPaymentMethod(ctx, params); err == nil {
 				t.Fatal("expected saved payment charge failure")
 			}
-			if _, err := provider.GetInvoiceURL(ctx, "invoice"); err == nil {
+			if _, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: "invoice"}); err == nil {
 				t.Fatal("expected invoice failure")
 			}
 			plan := bursar.ProviderPlanChangeRequest{ProviderSubscriptionID: "sub", ProductID: "price", Quantity: 1, IdempotencyKey: "plan"}
@@ -417,8 +436,10 @@ func TestStripeProviderRejectsMalformedScheduleResponses(t *testing.T) {
 	} {
 		fixture := &stripeFixture{scheduleResponse: response}
 		provider := newStripeFixtureProvider(t, fixture)
-		if _, err := provider.ChangePlan(ctx, plan); err == nil {
-			t.Fatalf("expected malformed schedule response to fail: %s", response)
+		_, err := provider.ChangePlan(ctx, plan)
+		typed, ok := bursar.AsBursarError(err)
+		if !ok || !typed.Indeterminate {
+			t.Fatalf("created schedule failure must remain indeterminate: response=%s error=%v", response, err)
 		}
 	}
 }

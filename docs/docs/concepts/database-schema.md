@@ -121,6 +121,7 @@ erDiagram
         bytea request_digest
         text status
         text provider_session_id
+        text provider_customer_id
         text checkout_url
         timestamp_with_time_zone expires_at
         timestamp_with_time_zone created_at
@@ -197,6 +198,10 @@ erDiagram
         text provider_event_id
         text event_type
         text cycle_reference
+        text settlement_reference
+        uuid resolved_topup_id FK
+        text dodo_precise_identity
+        smallint dodo_identity_version
         bytea envelope_digest
         timestamp_with_time_zone payload_received_at
         timestamp_with_time_zone payload_archived_at
@@ -302,6 +307,7 @@ erDiagram
         text error_message
         timestamp_with_time_zone created_at
         timestamp_with_time_zone updated_at
+        text quote_fingerprint
     }
     billing_subscription_conflicts {
         uuid tenant_id FK
@@ -1022,6 +1028,7 @@ erDiagram
     billing_subscriptions ||--o| billing_entitlement_sources : "tenant_id, subscription_id, subject_id, provider_environment to tenant_id, id, subject_id, provider_environment"
     billing_events ||--o| billing_event_payloads : "tenant_id, event_id, received_at to tenant_id, id, payload_received_at"
     tenants ||--o{ billing_event_payloads : "tenant_id to id"
+    catalog_topups |o--o{ billing_events : "tenant_id, resolved_topup_id to tenant_id, id"
     tenants ||--o{ billing_events : "tenant_id to id"
     subjects |o--o{ billing_events : "tenant_id, subject_id to tenant_id, id"
     tenants ||--o{ billing_invoices : "tenant_id to id"

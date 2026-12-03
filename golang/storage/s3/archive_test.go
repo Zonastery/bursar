@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -28,6 +29,99 @@ type clientStub struct {
 	result     *awss3.PutObjectOutput
 	err        error
 	closeCount int
+}
+
+type blockingArchiveClient struct {
+	started chan struct{}
+	release chan struct{}
+	closed  chan struct{}
+}
+
+func (c *blockingArchiveClient) PutObject(_ context.Context, _ *awss3.PutObjectInput, _ ...func(*awss3.Options)) (*awss3.PutObjectOutput, error) {
+	close(c.started)
+	<-c.release
+	return &awss3.PutObjectOutput{}, nil
+}
+
+func (c *blockingArchiveClient) Close() error { close(c.closed); return nil }
+
+func TestArchiveCloseDrainsWritesAndRejectsLaterWrites(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		t.Run(fmt.Sprint(owned), func(t *testing.T) {
+			client := &blockingArchiveClient{started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+			archive, err := NewBillingArchive(Options{Bucket: "bucket", Client: client, OwnsClient: &owned})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeDone := make(chan error, 1)
+			go func() { _, err := archive.Archive(context.Background(), testBillingEvent()); writeDone <- err }()
+			<-client.started
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- archive.Close(context.Background()) }()
+			select {
+			case <-client.closed:
+				t.Fatal("client closed during write")
+			default:
+			}
+			close(client.release)
+			if err := <-writeDone; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-closeDone; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := archive.Archive(context.Background(), testBillingEvent()); err == nil {
+				t.Fatal("closed archive accepted a write")
+			}
+			select {
+			case <-client.closed:
+				if !owned {
+					t.Fatal("borrowed client closed")
+				}
+			default:
+				if owned {
+					t.Fatal("owned client not closed")
+				}
+			}
+		})
+	}
+}
+
+func TestArchiveCanceledCloseStillDrainsAndCanBeAwaited(t *testing.T) {
+	client := &blockingArchiveClient{started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+	owned := true
+	archive, err := NewBillingArchive(Options{Bucket: "bucket", Client: client, OwnsClient: &owned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() { _, err := archive.Archive(context.Background(), testBillingEvent()); writeDone <- err }()
+	<-client.started
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := archive.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close = %v", err)
+	}
+	if _, err := archive.Archive(context.Background(), testBillingEvent()); err == nil {
+		t.Fatal("closing archive accepted a write")
+	}
+	select {
+	case <-client.closed:
+		t.Fatal("client closed during write")
+	default:
+	}
+	close(client.release)
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-client.closed:
+	default:
+		t.Fatal("client was not closed")
+	}
 }
 
 func (s *clientStub) PutObject(_ context.Context, input *awss3.PutObjectInput, _ ...func(*awss3.Options)) (*awss3.PutObjectOutput, error) {

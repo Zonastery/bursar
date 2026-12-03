@@ -61,6 +61,15 @@ DECLARE
     v_correction_days integer;
     v_safety_days integer;
 BEGIN
+    IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+        RAISE EXCEPTION 'storage configuration requires read committed isolation'
+            USING ERRCODE = '0A000';
+    END IF;
+    -- Quota publication holds the shared counterpart through commit, so its
+    -- new window is visible before retention is checked and reduced.
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('bursar.quota.retention', 0)
+    );
     SELECT *
     INTO v_current
     FROM bursar.storage_settings

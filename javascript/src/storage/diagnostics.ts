@@ -87,6 +87,7 @@ export interface RuntimeDiagnosticsOperations {
   checkPostgres: () => Promise<void>;
   getCatalogRevision: () => Promise<CatalogRevisionSnapshot | null>;
   getOutboxStatus?: () => Promise<OutboxStatusSnapshot>;
+  outboxUnavailableReason?: string;
 }
 
 export interface RuntimeStateInput {
@@ -253,7 +254,9 @@ export class RuntimeDiagnosticsTracker {
         status: "unsupported",
         latencyMs: null,
         snapshot: null,
-        reason: "the configured outbox store does not expose status",
+        reason:
+          this.operations.outboxUnavailableReason ??
+          "the configured outbox store does not expose status",
       };
     }
     const started = Date.now();

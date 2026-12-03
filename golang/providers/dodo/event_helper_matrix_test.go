@@ -146,7 +146,7 @@ func TestDodoPaymentRefundAndDisputeHelpers(t *testing.T) {
 	if id, payment, subscription, err := dodoPayment(base, map[string]string{}, "acct", false, true); err != nil || id != "pay_1" || payment.Status != "canceled" || subscription != nil {
 		t.Fatalf("canceled payment = %#v, %#v, %v", payment, subscription, err)
 	}
-	succeeded := map[string]any{"payment_id": "pay_1", "subscription_id": "sub_1", "settlement_amount": json.Number("100"), "settlement_currency": "usd", "subscription_status": "on_hold", "previous_billing_date": "2026-07-18T05:15:24Z", "next_billing_date": "2026-08-18T05:15:24Z"}
+	succeeded := map[string]any{"payment_id": "pay_1", "subscription_id": "sub_1", "total_amount": json.Number("100"), "currency": "usd", "subscription_status": "on_hold", "previous_billing_date": "2026-07-18T05:15:24Z", "next_billing_date": "2026-08-18T05:15:24Z"}
 	if _, payment, subscription, err := dodoPayment(succeeded, map[string]string{}, "acct", true, false); err != nil || payment.Status != "succeeded" || subscription == nil || subscription.Status != "past_due" {
 		t.Fatalf("succeeded payment = %#v, %#v, %v", payment, subscription, err)
 	}

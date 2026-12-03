@@ -13,6 +13,7 @@ from bursar.providers.types import (
     CheckoutSessionResult,
     CreateCustomerParams,
     CreateCustomerResult,
+    InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
     PortalParams,
@@ -87,7 +88,7 @@ class MockPaymentProvider:
             self._customers_by_key[params.idempotency_key] = customer_id
         return CreateCustomerResult(customer_id=customer_id)
 
-    async def get_invoice_url(self, provider_payment_id: str) -> ProviderUrlResult | None:
+    async def get_invoice_url(self, document: InvoiceDocumentReference) -> ProviderUrlResult | None:
         return ProviderUrlResult(url="https://example.com/invoice")
 
     async def change_plan(self, params: ChangePlanParams) -> None:

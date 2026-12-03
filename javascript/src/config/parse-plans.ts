@@ -3,7 +3,7 @@ import {
   asArray,
   asInteger,
   asObject,
-  nonNegativeDecimal,
+  storedCredit,
   asString,
   asStringArray,
   identifier,
@@ -200,7 +200,7 @@ export function parsePlans(
       quotas[quotaKey] = {
         operation,
         measure,
-        limit: nonNegativeDecimal(quota.limit, `plans.${planKey}.quotas.${quotaKey}.limit`),
+        limit: storedCredit(quota.limit, `plans.${planKey}.quotas.${quotaKey}.limit`),
         window: parseWindow(quota.window, `plans.${planKey}.quotas.${quotaKey}.window`),
         enforcement: enforcementSchema.parse(quota.enforcement),
         emitAtPercent,
@@ -222,10 +222,7 @@ export function parsePlans(
       allowanceInput == null
         ? undefined
         : {
-            amount: nonNegativeDecimal(
-              allowanceInput.amount,
-              `plans.${planKey}.credit_allowance.amount`,
-            ),
+            amount: storedCredit(allowanceInput.amount, `plans.${planKey}.credit_allowance.amount`),
             priority: asInteger(allowanceInput.priority),
             window: parseWindow(allowanceInput.window, `plans.${planKey}.credit_allowance.window`),
           };

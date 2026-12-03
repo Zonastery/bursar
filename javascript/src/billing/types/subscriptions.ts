@@ -44,6 +44,8 @@ export interface BillingSubscriptionInfo {
 }
 
 export interface BillingSubscriptionState {
+  /** Claimed event proving an equal-time financial transition, when applicable. */
+  billingEventId?: string | null;
   cycleGrantCredits?: import("decimal.js").Decimal | null;
   subscriptionId?: string | null;
   userId: string;
@@ -97,6 +99,9 @@ export interface BillingSubscriptionChange {
   state: BillingSubscriptionChangeState;
   prorationBehavior: "provider_default" | "invoice_immediately" | "none";
   idempotencyKey: string;
+  region?: string | null;
+  quoteFingerprint?: string | null;
+  created?: boolean;
   providerOperationId?: string | null;
   errorMessage?: string | null;
 }
@@ -107,6 +112,7 @@ export interface BillingSubscriptionChangeInput {
   toOfferId: string;
   /** Trusted ISO region used to evaluate availability. */
   region?: string;
+  quoteFingerprint?: string;
   effectiveAt: string;
   effective: "immediate" | "renewal";
   idempotencyKey: string;
@@ -122,6 +128,7 @@ export interface CheckoutIntent {
   checkoutKind: "subscription" | "credit_topup";
   productKey: string;
   requestDigest: string;
+  providerCustomerId?: string | null;
   status: CheckoutIntentStatus;
   providerSessionId?: string | null;
   checkoutUrl?: string | null;

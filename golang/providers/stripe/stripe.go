@@ -19,7 +19,7 @@ import (
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
 	"github.com/shopspring/decimal"
-	stripego "github.com/stripe/stripe-go/v84"
+	stripego "github.com/stripe/stripe-go/v87"
 )
 
 const ProviderName = "stripe"
@@ -277,11 +277,11 @@ func (p *Provider) CreatePaymentMethodSetupSession(ctx context.Context, customer
 		cancelURL = returnURL
 	}
 	session, err := p.client.V1CheckoutSessions.Create(ctx, &stripego.CheckoutSessionCreateParams{
-		CancelURL:          stripego.String(cancelURL),
-		Customer:           stripego.String(customerID),
-		Mode:               stripego.String(string(stripego.CheckoutSessionModeSetup)),
-		PaymentMethodTypes: []*string{stripego.String("card")},
-		SuccessURL:         stripego.String(returnURL),
+		CancelURL:                 stripego.String(cancelURL),
+		Customer:                  stripego.String(customerID),
+		Mode:                      stripego.String(string(stripego.CheckoutSessionModeSetup)),
+		AllowedPaymentMethodTypes: []*string{stripego.String("card")},
+		SuccessURL:                stripego.String(returnURL),
 	})
 	if err != nil {
 		return "", stripeRequestError("create payment method setup session", err, true)
@@ -397,7 +397,7 @@ func (p *Provider) ListPaymentMethods(ctx context.Context, customerID string) ([
 	for paymentMethod, listErr := range p.client.V1PaymentMethods.List(ctx, &stripego.PaymentMethodListParams{
 		Customer: stripego.String(customerID),
 		Type:     stripego.String("card"),
-	}) {
+	}).All(ctx) {
 		if listErr != nil {
 			return nil, stripeRequestError("list payment methods", listErr, false)
 		}
@@ -525,9 +525,13 @@ func (p *Provider) ChargeSavedPaymentMethod(ctx context.Context, params bursar.S
 
 // GetInvoiceURL returns Stripe's hosted invoice URL. A draft invoice has no
 // hosted URL, which CommerceService maps to its account-scoped not-found path.
-func (p *Provider) GetInvoiceURL(ctx context.Context, invoiceID string) (string, error) {
+func (p *Provider) GetInvoiceURL(ctx context.Context, ref bursar.InvoiceReference) (string, error) {
 	if p == nil || p.client == nil {
 		return "", stripeUninitializedError()
+	}
+	invoiceID := ref.ProviderInvoiceID
+	if invoiceID == "" {
+		return "", nil
 	}
 	var err error
 	if invoiceID, err = requireStripeInputText(invoiceID, "invoice ID"); err != nil {
@@ -694,7 +698,7 @@ func (p *Provider) CancelScheduledPlanChange(ctx context.Context, subscriptionID
 	return nil
 }
 
-func (p *Provider) schedulePlanChange(ctx context.Context, request bursar.ProviderPlanChangeRequest) (bursar.ProviderPlanChangeResult, error) {
+func (p *Provider) schedulePlanChange(ctx context.Context, request bursar.ProviderPlanChangeRequest) (result bursar.ProviderPlanChangeResult, resultErr error) {
 	createKey, err := stripeScopedIdempotencyKey(request.IdempotencyKey, "schedule-create")
 	if err != nil {
 		return bursar.ProviderPlanChangeResult{}, err
@@ -705,6 +709,13 @@ func (p *Provider) schedulePlanChange(ctx context.Context, request bursar.Provid
 	if err != nil {
 		return bursar.ProviderPlanChangeResult{}, stripeRequestError("create scheduled plan change", err, true)
 	}
+	// Creating the schedule is itself a provider mutation. Every subsequent
+	// failure needs reconciliation, even a definitive update rejection.
+	defer func() {
+		if resultErr != nil {
+			resultErr = bursar.NewError("Stripe scheduled plan change outcome is unknown", bursar.ErrorOptions{Code: bursar.ErrorCodeProviderResponseInvalid, Category: bursar.ErrorCategoryUnavailable, Indeterminate: true, Cause: resultErr})
+		}
+	}()
 	if schedule == nil {
 		return bursar.ProviderPlanChangeResult{}, stripeResponseError("create scheduled plan change", "schedule")
 	}
@@ -780,10 +791,10 @@ func (p *Provider) stripePlanChangePreview(ctx context.Context, invoice *stripeg
 		if line == nil || line.Parent == nil || line.Parent.SubscriptionItemDetails == nil {
 			continue
 		}
-		if line.Pricing == nil || line.Pricing.PriceDetails == nil {
+		if line.Pricing == nil || line.Pricing.PriceDetails == nil || line.Pricing.PriceDetails.Price == nil {
 			return bursar.PlanChangePreview{}, stripeResponseError("preview plan change", "invoice.lines.pricing.price_details")
 		}
-		priceID, err := requireStripeResponseText(line.Pricing.PriceDetails.Price, "preview plan change", "invoice.lines.pricing.price_details.price")
+		priceID, err := requireStripeResponseText(line.Pricing.PriceDetails.Price.ID, "preview plan change", "invoice.lines.pricing.price_details.price")
 		if err != nil {
 			return bursar.PlanChangePreview{}, err
 		}

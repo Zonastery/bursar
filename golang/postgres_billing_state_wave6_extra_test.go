@@ -31,7 +31,7 @@ func TestCommerceStateStatusAndLookupBoundaries(t *testing.T) {
 	}{
 		{"product", "price", "external", "price_id", "price"},
 		{"product", "", "external", "product_id", "product"},
-		{"", "", "external", "external_id", "external"},
+		{"", "", "external", "subscription", "external"},
 		{"", "", "", "", ""},
 	} {
 		gotType, gotValue := commerceStateOfferLookup(tc.product, tc.price, tc.lookup)
@@ -39,7 +39,7 @@ func TestCommerceStateStatusAndLookupBoundaries(t *testing.T) {
 			t.Errorf("offer lookup = %q/%q, want %q/%q", gotType, gotValue, tc.wantType, tc.wantValue)
 		}
 	}
-	product, price, external := "prod", "price", "external"
+	product, price, external, oneTime := "prod", "price", "external", "one_time"
 	for _, tc := range []struct {
 		name string
 		ref  ProviderReference
@@ -48,7 +48,7 @@ func TestCommerceStateStatusAndLookupBoundaries(t *testing.T) {
 	}{
 		{"price", ProviderReference{PriceID: ScalarProviderID(price), ProductID: ScalarProviderID(product), ExternalID: ScalarProviderID(external)}, "price_id", "price"},
 		{"product", ProviderReference{ProductID: ScalarProviderID(product), ExternalID: ScalarProviderID(external)}, "product_id", "prod"},
-		{"external", ProviderReference{ExternalID: ScalarProviderID(external)}, "external_id", "external"},
+		{"external", ProviderReference{ExternalID: ScalarProviderID(external), ObjectKind: &oneTime}, "one_time", "external"},
 		{"empty", ProviderReference{}, "", ""},
 	} {
 		t.Run("provider/"+tc.name, func(t *testing.T) {

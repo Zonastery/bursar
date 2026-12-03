@@ -26,8 +26,10 @@ from bursar.billing.types import (
     BillingCustomerRecord,
     BillingEvent,
     BillingEventResult,
-    BillingInvoiceRecord,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingOfferResult,
+    BillingPaymentRecord,
     BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
@@ -393,7 +395,13 @@ class BillingCapability(BillingEventSink, Protocol):
     def get_active_catalog_revision(self) -> tuple[str, dict[str, Any]] | None:
         raise NotImplementedError
 
-    def list_billing_invoices(self, user_id: str) -> list[BillingInvoiceRecord]: ...
+    def list_billing_invoices(
+        self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage: ...
+
+    def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool: ...
+
+    def get_billing_payment(self, provider: str, provider_payment_id: str) -> BillingPaymentRecord | None: ...
 
     def create_billing_subscription_change(
         self,
@@ -404,6 +412,10 @@ class BillingCapability(BillingEventSink, Protocol):
         self,
         provider: str,
         provider_subscription_id: str,
+    ) -> BillingSubscriptionChange | None: ...
+
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str
     ) -> BillingSubscriptionChange | None: ...
 
     def update_billing_subscription_change(

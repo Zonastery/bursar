@@ -335,9 +335,9 @@ type billingStoreWithCheckoutIntent struct {
 	intentStatus string
 }
 
-func (s *billingStoreWithCheckoutIntent) UpdateCheckoutIntent(_ context.Context, intentID, _ string, update CheckoutIntentUpdate) error {
+func (s *billingStoreWithCheckoutIntent) AdvanceCheckoutForBillingEvent(_ context.Context, intentID, _, _, status string) error {
 	s.intentID = intentID
-	s.intentStatus = update.Status
+	s.intentStatus = status
 	return nil
 }
 

@@ -107,6 +107,11 @@ permanent; expired record-only receipts and PostgreSQL detail payloads are
 cleaned with the configured usage-retention horizon. S3 continues to own
 unbounded billing webhook envelopes, independently of the usage backend.
 
+Storage configuration changes and publication of rolling quotas require
+PostgreSQL `READ COMMITTED` isolation (or `READ UNCOMMITTED`, which PostgreSQL
+treats as `READ COMMITTED`). They reject `REPEATABLE READ` and `SERIALIZABLE`,
+whose fixed snapshots can miss a concurrent write under weaker isolation.
+
 A transactional outbox carries the complete external payload in the same
 transaction as the canonical receipt or billing claim. An `OutboxWorker`
 delivers `usage.charge_recorded` to ClickHouse and
@@ -217,6 +222,16 @@ either adapter, the runtime uses PostgreSQL for those methods and payloads.
 On startup, the built-in ClickHouse adapter performs a non-mutating schema
 compatibility check before the outbox worker starts, including after optional
 SDK-owned table creation.
+
+An operator connection is optional for tenant-only runtimes: omit
+`operatorPostgres` in TypeScript, `operator_postgres` in Python, or both
+`OperatorDatabaseURL` and `OperatorPool` in Go. When an external process
+delivers the outbox, configure `outbox: false`, `outbox=False`, or
+`DisableOutbox: true`, respectively, to use S3 or ClickHouse without the
+operator connection. Local outbox delivery and tenant slug verification require
+an operator connection. Operator maintenance and outbox recovery report a
+configuration error without it; outbox diagnostics report `unsupported` while
+financial checks use the tenant pool.
 
 ## Invoke maintenance and inspect dependencies
 

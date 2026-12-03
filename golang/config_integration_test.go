@@ -503,6 +503,10 @@ func TestConfigurationSectionParsersFailClosed(t *testing.T) {
 			_, err := parseEntitlements(map[string]any{"features": map[string]any{"model": map[string]any{"type": "string", "default": "x", "pattern": "["}}})
 			return err
 		},
+		"string entitlement default mismatch": func() error {
+			_, err := parseEntitlements(map[string]any{"features": map[string]any{"model": map[string]any{"type": "string", "default": "other", "pattern": "^gpt-"}}})
+			return err
+		},
 		"unknown entitlement": func() error {
 			_, err := parseEntitlements(map[string]any{"features": map[string]any{"value": map[string]any{"type": "number"}}})
 			return err

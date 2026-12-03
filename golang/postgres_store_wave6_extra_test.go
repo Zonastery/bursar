@@ -40,6 +40,8 @@ func TestPostgresStoreScalarAndProjectionHelpers(t *testing.T) {
 	}{
 		{"empty", nil, false},
 		{"all null", []map[string]any{{"value": nil}}, false},
+		{"typed null JSON", []map[string]any{{"value": nil, "document": []byte(nil)}}, false},
+		{"empty bytes", []map[string]any{{"document": []byte{}}}, true},
 		{"value", []map[string]any{{"value": 1, "other": nil}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

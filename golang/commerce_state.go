@@ -77,6 +77,10 @@ type BillingSubscriptionChange struct {
 	EffectiveAt         time.Time
 	ProrationBehavior   string
 	State               string
+	OperationKey        string
+	Region              string
+	QuoteFingerprint    string
+	Created             bool
 	ProviderOperationID string
 	ErrorMessage        string
 	CreatedAt           time.Time
@@ -98,6 +102,12 @@ type BillingSubscriptionChangeCreate struct {
 	EffectiveAt            time.Time
 	ProrationBehavior      string
 	OperationKey           string
+	QuoteFingerprint       string
+}
+
+// BillingSubscriptionChangeLookup provides durable operation-key replay, including terminal receipts.
+type BillingSubscriptionChangeLookup interface {
+	FindBillingSubscriptionChange(context.Context, string, string, string) (*BillingSubscriptionChange, error)
 }
 
 // BillingSubscriptionChangeUpdate contains only provider/result state that
@@ -143,7 +153,8 @@ type CommerceStateStore interface {
 	UpdateBillingSubscriptionChange(context.Context, string, BillingSubscriptionChangeUpdate) error
 	GetBillingPreferences(context.Context, string) (*BillingPreferences, error)
 	UpsertBillingPreferences(context.Context, BillingPreferences) error
-	ListBillingInvoices(context.Context, string) ([]BillingInvoice, error)
+	ListBillingInvoices(context.Context, string, ListBillingInvoicesOptions) (BillingInvoicePage, error)
+	HasBillingInvoice(context.Context, string, string, string) (bool, error)
 }
 
 // CheckoutStatus is a compact provider-neutral checkout state.
@@ -286,13 +297,14 @@ type ConfirmPlanChangeInput struct {
 // ConfirmPlanChangeResult distinguishes an unchanged selection from a
 // accepted provider operation whose final state remains webhook-owned.
 type ConfirmPlanChangeResult struct {
-	Success     bool
-	Unchanged   bool
-	Pending     bool
-	Scheduled   bool
-	EffectiveAt *time.Time
-	PlanKey     string
-	Interval    string
+	Success                bool
+	Unchanged              bool
+	Pending                bool
+	Scheduled              bool
+	ProviderOutcomeUnknown bool
+	EffectiveAt            *time.Time
+	PlanKey                string
+	Interval               string
 }
 
 // ProviderPlanChangeRequest is the provider-neutral operation request. It is
@@ -361,6 +373,20 @@ type InvoiceDocumentLocator struct {
 type GetInvoiceLinkInput struct {
 	AccountID string
 	Document  InvoiceDocumentLocator
+}
+
+// BillingInvoiceCursor identifies the exact last row of an invoice page.
+type BillingInvoiceCursor struct {
+	SortAt string
+	ID     string
+}
+type BillingInvoicePage struct {
+	Items      []BillingInvoice
+	NextCursor *BillingInvoiceCursor
+}
+type ListBillingInvoicesOptions struct {
+	Limit  int
+	Cursor *BillingInvoiceCursor
 }
 
 // AutoRechargeInput is the account-scoped management request used by

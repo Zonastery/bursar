@@ -42,7 +42,7 @@ identical accounting and identical bills.
 
 ## Quick start
 
-Requirements: Python 3.12–3.15, Node.js 22+, or Go 1.26+; PostgreSQL 16+,
+Requirements: Python 3.12–3.15, Node.js 22+, or Go 1.27.4+; PostgreSQL 16 or 17,
 pg_partman 5.x, and pg_jsonschema 0.3+ available to the database migration role.
 
 ```bash
@@ -73,8 +73,8 @@ Google ADK applications install the optional adapter separately:
 go get github.com/Zonastery/bursar/golang/integrations/googleadk/v2
 ```
 
-The core SDK and web service require Go 1.26 or newer. The optional ADK adapter
-requires Go 1.26.11 or newer. Releases publish its matching
+The core SDK, web service, and optional ADK adapter require Go 1.27.4 or newer.
+Releases publish the matching
 `golang/integrations/googleadk/v2.1.1` tag from the same commit.
 
 Create a tenant, then build the facade:

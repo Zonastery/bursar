@@ -63,6 +63,14 @@ trusted custom adapters.
 units with a currency and a `tax_behavior`; provider references map the offer
 to provider objects (`price_id` for Stripe, `product_id` for Dodo). Bursar infers the built-in reference type from the provider definition.
 
+For credit top-ups, provider payment amounts are recorded before tax with tax
+recorded separately. An `inclusive` catalog price is compared with the total
+charged including tax; `exclusive` and `unspecified` prices are compared with
+the pre-tax amount. The payment currency must match the catalog currency.
+Refunds are recorded as gross amounts and claw back credits in proportion to
+the gross payment, with cumulative rounding across partial refunds. This
+assumes a partial refund includes tax in the same proportion as the payment.
+
 **Subscription offers** bind a plan to a billing interval, an optional trial,
 and an optional cycle grant — the Pro monthly plan with a 50,000-credit grant:
 
@@ -121,6 +129,33 @@ different offer, quantity, account, region, or explicitly selected provider
 conflicts. Retries use the intent's original catalog terms and provider. Bursar
 derives the provider's idempotency key from the intent, so different subjects
 can safely use the same local operation key.
+
+### Replaying Dodo webhooks
+
+Use the current Bursar database claim logic and pass the signed raw webhook
+body to the JavaScript, Python, or Go Dodo provider. The current SDKs preserve
+the source timestamp when they identify an event.
+Equivalent offsets and trailing fractional zeros can replay the same receipt
+across SDKs. Two deliveries for the same resource at `.123456781Z` and
+`.123456782Z` have distinct event IDs even though their database timestamps
+round to the same microsecond. A repeated successful top-up payment still
+posts a single credit grant per provider payment ID.
+
+| Stored receipt | How to replay it |
+| --- | --- |
+| A current receipt identified from the exact signed timestamp | Pass a fresh signed redelivery through any current SDK. Bursar can verify a matching replay from the stored digest even after payload retention expires. |
+| A receipt from an older SDK that saved only milliseconds or microseconds, including older Python receipts marked precise after decoding to a `datetime` | Use the exact Bursar event ID originally stored for this delivery. Both `.123Z` and `.123456+00:00` can hide later digits. A rounded ID can also fall in the next second. |
+| A receipt identified from a decoded date with no record of its original precision, or several historical receipts that could represent the delivery | Use the original ID for the specific receipt. Even a single plausible match under a different ID can return `idempotency_conflict`. |
+| An event submitted directly with an application-defined ID | Replay with the application's original ID. A signed redelivery derives an SDK ID and can create a separate receipt. |
+
+If redelivery now derives a different ID, recover the original
+`billing_events.provider_event_id` and its verified, normalized billing event
+from your records. Submit that event through billing event ingestion with its
+original ID, tenant, and provider environment. A provider payment ID alone
+cannot identify a particular webhook. The stored digest must still match the
+event contents. If two historical deliveries produced the same ID and identical
+normalized contents, the receipt cannot distinguish them. Reconcile them
+against Dodo's records before retrying a grant, refund, or callback.
 
 ## Subscriptions
 
@@ -206,8 +241,27 @@ the charge rather than silently switching the customer to a different purchase.
 
 Automatic purchases have no trusted region, so region-restricted or time-unavailable
 top-ups cannot be charged. An unknown provider outcome keeps its original
-idempotency key and remains available for webhook or read-side reconciliation when
-it is no longer safe to retry.
+idempotency key and blocks another purchase rather than resending a potentially
+completed charge. If the response was lost before the provider payment ID was
+recorded, the payment webhook cannot resolve the attempt by metadata alone.
+
+For a verified successful payment, an operator should independently check the
+provider record against the attempt, subject, amount, currency, and product.
+Then bind the confirmed payment ID using the tenant-scoped JavaScript billing
+store and replay the verified webhook through the normal provider handler:
+
+```ts
+await billingStore.updateAutoRechargeAttempt({
+  id: attemptId,
+  state: "processing",
+  providerAttemptId: verifiedProviderPaymentId,
+});
+```
+
+Use the original verified event for the replay. A duplicate delivery is
+idempotent; this procedure does not submit another payment. If the payment
+cannot be independently verified, leave the attempt unresolved and investigate
+with the provider rather than binding an ID from webhook metadata alone.
 
 ## Billing persistence boundary
 

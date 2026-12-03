@@ -151,18 +151,11 @@ dimensions must be present. Undeclared measures or dimensions are rejected.
 
 ## CostBreakdown
 
-All monetary fields are `Decimal` values quantized to six decimal places with
-half-up rounding. Operation pricing is reported in `operationCredits`;
-`total` is the complete quantized result.
+`total` is a `Decimal` quantized to six decimal places with half-up rounding.
+`breakdown` contains the pricing evidence.
 
 | Field              | Type                      |
 | ------------------ | ------------------------- |
-| `operationCredits` | `Decimal`                 |
-| `modelCredits`     | `Decimal`                 |
-| `toolCredits`      | `Decimal`                 |
-| `searchCredits`    | `Decimal`                 |
-| `cacheSavings`     | `Decimal`                 |
-| `fixedCredits`     | `Decimal`                 |
 | `total`            | `Decimal`                 |
 | `breakdown`        | `Record<string, unknown>` |
 

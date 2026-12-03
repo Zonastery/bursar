@@ -180,7 +180,13 @@ const ATTEMPT_TRANSITION_PATHS = new Map<
     ]),
   ],
   ["succeeded", attemptTransitions([["succeeded", ["succeeded"]]])],
-  ["failed", attemptTransitions([["failed", ["failed"]]])],
+  [
+    "failed",
+    attemptTransitions([
+      ["failed", ["failed"]],
+      ["succeeded", ["succeeded"]],
+    ]),
+  ],
 ]);
 
 function projectProfile(row: PostgresRow) {
@@ -450,10 +456,12 @@ export class BillingAutoRechargeRepository {
   async updateAttemptByProviderPayment(input: {
     provider: string;
     providerPaymentId: string;
+    expectedAttemptId?: string;
+    expectedUserId?: string;
     state: BillingAutoRechargeAttemptState;
     failureCode?: string | null;
     failureMessage?: string | null;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const rows = await this.query(
       `SELECT * FROM bursar.get_auto_recharge_attempt_by_provider($1, $2)`,
       [input.provider, input.providerPaymentId],
@@ -462,8 +470,15 @@ export class BillingAutoRechargeRepository {
       rows,
       "BillingAutoRechargeRepository.updateAttemptByProviderPayment",
     );
-    if (row === null) return;
+    if (row === null) return false;
     const attempt = attemptFromRow(row);
+    if (
+      (input.expectedAttemptId && attempt.id !== input.expectedAttemptId) ||
+      (input.expectedUserId && attempt.userId !== input.expectedUserId)
+    )
+      return false;
+    // A delayed failure cannot undo a settled payment or rearm its profile.
+    if (attempt.state === "succeeded" && input.state === "failed") return true;
     await this.advanceAttempt({
       id: attempt.id,
       state: input.state,
@@ -471,6 +486,7 @@ export class BillingAutoRechargeRepository {
       failureCode: input.failureCode,
       failureMessage: input.failureMessage,
     });
+    return true;
   }
 
   async operationalWindow(userId: string): Promise<{

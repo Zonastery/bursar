@@ -11,7 +11,7 @@ import (
 	"time"
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
-	stripego "github.com/stripe/stripe-go/v84"
+	stripego "github.com/stripe/stripe-go/v87"
 )
 
 var stripeCurrencyPattern = regexp.MustCompile(`^[A-Za-z]{3}$`)
@@ -551,18 +551,19 @@ func stripeSubscriptionInfo(subscription *stripego.Subscription, accountID strin
 		accountID = strings.TrimSpace(subscription.Metadata["bursar_account_id"])
 	}
 	info := &bursar.BillingSubscription{
-		ProviderSubscriptionID: subscriptionID,
-		ID:                     subscriptionID,
-		Provider:               ProviderName,
-		AccountID:              accountID,
-		CustomerID:             stripeCustomerID(subscription.Customer),
-		Status:                 status,
-		CancelAtPeriodEnd:      subscription.CancelAtPeriodEnd,
-		TrialEnd:               stripeUnixPointer(subscription.TrialEnd),
-		CancelAt:               stripeUnixPointer(subscription.CancelAt),
-		CanceledAt:             stripeUnixPointer(subscription.CanceledAt),
-		EndedAt:                stripeUnixPointer(subscription.EndedAt),
-		Metadata:               stripeMetadataAny(subscription.Metadata),
+		ProviderSubscriptionID:   subscriptionID,
+		ID:                       subscriptionID,
+		Provider:                 ProviderName,
+		AccountID:                accountID,
+		CustomerID:               stripeCustomerID(subscription.Customer),
+		Status:                   status,
+		CancelAtPeriodEnd:        subscription.CancelAtPeriodEnd,
+		CancelAtPeriodEndPresent: true,
+		TrialEnd:                 stripeUnixPointer(subscription.TrialEnd),
+		CancelAt:                 stripeUnixPointer(subscription.CancelAt),
+		CanceledAt:               stripeUnixPointer(subscription.CanceledAt),
+		EndedAt:                  stripeUnixPointer(subscription.EndedAt),
+		Metadata:                 stripeMetadataAny(subscription.Metadata),
 	}
 	if subscription.Items != nil && len(subscription.Items.Data) > 0 && subscription.Items.Data[0] != nil {
 		item := subscription.Items.Data[0]

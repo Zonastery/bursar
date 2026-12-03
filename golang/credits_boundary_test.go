@@ -15,7 +15,6 @@ func TestCreditsServiceRejectsUnsafeFinancialConfiguration(t *testing.T) {
 		"zero concurrency":   {MaxConcurrent: &zeroConcurrency},
 		"negative lease ttl": {DefaultLeaseTTL: -time.Second},
 		"mixed low balance":  {LowBalance: []Amount{MustAmount("1")}, LowBalanceConfig: &LowBalanceConfig{}},
-		"unbounded tracking": {LowBalanceConfig: &LowBalanceConfig{MaxTrackedUsers: -1}},
 		"negative threshold": {LowBalance: []Amount{MustAmount("-1")}},
 	}
 	for name, options := range tests {

@@ -28,6 +28,7 @@ type BillingTopupResult struct {
 	DepositTo       string
 	AmountMinor     int64
 	Currency        string
+	TaxBehavior     string
 	MinQuantity     int
 	MaxQuantity     int
 	DefaultQuantity int
@@ -341,12 +342,12 @@ func (s *BillingService) UpdateUserPreferences(ctx context.Context, preferences 
 	return store.UpsertBillingPreferences(ctx, preferences)
 }
 
-func (s *BillingService) ListBillingInvoices(ctx context.Context, accountID string) ([]BillingInvoice, error) {
+func (s *BillingService) ListBillingInvoices(ctx context.Context, accountID string, options ListBillingInvoicesOptions) (BillingInvoicePage, error) {
 	store, err := s.stateStore()
 	if err != nil {
-		return nil, err
+		return BillingInvoicePage{}, err
 	}
-	return store.ListBillingInvoices(ctx, accountID)
+	return store.ListBillingInvoices(ctx, accountID, options)
 }
 
 func (s *BillingService) CreateBillingSubscriptionChange(ctx context.Context, input BillingSubscriptionChangeCreate) (BillingSubscriptionChange, error) {
@@ -363,6 +364,19 @@ func (s *BillingService) GetOpenBillingSubscriptionChange(ctx context.Context, p
 		return nil, err
 	}
 	return store.GetOpenBillingSubscriptionChange(ctx, provider, providerSubscriptionID)
+}
+
+// FindBillingSubscriptionChange returns an operation receipt, including terminal changes.
+func (s *BillingService) FindBillingSubscriptionChange(ctx context.Context, provider, providerSubscriptionID, operationKey string) (*BillingSubscriptionChange, error) {
+	store, err := s.stateStore()
+	if err != nil {
+		return nil, err
+	}
+	lookup, ok := store.(BillingSubscriptionChangeLookup)
+	if !ok {
+		return nil, NewStoreError("plan change receipt lookup is unavailable", ErrorOptions{})
+	}
+	return lookup.FindBillingSubscriptionChange(ctx, provider, providerSubscriptionID, operationKey)
 }
 
 func (s *BillingService) UpdateBillingSubscriptionChange(ctx context.Context, id string, update BillingSubscriptionChangeUpdate) error {

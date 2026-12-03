@@ -62,6 +62,7 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,

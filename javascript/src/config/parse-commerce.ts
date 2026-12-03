@@ -1,6 +1,5 @@
 import {
-  nonNegativeDecimal,
-  positiveDecimal,
+  storedCredit,
   asInteger,
   asObject,
   asString,
@@ -149,7 +148,7 @@ export function parseCommerce(
   );
 
   const offers: Record<string, CommerceOffer> = {};
-  const seenProviderObjects = new Set<string>();
+  const seenProviderObjects = new Map<string, Set<string>>();
   for (const [offerKey, input] of Object.entries(offersRaw)) {
     const offer = asObject(input);
     const references = Object.fromEntries(
@@ -163,12 +162,21 @@ export function parseCommerce(
           semanticError(`commerce.offers.${offerKey} has incompatible provider reference`);
         }
         const id = providerExternalId(reference);
-        const bindings = typeof id === "string" ? [["*", id]] : Object.entries(id);
+        const bindings: [string, string][] =
+          typeof id === "string" ? [["*", id]] : Object.entries(id);
         for (const [environment, value] of bindings) {
-          const uniqueKey = `${providerKey}/${environment}/${value}`;
-          if (seenProviderObjects.has(uniqueKey))
-            semanticError(`duplicate provider object reference ${uniqueKey}`);
-          seenProviderObjects.add(uniqueKey);
+          const key = JSON.stringify([providerKey, value]);
+          const environments = seenProviderObjects.get(key) ?? new Set<string>();
+          if (
+            environments.has(environment) ||
+            environments.has("*") ||
+            (environment === "*" && environments.size > 0)
+          )
+            semanticError(
+              `duplicate provider object reference ${providerKey}/${environment}/${value}`,
+            );
+          environments.add(environment);
+          seenProviderObjects.set(key, environments);
         }
         return [providerKey, reference];
       }),
@@ -196,9 +204,10 @@ export function parseCommerce(
         cycleRaw == null
           ? undefined
           : {
-              amount: positiveDecimal(
+              amount: storedCredit(
                 cycleRaw.amount,
                 `commerce.offers.${offerKey}.cycle_grant.amount`,
+                true,
               ),
               bucket: asString(cycleRaw.bucket),
               renewal: renewalSchema.parse(cycleRaw.renewal),
@@ -263,9 +272,10 @@ export function parseCommerce(
     const topupOffer: TopupOffer = {
       ...common,
       type: "topup",
-      creditsPerUnit: positiveDecimal(
+      creditsPerUnit: storedCredit(
         offer.credits_per_unit,
         `commerce.offers.${offerKey}.credits_per_unit`,
+        true,
       ),
       quantity: parsedQuantity,
       bucket,
@@ -342,15 +352,15 @@ function parseAutoRecharge(
     default: asInteger(quantity.default),
   };
   validateIntegerRange(parsedQuantity, "commerce.auto_recharge.quantity");
-  const parsedMinimum = nonNegativeDecimal(
+  const parsedMinimum = storedCredit(
     threshold.minimum,
     "commerce.auto_recharge.balance_below.minimum",
   );
-  const parsedMaximum = nonNegativeDecimal(
+  const parsedMaximum = storedCredit(
     threshold.maximum,
     "commerce.auto_recharge.balance_below.maximum",
   );
-  const parsedDefault = nonNegativeDecimal(
+  const parsedDefault = storedCredit(
     threshold.default,
     "commerce.auto_recharge.balance_below.default",
   );
@@ -373,13 +383,28 @@ function parseAutoRecharge(
       semanticError(`commerce.auto_recharge.quantity must fit commerce.offers.${key}.quantity`);
     }
   }
-  const parsedRearmAbove = positiveDecimal(auto.rearm_above, "commerce.auto_recharge.rearm_above");
-  if (parsedRearmAbove.lte(parsedMaximum)) {
+  const parsedRearmAbove = storedCredit(
+    auto.rearm_above,
+    "commerce.auto_recharge.rearm_above",
+    true,
+  );
+  if (parsedRearmAbove.toDecimalPlaces(6).lte(parsedMaximum.toDecimalPlaces(6))) {
     semanticError("commerce.auto_recharge.rearm_above must exceed balance_below.maximum");
   }
   const window = parseWindow(limits.window, "commerce.auto_recharge.limits.window");
   if (window.type !== "calendar" && window.type !== "rolling") {
     semanticError("commerce.auto_recharge.limits.window must be calendar or rolling");
+  }
+  const cooldown = parseDuration(limits.cooldown);
+  const multiplier = {
+    second: 1,
+    minute: 60,
+    hour: 3600,
+    day: 86400,
+    week: 604800,
+  }[cooldown.unit];
+  if (cooldown.count * multiplier > 2147483647) {
+    semanticError("commerce.auto_recharge.limits.cooldown exceeds the stored seconds range");
   }
   return {
     eligibleTopups,
@@ -394,7 +419,7 @@ function parseAutoRecharge(
       maxPurchases: asInteger(limits.max_purchases),
       window,
       maxChargeMinor: asInteger(limits.max_charge_minor),
-      cooldown: parseDuration(limits.cooldown),
+      cooldown,
       maxConsecutiveFailures: asInteger(limits.max_consecutive_failures ?? 3),
       failureAction: "pause",
     },

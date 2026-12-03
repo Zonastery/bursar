@@ -37,6 +37,19 @@ const validateStructure = ajv.compile<BursarConfigData>(schema);
 
 function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
   if (!errors?.length) return "configuration does not match the Bursar schema";
+  // Charge schemas use disjunctions, so AJV reports errors from every other
+  // charge shape as well. Prefer the concrete decimal field failures; retain
+  // the complete AJV errors on ConfigError for callers needing all details.
+  const chargeDecimalErrors = errors.flatMap((error) => {
+    const match = error.schemaPath.match(
+      /^#\/\$defs\/(?:FlatCharge|PerUnitCharge|PackageCharge|GraduatedTier)\/properties\/(amount|rate|unit_size|units|up_to)(?:\/anyOf\/0)?\/(pattern|not)$/,
+    );
+    if (!match) return [];
+    const path = error.instancePath.replace(/^\//, "").replaceAll("/", ".");
+    const positive = ["unit_size", "units", "up_to"].includes(match[1]!);
+    return [`${path} must be ${positive ? "greater than zero" : "a non-negative decimal"}`];
+  });
+  if (chargeDecimalErrors.length) return [...new Set(chargeDecimalErrors)].join("; ");
   const useful = errors.filter((error) => !["oneOf", "anyOf"].includes(error.keyword));
   const candidates = useful.length ? useful : errors;
   return [
@@ -183,7 +196,7 @@ function toSnakeCase(value: SnakeCaseValue): JsonValue {
   return result;
 }
 
-function canonicalConfig(data: ParsedBursarConfig): BursarConfigData {
+function canonicalConfig(data: ParsedBursarConfig): BursarConfigData & JsonObject {
   const canonical = asObject(toSnakeCase(data), "canonical config");
   if (!validateStructure(canonical)) {
     throw new ConfigError(
@@ -202,7 +215,9 @@ export function canonicalBursarConfigDict<T extends object>(
 }
 
 /** Serialize an already parsed configuration without re-validating camelCase fields as raw input. */
-export function canonicalParsedBursarConfigDict(data: ParsedBursarConfig): BursarConfigData {
+export function canonicalParsedBursarConfigDict(
+  data: ParsedBursarConfig,
+): BursarConfigData & JsonObject {
   return canonicalConfig(data);
 }
 

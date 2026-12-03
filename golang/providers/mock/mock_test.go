@@ -132,7 +132,7 @@ func TestProviderCoversCustomerCheckoutCommerceAndValidationFlows(t *testing.T) 
 	if err := provider.CancelScheduledPlanChange(ctx, "sub_1", "schedule-1", "schedule-cancel-1"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := provider.GetInvoiceURL(ctx, "in_1"); err != nil || got != "https://checkout.example.test/invoices/in_1" {
+	if got, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: "in_1"}); err != nil || got != "https://checkout.example.test/invoices/in_1" {
 		t.Fatalf("invoice URL = %q, err = %v", got, err)
 	}
 	methods, err := provider.ListPaymentMethods(ctx, customer)
@@ -207,7 +207,7 @@ func TestProviderNilAndInputEdges(t *testing.T) {
 	if err := nilProvider.ReactivateSubscription(ctx, "sub", "key"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nilProvider.GetInvoiceURL(ctx, "invoice"); err == nil {
+	if _, err := nilProvider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: "invoice"}); err == nil {
 		t.Fatal("nil invoice provider should fail")
 	}
 	if _, err := nilProvider.ListPaymentMethods(ctx, "cus"); err == nil {
@@ -237,7 +237,10 @@ func TestProviderNilAndInputEdges(t *testing.T) {
 
 	provider := New(Options{})
 	for _, invalid := range []func() error{
-		func() error { _, err := provider.GetInvoiceURL(ctx, ""); return err },
+		func() error {
+			_, err := provider.GetInvoiceURL(ctx, bursar.InvoiceReference{ProviderInvoiceID: " "})
+			return err
+		},
 		func() error { _, err := provider.CreateCustomerPortalSession(ctx, "", "return"); return err },
 		func() error { _, err := provider.ListPaymentMethods(ctx, ""); return err },
 		func() error {

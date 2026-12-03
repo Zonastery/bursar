@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 type checkoutStoreStub struct {
@@ -27,6 +29,7 @@ type checkoutStoreStub struct {
 	subscriptionErr error
 	customerErr     error
 	matchDigest     bool
+	findExisting    bool
 }
 
 func (s *checkoutStoreStub) GetActiveCatalog(context.Context) (*CatalogRevision, error) {
@@ -46,11 +49,12 @@ func (s *checkoutStoreStub) CreateOrGetCheckoutIntent(_ context.Context, input C
 	s.created = input
 	if s.intent.ID == "" {
 		s.intent = CheckoutIntent{
-			ID:            "intent-1",
-			SubjectID:     input.SubjectID,
-			RequestDigest: input.RequestDigest,
-			Status:        "open",
-			ExpiresAt:     input.ExpiresAt,
+			ID:                 "intent-1",
+			SubjectID:          input.SubjectID,
+			RequestDigest:      input.RequestDigest,
+			ProviderCustomerID: input.ProviderCustomerID,
+			Status:             "open",
+			ExpiresAt:          input.ExpiresAt,
 		}
 	}
 	return s.intent, nil
@@ -72,6 +76,9 @@ func (s *checkoutStoreStub) UpdateCheckoutIntent(_ context.Context, _ string, _ 
 }
 
 func (s *checkoutStoreStub) FindCheckoutIntent(context.Context, string, string, string) (*CheckoutIntent, map[string]any, error) {
+	if s.findExisting {
+		return &s.intent, s.config, nil
+	}
 	return nil, nil, nil
 }
 
@@ -238,6 +245,48 @@ func TestCreateCheckoutForwardsCatalogTrial(t *testing.T) {
 	}
 }
 
+func TestCreateCheckoutReusesURLWithoutProviderSessionID(t *testing.T) {
+	store := &checkoutStoreStub{config: checkoutTestConfig(t), matchDigest: true, intent: CheckoutIntent{ID: "intent-1", SubjectID: "subject-1", Status: "open", ExpiresAt: time.Now().Add(time.Hour), ProviderURL: "https://checkout.test/existing"}}
+	provider := &checkoutProviderStub{name: "stripe"}
+	service := newCheckoutService(t, store, map[string]*checkoutProviderStub{"stripe": provider}, time.Hour)
+	result, err := service.CreateCheckout(context.Background(), CreateCheckoutInput{SubjectID: "subject-1", AccountID: "account-1", OfferKey: "starter_month", SuccessURL: "https://success", CancelURL: "https://cancel", IdempotencyKey: "replay"})
+	if err != nil || result.Session.URL != "https://checkout.test/existing" || provider.request.ProductID != "" {
+		t.Fatalf("URL-only replay = %+v, request = %+v, error = %v", result, provider.request, err)
+	}
+}
+
+func TestCheckoutRetryUsesPinnedCustomerAfterMappingChanges(t *testing.T) {
+	store := &checkoutStoreStub{config: checkoutTestConfig(t), customers: map[string]*BillingCustomerRecord{"stripe": {Provider: "stripe", ProviderCustomerID: "customer-original", AccountID: "account-1"}}}
+	provider := &checkoutProviderStub{name: "stripe", err: errors.New("temporary provider failure")}
+	service := newCheckoutService(t, store, map[string]*checkoutProviderStub{"stripe": provider}, time.Hour)
+	input := CreateCheckoutInput{SubjectID: "subject-1", AccountID: "account-1", OfferKey: "starter_month", SuccessURL: "https://success", CancelURL: "https://cancel", IdempotencyKey: "pinned"}
+	if _, err := service.CreateCheckout(context.Background(), input); err == nil {
+		t.Fatal("expected provider error")
+	}
+	store.findExisting = true
+	store.customers["stripe"].ProviderCustomerID = "customer-new"
+	provider.err = nil
+	if _, err := service.CreateCheckout(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	if provider.request.CustomerID != "customer-original" {
+		t.Fatalf("retry customer = %q", provider.request.CustomerID)
+	}
+}
+
+func TestCheckoutCreditsUseJavaScriptDecimalNotation(t *testing.T) {
+	for input, expected := range map[string]string{"999999999999999999999": "999999999999999999999", "1000000000000000000000": "1e+21", "123450000000000000000000": "1.2345e+23", "0.000001": "0.000001"} {
+		value, err := decimal.NewFromString(input)
+		if err != nil || checkoutDecimalString(value) != expected {
+			t.Fatalf("checkoutDecimalString(%s) = %s, error %v", input, checkoutDecimalString(value), err)
+		}
+	}
+	credits := decimal.RequireFromString("12345678901234.123456").Mul(decimal.NewFromInt(9007199254740991))
+	if got := checkoutDecimalString(credits); got != "1.11199989798467573426931476197784896e+29" {
+		t.Fatalf("large credits × quantity = %q", got)
+	}
+}
+
 func TestCreateCheckoutUsesAccountProviderCustomerAndProtectedMetadata(t *testing.T) {
 	store := &checkoutStoreStub{
 		config:       checkoutTestConfig(t),
@@ -256,7 +305,6 @@ func TestCreateCheckoutUsesAccountProviderCustomerAndProtectedMetadata(t *testin
 		OfferKey:       "starter_month",
 		SuccessURL:     "https://app.test/success/{intentId}",
 		CancelURL:      "https://app.test/cancel/{intentId}",
-		CustomerID:     "cus-attacker-supplied",
 		IdempotencyKey: "checkout-1",
 		Metadata: map[string]string{
 			"bursar_account_id":  "attacker-account",
@@ -329,7 +377,7 @@ func TestCreateCheckoutRejectsOfferTypeMismatchAndDoesNotTrustCustomerID(t *test
 
 	result, err := service.CreateCheckout(context.Background(), CreateCheckoutInput{
 		SubjectID: "subject-1", AccountID: "account-1", OfferKey: "starter_month", Type: "subscription", Provider: "stripe",
-		CustomerID: "cus-untrusted", SuccessURL: "https://app.test/success", CancelURL: "https://app.test/cancel", IdempotencyKey: "customer-authority",
+		SuccessURL: "https://app.test/success", CancelURL: "https://app.test/cancel", IdempotencyKey: "customer-authority",
 	})
 	if err != nil {
 		t.Fatal(err)
