@@ -336,9 +336,14 @@ class CommerceLifecycleProvider extends IntegrationProvider {
     return { url: `${params.returnUrl}?customer=${params.customerId}` };
   }
 
-  async getInvoiceUrl(providerPaymentId: string): Promise<ProviderUrlResult | null> {
+  async getInvoiceUrl(document: {
+    providerInvoiceId: string | null;
+    providerPaymentId: string | null;
+  }): Promise<ProviderUrlResult | null> {
     if (this.returnNullInvoiceUrl) return null;
-    return { url: `https://app.example/invoices/${providerPaymentId}` };
+    return {
+      url: `https://app.example/invoices/${document.providerInvoiceId ?? document.providerPaymentId}`,
+    };
   }
 
   async listPaymentMethods(_customerId?: string) {
@@ -356,7 +361,11 @@ class CommerceLifecycleProvider extends IntegrationProvider {
   }
 
   override async changePlan(params: ChangePlanParams): Promise<{ providerOperationId: string }> {
-    if (this.failChangePlan) throw new Error("provider plan change failed");
+    if (this.failChangePlan) {
+      throw Object.assign(new Error("provider plan change failed"), {
+        statusCode: 402,
+      });
+    }
     return super.changePlan(params);
   }
 }
@@ -456,6 +465,49 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
 
   afterAll(async () => {
     await pool?.end();
+  });
+
+  it("replays a subscription change after it has been applied", async () => {
+    const { bursar } = await makeBursar(pool);
+    await seedSubscription(bursar, { priceId: "price_starter_month" });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT bursar.bind_tenant_context($1::uuid, 'test')", [TEST_TENANT_ID]);
+      const subscription = await client.query<{ id: string }>(
+        "SELECT id FROM bursar.billing_subscriptions WHERE provider_subscription_id = $1",
+        [SUBSCRIPTION_ID],
+      );
+      const offer = await client.query<{ id: string }>(
+        "SELECT id FROM bursar.catalog_offers WHERE offer_key = 'pro_month'",
+      );
+      const args = [
+        subscription.rows[0]!.id,
+        offer.rows[0]!.id,
+        "2030-01-01T00:00:00Z",
+        "immediate",
+        "replay-after-apply",
+      ];
+      const open =
+        "SELECT * FROM bursar.open_subscription_change($1, $2, $3, $4, $5, 'provider_default', NULL, NULL)";
+      const first = (await client.query(open, args)).rows[0];
+      expect(first.error_code).toBeNull();
+      expect(
+        (
+          await client.query("SELECT bursar.advance_subscription_change($1, 'applied') AS ok", [
+            first.change_id,
+          ])
+        ).rows[0].ok,
+      ).toBe(true);
+      expect((await client.query(open, args)).rows[0]).toMatchObject({
+        change_id: first.change_id,
+        state: "applied",
+        error_code: null,
+      });
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
   });
 
   it("enforces region in the database and replays a matching checkout", async () => {
@@ -640,12 +692,12 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     expect(persisted.rows).toEqual([
       {
         operation_key: "checkout-operation-independent",
-        request_digest: "685d7d08850ce95a0ce0a59dacba601f7b1dcaea192d215aa147319a74c628f3",
+        request_digest: "47df0f1f6a7f87205e1bbf6ab0157816a218691d35420e678bc860e29cd857d2",
         count: "1",
       },
       {
         operation_key: "checkout-operation-replay",
-        request_digest: "685d7d08850ce95a0ce0a59dacba601f7b1dcaea192d215aa147319a74c628f3",
+        request_digest: "47df0f1f6a7f87205e1bbf6ab0157816a218691d35420e678bc860e29cd857d2",
         count: "1",
       },
     ]);
@@ -948,7 +1000,7 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
 
   it("keeps plan changes and account overview resilient across provider edge states", async () => {
     const provider = new CommerceLifecycleProvider();
-    const { bursar } = await makeBursar(pool, provider);
+    const { bursar, billingStore } = await makeBursar(pool, provider);
     expect(bursar.commerce).not.toBeNull();
 
     await bursar.ingestBillingEvent({
@@ -1003,6 +1055,22 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
       (entry) => entry.metadata?.provider_document_id === "in_ledger",
     );
     expect(ledger).toBeDefined();
+    await expect(
+      bursar.commerce!.getInvoiceLink({
+        accountId: USER_ID,
+        document: { kind: "ledger_entry", ledgerEntryId: ledger!.entryId },
+      }),
+    ).rejects.toThrow("Invoice not found");
+    await billingStore.upsertBillingInvoice({
+      provider: "stripe",
+      providerInvoiceId: "in_ledger",
+      userId: USER_ID,
+      status: "paid",
+      amountPaidMinor: 100,
+      amountDueMinor: 100,
+      currency: "USD",
+      providerUpdatedAt: new Date().toISOString(),
+    });
     await expect(
       bursar.commerce!.getInvoiceLink({
         accountId: USER_ID,
@@ -1194,6 +1262,189 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     await expect(bursar.commerce!.getAccountOverview(USER_ID)).rejects.toMatchObject({
       name: "CoreBillingDataUnavailableError",
     });
+  });
+
+  it("replays a lost plan-change response before preview and after settlement", async () => {
+    const provider = new CommerceLifecycleProvider();
+    const { bursar, billingStore } = await makeBursar(pool, provider);
+    await seedSubscription(bursar, { priceId: "price_starter_month" });
+    const preview = await bursar.commerce!.previewPlanChange({
+      accountId: USER_ID,
+      offerKey: "pro_month",
+    });
+    if (preview.unchanged) throw new Error("Expected an upgrade quote");
+    const request = {
+      accountId: USER_ID,
+      offerKey: "pro_month",
+      operationKey: "lost-change",
+      quoteFingerprint: preview.quoteFingerprint,
+    };
+    const mutate = vi
+      .spyOn(provider, "changePlan")
+      .mockRejectedValueOnce(new Error("response lost after provider acceptance"));
+    const quote = vi.spyOn(provider, "previewChangePlan");
+    const cancel = vi.spyOn(provider, "cancelSubscription");
+    await expect(bursar.commerce!.confirmPlanChange(request)).rejects.toThrow("response lost");
+    const receipt = await billingStore.findBillingSubscriptionChange(
+      "stripe",
+      SUBSCRIPTION_ID,
+      request.operationKey,
+    );
+    expect(receipt).toMatchObject({
+      state: "awaiting_payment",
+      errorMessage: "provider_outcome_unknown",
+    });
+    const quoteCalls = quote.mock.calls.length;
+    await expect(bursar.commerce!.confirmPlanChange(request)).resolves.toMatchObject({
+      pending: true,
+      providerOutcomeUnknown: true,
+      scheduled: false,
+    });
+    await expect(
+      bursar.commerce!.confirmPlanChange({
+        ...request,
+        quoteFingerprint: "different",
+      }),
+    ).rejects.toMatchObject({ name: "CheckoutConflictError" });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(quote).toHaveBeenCalledTimes(quoteCalls);
+    await bursar.ingestBillingEvent({
+      provider: "stripe",
+      eventId: "evt_lost_plan_change_applied",
+      eventType: "subscription.plan_changed",
+      occurredAt: new Date(Date.now() + 1000).toISOString(),
+      accountId: USER_ID,
+      subscription: {
+        providerSubscriptionId: SUBSCRIPTION_ID,
+        status: "active",
+        refs: { priceId: "price_pro_month" },
+      },
+    });
+    await expect(bursar.commerce!.confirmPlanChange(request)).resolves.toMatchObject({
+      success: true,
+      pending: false,
+      unchanged: true,
+      planId: "pro",
+    });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(quote).toHaveBeenCalledTimes(quoteCalls);
+  });
+
+  it("allows only the creator to mutate the provider when confirmations race", async () => {
+    const provider = new CommerceLifecycleProvider();
+    const { bursar } = await makeBursar(pool, provider);
+    await seedSubscription(bursar, { priceId: "price_starter_month" });
+    const preview = await bursar.commerce!.previewPlanChange({
+      accountId: USER_ID,
+      offerKey: "pro_month",
+    });
+    if (preview.unchanged) throw new Error("Expected an upgrade quote");
+    const request = {
+      accountId: USER_ID,
+      offerKey: "pro_month",
+      operationKey: "racing-creators",
+      quoteFingerprint: preview.quoteFingerprint,
+    };
+    const originalPreview = provider.previewChangePlan.bind(provider);
+    let releasePreview!: () => void;
+    const bothPreviews = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+    let arrivals = 0;
+    vi.spyOn(provider, "previewChangePlan").mockImplementation(async (params) => {
+      const result = await originalPreview(params);
+      if (++arrivals === 2) releasePreview();
+      await bothPreviews;
+      return result;
+    });
+    let releaseMutation!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseMutation = resolve;
+    });
+    const mutate = vi.spyOn(provider, "changePlan").mockImplementation(async () => {
+      await gate;
+      return { providerOperationId: "provider-operation" };
+    });
+    const first = bursar.commerce!.confirmPlanChange(request);
+    const second = bursar.commerce!.confirmPlanChange(request);
+    const replay = await Promise.race([first, second]);
+    expect(replay).toMatchObject({
+      pending: true,
+      providerOutcomeUnknown: true,
+    });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    releaseMutation();
+    await expect(Promise.all([first, second])).resolves.toHaveLength(2);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it("fences concurrent confirmations and preserves webhook settlement before a late error", async () => {
+    const provider = new CommerceLifecycleProvider();
+    const { bursar, billingStore } = await makeBursar(pool, provider);
+    await seedSubscription(bursar, { priceId: "price_starter_month" });
+    const preview = await bursar.commerce!.previewPlanChange({
+      accountId: USER_ID,
+      offerKey: "pro_month",
+    });
+    if (preview.unchanged) throw new Error("Expected an upgrade quote");
+    const request = {
+      accountId: USER_ID,
+      offerKey: "pro_month",
+      operationKey: "concurrent-change",
+      quoteFingerprint: preview.quoteFingerprint,
+    };
+    let signalStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const mutate = vi.spyOn(provider, "changePlan").mockImplementation(async () => {
+      signalStarted();
+      await gate;
+      throw new Error("late provider timeout");
+    });
+    const first = bursar.commerce!.confirmPlanChange(request);
+    await started;
+    await expect(bursar.commerce!.confirmPlanChange(request)).resolves.toMatchObject({
+      pending: true,
+      providerOutcomeUnknown: true,
+    });
+    const receipt = await billingStore.findBillingSubscriptionChange(
+      "stripe",
+      SUBSCRIPTION_ID,
+      request.operationKey,
+    );
+    expect(receipt).not.toBeNull();
+    await bursar.ingestBillingEvent({
+      provider: "stripe",
+      eventId: "evt_racing_plan_change_applied",
+      eventType: "subscription.plan_changed",
+      occurredAt: new Date(Date.now() + 1000).toISOString(),
+      accountId: USER_ID,
+      subscription: {
+        providerSubscriptionId: SUBSCRIPTION_ID,
+        status: "active",
+        refs: { priceId: "price_pro_month" },
+      },
+    });
+    release();
+    await expect(first).resolves.toMatchObject({
+      success: true,
+      unchanged: true,
+      pending: false,
+    });
+    const settled = await billingStore.findBillingSubscriptionChange(
+      "stripe",
+      SUBSCRIPTION_ID,
+      request.operationKey,
+    );
+    expect(settled).toMatchObject({ state: "applied" });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(provider.canceled).toEqual([]);
   });
 
   it("keeps pending account documents and commerce command failures explicit", async () => {
@@ -1719,9 +1970,25 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
       [SUBSCRIPTION_ID],
     );
     expect(failedChange.rows[0]).toMatchObject({
-      state: "failed",
-      error_message: expect.stringContaining("AggregateError"),
+      state: "awaiting_payment",
+      error_message: "provider_outcome_unknown",
     });
+    expect(provider.reactivated).toEqual([SUBSCRIPTION_ID]);
+    expect(provider.canceled).toEqual([]);
+    await expect(
+      bursar.commerce!.confirmPlanChange({
+        accountId: USER_ID,
+        operationKey: "plan-change-compensation-failure",
+        offerKey: "pro_month",
+        quoteFingerprint: preview.quoteFingerprint,
+      }),
+    ).resolves.toMatchObject({
+      success: true,
+      pending: true,
+      scheduled: false,
+      providerOutcomeUnknown: true,
+    });
+    expect(provider.reactivated).toEqual([SUBSCRIPTION_ID]);
 
     await seedSubscription(bursar, {
       accountId: USER_ID2,
@@ -1797,6 +2064,15 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     });
     expect(confirmed.scheduled).toBe(true);
     expect(confirmed.effectiveAt).toBe("2026-09-01T00:00:00.000Z");
+    const persisted = await pool.query<{
+      provider_operation_id: string | null;
+    }>(
+      `SELECT change.provider_operation_id FROM bursar.billing_subscription_changes AS change
+       JOIN bursar.billing_subscriptions AS subscription ON subscription.id = change.subscription_id
+       WHERE subscription.provider_subscription_id = $1 AND change.state = 'scheduled'`,
+      [SUBSCRIPTION_ID],
+    );
+    expect(persisted.rows).toEqual([{ provider_operation_id: "change_commerce_1" }]);
 
     await expect(
       bursar.commerce!.cancelScheduledPlanChange({
@@ -2005,10 +2281,16 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
         operationKey: "pinned-terms",
       });
       await expect(
-        bursar.commerce!.getCheckoutStatus({ intentId: checkout.intentId, subjectId: USER_ID2 }),
+        bursar.commerce!.getCheckoutStatus({
+          intentId: checkout.intentId,
+          subjectId: USER_ID2,
+        }),
       ).resolves.toMatchObject({ intentId: checkout.intentId });
       await expect(
-        bursar.commerce!.getCheckoutStatus({ intentId: checkout.intentId, subjectId: USER_ID }),
+        bursar.commerce!.getCheckoutStatus({
+          intentId: checkout.intentId,
+          subjectId: USER_ID,
+        }),
       ).rejects.toBeInstanceOf(CommerceResourceNotFoundError);
       const next = structuredClone(CONFIG);
       next.commerce.offers.standard_topup.credits_per_unit = "200";
@@ -2104,7 +2386,10 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
           "SELECT o.offer_key, o.plan_key FROM bursar.billing_subscriptions s JOIN bursar.catalog_offers o ON o.id = s.offer_id WHERE s.provider_subscription_id = $1",
           ["pinned-subscription-id"],
         );
-        expect(rows.rows[0]).toMatchObject({ offer_key: "pro_month", plan_key: "pro" });
+        expect(rows.rows[0]).toMatchObject({
+          offer_key: "pro_month",
+          plan_key: "pro",
+        });
         expect((await bursar.credits.getUserPlan(USER_ID)).planKey).toBe("pro");
         await bursar.ingestBillingEvent({
           provider: "stripe",
@@ -2142,6 +2427,21 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
       });
       class DodoFixtureProvider extends IntegrationProvider {
         override readonly provider = "dodo";
+        readonly invoiceRequests: Array<{
+          providerInvoiceId: string | null;
+          providerPaymentId: string | null;
+        }> = [];
+        async getInvoiceUrl(document: {
+          providerInvoiceId: string | null;
+          providerPaymentId: string | null;
+        }): Promise<ProviderUrlResult | null> {
+          this.invoiceRequests.push(document);
+          return document.providerPaymentId
+            ? {
+                url: `https://app.example/invoices/${document.providerPaymentId}`,
+              }
+            : null;
+        }
       }
       const provider = new DodoFixtureProvider();
       const billingStore = new PostgresBillingStore({
@@ -2157,7 +2457,10 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
       const bursar = new Bursar({
         creditStore,
         billingStore,
-        commerceOptions: { providerEnvironment: "test", providers: { dodo: () => provider } },
+        commerceOptions: {
+          providerEnvironment: "test",
+          providers: { dodo: () => provider },
+        },
       });
       await bursar.catalog.publishAndActivate(config);
       const checkout = await bursar.commerce!.createCheckout({
@@ -2179,12 +2482,18 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
           return result;
         },
       };
-      const metadata = { checkout_intent_id: checkout.intentId, plan_slug: "pro" };
+      const metadata = {
+        checkout_intent_id: checkout.intentId,
+        plan_slug: "pro",
+      };
       const payment = {
         payment_id: "dodo-no-product",
         subscription_id: "dodo-sub",
         settlement_amount: 2000,
         settlement_currency: "USD",
+        total_amount: 2000,
+        currency: "USD",
+        tax: 0,
       };
       await expect(
         mapDodoEvent("payment.succeeded", payment, USER_ID, metadata, sink),
@@ -2193,13 +2502,43 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
       outcomes.length = 0;
       await mapDodoEvent(
         "payment.succeeded",
-        { ...payment, payment_id: "dodo-with-product", product_id: "prod_pinned" },
+        {
+          ...payment,
+          payment_id: "dodo-with-product",
+          product_id: "prod_pinned",
+        },
         USER_ID,
         metadata,
         sink,
       );
       expect(outcomes).toEqual([true]);
       expect((await bursar.credits.getUserPlan(USER_ID)).planKey).toBe("pro");
+      const invoice = {
+        kind: "provider_invoice" as const,
+        provider: "dodo",
+        providerDocumentId: "dodo-with-product",
+      };
+      await expect(
+        bursar.commerce!.getInvoiceLink({
+          accountId: USER_ID,
+          document: invoice,
+        }),
+      ).resolves.toEqual({
+        url: "https://app.example/invoices/dodo-with-product",
+      });
+      expect(provider.invoiceRequests).toEqual([
+        {
+          providerInvoiceId: "dodo-with-product",
+          providerPaymentId: "dodo-with-product",
+        },
+      ]);
+      await expect(
+        bursar.commerce!.getInvoiceLink({
+          accountId: USER_ID2,
+          document: invoice,
+        }),
+      ).rejects.toThrow("Invoice not found");
+      expect(provider.invoiceRequests).toHaveLength(1);
     } finally {
       await pool.end();
     }
@@ -2267,7 +2606,10 @@ describe.runIf(DATABASE_URL)("provider checkout idempotency scope", () => {
       const provider = new IntegrationProvider();
       vi.spyOn(provider, "createCheckoutSession").mockImplementation(async (params) => {
         provider.checkoutParams.push(params);
-        return { url: params.returnUrl, providerSessionId: `session_${params.idempotencyKey}` };
+        return {
+          url: params.returnUrl,
+          providerSessionId: `session_${params.idempotencyKey}`,
+        };
       });
       const { bursar } = await makeBursar(pool, provider);
       const common = {

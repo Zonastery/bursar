@@ -85,7 +85,7 @@ BEGIN
       AND subscription.subject_id = p_subject_id;
 
     UPDATE bursar.billing_checkout_intents
-    SET checkout_url = NULL
+    SET checkout_url = NULL, provider_customer_id = NULL
     WHERE subject_id = p_subject_id OR account_id = p_subject_id;
 
     UPDATE bursar.billing_event_payloads AS payload
@@ -126,6 +126,45 @@ BEGIN
 END $$;
 
 -- === Provider invoices and disputes ===
+
+-- Serialize observations for an invoice even before its first invoice row exists.
+-- The caller must persist a paid invoice in the same transaction before commit.
+CREATE FUNCTION bursar.observe_billing_invoice_outcome(
+    p_provider text,
+    p_provider_invoice_id text,
+    p_outcome text
+)
+RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+DECLARE
+    v_environment text := bursar.current_provider_environment();
+BEGIN
+    IF NOT bursar.is_nonempty_bounded_text(p_provider, 100)
+       OR NOT bursar.is_nonempty_bounded_text(p_provider_invoice_id, 255)
+       OR p_outcome IS NULL
+       OR p_outcome NOT IN ('paid', 'failed')
+    THEN
+        RAISE EXCEPTION 'invalid invoice outcome' USING ERRCODE='22023';
+    END IF;
+
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+        pg_catalog.jsonb_build_array(
+            'billing_invoice_outcome', bursar.require_tenant_id(),
+            v_environment, p_provider, p_provider_invoice_id
+        )::text,
+        0
+    ));
+
+    RETURN p_outcome = 'paid' OR NOT EXISTS (
+        SELECT 1
+        FROM bursar.billing_invoices
+        WHERE tenant_id = bursar.require_tenant_id()
+          AND provider = p_provider
+          AND provider_environment = v_environment
+          AND provider_invoice_id = p_provider_invoice_id
+          AND status = 'paid'
+    );
+END $$;
 
 -- Upsert one provider invoice with immutable tenant/subject/provider identity and
 -- provider-timestamp ordering across webhook replays.
@@ -225,6 +264,7 @@ BEGIN
         provider_invoice_id
     ) DO UPDATE
     SET status=EXCLUDED.status,
+        subscription_id=COALESCE(billing_invoices.subscription_id, EXCLUDED.subscription_id),
         amount_due_minor=EXCLUDED.amount_due_minor,
         amount_paid_minor=EXCLUDED.amount_paid_minor,
         period_start=EXCLUDED.period_start,
@@ -233,9 +273,18 @@ BEGIN
         metadata=EXCLUDED.metadata
     WHERE billing_invoices.subject_id=EXCLUDED.subject_id
       AND billing_invoices.currency=EXCLUDED.currency
-      AND billing_invoices.subscription_id IS NOT DISTINCT FROM
-          EXCLUDED.subscription_id
-      AND EXCLUDED.provider_updated_at > billing_invoices.provider_updated_at
+      AND (billing_invoices.subscription_id IS NULL OR EXCLUDED.subscription_id IS NULL
+           OR billing_invoices.subscription_id = EXCLUDED.subscription_id)
+      AND (EXCLUDED.provider_updated_at > billing_invoices.provider_updated_at
+           OR (EXCLUDED.provider_updated_at = billing_invoices.provider_updated_at
+               AND billing_invoices.subscription_id IS NULL
+               AND EXCLUDED.subscription_id IS NOT NULL
+               AND ROW(billing_invoices.status, billing_invoices.amount_due_minor,
+                       billing_invoices.amount_paid_minor, billing_invoices.period_start,
+                       billing_invoices.period_end, billing_invoices.metadata)
+                   IS NOT DISTINCT FROM
+                   ROW(EXCLUDED.status, EXCLUDED.amount_due_minor, EXCLUDED.amount_paid_minor,
+                       EXCLUDED.period_start, EXCLUDED.period_end, EXCLUDED.metadata)))
     RETURNING id INTO v_id;
 
     IF v_id IS NULL THEN
@@ -249,11 +298,13 @@ BEGIN
         IF NOT FOUND
            OR ROW(
                v_existing.subject_id,
-               v_existing.subscription_id,
+               CASE WHEN v_existing.subscription_id IS NOT NULL AND p_subscription_id IS NOT NULL
+                    THEN v_existing.subscription_id END,
                v_existing.currency
            ) IS DISTINCT FROM ROW(
                p_subject_id,
-               p_subscription_id,
+               CASE WHEN v_existing.subscription_id IS NOT NULL AND p_subscription_id IS NOT NULL
+                    THEN p_subscription_id END,
                p_currency
            )
         THEN
@@ -424,7 +475,8 @@ CREATE FUNCTION bursar.create_checkout_intent(
     p_checkout_url text DEFAULT NULL,
     p_region text DEFAULT NULL,
     p_expected_revision uuid DEFAULT NULL,
-    p_account_id uuid DEFAULT NULL
+    p_account_id uuid DEFAULT NULL,
+    p_provider_customer_id text DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql
@@ -460,6 +512,7 @@ BEGIN
            p_checkout_url IS NOT NULL
            AND NOT bursar.is_nonempty_bounded_text(p_checkout_url, 8192)
        )
+       OR (p_provider_customer_id IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_provider_customer_id, 255))
        OR (
            p_region IS NOT NULL
            AND upper(btrim(p_region)) !~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$'
@@ -566,7 +619,8 @@ BEGIN
         request_digest,
         expires_at,
         provider_session_id,
-        checkout_url
+        checkout_url,
+        provider_customer_id
     )
     VALUES (
         p_subject_id,
@@ -581,7 +635,8 @@ BEGIN
         p_request_digest,
         p_expires_at,
         p_provider_session_id,
-        p_checkout_url
+        p_checkout_url,
+        p_provider_customer_id
     )
     ON CONFLICT (
         tenant_id,
@@ -626,7 +681,9 @@ CREATE FUNCTION bursar.advance_checkout_intent(
     p_intent_id uuid,
     p_status text DEFAULT NULL,
     p_provider_session_id text DEFAULT NULL,
-    p_checkout_url text DEFAULT NULL
+    p_checkout_url text DEFAULT NULL,
+    p_expected_provider text DEFAULT NULL,
+    p_expected_account_id uuid DEFAULT NULL
 )
 RETURNS boolean
 LANGUAGE plpgsql
@@ -666,7 +723,24 @@ BEGIN
         RETURN false;
     END IF;
 
+    IF (p_expected_provider IS NULL) <> (p_expected_account_id IS NULL)
+       OR (p_expected_provider IS NOT NULL AND (
+           v_intent.provider <> p_expected_provider
+           OR v_intent.account_id <> p_expected_account_id
+       ))
+    THEN
+        RETURN false;
+    END IF;
+
+    -- A provider may settle after a failed payment or local intent expiry.
+    -- Verified completion is authoritative over either earlier state.
     IF v_intent.status <> 'open'
+       AND NOT (
+           v_intent.status IN ('failed', 'expired')
+           AND p_status IS NOT DISTINCT FROM 'completed'
+           AND p_provider_session_id IS NULL
+           AND p_checkout_url IS NULL
+       )
        AND (
            p_status IS NULL
            OR p_status <> v_intent.status

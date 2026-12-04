@@ -55,7 +55,7 @@ def _bursar_with_provider(
 
 
 @pytest.mark.asyncio
-async def test_provider_timeout_is_unknown_then_retry_resumes_same_attempt(
+async def test_provider_timeout_is_unknown_then_retry_waits_for_reconciliation(
     pg_database_url: str,
     pg_store: object,
 ) -> None:
@@ -98,13 +98,15 @@ async def test_provider_timeout_is_unknown_then_retry_resumes_same_attempt(
                 (USER_ID,),
             )
             resumed = cursor.fetchone()
-        assert resumed == ("processing", first[1], "auto-retry-payment")
+        assert resumed == ("unknown", first[1], None)
         assert provider.fail_next_charge is False
 
         # A repeated state update can carry newly learned provider details.
         attempt_id = str(first[4])
         billing_store.update_auto_recharge_attempt(
-            AutoRechargeAttemptUpdate(id=attempt_id, state="processing", failure_code="reconciled")
+            AutoRechargeAttemptUpdate(
+                id=attempt_id, state="processing", provider_attempt_id="auto-retry-payment", failure_code="reconciled"
+            )
         )
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(

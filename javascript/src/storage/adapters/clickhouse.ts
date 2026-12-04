@@ -273,13 +273,20 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
     const schema = rows[0];
     if (!schema?.engine.endsWith("ReplacingMergeTree")) {
       mismatches.push(`engine ${schema?.engine ?? "unknown"} is not a ReplacingMergeTree`);
-    } else if (!/\boutbox_event_id\b/.test(schema.engine_full)) {
+    } else if (
+      !/^(?:Replicated|Shared)?ReplacingMergeTree\(\s*(?:(?:'[^']*'\s*,\s*){2})?outbox_event_id\s*\)/.test(
+        schema.engine_full,
+      )
+    ) {
       mismatches.push("ReplacingMergeTree does not use outbox_event_id as its version column");
     }
-    for (const keyColumn of ["tenant_id", "event_at", "charge_id"]) {
-      if (!new RegExp(`\\b${keyColumn}\\b`).test(schema?.sorting_key ?? "")) {
-        mismatches.push(`sorting key does not include ${keyColumn}`);
-      }
+    const sortingKey = (schema?.sorting_key ?? "").replace(/[()\s`]/g, "").split(",");
+    const expectedKey = ["tenant_id", "event_at", "charge_id"];
+    if (
+      sortingKey.length !== expectedKey.length ||
+      expectedKey.some((key) => !sortingKey.includes(key))
+    ) {
+      mismatches.push("sorting key must contain exactly tenant_id, event_at, charge_id");
     }
     if (mismatches.length > 0) {
       throw new Error(`ClickHouse table ${this.table} is incompatible: ${mismatches.join("; ")}`);
@@ -361,8 +368,8 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
       totalCreditsConsumed: total,
       activeUsers: Number(totals[0]?.active_users ?? 0),
       avgDailySpend: total.div(days),
-      topModel: models[0]?.key ?? "",
-      topUser: users[0]?.key ?? "",
+      topModel: models[0]?.key ?? null,
+      topUser: users[0]?.key ?? null,
     };
   }
 

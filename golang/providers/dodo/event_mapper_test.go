@@ -38,7 +38,7 @@ func TestDodoPaymentCycleClassification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var data map[string]any
-			payload := `{"payment_id":"pay","subscription_id":"sub","settlement_amount":1,"settlement_currency":"usd"` + tc.marker + `}`
+			payload := `{"payment_id":"pay","subscription_id":"sub","total_amount":1,"currency":"usd"` + tc.marker + `}`
 			decoder := json.NewDecoder(strings.NewReader(payload))
 			decoder.UseNumber()
 			if err := decoder.Decode(&data); err != nil {
@@ -53,6 +53,20 @@ func TestDodoPaymentCycleClassification(t *testing.T) {
 				t.Fatalf("cycle = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDodoFailedPaymentDistinguishesPlanChangesAndRenewals(t *testing.T) {
+	for _, tc := range []struct {
+		chargeType string
+		want       bool
+	}{{"plan_change", false}, {"renewal", true}} {
+		event, err := mapDodoEvent("payment.failed", time.Now(), nil, map[string]any{
+			"payment_id": "pay_failed", "subscription_id": "sub", "total_amount": json.Number("1000"), "currency": "USD", "charge_type": tc.chargeType, "service_periods": []any{},
+		})
+		if err != nil || event.Subscription == nil || event.Subscription.CyclePayment == nil || *event.Subscription.CyclePayment != tc.want {
+			t.Fatalf("charge type %s: event=%+v error=%v", tc.chargeType, event, err)
+		}
 	}
 }
 
@@ -71,7 +85,7 @@ func TestDodoPaymentSubscriptionIdentity(t *testing.T) {
 		{"multi flag", `,"is_multi_subscription":true`, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payload := `{"payment_id":"pay","settlement_amount":1,"settlement_currency":"usd"` + tc.marker + `}`
+			payload := `{"payment_id":"pay","total_amount":1,"currency":"usd"` + tc.marker + `}`
 			var data map[string]any
 			decoder := json.NewDecoder(strings.NewReader(payload))
 			decoder.UseNumber()
@@ -93,7 +107,7 @@ func TestDodoPaymentSubscriptionIdentity(t *testing.T) {
 }
 
 func TestDodoOneTimePaymentWithoutSubscriptionMarkers(t *testing.T) {
-	payload := `{"payment_id":"pay","settlement_amount":1,"settlement_currency":"usd","charge_type":null,"subscription_ids":[],"service_periods":[]}`
+	payload := `{"payment_id":"pay","total_amount":1,"currency":"usd","charge_type":null,"subscription_ids":[],"service_periods":[]}`
 	var data map[string]any
 	decoder := json.NewDecoder(strings.NewReader(payload))
 	decoder.UseNumber()
@@ -108,12 +122,80 @@ func TestDodoOneTimePaymentWithoutSubscriptionMarkers(t *testing.T) {
 
 func boolPointer(value bool) *bool { return &value }
 
+func TestDodoWebhookMicrosecondIdentity(t *testing.T) {
+	base := time.Date(2026, 9, 1, 0, 0, 0, 123000000, time.UTC)
+	legacy := "dodo:subscription.updated:sub:2026-09-01T00:00:00.123Z"
+	if got := dodoCanonicalEventID("subscription.updated", "sub", base); got != legacy {
+		t.Fatalf("legacy ID = %q", got)
+	}
+	precise := base.Add(400*time.Microsecond + 789*time.Nanosecond)
+	event, err := mapDodoEvent("subscription.updated", precise, nil, map[string]any{"subscription_id": "sub", "status": "active"})
+	if err != nil || event.EventID != "dodo:subscription.updated:sub:2026-09-01T00:00:00.123401Z" || event.OccurredAt.Nanosecond() != 123401000 {
+		t.Fatalf("event=%+v error=%v", event, err)
+	}
+	if event.DodoPreciseIdentity {
+		t.Fatal("submicrosecond source timestamp must not be marked precise")
+	}
+	exact, err := mapDodoEvent("subscription.updated", base, []byte(`{"timestamp":"2026-09-01T00:00:00.123Z"}`), map[string]any{"subscription_id": "sub", "status": "active"})
+	if err != nil || !exact.DodoPreciseIdentity {
+		t.Fatalf("exact timestamp precision = %+v, %v", exact, err)
+	}
+	for _, tc := range []struct {
+		timestamp string
+		precise   bool
+		exact     bool
+	}{
+		{"2026-09-01T00:00:00.123000000Z", true, false},
+		{"2026-09-01T00:00:00.1230000001Z", false, true},
+	} {
+		raw := []byte(`{"timestamp":"` + tc.timestamp + `"}`)
+		event, err := mapDodoEvent("subscription.updated", base, raw, map[string]any{"subscription_id": "sub", "status": "active"})
+		if err != nil || event.DodoPreciseIdentity != tc.precise || event.DodoExactIdentity != tc.exact {
+			t.Fatalf("source %s precision = %+v, %v", tc.timestamp, event, err)
+		}
+	}
+	carry := dodoMicrosecondInstant(time.Date(2026, 9, 1, 0, 0, 0, 999999900, time.UTC))
+	if !carry.Equal(time.Date(2026, 9, 1, 0, 0, 1, 0, time.UTC)) {
+		t.Fatalf("carry = %v", carry)
+	}
+}
+
+func TestSignedDodoWebhookRetainsExactSourceTimestamp(t *testing.T) {
+	p, err := New(Options{APIKey: "test", WebhookKey: dodoTestWebhookKey, Environment: bursar.ProviderEnvironmentTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooLong := []byte(`{"business_id":"bus_test","type":"subscription.updated","timestamp":"2026-09-01T00:00:00.` + strings.Repeat("1", 240) + `Z","data":{"subscription_id":"sub","status":"active"}}`)
+	if _, err := p.HandleWebhook(t.Context(), bursar.WebhookRequest{RawBody: tooLong, Header: signDodoWebhook(t, "wh_long", tooLong)}); err == nil {
+		t.Fatal("oversized exact event ID was accepted")
+	}
+	for _, tc := range []struct {
+		timestamp, wantID string
+		nanos             int
+		exact             bool
+	}{
+		{"2026-09-01T02:00:00.1234567001+02:00", "dodo:subscription.updated:sub:2026-09-01T00:00:00.1234567001Z", 123457000, true},
+		{"2026-09-01T00:00:00.1234567002Z", "dodo:subscription.updated:sub:2026-09-01T00:00:00.1234567002Z", 123457000, true},
+		{"2026-09-01T00:00:00.9999999999Z", "dodo:subscription.updated:sub:2026-09-01T00:00:00.9999999999Z", 0, true},
+		{"2026-09-01T00:00:00.123000Z", "dodo:subscription.updated:sub:2026-09-01T00:00:00.123Z", 123000000, false},
+	} {
+		payload := []byte(`{"business_id":"bus_test","type":"subscription.updated","timestamp":"` + tc.timestamp + `","data":{"subscription_id":"sub","status":"active","previous_billing_date":"2026-09-01T00:00:00.123456789Z","next_billing_date":"2026-09-01T00:00:00.9999999999Z"}}`)
+		result, err := p.HandleWebhook(t.Context(), bursar.WebhookRequest{RawBody: payload, Header: signDodoWebhook(t, "wh_exact", payload)})
+		if err != nil || result.Event == nil || result.EventID != tc.wantID || result.Event.DodoExactIdentity != tc.exact || result.Event.DodoTrustedIdentity == tc.exact || result.Event.OccurredAt.Nanosecond() != tc.nanos {
+			t.Fatalf("timestamp %s: result=%+v error=%v", tc.timestamp, result, err)
+		}
+		if result.Event.Subscription == nil || result.Event.Subscription.PeriodStart == nil || result.Event.Subscription.PeriodEnd == nil || result.Event.Subscription.PeriodStart.Format(time.RFC3339Nano) != "2026-09-01T00:00:00.123457Z" || result.Event.Subscription.PeriodEnd.Format(time.RFC3339Nano) != "2026-09-01T00:00:01Z" {
+			t.Fatalf("periods were not rounded to database precision: %+v", result.Event.Subscription)
+		}
+	}
+}
+
 func TestHandleWebhookVerifiesAndMapsCanonicalPayment(t *testing.T) {
 	p, err := New(Options{APIKey: "test", WebhookKey: dodoTestWebhookKey, Environment: bursar.ProviderEnvironmentTest})
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := []byte(`{"business_id":"bus_test","type":"payment.succeeded","timestamp":"2026-07-18T05:15:24Z","data":{"payment_id":"pay_123","subscription_id":"sub_123","customer_id":"cus_123","settlement_amount":2999,"settlement_tax":240,"settlement_currency":"usd","product_id":"prod_123","metadata":{"bursar_account_id":"acct_123","credits":"100"}}}`)
+	payload := []byte(`{"business_id":"bus_test","type":"payment.succeeded","timestamp":"2026-07-18T05:15:24Z","data":{"payment_id":"pay_123","subscription_id":"sub_123","customer_id":"cus_123","total_amount":2999,"tax":240,"currency":"usd","product_id":"prod_123","metadata":{"bursar_account_id":"acct_123","credits":"100"}}}`)
 	request := bursar.WebhookRequest{RawBody: payload, Header: signDodoWebhook(t, "wh_123", payload)}
 
 	result, err := p.HandleWebhook(t.Context(), request)
@@ -127,7 +209,7 @@ func TestHandleWebhookVerifiesAndMapsCanonicalPayment(t *testing.T) {
 	if event.Type != bursar.BillingEventPaymentSucceeded || event.EventID != "dodo:payment.succeeded:pay_123:2026-07-18T05:15:24.000Z" {
 		t.Fatalf("unexpected event: %#v", event)
 	}
-	if event.AccountID != "acct_123" || event.Payment.ProviderPaymentID != "pay_123" || event.Payment.AmountMinor != 2999 || event.Payment.TaxMinor != 240 || event.Payment.Currency != "USD" || event.Payment.Purpose != "subscription" {
+	if event.AccountID != "acct_123" || event.Payment.ProviderPaymentID != "pay_123" || event.Payment.AmountMinor != 2759 || event.Payment.TaxMinor != 240 || event.Payment.Currency != "USD" || event.Payment.Purpose != "subscription" {
 		t.Fatalf("unexpected payment: %#v", event.Payment)
 	}
 	if event.Subscription == nil || event.Subscription.ProviderSubscriptionID != "sub_123" || event.Subscription.Status != "active" || event.Subscription.Refs == nil || event.Subscription.Refs.ProductID != "prod_123" {
@@ -227,13 +309,29 @@ func TestDodoMapperAllowlistAndTerminalStates(t *testing.T) {
 
 func TestDodoMapperValidatesFieldsAndVariants(t *testing.T) {
 	occurredAt := time.Date(2026, 7, 18, 5, 15, 24, 0, time.UTC)
+	paid, err := mapDodoEvent("payment.succeeded", occurredAt, nil, map[string]any{
+		"payment_id": "pay_fx", "total_amount": json.Number("1200"), "tax": json.Number("200"), "currency": "EUR", "settlement_amount": json.Number("750"), "settlement_currency": "USD",
+	})
+	if err != nil || paid.Payment.AmountMinor != 1000 || paid.Payment.TaxMinor != 200 || paid.Payment.Currency != "EUR" {
+		t.Fatalf("customer-currency payment = %+v, error = %v", paid, err)
+	}
+	if _, err := mapDodoEvent("payment.succeeded", occurredAt, nil, map[string]any{
+		"payment_id": "pay_bad_tax", "total_amount": json.Number("100"), "tax": json.Number("101"), "currency": "EUR",
+	}); err == nil {
+		t.Fatal("tax exceeding total accepted")
+	}
+	if _, err := mapDodoEvent("payment.succeeded", occurredAt, nil, map[string]any{
+		"payment_id": "pay_cart", "total_amount": json.Number("100"), "currency": "USD", "product_id": "first", "product_cart": []any{map[string]any{"product_id": "second"}},
+	}); err == nil {
+		t.Fatal("mixed product cart accepted")
+	}
 	cancelled, err := mapDodoEvent("payment.cancelled", occurredAt, nil, map[string]any{
 		"payment_id": "pay_1", "total_amount": json.Number("2999"), "tax": json.Number("240"), "currency": "usd",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cancelled.Type != bursar.BillingEventPaymentFailed || cancelled.Payment.Status != "canceled" || cancelled.Payment.AmountMinor != 2999 || cancelled.Payment.TaxMinor != 240 {
+	if cancelled.Type != bursar.BillingEventPaymentFailed || cancelled.Payment.Status != "canceled" || cancelled.Payment.AmountMinor != 2759 || cancelled.Payment.TaxMinor != 240 {
 		t.Fatalf("unexpected canceled payment: %#v", cancelled.Payment)
 	}
 	if _, err := mapDodoEvent("refund.succeeded", occurredAt, nil, map[string]any{
@@ -314,4 +412,33 @@ func signDodoWebhook(t *testing.T, id string, payload []byte) http.Header {
 	header.Set("webhook-signature", signature)
 	header.Set("webhook-timestamp", strconv.FormatInt(now.Unix(), 10))
 	return header
+}
+
+func TestSignedFailedPaymentPreservesCycleClassification(t *testing.T) {
+	p, err := New(Options{APIKey: "test", WebhookKey: dodoTestWebhookKey, Environment: bursar.ProviderEnvironmentTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, chargeType string
+		update, want     bool
+	}{
+		{"renewal", "renewal", false, true},
+		{"plan change", "plan_change", false, false},
+		{"payment method update", "renewal", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{"business_id": "bus_test", "type": "payment.failed", "timestamp": "2026-07-18T05:15:24Z", "data": map[string]any{"payment_id": "pay_123", "subscription_id": "sub_123", "total_amount": 2999, "currency": "USD", "charge_type": tc.chargeType, "is_update_payment_method": tc.update}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := p.HandleWebhook(t.Context(), bursar.WebhookRequest{RawBody: payload, Header: signDodoWebhook(t, "wh_123", payload)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Event == nil || result.Event.Subscription == nil || result.Event.Subscription.CyclePayment == nil || *result.Event.Subscription.CyclePayment != tc.want {
+				t.Fatalf("unexpected cycle classification: %#v", result.Event)
+			}
+		})
+	}
 }

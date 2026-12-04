@@ -139,17 +139,21 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 	if err != nil {
 		return nil, err
 	}
+	wanted := make([]string, 0, len(allowed))
+	for status := range allowed {
+		wanted = append(wanted, status)
+	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "list_billing_subscriptions", typedAccountID)
+		rows, callErr := tx.Query(ctx, `SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count FROM (SELECT * FROM bursar.list_billing_subscriptions($1::uuid) WHERE status::text = ANY($2::text[]) ORDER BY CASE WHEN status IN ('active', 'trialing', 'past_due', 'incomplete') THEN 0 ELSE 1 END, provider_updated_at DESC, id DESC LIMIT 1) s LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true`, typedAccountID, wanted)
 		if callErr != nil {
 			return callErr
 		}
-		selected, selectErr := commerceStateSelectSubscriptionRow(rows, allowed, "list_billing_subscriptions")
+		if len(rows) == 0 {
+			return nil
+		}
+		selected, selectErr := rowRequired(rows, "list_billing_subscriptions")
 		if selectErr != nil {
 			return selectErr
-		}
-		if selected == nil {
-			return nil
 		}
 		mapped, mapErr := commerceStateSubscriptionFromRow(ctx, tx, selected, "get_billing_subscription")
 		if mapErr != nil {
@@ -167,6 +171,8 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 func commerceStateSelectSubscriptionRow(rows []map[string]any, allowed map[string]bool, operation string) (map[string]any, error) {
 	var selected map[string]any
 	var selectedUpdatedAt time.Time
+	var selectedCurrent bool
+	var selectedID string
 	for _, row := range rows {
 		status, err := requiredRowText(row, "status", operation)
 		if err != nil {
@@ -179,8 +185,13 @@ func commerceStateSelectSubscriptionRow(rows []map[string]any, allowed map[strin
 		if !allowed[status] {
 			continue
 		}
-		if selected == nil || updatedAt.After(selectedUpdatedAt) {
-			selected, selectedUpdatedAt = row, updatedAt
+		id, err := requiredRowText(row, "id", operation)
+		if err != nil {
+			return nil, err
+		}
+		current := containsText(currentSubscriptionStatuses, status)
+		if selected == nil || (current && !selectedCurrent) || (current == selectedCurrent && (updatedAt.After(selectedUpdatedAt) || (updatedAt.Equal(selectedUpdatedAt) && id > selectedID))) {
+			selected, selectedUpdatedAt, selectedCurrent, selectedID = row, updatedAt, current, id
 		}
 	}
 	return selected, nil
@@ -198,7 +209,7 @@ func (s *PostgresStore) ListBillingSubscriptions(ctx context.Context, accountID 
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "list_billing_subscriptions", typedAccountID)
+		rows, callErr := tx.Query(ctx, `SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count FROM bursar.list_billing_subscriptions($1::uuid) s LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true ORDER BY s.created_at, s.id`, typedAccountID)
 		if callErr != nil {
 			return callErr
 		}
@@ -274,7 +285,13 @@ func commerceStateSubscriptionFromRow(ctx context.Context, tx *PostgresTransacti
 	if !commerceStateSubscriptionStatus(status) {
 		return nil, NewStoreError(operation+" returned an unsupported subscription status", ErrorOptions{Details: map[string]any{"status": status}})
 	}
-	interval, intervalCount, offerKey, planID, planKey, err := commerceStateOfferContext(ctx, tx, offerID, revisionID, operation)
+	var interval, offerKey, planID, planKey string
+	var intervalCount int
+	if _, joined := row["offer_key"]; joined {
+		interval, intervalCount, offerKey, planID, planKey, err = commerceStateOfferContextRow(row, operation)
+	} else {
+		interval, intervalCount, offerKey, planID, planKey, err = commerceStateOfferContext(ctx, tx, offerID, revisionID, operation)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -366,6 +383,10 @@ func commerceStateOfferContext(ctx context.Context, tx *PostgresTransaction, off
 		err = rowErr
 		return
 	}
+	return commerceStateOfferContextRow(row, operation)
+}
+
+func commerceStateOfferContextRow(row map[string]any, operation string) (interval string, intervalCount int, offerKey, planID, planKey string, err error) {
 	offerKey, err = requiredRowText(row, "offer_key", operation+".get_catalog_offer_context")
 	if err != nil {
 		return
@@ -451,9 +472,17 @@ func commerceStateOfferLookup(productID, priceID, lookupKey string) (string, str
 		return "product_id", productID
 	}
 	if lookupKey = strings.TrimSpace(lookupKey); lookupKey != "" {
-		return "external_id", lookupKey
+		return "subscription", lookupKey
 	}
 	return "", ""
+}
+
+func commerceStateTopupLookup(productID, priceID, lookupKey string) (string, string) {
+	kind, value := commerceStateOfferLookup(productID, priceID, lookupKey)
+	if kind == "subscription" {
+		kind = "one_time"
+	}
+	return kind, value
 }
 
 func commerceStateBillingOfferFromRow(ctx context.Context, tx *PostgresTransaction, row map[string]any, provider, productID, priceID, lookupKey, operation string) (*BillingOffer, error) {
@@ -557,7 +586,7 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 		if valueErr != nil {
 			return valueErr
 		}
-		rows, openErr := tx.Call(ctx, "open_subscription_change", typedSubscriptionID, typedOfferID, input.EffectiveAt.UTC(), input.Effective, input.OperationKey, input.ProrationBehavior, input.Region)
+		rows, openErr := tx.Call(ctx, "open_subscription_change", typedSubscriptionID, typedOfferID, input.EffectiveAt.UTC(), input.Effective, input.OperationKey, input.ProrationBehavior, input.Region, nullableText(input.QuoteFingerprint))
 		if openErr != nil {
 			return openErr
 		}
@@ -588,7 +617,36 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 			return mapErr
 		}
 		result = *mapped
+		result.Created, mapErr = scalarBool(row["created"], "open_subscription_change")
+		if mapErr != nil {
+			return mapErr
+		}
 		return nil
+	})
+	return result, err
+}
+
+func (s *PostgresStore) FindBillingSubscriptionChange(ctx context.Context, provider, subscriptionID, key string) (result *BillingSubscriptionChange, err error) {
+	if provider, err = requireText(provider, "subscription change provider"); err != nil {
+		return nil, err
+	}
+	if subscriptionID, err = requireText(subscriptionID, "subscription change provider subscription ID"); err != nil {
+		return nil, err
+	}
+	if key, err = requireStableKey(key, "subscription change operation key"); err != nil {
+		return nil, err
+	}
+	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, callErr := tx.Call(ctx, "find_billing_subscription_change", provider, subscriptionID, key)
+		if callErr != nil {
+			return callErr
+		}
+		row := rowOptional(rows)
+		if row == nil {
+			return nil
+		}
+		result, callErr = commerceStateSubscriptionChangeFromRow(ctx, tx, row, provider, subscriptionID, "find_billing_subscription_change")
+		return callErr
 	})
 	return result, err
 }
@@ -638,11 +696,9 @@ func getOpenBillingSubscriptionChangeTx(ctx context.Context, tx *PostgresTransac
 	return commerceStateSubscriptionChangeFromRow(ctx, tx, row, provider, providerSubscriptionID, "get_open_billing_subscription_change")
 }
 
-// UpdateBillingSubscriptionChange intentionally mirrors the established
-// cross-SDK SQL contract: state-less updates are a no-op because the existing
-// advance_subscription_change RPC transitions state atomically and is the only
-// mutation API. In particular, a provider-operation ID is retained only when
-// it accompanies a legal state transition.
+// UpdateBillingSubscriptionChange uses the current state for same-state
+// provider-operation and unknown-outcome updates through the transition RPC.
+// Callers supply that state explicitly; a state-less update remains a no-op.
 func (s *PostgresStore) UpdateBillingSubscriptionChange(ctx context.Context, id string, update BillingSubscriptionChangeUpdate) (err error) {
 	id, err = requireText(id, "subscription change ID")
 	if err != nil {
@@ -786,7 +842,8 @@ func commerceStateSubscriptionChangeFromRow(ctx context.Context, tx *PostgresTra
 	if err != nil {
 		return nil, err
 	}
-	if _, err := requiredRowText(row, "idempotency_key", operation); err != nil {
+	operationKey, err := requiredRowText(row, "idempotency_key", operation)
+	if err != nil {
 		return nil, err
 	}
 	return &BillingSubscriptionChange{
@@ -801,6 +858,9 @@ func commerceStateSubscriptionChangeFromRow(ctx context.Context, tx *PostgresTra
 		EffectiveAt:         effectiveAt,
 		ProrationBehavior:   proration,
 		State:               state,
+		OperationKey:        operationKey,
+		Region:              optionalRowText(row, "region"),
+		QuoteFingerprint:    optionalRowText(row, "quote_fingerprint"),
 		ProviderOperationID: optionalRowText(row, "provider_operation_id"),
 		ErrorMessage:        optionalRowText(row, "error_message"),
 		CreatedAt:           createdAt,
@@ -930,38 +990,92 @@ func (s *PostgresStore) UpsertBillingPreferences(ctx context.Context, preference
 	})
 }
 
-// ListBillingInvoices returns only provider documents already persisted for
-// the requested account. Public ID deliberately equals provider_invoice_id so
-// Commerce can pass it to an InvoiceProvider without leaking Bursar's internal
-// invoice UUID or treating that UUID as a provider document reference.
-func (s *PostgresStore) ListBillingInvoices(ctx context.Context, accountID string) (result []BillingInvoice, err error) {
-	accountID, err = requireText(accountID, "billing invoices account ID")
+// HasBillingInvoice checks whether a provider document belongs to an account.
+func (s *PostgresStore) HasBillingInvoice(ctx context.Context, accountID, provider, invoiceID string) (result bool, err error) {
+	account, err := postgresUUID(accountID, "billing invoice account ID")
 	if err != nil {
-		return nil, err
-	}
-	typedAccountID, err := postgresUUID(accountID, "billing invoices account ID")
-	if err != nil {
-		return nil, err
+		return false, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "list_billing_invoices", typedAccountID)
+		rows, callErr := tx.Call(ctx, "has_billing_invoice", account, provider, invoiceID)
 		if callErr != nil {
 			return callErr
 		}
-		result = make([]BillingInvoice, 0, len(rows))
-		for _, row := range rows {
+		row, callErr := rowRequired(rows, "has_billing_invoice")
+		if callErr != nil {
+			return callErr
+		}
+		value, callErr := firstScalar(row, "has_billing_invoice")
+		if callErr != nil {
+			return callErr
+		}
+		result, callErr = scalarBool(value, "has_billing_invoice")
+		return callErr
+	})
+	return result, err
+}
+
+// ListBillingInvoices returns a bounded keyset page of account-owned provider
+// documents with microsecond precision. Public IDs are provider invoice IDs.
+func (s *PostgresStore) ListBillingInvoices(ctx context.Context, accountID string, options ListBillingInvoicesOptions) (page BillingInvoicePage, err error) {
+	limit, cursor := options.Limit, options.Cursor
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 100 {
+		return page, NewError("invoice page limit must be between 1 and 100", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+	}
+	accountID, err = requireText(accountID, "billing invoices account ID")
+	if err != nil {
+		return page, err
+	}
+	typedAccountID, err := postgresUUID(accountID, "billing invoices account ID")
+	if err != nil {
+		return page, err
+	}
+	var before any
+	var beforeID any
+	if cursor != nil {
+		stamp, parseErr := time.Parse(time.RFC3339Nano, cursor.SortAt)
+		if parseErr != nil {
+			return page, NewError("invalid invoice cursor timestamp", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: parseErr})
+		}
+		id, parseErr := postgresUUID(cursor.ID, "invoice cursor ID")
+		if parseErr != nil {
+			return page, parseErr
+		}
+		before, beforeID = stamp, id
+	}
+	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, callErr := tx.Query(ctx, `SELECT i.*, to_char(COALESCE(i.period_end, i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_sort_at FROM bursar.list_billing_invoices($1::uuid, $2::timestamptz, $3::uuid, $4::integer) i ORDER BY COALESCE(i.period_end, i.created_at) DESC, i.id DESC`, typedAccountID, before, beforeID, limit+1)
+		if callErr != nil {
+			return callErr
+		}
+		page.Items = make([]BillingInvoice, 0, min(len(rows), limit))
+		for index, row := range rows {
+			if index == limit {
+				break
+			}
 			mapped, mapErr := commerceStateInvoiceFromRow(row, "list_billing_invoices")
 			if mapErr != nil {
 				return mapErr
 			}
-			if mapped.AccountID != accountID {
-				return NewStoreError("billing invoice does not belong to requested account", ErrorOptions{Details: map[string]any{"account_id": accountID}})
+			page.Items = append(page.Items, *mapped)
+			if len(rows) > limit && index == limit-1 {
+				id, parseErr := requiredRowText(row, "id", "list_billing_invoices")
+				if parseErr != nil {
+					return parseErr
+				}
+				sortAt, parseErr := requiredRowText(row, "cursor_sort_at", "list_billing_invoices")
+				if parseErr != nil {
+					return parseErr
+				}
+				page.NextCursor = &BillingInvoiceCursor{SortAt: sortAt, ID: id}
 			}
-			result = append(result, *mapped)
 		}
 		return nil
 	})
-	return result, err
+	return page, err
 }
 
 func commerceStateInvoiceFromRow(row map[string]any, operation string) (*BillingInvoice, error) {
@@ -1127,9 +1241,14 @@ func commerceStateProviderReferenceLookup(reference ProviderReference) (string, 
 	for _, entry := range []struct {
 		field string
 		id    ProviderID
-	}{{"price_id", reference.PriceID}, {"product_id", reference.ProductID}, {"external_id", reference.ExternalID}} {
+	}{{"price_id", reference.PriceID}, {"product_id", reference.ProductID}} {
 		if value := strings.TrimSpace(entry.id.scalar()); value != "" {
 			return entry.field, value
+		}
+	}
+	if reference.ObjectKind != nil && oneOf(*reference.ObjectKind, "subscription", "one_time") {
+		if value := strings.TrimSpace(reference.ExternalID.scalar()); value != "" {
+			return *reference.ObjectKind, value
 		}
 	}
 	return "", ""

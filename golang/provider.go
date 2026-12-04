@@ -194,7 +194,13 @@ type SubscriptionProvider interface {
 }
 
 type InvoiceProvider interface {
-	GetInvoiceURL(context.Context, string) (string, error)
+	GetInvoiceURL(context.Context, InvoiceReference) (string, error)
+}
+
+// InvoiceReference contains document IDs verified against the billing account.
+type InvoiceReference struct {
+	ProviderInvoiceID string
+	ProviderPaymentID string
 }
 
 // ProviderFactoryContext is passed to lazily initialized application-owned

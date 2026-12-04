@@ -86,6 +86,24 @@ def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None
     assert "CREATE FUNCTION bursar.requeue_outbox_dead_letter(" in outbox_rpc_sql
 
 
+def test_plan_change_recovery_is_defined_at_its_origins() -> None:
+    tables = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
+    queries = (SQL_DIR / "024_query_rpc.sql").read_text(encoding="utf-8")
+    lifecycle = (SQL_DIR / "025_plan_migration_rpc.sql").read_text(encoding="utf-8")
+    security = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
+
+    assert "quote_fingerprint text CHECK (" in tables
+    assert "bursar.is_nonempty_bounded_text(quote_fingerprint, 255)" in tables
+    assert lifecycle.count("CREATE FUNCTION bursar.open_subscription_change(") == 1
+    assert "p_quote_fingerprint text" in lifecycle
+    assert "change_row.quote_fingerprint IS DISTINCT FROM p_quote_fingerprint" in lifecycle
+    assert "provider_outcome_unknown" in lifecycle
+    assert "CREATE FUNCTION bursar.find_billing_subscription_change(" in queries
+    assert "'bursar.open_subscription_change(uuid,uuid,timestamptz,text,text,text,text,text)'" in security
+    assert "'bursar.find_billing_subscription_change(text,text,text)'" in security
+    assert not (SQL_DIR / "031_plan_change_recovery.sql").exists()
+
+
 def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
     billing_sql = (SQL_DIR / "019_billing_lifecycle_rpc.sql").read_text(encoding="utf-8")
     billing_tables_sql = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")

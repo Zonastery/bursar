@@ -1,7 +1,6 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 
-import { makeCostBreakdown } from "./breakdown.js";
 import type { CostBreakdown } from "./breakdown.js";
 import {
   canonicalParsedBursarConfigDict,
@@ -16,10 +15,18 @@ import {
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
 import { evaluateExpression, quantizeMoney } from "./expr.js";
-import { PricingDecimal, pricingDecimal } from "./pricing-decimal.js";
+import { PricingDecimal, isDecimalValue, pricingDecimal } from "./pricing-decimal.js";
 import type { UsageMetrics } from "./metrics.js";
 
 type DimensionValue = string | Decimal | boolean;
+
+function usageDecimal(value: Decimal.Value, message: string): Decimal {
+  try {
+    return pricingDecimal(value);
+  } catch {
+    throw new ConfigError(message);
+  }
+}
 
 function requiredMeasure(measures: Record<string, Decimal>, name: string): Decimal {
   const measure = measures[name];
@@ -90,12 +97,12 @@ export class PricingEngine {
         dimensions[name] = parsed.data;
       } else {
         let numeric: Decimal;
-        if (input instanceof Decimal) {
+        if (isDecimalValue(input)) {
           numeric = pricingDecimal(input);
         } else {
           const parsed = z.union([z.string(), z.number(), z.bigint()]).safeParse(input);
           if (!parsed.success) throw new ConfigError(`dimension '${name}' must be number`);
-          numeric = pricingDecimal(parsed.data);
+          numeric = usageDecimal(parsed.data, `dimension '${name}' must be number`);
         }
         if (!numeric.isFinite()) throw new ConfigError(`dimension '${name}' must be finite`);
         dimensions[name] = numeric;
@@ -107,8 +114,8 @@ export class PricingEngine {
       const input = Object.hasOwn(measuresInput, name) ? measuresInput[name] : undefined;
       if (definition.required && input == null)
         throw new ConfigError(`operation '${metrics.operation}' requires usage measure '${name}'`);
-      const value = pricingDecimal(input ?? 0);
-      if (!value.isFinite() || value.isNegative())
+      const value = usageDecimal(input ?? 0, `usage measure '${name}' must be a number`);
+      if (!value.isFinite() || value.lt(0))
         throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
       measures[name] = value;
     }
@@ -125,13 +132,13 @@ export class PricingEngine {
         `no price rule matched operation '${metrics.operation}' in rate card '${cardKey}'`,
       );
     const value = this.evaluateCharge(selected, measures);
-    if (!value.isFinite() || value.isNegative())
+    if (!value.isFinite() || value.lt(0))
       throw new ConfigError(
         `price charge for '${metrics.operation}' produced a negative or non-finite credit cost`,
       );
     const total = quantizeMoney(value);
-    return makeCostBreakdown({
-      operationCredits: total,
+    return {
+      total,
       breakdown: {
         operation: metrics.operation,
         rateCard: cardKey,
@@ -142,7 +149,7 @@ export class PricingEngine {
         dimensions: Object.fromEntries(
           Object.entries(dimensionsInput).map(([key, value]) => [
             key,
-            value instanceof Decimal
+            isDecimalValue(value)
               ? value.toString()
               : z.bigint().safeParse(value).success
                 ? String(value)
@@ -150,7 +157,7 @@ export class PricingEngine {
           ]),
         ),
       },
-    });
+    };
   }
 
   calculateBatch(metrics: UsageMetrics[], options: { rateCard?: string } = {}): CostBreakdown[] {
@@ -237,8 +244,8 @@ export class PricingEngine {
     if (charge.type === "flat") return pricingDecimal(charge.amount);
     if (charge.type === "per_unit")
       return requiredMeasure(measures, charge.measure)
-        .div(pricingDecimal(charge.unitSize))
-        .mul(pricingDecimal(charge.rate));
+        .mul(pricingDecimal(charge.rate))
+        .div(pricingDecimal(charge.unitSize));
     if (charge.type === "package") {
       const packages = requiredMeasure(measures, charge.measure).div(pricingDecimal(charge.units));
       const rounded =

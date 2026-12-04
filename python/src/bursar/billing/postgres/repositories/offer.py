@@ -74,18 +74,18 @@ class BillingOfferRepository:
         intent_id: str | None = None,
         lookup_key: str | None = None,
     ) -> BillingOfferRow | None:
-        lookup_type = "price_id" if price_id else "product_id" if product_id else "external_id"
+        lookup_type = "price_id" if price_id else "product_id" if product_id else "subscription"
         return self._resolve(
             provider, lookup_type, price_id or product_id or lookup_key, "resolve_by_price", account_id, intent_id
         )
 
     def resolve_by_lookup(self, provider: str, lookup_key: str) -> BillingOfferRow | None:
-        return self._resolve(provider, "external_id", lookup_key, "resolve_by_lookup")
+        return self._resolve(provider, "subscription", lookup_key, "resolve_by_lookup")
 
     def _resolve(
         self,
         provider: str,
-        lookup_type: Literal["price_id", "product_id", "external_id"],
+        lookup_type: Literal["price_id", "product_id", "subscription"],
         lookup_value: str | None,
         operation: str,
         account_id: str | None = None,

@@ -106,6 +106,66 @@ Optional capabilities (usage analytics, team management, usage-charge lists,
 class; override them if your backend supports them. Billing is a separate
 hierarchy (`BillingStore`/`PostgresBillingStore`) with its own repositories.
 
+## Billing event transactions
+
+For `payment.succeeded`, `payment.failed`, `invoice.paid`, and
+`invoice.payment_failed`, `PostgresBillingStore` commits the payment,
+subscription, invoice, checkout, recharge, and credit changes together with
+completion of the claimed event. If processing fails, those changes roll back.
+The event failure is recorded separately so a later delivery can retry.
+
+Custom `BillingStore` implementations must implement `withBillingEventTransaction`
+and `observeBillingInvoiceOutcome`. The transaction callback must receive a
+store whose operations share one transaction, hold relevant payment and invoice
+serialization until commit, and roll back on an exception. The invoice outcome
+operation must serialize by tenant, provider environment, provider, and invoice.
+It rejects a failed outcome after the invoice is paid. Use scoped stores only
+within the callback.
+
+JavaScript billing callbacks for all event types run after event completion;
+for the four transactional payment types this is after the transaction commits.
+Delivery is best effort. A callback failure or a process crash after completion
+can leave a notification undelivered. Redelivery of a completed event does not
+automatically retry its callback. Use a durable outbox when delivery must be
+guaranteed.
+
+JavaScript checkout retries bind the operation key to the return and cancel
+URLs, email, and effective provider metadata as well as the commercial request.
+Changing any of these inputs requires a new operation key. The selected provider
+customer is captured on the intent and reused even if the account's customer
+mapping changes during a retry. Metadata key order does not affect request
+identity. Current JavaScript, Python, and Go SDKs use the same checkout digest
+format. Older SDK versions may have stored a different digest, so coordinate
+upgrades before replaying an operation key created by an older version.
+
+Custom billing stores must persist the checkout's original `providerCustomerId`
+with its intent and return it on replay. They must also enforce `expectedOwner`
+when updating an intent from a webhook; it binds the transition to both the
+provider and the financial account.
+
+`listBillingInvoices` returns `{ items, nextCursor }` with up to 100 invoices.
+Pass `{ limit, cursor }` to request a page, and use `nextCursor` for the next
+page. The timestamp and ID cursor preserves microsecond ordering and breaks
+ties; paging is not a snapshot, so concurrent inserts or invoice updates can
+affect the result. Custom billing stores must also implement
+`hasBillingInvoice` as a provider- and account-scoped ownership lookup for
+document links.
+
+Ledger-entry document metadata is only a lookup hint. Invoice links require an
+invoice or payment record owned by the same account and provider in the active
+environment. Custom billing stores must implement `getBillingPayment` with the
+same provider and environment scoping. Stripe links use the recorded invoice ID;
+Dodo links use the recorded payment ID.
+
+Custom JavaScript providers implement `getInvoiceUrl(document)` with a
+`ProviderInvoiceReference` from `@zonastery/bursar/providers`. Its
+`providerInvoiceId` and `providerPaymentId` fields are independently verified
+and may be null; return null when the provider requires an unavailable ID.
+
+`getUserSubscription` selects a current active, trialing, past-due, or incomplete
+subscription before falling back to the most recently updated canceled one.
+Within either group, provider update time and subscription ID break ties.
+
 ## Migrations
 
 The TypeScript package ships no schema SQL and has no migration command of its

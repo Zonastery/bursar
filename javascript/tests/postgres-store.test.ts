@@ -11,6 +11,8 @@ import { BucketRepository } from "../src/credits/postgres/repositories/bucket.js
 import { StoreUnavailableError } from "../src/errors.js";
 import { LeaseRepository } from "../src/credits/postgres/repositories/lease.js";
 import { TeamRepository } from "../src/credits/postgres/repositories/team.js";
+import { AnalyticsRepository } from "../src/credits/postgres/repositories/analytics.js";
+import { CatalogRepository } from "../src/credits/postgres/repositories/catalog.js";
 import type { PostgresParams, PostgresRow } from "../src/shared/json.js";
 
 it("keeps tenant guard SQLSTATE distinct from stale quotes", () => {
@@ -29,6 +31,65 @@ const TEST_CHARGE_ID = "00000000-0000-0000-0000-000000000004";
 const TEST_LEDGER_ID = "00000000-0000-0000-0000-000000000005";
 const TEST_LEASE_ID = "00000000-0000-0000-0000-000000000006";
 const TEST_TEAM_ID = "00000000-0000-0000-0000-000000000007";
+
+it("uses the publication receipt directly for active and draft revisions", async () => {
+  const callproc = vi
+    .fn()
+    .mockResolvedValue([{ revision_id: TEST_PLAN_ID, revision_no: 1, status: "published" }]);
+  const repository = new CatalogRepository(callproc);
+  const config = { version: 1 };
+  await expect(repository.publishCatalogDraft(config, "draft")).resolves.toBe(TEST_PLAN_ID);
+  await expect(repository.publishAndActivateCatalog(config, null, { plans: {} })).resolves.toBe(
+    TEST_PLAN_ID,
+  );
+  expect(callproc).toHaveBeenCalledTimes(2);
+  expect(callproc).toHaveBeenNthCalledWith(1, "publish_and_activate_catalog", [
+    1,
+    config,
+    "draft",
+    false,
+    { plans: {} },
+  ]);
+  expect(callproc).toHaveBeenNthCalledWith(2, "publish_and_activate_catalog", [
+    1,
+    config,
+    null,
+    true,
+    { plans: {} },
+  ]);
+});
+
+it("preserves the PostgreSQL DATE calendar day in a positive timezone", async () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Asia/Kolkata";
+  try {
+    const date = new Date(2026, 0, 1);
+    expect(date.toISOString().slice(0, 10)).toBe("2025-12-31");
+    const repository = new AnalyticsRepository(
+      vi.fn().mockResolvedValue([{ day: date, total_spend: "1", charge_count: "1" }]),
+    );
+    await expect(repository.dailySpend("start", "end")).resolves.toEqual([
+      { date: "2026-01-01", total_spend: "1", entry_count: 1 },
+    ]);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+it("pushes the top users limit into the analytics RPC", async () => {
+  const callproc = vi
+    .fn()
+    .mockResolvedValue([{ subject_id: TEST_USER_ID, total_spend: "12.5", charge_count: "1" }]);
+  const repository = new AnalyticsRepository(callproc);
+  const rows = await repository.topUsers(2, "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+  expect(callproc).toHaveBeenCalledWith("spend_by_user", [
+    "2026-01-01T00:00:00Z",
+    "2026-02-01T00:00:00Z",
+    2,
+  ]);
+  expect(rows).toEqual([{ user_id: TEST_USER_ID, total_spend: "12.5" }]);
+});
 
 function isTestPoolConstructor(
   value: PgPool | PgPoolConstructor | undefined,
@@ -149,6 +210,173 @@ function makeRecordingPool(
 }
 
 describe("PostgresStore", () => {
+  it.each(["unavailable", "malformed"] as const)(
+    "rolls back a charge when its detail read is %s",
+    async (failure) => {
+      const calls: string[] = [];
+      const query = vi.fn(async (sql: string) => {
+        calls.push(sql);
+        if (sql.includes("charge_usage_for_operation")) {
+          return {
+            rows: [
+              {
+                charge_id: TEST_CHARGE_ID,
+                ledger_entry_id: TEST_LEDGER_ID,
+                charged: "2",
+                allowance_covered: "0",
+                replayed: false,
+                error_code: null,
+              },
+            ],
+          };
+        }
+        if (sql.includes("get_credit_operation_details")) {
+          if (failure === "unavailable") throw new Error("detail read failed");
+          return { rows: [{ balance_after: null, allowance_covered: "0", bucket_breakdown: {} }] };
+        }
+        return { rows: [] };
+      });
+      const pool = testPool({
+        query: vi.fn(),
+        connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+        end: vi.fn(),
+      });
+      const store = new PostgresStore("postgresql://unused", pool);
+      await expect(
+        store.deductWithAllowance(TEST_USER_ID, D(2), {
+          idempotencyKey: "charge",
+          operation: "usage",
+        }),
+      ).rejects.toMatchObject({ indeterminate: false });
+      expect(calls.filter((sql) => sql === "BEGIN")).toHaveLength(1);
+      expect(calls).toContain("ROLLBACK");
+      expect(calls).not.toContain("COMMIT");
+    },
+  );
+
+  it("commits a business rejection so quota side effects survive", async () => {
+    const calls: string[] = [];
+    const query = vi.fn(async (sql: string) => {
+      calls.push(sql);
+      if (sql.includes("charge_usage_for_operation"))
+        return {
+          rows: [
+            {
+              charge_id: null,
+              ledger_entry_id: null,
+              charged: "0",
+              allowance_covered: "0",
+              replayed: false,
+              error_code: "quota_exceeded",
+            },
+          ],
+        };
+      return { rows: [] };
+    });
+    const pool = testPool({
+      query: vi.fn(),
+      connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+      end: vi.fn(),
+    });
+    const store = new PostgresStore("postgresql://unused", pool);
+    await expect(
+      store.deductWithAllowance(TEST_USER_ID, D(2), {
+        idempotencyKey: "charge",
+        operation: "usage",
+      }),
+    ).resolves.toMatchObject({ error: "quota_exceeded" });
+    expect(calls).toContain("COMMIT");
+    expect(calls).not.toContain("ROLLBACK");
+  });
+
+  it.each(["create", "renew", "settle"] as const)(
+    "rolls back %s when the follow-up lease detail is malformed",
+    async (operation) => {
+      const calls: string[] = [];
+      const query = vi.fn(async (sql: string) => {
+        calls.push(sql);
+        if (sql.includes("create_lease_for_operation") || sql.includes("renew_lease")) {
+          return {
+            rows: [
+              { lease_id: TEST_LEASE_ID, status: "active", reserved_amount: "2", error_code: null },
+            ],
+          };
+        }
+        if (sql.includes("settle_lease")) {
+          return {
+            rows: [
+              {
+                charge_id: TEST_CHARGE_ID,
+                ledger_entry_id: TEST_LEDGER_ID,
+                settled_amount: "2",
+                replayed: false,
+                error_code: null,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      });
+      const pool = testPool({
+        query: vi.fn(),
+        connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+        end: vi.fn(),
+      });
+      const store = new PostgresStore("postgresql://unused", pool);
+      const action =
+        operation === "create"
+          ? store.createLease(TEST_USER_ID, D(2), "usage", { idempotencyKey: "reserve" })
+          : operation === "renew"
+            ? store.renewLease(TEST_USER_ID, TEST_LEASE_ID, 60)
+            : store.settleLease(TEST_USER_ID, TEST_LEASE_ID, D(2), { idempotencyKey: "settle" });
+      await expect(action).rejects.toMatchObject({ indeterminate: false });
+      expect(calls.filter((sql) => sql === "BEGIN")).toHaveLength(1);
+      expect(calls).toContain("ROLLBACK");
+      expect(calls).not.toContain("COMMIT");
+    },
+  );
+
+  it.each(["amount", "missing allowance", "invalid allowance"] as const)(
+    "rolls back a new settlement with %s and reports a determinate failure",
+    async (failure) => {
+      const calls: string[] = [];
+      const query = vi.fn(async (sql: string) => {
+        calls.push(sql);
+        if (sql.includes("settle_lease"))
+          return {
+            rows: [
+              {
+                charge_id: TEST_CHARGE_ID,
+                ledger_entry_id: TEST_LEDGER_ID,
+                settled_amount: failure === "amount" ? "3" : "2",
+                replayed: false,
+                error_code: null,
+              },
+            ],
+          };
+        if (sql.includes("get_credit_operation_details"))
+          return {
+            rows:
+              failure === "missing allowance"
+                ? []
+                : [{ balance_after: "10", allowance_covered: "3", bucket_breakdown: {} }],
+          };
+        return { rows: [] };
+      });
+      const pool = testPool({
+        query: vi.fn(),
+        connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+        end: vi.fn(),
+      });
+      const store = new PostgresStore("postgresql://unused", pool);
+      await expect(
+        store.settleLease(TEST_USER_ID, TEST_LEASE_ID, D(2), { idempotencyKey: "settle" }),
+      ).rejects.toMatchObject({ indeterminate: false });
+      expect(calls).toContain("ROLLBACK");
+      expect(calls).not.toContain("COMMIT");
+    },
+  );
+
   it("rejects tiny negative team deductions before rounding", async () => {
     const store = new PostgresStore("postgresql://localhost/db", makeMockPool([]));
     await expect(
@@ -209,6 +437,43 @@ describe("PostgresStore", () => {
     expect(result).toBe("receipt");
     expect(calls.at(-1)).toBe("COMMIT");
     expect(client.release).toHaveBeenCalled();
+  });
+
+  it("preserves external errors and normalizes transaction commit failures", async () => {
+    const external = new Error("analytics unavailable");
+    const query = vi.fn(async (text: string) => {
+      if (text === "COMMIT") throw new Error("commit failed");
+      return { rows: [] };
+    });
+    const client = { query, release: vi.fn() };
+    const postgres = new PostgresClient(
+      testPool({ query: vi.fn(), connect: vi.fn().mockResolvedValue(client), end: vi.fn() }),
+      { tenantId: TEST_TENANT_ID },
+    );
+    await expect(
+      postgres.withUsageBackend("clickhouse", async () => {
+        throw external;
+      }),
+    ).rejects.toBe(external);
+    expect(query).toHaveBeenCalledWith("ROLLBACK");
+    await expect(postgres.withUsageBackend("clickhouse", async () => "ok")).rejects.toMatchObject({
+      details: { phase: "commit" },
+    });
+    expect(client.release).toHaveBeenCalledTimes(2);
+    expect(client.release).toHaveBeenLastCalledWith(expect.any(Error));
+  });
+
+  it("discards a connection when BEGIN fails with uncertain transaction state", async () => {
+    const client = {
+      query: vi.fn().mockRejectedValue(new Error("begin timed out")),
+      release: vi.fn(),
+    };
+    const postgres = new PostgresClient(
+      testPool({ query: vi.fn(), connect: vi.fn().mockResolvedValue(client), end: vi.fn() }),
+      { tenantId: TEST_TENANT_ID },
+    );
+    await expect(postgres.query("SELECT 1")).rejects.toMatchObject({ details: { phase: "begin" } });
+    expect(client.release).toHaveBeenCalledWith(expect.any(Error));
   });
 
   it("constructor stores database URL", () => {
@@ -825,7 +1090,7 @@ describe("PostgresStore", () => {
           { subject_id: "u3", total_spend: "30", charge_count: 3 },
         ]),
       );
-      const rows = await store.spendByUser(new Date(), new Date());
+      const rows = await store.spendByUser(new Date("2026-01-01"), new Date("2026-02-01"));
       expect(rows).toHaveLength(3);
       expect(rows[2]!.totalSpend.toString()).toBe("30");
     });
@@ -1022,7 +1287,7 @@ describe("PostgresStore", () => {
     });
   });
 
-  it("orders subscription Date values without losing millisecond precision", async () => {
+  it("selects one subscription and its pinned offer context in one query", async () => {
     const subjectId = "00000000-0000-0000-0000-000000000011";
     const offerId = "00000000-0000-0000-0000-000000000012";
     const revisionId = "00000000-0000-0000-0000-000000000013";
@@ -1050,21 +1315,11 @@ describe("PostgresStore", () => {
       if (text.includes("list_billing_subscriptions")) {
         return Promise.resolve({
           rows: [
-            subscription(
-              "00000000-0000-0000-0000-000000000014",
-              new Date("2026-07-18T05:15:24.100Z"),
-            ),
-            subscription(
-              "00000000-0000-0000-0000-000000000015",
-              new Date("2026-07-18T05:15:24.900Z"),
-            ),
-          ],
-        });
-      }
-      if (text.includes("get_catalog_offer_context")) {
-        return Promise.resolve({
-          rows: [
             {
+              ...subscription(
+                "00000000-0000-0000-0000-000000000015",
+                new Date("2026-07-18T05:15:24.900Z"),
+              ),
               offer_key: "pro_monthly",
               plan_id: "00000000-0000-0000-0000-000000000016",
               plan_key: "pro",
@@ -1086,6 +1341,10 @@ describe("PostgresStore", () => {
     await expect(store.getUserSubscription(subjectId, ["active"])).resolves.toMatchObject({
       providerSubscriptionId: "sub-newer",
     });
+    const reads = query.mock.calls.filter(([sql]) => sql.includes("list_billing_subscriptions"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.[0]).toContain("s.provider_updated_at DESC, s.id DESC LIMIT 1");
+    expect(reads[0]?.[0]).toContain("LEFT JOIN LATERAL bursar.get_catalog_offer_context");
   });
 
   it("hydrates subscription changes with revision-pinned offer context", async () => {
@@ -1110,6 +1369,8 @@ describe("PostgresStore", () => {
               state: "scheduled",
               proration_behavior: "none",
               idempotency_key: "change-key",
+              region: "US",
+              quote_fingerprint: "quote-fingerprint",
               provider_operation_id: null,
               error_message: null,
             },
@@ -1401,6 +1662,39 @@ describe("PostgresStore", () => {
       expect(callproc).toHaveBeenCalledOnce();
     },
   );
+
+  it.each([
+    ["4", "0"],
+    ["1", "3"],
+  ])("returns a net settled debit after allowance %s", async (allowance, net) => {
+    const lease = new LeaseRepository(async (name) =>
+      name === "settle_lease"
+        ? [
+            {
+              charge_id: TEST_CHARGE_ID,
+              ledger_entry_id: TEST_LEDGER_ID,
+              settled_amount: "4",
+              replayed: true,
+              error_code: null,
+            },
+          ]
+        : [{ balance_after: "9", allowance_covered: allowance, bucket_breakdown: {} }],
+    );
+    const result = await lease.settleLease({
+      userId: TEST_USER_ID,
+      leaseId: TEST_LEASE_ID,
+      amount: "4",
+      idempotencyKey: "settle",
+      feature: null,
+      model: null,
+      region: null,
+      measures: "{}",
+      dimensions: "{}",
+      metadata: "{}",
+    });
+    expect(result.amount).toBe(net);
+    expect(result.idempotent).toBe(true);
+  });
 
   it("accepts canonical six-place amounts in lease and team postconditions", async () => {
     const lease = new LeaseRepository(async (name) => {

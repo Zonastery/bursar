@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     -ldflags "-s -w -X github.com/Zonastery/bursar/web/internal/version.Version=${VERSION} -X github.com/Zonastery/bursar/web/internal/version.Commit=${COMMIT} -X github.com/Zonastery/bursar/web/internal/version.Date=${DATE}" \
     -o /out/bursar-web ./cmd/bursar-web
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/bursar-web /usr/local/bin/bursar-web
 EXPOSE 8080
 USER nonroot:nonroot

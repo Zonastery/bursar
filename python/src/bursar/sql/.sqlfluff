@@ -1,0 +1,3 @@
+# Existing migrations are checksummed and use historical array type spacing.
+[sqlfluff:layout:type:start_square_bracket]
+spacing_before = any

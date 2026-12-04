@@ -22,19 +22,20 @@ type CheckoutIntent struct {
 	// SubjectID is the authenticated actor that owns this intent and may read
 	// its status. It is intentionally distinct from the financial AccountID
 	// supplied when the checkout was created.
-	SubjectID         string
-	OfferKey          string
-	Provider          string
-	CheckoutKind      string
-	ProductKey        string
-	ProviderSessionID string
-	ProviderURL       string
-	Status            string
-	IdempotencyKey    string
-	RequestDigest     string
-	ExpiresAt         time.Time
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	SubjectID          string
+	OfferKey           string
+	Provider           string
+	CheckoutKind       string
+	ProductKey         string
+	ProviderSessionID  string
+	ProviderURL        string
+	Status             string
+	IdempotencyKey     string
+	RequestDigest      string
+	ProviderCustomerID string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 // CheckoutIntentCreate is the durable input to create or replay a checkout.
@@ -59,6 +60,10 @@ type CheckoutIntentCreate struct {
 	ExpiresAt          time.Time
 	Region             string
 	Metadata           map[string]string
+	ReturnURL          string
+	CancelURL          string
+	Email              *string
+	ProviderCustomerID string
 	ExpectedRevisionID string
 }
 
@@ -118,14 +123,14 @@ type CreateCheckoutInput struct {
 	OfferKey  string
 	// Type optionally asserts the caller's intended offer kind ("subscription"
 	// or "credit_pack"). An omitted type accepts either catalog kind.
-	Type           string
-	Quantity       *int64
-	Region         string
-	Provider       string
-	SuccessURL     string
-	CancelURL      string
-	CustomerID     string
-	CustomerEmail  string
+	Type       string
+	Quantity   *int64
+	Region     string
+	Provider   string
+	SuccessURL string
+	CancelURL  string
+	// CustomerEmail distinguishes an explicitly empty value from omission.
+	CustomerEmail  *string
 	IdempotencyKey string
 	Metadata       map[string]string
 }
@@ -524,18 +529,13 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		}
 	} else {
 		if offer.CreditsPerUnit != nil {
-			metadata["credits"] = offer.CreditsPerUnit.Mul(decimal.NewFromInt(quantity)).String()
+			metadata["credits"] = checkoutDecimalString(offer.CreditsPerUnit.Mul(decimal.NewFromInt(quantity)))
 		}
 		metadata["quantity"] = strconv.FormatInt(quantity, 10)
 	}
 	// A durable state store is authoritative for provider customer identity;
-	// accepting a caller-supplied ID in that mode could attach checkout to a
-	// different customer's provider record. Keep the legacy input only for
-	// checkout-only deployments that have no state capability.
+	// provider identity is never supplied by the caller.
 	customerID := ""
-	if s.state == nil {
-		customerID = strings.TrimSpace(input.CustomerID)
-	}
 	if accountCustomer != nil && strings.TrimSpace(accountCustomer.ProviderCustomerID) != "" {
 		customerID = strings.TrimSpace(accountCustomer.ProviderCustomerID)
 	}
@@ -550,6 +550,10 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		ExpiresAt:          time.Now().UTC().Add(s.checkoutIntentTTL),
 		Region:             input.Region,
 		Metadata:           metadata,
+		ReturnURL:          input.SuccessURL,
+		CancelURL:          input.CancelURL,
+		Email:              input.CustomerEmail,
+		ProviderCustomerID: customerID,
 		ExpectedRevisionID: expectedRevisionID,
 	}
 	digest, err := checkoutRequestDigest(create)
@@ -592,7 +596,8 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		return CreateCheckoutResult{Intent: intent}, NewError("checkout operation expired; use a new idempotency key", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict, Details: map[string]any{"checkout_intent_id": intent.ID}})
 	}
 	metadata["checkout_intent_id"] = intent.ID
-	if intent.ProviderSessionID != "" && intent.ProviderURL != "" {
+	customerID = intent.ProviderCustomerID
+	if intent.ProviderURL != "" {
 		status, statusErr := s.resolveCheckoutStatus(ctx, intent, subjectID)
 		if statusErr != nil {
 			return CreateCheckoutResult{Intent: intent}, statusErr
@@ -606,6 +611,10 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		return CreateCheckoutResult{Intent: intent, Session: CheckoutSession{ID: intent.ProviderSessionID, URL: intent.ProviderURL}}, nil
 	}
 
+	email := ""
+	if input.CustomerEmail != nil {
+		email = *input.CustomerEmail
+	}
 	session, err := provider.CreateCheckoutSession(ctx, CheckoutSessionRequest{
 		AccountID:      accountID,
 		ProductID:      productID,
@@ -614,7 +623,7 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		SuccessURL:     replaceCheckoutIntentURL(input.SuccessURL, intent.ID),
 		CancelURL:      replaceCheckoutIntentURL(input.CancelURL, intent.ID),
 		CustomerID:     customerID,
-		CustomerEmail:  input.CustomerEmail,
+		CustomerEmail:  email,
 		Metadata:       metadata,
 		IdempotencyKey: "bursar:checkout:" + intent.ID,
 		Trial:          offer.Trial,
@@ -636,7 +645,7 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 				Provider:           provider.Name(),
 				ProviderCustomerID: customerID,
 				AccountID:          accountID,
-				Email:              strings.TrimSpace(input.CustomerEmail),
+				Email:              strings.TrimSpace(email),
 			}); err != nil {
 				return CreateCheckoutResult{Intent: intent, Session: session}, err
 			}
@@ -654,6 +663,27 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 	intent.ProviderURL = session.URL
 	intent.Status = "open"
 	return CreateCheckoutResult{Intent: intent, Session: session}, nil
+}
+
+// checkoutDecimalString matches decimal.js toString for non-negative stored
+// credits multiplied by a positive quantity (minimum nonzero value is 1e-6).
+func checkoutDecimalString(value decimal.Decimal) string {
+	text := value.String()
+	point := strings.IndexByte(text, '.')
+	integerDigits := len(text)
+	if point >= 0 {
+		integerDigits = point
+	}
+	if integerDigits <= 21 {
+		return text
+	}
+	digits := strings.ReplaceAll(text, ".", "")
+	digits = strings.TrimRight(digits, "0")
+	mantissa := digits[:1]
+	if len(digits) > 1 {
+		mantissa += "." + digits[1:]
+	}
+	return mantissa + "e+" + strconv.Itoa(integerDigits-1)
 }
 
 // GetCheckoutIntent returns the authenticated-subject-scoped durable checkout

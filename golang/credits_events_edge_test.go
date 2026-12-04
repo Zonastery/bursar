@@ -43,21 +43,16 @@ func TestCreditsQuotaEventsAndLowBalanceStateRemainFailureIsolated(t *testing.T)
 		t.Fatalf("failed quota reads emitted events: %v", emitted)
 	}
 
+	var crossed []Amount
+	emitter.On(CreditEventLowBalance, func(_ context.Context, event CreditEvent) {
+		crossed = append(crossed, event.Data["threshold"].(Amount))
+	})
 	service.emitLowBalance(context.Background(), "account-1", MustAmount("20"), MustAmount("4"))
-	if len(service.lowBalanceState["account-1"]) != 2 {
-		t.Fatalf("low-balance state = %#v", service.lowBalanceState)
+	service.emitLowBalance(context.Background(), "account-1", MustAmount("4"), MustAmount("3"))
+	service.emitLowBalance(context.Background(), "account-1", MustAmount("12"), MustAmount("8"))
+	if len(crossed) != 2 || !crossed[0].Equal(MustAmount("5")) || !crossed[1].Equal(MustAmount("10")) {
+		t.Fatalf("crossings = %v", crossed)
 	}
-	service.rearmLowBalance("missing", MustAmount("20"))
-	service.rearmLowBalance("account-1", MustAmount("7"))
-	if len(service.lowBalanceState["account-1"]) != 1 {
-		t.Fatalf("partial rearm state = %#v", service.lowBalanceState["account-1"])
-	}
-	service.rearmLowBalance("account-1", MustAmount("20"))
-	if _, exists := service.lowBalanceState["account-1"]; exists {
-		t.Fatal("fully rearmed account retained low-balance state")
-	}
-	nilService.rearmLowBalance("account-1", MustAmount("20"))
-	(&CreditsService{}).rearmLowBalance("account-1", MustAmount("20"))
 }
 
 func TestCreditsSmallFinancialBoundaryHelpers(t *testing.T) {
@@ -75,5 +70,91 @@ func TestCreditsSmallFinancialBoundaryHelpers(t *testing.T) {
 	}
 	if got := firstNonEmpty(" ", ""); got != "" {
 		t.Fatalf("empty values produced %q", got)
+	}
+}
+
+type revokeCrossingStore struct {
+	*creditsSurfaceStore
+	revoked Amount
+}
+
+func (s *revokeCrossingStore) RevokeCreditsByEntryType(context.Context, string, string) (RevokeCreditsResult, error) {
+	return RevokeCreditsResult{Revoked: s.revoked, BalanceAfter: MustAmount("4")}, nil
+}
+
+func TestTeamAndRevocationLowBalanceCrossings(t *testing.T) {
+	ctx := context.Background()
+	replay := false
+	store := &revokeCrossingStore{creditsSurfaceStore: &creditsSurfaceStore{deductTeam: func(_ context.Context, teamID, userID string, _ Amount, _ TeamDeductionOptions) (TeamDeductionResult, error) {
+		balance := MustAmount("4")
+		return TeamDeductionResult{TeamID: teamID, UserID: userID, Amount: MustAmount("3"), TeamBalanceAfter: &balance, Idempotent: replay}, nil
+	}}, revoked: MustAmount("3")}
+	var events []CreditEvent
+	emitter := NewCreditEventEmitter()
+	emitter.On(CreditEventLowBalance, func(_ context.Context, event CreditEvent) { events = append(events, event) })
+	service, err := NewCreditsService(store, CreditsServiceOptions{EventSink: emitter, LowBalance: []Amount{MustAmount("5")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.DeductTeam(ctx, "team", "user", MustAmount("3"), TeamDeductionOptions{IdempotencyKey: "team-key"}); err != nil {
+		t.Fatal(err)
+	}
+	replay = true
+	if _, err := service.DeductTeam(ctx, "team", "user", MustAmount("3"), TeamDeductionOptions{IdempotencyKey: "team-key"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RevokeCreditsByEntryType(ctx, "user", "grant"); err != nil {
+		t.Fatal(err)
+	}
+	store.revoked = DecimalZero
+	if _, err := service.RevokeCreditsByEntryType(ctx, "user", "grant"); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Data["team_id"] != "team" || events[1].Data["team_id"] != nil {
+		t.Fatalf("low-balance events = %#v", events)
+	}
+	store.deductTeam = func(context.Context, string, string, Amount, TeamDeductionOptions) (TeamDeductionResult, error) {
+		return TeamDeductionResult{}, errors.New("storage failed")
+	}
+	if _, err := service.DeductTeam(ctx, "team", "user", MustAmount("3"), TeamDeductionOptions{IdempotencyKey: "failed"}); err == nil {
+		t.Fatal("storage failure was ignored")
+	}
+	store.deductTeam = func(context.Context, string, string, Amount, TeamDeductionOptions) (TeamDeductionResult, error) {
+		return TeamDeductionResult{ErrorCode: "not_team_member"}, nil
+	}
+	if _, err := service.DeductTeam(ctx, "team", "user", MustAmount("3"), TeamDeductionOptions{IdempotencyKey: "denied"}); err == nil {
+		t.Fatal("team denial was ignored")
+	}
+	store.deductTeam = func(context.Context, string, string, Amount, TeamDeductionOptions) (TeamDeductionResult, error) {
+		return TeamDeductionResult{}, nil
+	}
+	if _, err := service.DeductTeam(ctx, "team", "user", MustAmount("3"), TeamDeductionOptions{IdempotencyKey: "missing-balance"}); err == nil {
+		t.Fatal("missing committed balance was accepted")
+	}
+}
+
+func TestPostDeductionCopiesBreakdownAndSignalsSettlementOverdraft(t *testing.T) {
+	var events []CreditEventType
+	emitter := NewCreditEventEmitter()
+	emitter.On(CreditEventOverdraft, func(_ context.Context, event CreditEvent) { events = append(events, event.Type) })
+	service, err := NewCreditsService(&creditsSurfaceStore{}, CreditsServiceOptions{EventSink: emitter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	balance := MustAmount("-1")
+	result := DeductionResult{BalanceAfter: &balance, Amount: MustAmount("2"), BucketBreakdown: map[string]Amount{"grant": MustAmount("2")}}
+	copy := cloneDeductionResult(result)
+	copy.BucketBreakdown["grant"] = DecimalZero
+	if !result.BucketBreakdown["grant"].Equal(MustAmount("2")) {
+		t.Fatal("breakdown aliases original")
+	}
+	service.emitPostDeduction(context.Background(), "user", PostDeductionSourceSettle, result)
+	if len(events) != 1 {
+		t.Fatalf("overdraft events = %v", events)
+	}
+	service.emitPostDeduction(context.Background(), "user", PostDeductionSourceDeduct, result)
+	service.emitPostDeduction(context.Background(), "user", PostDeductionSourceRaw, DeductionResult{})
+	if len(events) != 1 {
+		t.Fatalf("unexpected overdraft events = %v", events)
 	}
 }

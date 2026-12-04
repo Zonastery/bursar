@@ -59,6 +59,7 @@ export interface AddCreditsResult {
 
 interface DeductionResultBase {
   userId: string;
+  /** On success, the credit balance debit after allowance (including settlement). */
   amount: Decimal;
   allowanceConsumed: Decimal;
   idempotent: boolean;

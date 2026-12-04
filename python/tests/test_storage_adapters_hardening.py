@@ -209,6 +209,40 @@ def test_s3_lazily_creates_and_closes_a_factory_owned_client() -> None:
     client.close.assert_called_once_with()
 
 
+def test_s3_close_waits_for_active_write_and_fences_future_writes() -> None:
+    from threading import Event, Thread
+
+    started, finish, closed = Event(), Event(), Event()
+    client = Mock()
+
+    def write(**_kwargs: object) -> dict[str, object]:
+        started.set()
+        assert finish.wait(5)
+        return {}
+
+    client.put_object.side_effect = write
+    client.close.side_effect = closed.set
+    archive = S3BillingArchive(S3BillingArchiveOptions(bucket="billing-archive", client=client, owns_client=True))
+    writer = Thread(target=archive.archive, args=(_billing_event(),))
+    writer.start()
+    assert started.wait(5)
+    closer = Thread(target=archive.close)
+    closer.start()
+    second_closer = Thread(target=archive.close)
+    second_closer.start()
+    assert not closed.wait(0.05)
+    finish.set()
+    writer.join(5)
+    closer.join(5)
+    second_closer.join(5)
+    assert not closer.is_alive() and not second_closer.is_alive()
+    assert closed.is_set()
+    archive.close()
+    client.close.assert_called_once()
+    with pytest.raises(RuntimeError, match="closed"):
+        archive.archive(_billing_event())
+
+
 def test_clickhouse_batches_rows_and_preserves_outbox_event_ids() -> None:
     client = FakeClickHouseClient()
     store = ClickHouseUsageStore(ClickHouseUsageStoreOptions(client=client, tenant_id=UUID(TENANT_ID)))

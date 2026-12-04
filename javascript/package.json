@@ -1,8 +1,43 @@
 {
   "name": "@zonastery/bursar",
   "version": "2.1.1",
-  "packageManager": "bun@1.4.4",
   "description": "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS",
+  "keywords": [
+    "ai-billing",
+    "ai-saas",
+    "billing",
+    "credit-ledger",
+    "credits",
+    "dodo-payments",
+    "entitlements",
+    "finops",
+    "llm",
+    "llmops",
+    "postgresql",
+    "prepaid-credits",
+    "pricing",
+    "quotas",
+    "stripe",
+    "typescript",
+    "usage-based-billing",
+    "usage-metering"
+  ],
+  "homepage": "https://zonastery.github.io/bursar/",
+  "bugs": {
+    "url": "https://github.com/Zonastery/bursar/issues"
+  },
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zonastery/bursar.git",
+    "directory": "javascript"
+  },
+  "bin": {
+    "bursar-config": "./dist/cli.js"
+  },
+  "files": [
+    "dist/"
+  ],
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -71,12 +106,9 @@
     "./package.json": "./package.json",
     "./pricing-config.schema.json": "./dist/generated/pricing-config.schema.json"
   },
-  "engines": {
-    "node": ">=22"
+  "publishConfig": {
+    "access": "public"
   },
-  "files": [
-    "dist/"
-  ],
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "bun run clean && tsc && node scripts/package-starter.mjs && bun run check:browser",
@@ -97,55 +129,47 @@
     "prepublishOnly": "bun run build && vitest run",
     "test:cli": "vitest run --maxWorkers=1 tests/cli-package.test.ts"
   },
-  "keywords": [
-    "ai-saas",
-    "ai-billing",
-    "usage-based-billing",
-    "usage-metering",
-    "prepaid-credits",
-    "credit-ledger",
-    "credits",
-    "billing",
-    "pricing",
-    "llm",
-    "llmops",
-    "postgresql",
-    "typescript",
-    "stripe",
-    "dodo-payments",
-    "entitlements",
-    "quotas",
-    "finops"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Zonastery/bursar.git",
-    "directory": "javascript"
-  },
-  "bugs": {
-    "url": "https://github.com/Zonastery/bursar/issues"
-  },
-  "homepage": "https://zonastery.github.io/bursar/",
-  "license": "AGPL-3.0-only",
-  "publishConfig": {
-    "access": "public"
-  },
   "dependencies": {
     "@js-temporal/polyfill": "^0.5.1",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "decimal.js": "^10.6.0",
     "js-yaml": "^5.5.0",
-    "lru-cache": "^11.5.3",
+    "lru-cache": "^11.5.4",
     "p-retry": "^9.0.0",
     "zod": "^4.6.7"
   },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@dodopayments/better-auth": "^1.6.7",
+    "@dodopayments/nextjs": "^0.3.10",
+    "@dodopayments/react-native-checkout": "^1.2.3",
+    "@opentelemetry/api": "^1.10.0",
+    "@oxlint/plugins": "1.96.0",
+    "@testcontainers/postgresql": "^12.2.2",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "@vitest/coverage-v8": "^5.1.2",
+    "better-auth": "^1.7.29",
+    "dodopayments": "^2.63.1",
+    "json-schema-to-typescript": "^16.0.0",
+    "knip": "^6.50.0",
+    "lefthook": "^2.2.4",
+    "next": "^16.5.0",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "pg": "^8.23.1",
+    "stripe": "^23.2.0",
+    "testcontainers": "^12.2.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
   "peerDependencies": {
-    "@opentelemetry/api": "^1.9.0",
+    "@aws-sdk/client-s3": "^3.1097.0",
     "@dodopayments/better-auth": "^1.6.4",
     "@dodopayments/nextjs": "^0.3.7",
     "@dodopayments/react-native-checkout": "^1.1.2",
-    "@aws-sdk/client-s3": "^3.1097.0",
+    "@opentelemetry/api": "^1.9.0",
     "better-auth": "^1.6.25",
     "dodopayments": "^2.40.1",
     "next": "^16.3.0",
@@ -184,34 +208,14 @@
       "optional": true
     }
   },
-  "devDependencies": {
-    "@opentelemetry/api": "^1.10.0",
-    "@aws-sdk/client-s3": "^3.1170.0",
-    "@dodopayments/better-auth": "^1.6.7",
-    "@dodopayments/nextjs": "^0.3.10",
-    "@dodopayments/react-native-checkout": "^1.2.1",
-    "@oxlint/plugins": "1.94.0",
-    "@testcontainers/postgresql": "^12.2.1",
-    "@types/node": "^26.6.6",
-    "@types/pg": "^8.23.1",
-    "@vitest/coverage-v8": "^5.1.0",
-    "better-auth": "^1.7.25",
-    "dodopayments": "^2.63.0",
-    "json-schema-to-typescript": "^16.0.0",
-    "knip": "^6.45.1",
-    "lefthook": "^2.2.2",
-    "next": "^16.4.6",
-    "oxfmt": "^0.79.0",
-    "oxlint": "^1.94.0",
-    "pg": "^8.23.1",
-    "stripe": "^23.1.0",
-    "testcontainers": "^12.2.1",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.0"
+  "engines": {
+    "node": ">=22"
   },
+  "packageManager": "bun@1.4.5",
   "knip": {
     "entry": [
       "src/{index,cli,main}.{js,cjs,mjs,jsx,ts,cts,mts,tsx}",
+      "tests/browser-entry-smoke.ts",
       "tests/types/public-api-contract.ts"
     ],
     "ignore": [
@@ -220,8 +224,5 @@
     "ignoreDependencies": [
       "lefthook"
     ]
-  },
-  "bin": {
-    "bursar-config": "./dist/cli.js"
   }
 }

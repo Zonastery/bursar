@@ -34,8 +34,14 @@ function evaluateCall(name: string, args: Decimal[]): Decimal {
     case "max":
       return PricingDecimal.max(...args);
     case "round": {
-      const digits = args.length === 2 ? requiredArgument(name, args, 1).toNumber() : 0;
-      return requiredArgument(name, args, 0).toDecimalPlaces(digits, Decimal.ROUND_HALF_UP);
+      const digits = args.length === 2 ? Math.trunc(requiredArgument(name, args, 1).toNumber()) : 0;
+      const value = requiredArgument(name, args, 0);
+      return digits < 0
+        ? value
+            .div(new PricingDecimal(`1e${-digits}`))
+            .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+            .mul(new PricingDecimal(`1e${-digits}`))
+        : value.toDecimalPlaces(digits, Decimal.ROUND_HALF_UP);
     }
     case "if":
       return truthy(requiredArgument(name, args, 0))

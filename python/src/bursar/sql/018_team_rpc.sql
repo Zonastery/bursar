@@ -37,6 +37,7 @@ DECLARE
     v_stored_digest bytea;
     v_post record;
     v_pseudonymized_at timestamptz;
+    v_negative_initial_credits boolean := p_initial_credits < 0;
 BEGIN
     p_initial_credits := round(p_initial_credits, 6);
 
@@ -48,7 +49,7 @@ BEGIN
        OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
        OR p_initial_credits IS NULL
        OR NOT bursar.is_credit_numeric(p_initial_credits)
-       OR p_initial_credits < 0
+       OR v_negative_initial_credits
     THEN
         RETURN QUERY SELECT
             NULL::uuid,
@@ -238,6 +239,7 @@ DECLARE
     v_existing_role text;
     v_existing_left_at timestamptz;
     v_pseudonymized_at timestamptz;
+    v_negative_spend_cap boolean := p_spend_cap < 0;
 BEGIN
     p_spend_cap := CASE
         WHEN p_spend_cap IS NULL THEN NULL
@@ -252,7 +254,7 @@ BEGIN
            p_spend_cap IS NOT NULL
            AND (
                NOT bursar.is_credit_numeric(p_spend_cap)
-               OR p_spend_cap < 0
+               OR v_negative_spend_cap
            )
        )
     THEN

@@ -244,6 +244,12 @@ describe("evaluateExpression (Decimal results)", () => {
     );
   });
 
+  it("treats bare built-in names as variables", () => {
+    expect(() => validateExpression("min + 1", ["min"])).not.toThrow();
+    expect(evaluateExpression("min + max(min, 2)", { min: 3 }).toString()).toBe("6");
+    expect(() => evaluateExpression("min + x", { x: 1 })).toThrow(/undefined variable.*min/);
+  });
+
   it("evaluates if() function — truthy condition returns then branch", () => {
     expect(
       evaluateExpression("if(tool_calls > 10, tool_calls * 5, tool_calls * 2)", {
@@ -603,6 +609,17 @@ describe("large numeric literal precision", () => {
 
 // ── E7: round(x, n) with ndigits ──
 describe("round(x, n) with ndigits argument", () => {
+  it("rounds negative and fractional digit counts like Python", () => {
+    expect(evaluateExpression("round(input_tokens, -1)", { input_tokens: 15 }).toString()).toBe(
+      "20",
+    );
+    expect(evaluateExpression("round(input_tokens, -1.9)", { input_tokens: 15 }).toString()).toBe(
+      "20",
+    );
+    expect(evaluateExpression("round(input_tokens, 1.9)", { input_tokens: 1.25 }).toString()).toBe(
+      "1.3",
+    );
+  });
   it("round(1.23456, 2) returns 1.23 (ROUND_HALF_UP)", () => {
     // round is supported with 2 args: toDecimalPlaces(2, ROUND_HALF_UP)
     expect(

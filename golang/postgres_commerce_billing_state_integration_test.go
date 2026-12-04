@@ -4,6 +4,8 @@
 package bursar
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +69,49 @@ func TestPostgresCheckoutIntentStateAndAuthorization(t *testing.T) {
 	}
 	if err := store.UpdateCheckoutIntent(ctx, first.ID, subjectID, CheckoutIntentUpdate{Status: "invalid"}); err == nil {
 		t.Fatal("invalid checkout status accepted")
+	}
+}
+
+func TestPostgresCustomProviderLookupAndPayment(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	sdk, store := newFinancialSDK(t, ctx, config, &financialProvider{name: "alpha"})
+	catalog := financialCatalogConfig(t)
+	commerce := catalog["commerce"].(map[string]any)
+	commerce["providers"].(map[string]any)["custom"] = map[string]any{"type": "custom", "adapter": "custom"}
+	offers := commerce["offers"].(map[string]any)
+	offers["pro_month"].(map[string]any)["providers"].(map[string]any)["custom"] = map[string]any{"type": "custom_object", "object_kind": "subscription", "external_id": "custom-subscription"}
+	offers["credit_pack"].(map[string]any)["providers"].(map[string]any)["custom"] = map[string]any{"type": "custom_object", "object_kind": "one_time", "external_id": "custom-pack"}
+	if _, err := sdk.Catalog.PublishAndActivate(ctx, catalog, "custom-provider-test", newAssignmentsRollout(catalog)); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := sdk.Billing.ResolveOfferByLookup(ctx, "custom", "custom-subscription")
+	if err != nil || offer == nil || offer.OfferKey != "pro_month" {
+		t.Fatalf("custom subscription = %+v, %v", offer, err)
+	}
+	topup, err := sdk.Billing.ResolveTopupByLookup(ctx, "custom", "custom-pack")
+	if err != nil || topup == nil || topup.TopupKey != "credit_pack" {
+		t.Fatalf("custom topup = %+v, %v", topup, err)
+	}
+	if wrong, err := sdk.Billing.ResolveOfferByLookup(ctx, "custom", "custom-pack"); err != nil || wrong != nil {
+		t.Fatalf("topup as subscription = %+v, %v", wrong, err)
+	}
+	if wrong, err := sdk.Billing.ResolveTopupByLookup(ctx, "alpha", "custom-pack"); err != nil || wrong != nil {
+		t.Fatalf("wrong provider = %+v, %v", wrong, err)
+	}
+	kind := "one_time"
+	resolved, err := store.ResolveAutoRechargeTopup(ctx, AutoRechargeTopupLookup{Provider: "custom", OfferKey: "credit_pack", Reference: ProviderReference{Type: "custom_object", ObjectKind: &kind, ExternalID: ScalarProviderID("custom-pack")}})
+	if err != nil || resolved == nil || resolved.ID != topup.TopupID {
+		t.Fatalf("custom recharge reference = %+v, %v", resolved, err)
+	}
+	accountID, runID := uuid.NewString(), uuid.NewString()
+	event := BillingEvent{EventID: "evt-custom-" + runID, Provider: "custom", Type: BillingEventPaymentSucceeded, OccurredAt: time.Now().UTC(), AccountID: accountID, Payment: &BillingPayment{ProviderPaymentID: "pay-custom-" + runID, AmountMinor: 500, Currency: "USD", Purpose: "credit_topup", Status: "succeeded", Refs: &ProviderRef{LookupKey: "custom-pack"}}}
+	result, err := sdk.IngestBillingEvent(ctx, event)
+	if err != nil || !result.Handled {
+		t.Fatalf("custom payment = %+v, %v", result, err)
+	}
+	if balance, err := sdk.Credits.GetBalance(ctx, accountID); err != nil || !balance.Balance.Equal(MustAmount("1234.567891")) {
+		t.Fatalf("custom payment balance = %+v, %v", balance, err)
 	}
 }
 
@@ -189,7 +234,15 @@ func TestPostgresCommerceAndBillingStateSurface(t *testing.T) {
 	if err != nil || openChange == nil || openChange.ID != change.ID {
 		t.Fatalf("open subscription change = %+v, error = %v", openChange, err)
 	}
-	if err := store.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: wave4StringPointer("applied"), ProviderOperationID: wave4StringPointer("provider-op-" + uuid.NewString())}); err != nil {
+	providerOperationID := "provider-op-" + uuid.NewString()
+	if err := store.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: wave4StringPointer("scheduled"), ProviderOperationID: &providerOperationID}); err != nil {
+		t.Fatalf("record scheduled provider operation: %v", err)
+	}
+	openChange, err = store.GetOpenBillingSubscriptionChange(ctx, "alpha", providerSubscriptionID)
+	if err != nil || openChange == nil || openChange.ProviderOperationID != providerOperationID {
+		t.Fatalf("scheduled provider operation = %+v, error = %v", openChange, err)
+	}
+	if err := store.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: wave4StringPointer("applied"), ProviderOperationID: &providerOperationID}); err != nil {
 		t.Fatalf("advance subscription change: %v", err)
 	}
 	if err := store.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: wave4StringPointer("failed")}); err == nil {
@@ -264,9 +317,41 @@ func TestPostgresCommerceAndBillingStateSurface(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("upsert invoice: %v", err)
 	}
-	invoices, err := store.ListBillingInvoices(ctx, accountID)
-	if err != nil || len(invoices) != 1 || invoices[0].Status != "paid" {
+	invoices, err := store.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
+	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].Status != "paid" {
 		t.Fatalf("billing invoices = %+v, error = %v", invoices, err)
+	}
+	upperInvoices, err := store.ListBillingInvoices(ctx, strings.ToUpper(accountID), ListBillingInvoicesOptions{})
+	if err != nil || len(upperInvoices.Items) != 1 || upperInvoices.Items[0].ID != invoices.Items[0].ID {
+		t.Fatalf("uppercase account invoice lookup = %+v, error = %v", upperInvoices, err)
+	}
+	for i := 0; i < 101; i++ {
+		if err := store.UpsertBillingInvoiceState(ctx, BillingInvoiceUpsert{Provider: "alpha", ProviderInvoiceID: fmt.Sprintf("paged-%03d", i), AccountID: accountID, Status: "paid", AmountPaidMinor: 1, AmountDueMinor: 1, Currency: "USD", PeriodEnd: &periodEnd, ProviderUpdatedAt: now}); err != nil {
+			t.Fatalf("upsert paged invoice: %v", err)
+		}
+	}
+	firstPage, err := store.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
+	if err != nil || len(firstPage.Items) != 100 || firstPage.NextCursor == nil {
+		t.Fatalf("first invoice page = %+v, error %v", firstPage, err)
+	}
+	secondPage, err := store.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{Cursor: firstPage.NextCursor})
+	if err != nil || len(secondPage.Items) != 2 || secondPage.NextCursor != nil {
+		t.Fatalf("second invoice page = %+v, error %v", secondPage, err)
+	}
+	seen := make(map[string]bool)
+	for _, invoice := range append(firstPage.Items, secondPage.Items...) {
+		if seen[invoice.ID] {
+			t.Fatalf("duplicate invoice %s", invoice.ID)
+		}
+		seen[invoice.ID] = true
+	}
+	owned, err := store.HasBillingInvoice(ctx, accountID, "alpha", "paged-000")
+	if err != nil || !owned {
+		t.Fatalf("invoice point lookup = %v, %v", owned, err)
+	}
+	foreign, err := store.HasBillingInvoice(ctx, uuid.NewString(), "alpha", "paged-000")
+	if err != nil || foreign {
+		t.Fatalf("foreign invoice point lookup = %v, %v", foreign, err)
 	}
 	if err := store.RecordSubscriptionConflict(ctx, BillingSubscriptionConflictCreate{
 		AccountID: accountID, Provider: "alpha", DuplicateProviderSubscriptionID: "duplicate-" + uuid.NewString(),

@@ -63,8 +63,7 @@ func TestCreditsServiceLowBalanceCallbackIsEdgeTriggeredBoundedAndFailureIsolate
 	}}
 	var callbacks []CreditEvent
 	service, err := NewCreditsService(store, CreditsServiceOptions{LowBalanceConfig: &LowBalanceConfig{
-		Thresholds:      []Amount{MustAmount("5"), MustAmount("10")},
-		MaxTrackedUsers: 2,
+		Thresholds: []Amount{MustAmount("5"), MustAmount("10")},
 		OnTrigger: func(_ context.Context, event CreditEvent) {
 			callbacks = append(callbacks, event)
 			panic("callback failure must not change a committed deduction")
@@ -85,24 +84,17 @@ func TestCreditsServiceLowBalanceCallbackIsEdgeTriggeredBoundedAndFailureIsolate
 	charge("user-2")
 	charge("user-3")
 	charge("user-3")
-	if len(callbacks) != 3 {
-		t.Fatalf("callbacks = %d, want one edge per first crossing", len(callbacks))
+	if len(callbacks) != 4 {
+		t.Fatalf("callbacks = %d, want one per reported crossing", len(callbacks))
 	}
 	for _, event := range callbacks {
 		if threshold, ok := event.Data["threshold"].(Amount); !ok || !threshold.Equal(MustAmount("10")) {
 			t.Fatalf("low-balance event = %#v", event)
 		}
 	}
-	if len(service.lowBalanceState) != 2 {
-		t.Fatalf("tracked users = %d, want bounded size 2", len(service.lowBalanceState))
-	}
-	if _, retained := service.lowBalanceState["user-1"]; retained {
-		t.Fatal("least-recently-used low-balance state was not evicted")
-	}
-
 	charge("user-1")
-	if len(callbacks) != 4 {
-		t.Fatalf("callback count after evicted user crosses again = %d, want 4", len(callbacks))
+	if len(callbacks) != 5 {
+		t.Fatalf("callback count after another crossing = %d, want 5", len(callbacks))
 	}
 }
 

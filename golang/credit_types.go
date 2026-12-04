@@ -690,12 +690,9 @@ type CreditsServiceOptions struct {
 }
 
 // LowBalanceConfig controls edge-triggered low-balance notifications.
-// MaxTrackedUsers defaults to 100,000 and bounds only explicit threshold
-// state; the default zero crossing requires no retained per-user state.
 type LowBalanceConfig struct {
-	Thresholds      []Amount
-	OnTrigger       CreditEventHandler
-	MaxTrackedUsers int
+	Thresholds []Amount
+	OnTrigger  CreditEventHandler
 }
 
 // PricedUsageOptions controls a metric-priced immediate charge. System-owned

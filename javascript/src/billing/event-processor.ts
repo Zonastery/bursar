@@ -24,7 +24,7 @@ export class BillingEventProcessor {
 
   constructor(
     private readonly store: BillingStore,
-    options?: BillingServiceOptions,
+    private readonly options?: BillingServiceOptions,
   ) {
     this.eventHandlers = options?.eventHandlers ?? {};
     this.logger = normalizeLogger(options?.logger);
@@ -46,9 +46,16 @@ export class BillingEventProcessor {
     const claimEnvelope = Object.fromEntries(
       Object.entries(event).filter(
         ([key, value]) =>
-          key !== "occurredAt" && key !== "raw" && key !== "billingEventId" && value !== undefined,
+          key !== "occurredAt" &&
+          key !== "raw" &&
+          key !== "billingEventId" &&
+          key !== "dodoIdentityVersion" &&
+          value !== undefined,
       ),
     );
+    if (event.provider === "dodo" && event.dodoIdentityVersion) {
+      claimEnvelope.__bursarDodoIdentity = event.dodoIdentityVersion;
+    }
     const claimDocument = z.record(z.string(), z.json()).parse(claimEnvelope);
     const claim = await this.store.claimBillingEvent(
       event.provider,
@@ -62,11 +69,15 @@ export class BillingEventProcessor {
     });
 
     if (claim.status === "duplicate") {
-      this.logger.debug("[BillingService] duplicate event", { eventId: event.eventId });
+      this.logger.debug("[BillingService] duplicate event", {
+        eventId: event.eventId,
+      });
       return { handled: true, action: "duplicate" };
     }
     if (claim.status === "busy") {
-      this.logger.debug("[BillingService] event is already processing", { eventId: event.eventId });
+      this.logger.debug("[BillingService] event is already processing", {
+        eventId: event.eventId,
+      });
       return { handled: false, error: "claim_busy" };
     }
     if (
@@ -85,16 +96,70 @@ export class BillingEventProcessor {
       return { handled: false, error: claim.status };
     }
     if (claim.status === "retry") {
-      this.logger.warn("[BillingService] claim retry", { eventId: event.eventId });
+      this.logger.warn("[BillingService] claim retry", {
+        eventId: event.eventId,
+      });
       return { handled: false, error: "claim_failed_retry" };
     }
 
+    if (
+      event.eventType === BillingEventType.PAYMENT_SUCCEEDED ||
+      event.eventType === BillingEventType.PAYMENT_FAILED ||
+      event.eventType === BillingEventType.INVOICE_PAYMENT_FAILED ||
+      event.eventType === BillingEventType.INVOICE_PAID
+    ) {
+      const routedEvent = { ...event, billingEventId: claim.billingEventId };
+      let result: BillingEventResult;
+      try {
+        result = await this.store.withBillingEventTransaction(async (store) => {
+          const handlers = new BillingEventHandlers(store, this.options);
+          const outcome =
+            event.eventType === BillingEventType.INVOICE_PAID
+              ? "paid"
+              : event.eventType === BillingEventType.PAYMENT_FAILED ||
+                  event.eventType === BillingEventType.INVOICE_PAYMENT_FAILED
+                ? "failed"
+                : null;
+          const accepted =
+            outcome && event.invoice && event.subscription?.cyclePayment !== false
+              ? await store.observeBillingInvoiceOutcome(
+                  event.provider,
+                  event.invoice.providerInvoiceId,
+                  outcome,
+                )
+              : true;
+          const result = accepted
+            ? await this.routeEvent(routedEvent, handlers)
+            : await handlers.recordStaleInvoicePayment(routedEvent);
+          if (!result.handled) throw new PaymentEventRejected(result);
+          if (
+            !(await store.completeBillingEvent(event.provider, event.eventId, claim.claimToken))
+          ) {
+            throw new PaymentEventRejected({
+              handled: false,
+              error: "billing_event_completion_rejected",
+            });
+          }
+          return result;
+        });
+      } catch (cause) {
+        if (cause instanceof PaymentEventRejected) {
+          const message = boundedDiagnosticMessage(cause.result.error, "billing_event_not_handled");
+          await this.recordBillingEventFailure(event, claim.claimToken, message, false, true);
+          return { ...cause.result, error: message };
+        }
+        return this.recordBillingEventFailure(event, claim.claimToken, cause);
+      }
+      if (result.action !== "stale_payment_event" && result.action !== "stale_subscription_event") {
+        await this.fireEventHandlers(routedEvent, routedEvent.accountId ?? null);
+      }
+      return result;
+    }
+
+    const routedEvent = { ...event, billingEventId: claim.billingEventId };
     let result: BillingEventResult;
     try {
-      result = await this.routeEvent({
-        ...event,
-        billingEventId: claim.billingEventId,
-      });
+      result = await this.routeEvent(routedEvent);
       this.logger.debug("[BillingService] routeEvent result", {
         handled: result.handled,
         action: result.action ?? null,
@@ -131,6 +196,13 @@ export class BillingEventProcessor {
         true,
       );
     }
+    if (
+      result.action !== "ignored" &&
+      result.action !== "stale_subscription_event" &&
+      result.action !== "stale_payment_event"
+    ) {
+      await this.fireEventHandlers(routedEvent, routedEvent.accountId ?? null);
+    }
     return result;
   }
 
@@ -163,22 +235,21 @@ export class BillingEventProcessor {
     return { handled: false, error: message };
   }
 
-  private async routeEvent(event: BillingEvent): Promise<BillingEventResult> {
-    const handler = this.handlers.getHandler(event.eventType);
+  private async routeEvent(
+    event: BillingEvent,
+    handlers = this.handlers,
+  ): Promise<BillingEventResult> {
+    const handler = handlers.getHandler(event.eventType);
     if (!handler) {
       if (this.IGNORED_EVENT_TYPES.has(event.eventType)) {
         if (event.eventType === BillingEventType.CHECKOUT_EXPIRED) {
-          await this.handlers.updateCheckoutIntentFromEvent(event, "expired");
+          await handlers.updateCheckoutIntentFromEvent(event, "expired");
         }
         return { handled: true, action: "ignored" };
       }
       return { handled: false, error: "unhandled_event_type" };
     }
-    const result = await handler(event);
-    if (result.handled && result.action !== "stale_subscription_event") {
-      await this.fireEventHandlers(event, event.accountId ?? null);
-    }
-    return result;
+    return handler(event);
   }
 
   private async fireEventHandlers(event: BillingEvent, accountId: string | null): Promise<void> {
@@ -195,5 +266,11 @@ export class BillingEventProcessor {
         },
       );
     }
+  }
+}
+
+class PaymentEventRejected extends Error {
+  constructor(readonly result: BillingEventResult) {
+    super(result.error ?? "billing_event_not_handled");
   }
 }

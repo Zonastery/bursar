@@ -34,6 +34,7 @@ type CatalogService struct {
 	versionEngines map[int]*PricingEngine
 	cacheTTL       time.Duration
 	loadedAt       time.Time
+	invalidated    bool
 	now            func() time.Time
 }
 
@@ -81,6 +82,11 @@ func (s *CatalogService) IsLoaded() bool {
 // Load reads the current active persisted revision, validates it using the
 // shared pricing schema and semantics, and installs an exact PricingEngine.
 func (s *CatalogService) Load(ctx context.Context) error {
+	if s == nil {
+		return NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
 	return s.refreshNow(ctx)
 }
 
@@ -101,6 +107,7 @@ func (s *CatalogService) refreshNow(ctx context.Context) error {
 	if loaded {
 		s.mu.Lock()
 		s.loadedAt = s.now().UTC()
+		s.invalidated = false
 		s.mu.Unlock()
 		return nil
 	}
@@ -119,7 +126,10 @@ func (s *CatalogService) RefreshIfStale(ctx context.Context) error {
 	if s == nil || s.store == nil {
 		return NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
-	if s.cacheTTL == 0 {
+	s.mu.RLock()
+	disabled := s.cacheTTL == 0 && !s.invalidated
+	s.mu.RUnlock()
+	if disabled {
 		return nil
 	}
 	if s.catalogFresh() {
@@ -127,6 +137,12 @@ func (s *CatalogService) RefreshIfStale(ctx context.Context) error {
 	}
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	s.mu.RLock()
+	disabled = s.cacheTTL == 0 && !s.invalidated
+	s.mu.RUnlock()
+	if disabled {
+		return nil
+	}
 	if s.catalogFresh() {
 		return nil
 	}
@@ -148,8 +164,11 @@ func (s *CatalogService) Invalidate() {
 	if s == nil {
 		return
 	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
 	s.mu.Lock()
 	s.loadedAt = time.Time{}
+	s.invalidated = true
 	s.mu.Unlock()
 }
 
@@ -427,6 +446,7 @@ func (s *CatalogService) install(revision *CatalogRevision) error {
 	s.versionEngines = make(map[int]*PricingEngine)
 	s.versionEngines[revision.Version] = engine
 	s.loadedAt = s.now().UTC()
+	s.invalidated = false
 	s.mu.Unlock()
 	return nil
 }

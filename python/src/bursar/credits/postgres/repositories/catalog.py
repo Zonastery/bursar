@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-
 from pydantic import ValidationError
 
 from bursar.credits.postgres.repositories._types import DbQuery
@@ -39,37 +37,37 @@ class CatalogRepository:
 
     def publish_and_activate_catalog(
         self,
-        config: str,
+        config: dict[str, object],
         label: str | None,
         rollout: dict[str, object],
-    ) -> CatalogRevisionRow:
+    ) -> str:
         return self._publish_revision(config, label, rollout, activate=True)
 
-    def publish_catalog_draft(self, config: str, label: str | None) -> CatalogRevisionRow:
+    def publish_catalog_draft(self, config: dict[str, object], label: str | None) -> str:
         return self._publish_revision(config, label, {"plans": {}}, activate=False)
 
     def _publish_revision(
         self,
-        config: str,
+        config: dict[str, object],
         label: str | None,
         rollout: dict[str, object],
         *,
         activate: bool,
-    ) -> CatalogRevisionRow:
+    ) -> str:
         row = require_mapping_row(
             self._callproc(
                 "publish_and_activate_catalog",
-                [1, json.loads(config), label, activate, rollout],
+                [1, config, label, activate, rollout],
             ),
             "CatalogRepository.publish_revision",
         )
         revision_no = row.get("revision_no")
         if not isinstance(revision_no, int):
             raise StoreError("CatalogRepository.publish_revision returned an invalid revision_no")
-        revision = self.get_catalog_revision(revision_no)
-        if revision is None:
-            raise StoreError(f"Catalog revision {revision_no} disappeared after publication")
-        return revision
+        revision_id = row.get("revision_id")
+        if revision_id is None or not str(revision_id).strip():
+            raise StoreError("CatalogRepository.publish_revision returned an invalid revision_id")
+        return str(revision_id)
 
     def get_catalog_history(self) -> list[CatalogRevisionSummaryRow]:
         rows = self._callproc("list_catalog_revisions", [500]) or []

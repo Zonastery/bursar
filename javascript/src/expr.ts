@@ -3,10 +3,10 @@ import { Decimal } from "decimal.js";
 import { ExpressionError } from "./errors.js";
 import { children, type Node } from "./expr/ast.js";
 import { evaluateNode } from "./expr/evaluator.js";
-import { ALLOWED_FUNCTIONS, collectVariables, validateCalls } from "./expr/language.js";
+import { collectVariables, validateCalls } from "./expr/language.js";
 import { ExpressionParser } from "./expr/parser.js";
 import { z } from "zod";
-import { pricingDecimal } from "./pricing-decimal.js";
+import { isDecimalValue, pricingDecimal } from "./pricing-decimal.js";
 
 export type * from "./expr/ast.js";
 
@@ -61,7 +61,7 @@ export function evaluateExpression(
   variables: Record<string, number | Decimal>,
 ): Decimal {
   const parsedVariables = z
-    .record(z.string(), z.union([z.number().finite(), z.instanceof(Decimal)]))
+    .record(z.string(), z.union([z.number().finite(), z.custom<Decimal>(isDecimalValue)]))
     .safeParse(variables);
   if (!parsedVariables.success) {
     throw new ExpressionError("variables must be a dict");
@@ -89,11 +89,7 @@ export function evaluateExpression(
 }
 
 function validateVariables(node: Node, variables: Record<string, number | Decimal>): void {
-  if (
-    node.type === "identifier" &&
-    !ALLOWED_FUNCTIONS.has(node.name) &&
-    !Object.prototype.hasOwnProperty.call(variables, node.name)
-  ) {
+  if (node.type === "identifier" && !Object.prototype.hasOwnProperty.call(variables, node.name)) {
     throw new ExpressionError(`undefined variable: '${node.name}'`);
   }
   for (const child of children(node)) validateVariables(child, variables);

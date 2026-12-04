@@ -149,6 +149,44 @@ beforeEach(() => {
 });
 
 describe("S3BillingArchive hardening", () => {
+  it("waits for in-flight archives and closes its client once", async () => {
+    const sent = Promise.withResolvers<{ VersionId: string }>();
+    const entered = Promise.withResolvers<void>();
+    s3Mock.send.mockImplementation(() => {
+      entered.resolve();
+      return sent.promise;
+    });
+    const archive = new S3BillingArchive({
+      bucket: "billing-archive",
+      clientFactory: testClientFactory,
+    });
+    const writing = archive.archive(billingEvent());
+    await entered.promise;
+    const first = archive.close();
+    const second = archive.close();
+    expect(first).toBe(second);
+    expect(s3Mock.destroy).not.toHaveBeenCalled();
+    await expect(archive.archive(billingEvent())).rejects.toThrow(/closed/);
+    sent.resolve({ VersionId: "v1" });
+    await writing;
+    await first;
+    expect(s3Mock.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("preserves exact PostgreSQL numeric values in archived envelopes", async () => {
+    const archive = new S3BillingArchive({
+      bucket: "billing-archive",
+      clientFactory: testClientFactory,
+    });
+    await archive.archive({ ...billingEvent(), rawEnvelope: '{"large":9007199254740993}' });
+    const command = s3Mock.send.mock.calls[0]?.[0];
+    if (!command) throw new Error("expected an S3 put command");
+    expect(command.input.Body).toBeInstanceOf(Uint8Array);
+    // SAFETY: The preceding assertion confirms that the command body is bytes.
+    expect(new TextDecoder().decode(command.input.Body as Uint8Array)).toContain(
+      '"large":9007199254740993',
+    );
+  });
   it("uses the default credential and region chains and applies safe request options", async () => {
     const archive = new S3BillingArchive({
       bucket: "billing-archive",
@@ -353,6 +391,12 @@ describe("ClickHouseUsageStore hardening", () => {
     });
 
     await expect(store.checkSchemaCompatibility()).resolves.toBeUndefined();
+    rows[0]!.engine_full = "ReplacingMergeTree() ORDER BY (tenant_id, outbox_event_id, charge_id)";
+    await expect(store.checkSchemaCompatibility()).rejects.toThrow(/version column/);
+    rows[0]!.engine_full = "ReplacingMergeTree(outbox_event_id)";
+    rows[0]!.sorting_key = "tenant_id, event_at, charge_id, model";
+    await expect(store.checkSchemaCompatibility()).rejects.toThrow(/sorting key/);
+    rows[0]!.sorting_key = "tenant_id, event_at, charge_id";
     expect(client.query).toHaveBeenCalledWith(
       expect.objectContaining({
         query_params: { database: "analytics", tableName: "bursar_usage_events" },
@@ -364,6 +408,12 @@ describe("ClickHouseUsageStore hardening", () => {
     await expect(store.checkSchemaCompatibility()).rejects.toThrow(
       /outbox_event_id is String.*not a ReplacingMergeTree/,
     );
+  });
+
+  it("returns null rankings for empty aggregates", async () => {
+    const store = new ClickHouseUsageStore({ client: clickHouseClient(), tenantId: TENANT_ID });
+    const aggregate = await store.aggregateStats(new Date("2026-01-01"), new Date("2026-01-02"));
+    expect(aggregate).toMatchObject({ topModel: null, topUser: null, activeUsers: 0 });
   });
 
   it("delegates single-row writes to the batch API", async () => {

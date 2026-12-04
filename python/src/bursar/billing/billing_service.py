@@ -38,8 +38,10 @@ from bursar.billing.types import (
     BillingEventHandler,
     BillingEventResult,
     BillingEventType,
-    BillingInvoiceRecord,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingOfferResult,
+    BillingPaymentRecord,
     BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
@@ -53,6 +55,12 @@ from bursar.billing.types import (
 from bursar.errors import StoreError
 from bursar.shared.diagnostics import bounded_diagnostic_message, persisted_diagnostic_summary
 from bursar.shared.logger import NormalizedLogger, normalize_logger
+
+
+class _BillingEventRejectedError(StoreError):
+    def __init__(self, result: BillingEventResult) -> None:
+        super().__init__(result.error or "billing_event_not_handled")
+        self.result = result
 
 
 def _wait_for_handler(awaitable: Any) -> None:
@@ -103,6 +111,13 @@ def _billing_event_claim_envelope(event: BillingEvent) -> dict[str, Any]:
     )
     if event.metadata is not None:
         envelope["metadata"] = event.metadata
+    if event.provider == "dodo":
+        if event.dodo_exact_identity:
+            envelope["__bursarDodoIdentity"] = 2
+        elif event.dodo_trusted_identity:
+            envelope["__bursarDodoIdentity"] = 3
+        elif event.dodo_precise_identity:
+            envelope["__bursarDodoIdentity"] = 1
     return envelope
 
 
@@ -183,8 +198,14 @@ class BillingService:
             BillingEventType.subscription_resumed: self._handle_subscription_resumed,
             BillingEventType.subscription_trial_will_end: self._handle_trial_will_end,
             BillingEventType.invoice_paid: self._handle_invoice_paid,
+            BillingEventType.invoice_created: self._handle_invoice_document,
+            BillingEventType.invoice_finalized: self._handle_invoice_document,
+            BillingEventType.invoice_finalization_failed: self._handle_invoice_document,
+            BillingEventType.invoice_payment_action_required: self._handle_invoice_document,
+            BillingEventType.invoice_voided: self._handle_invoice_document,
             BillingEventType.payment_succeeded: self._handle_payment_succeeded,
             BillingEventType.payment_failed: self._handle_payment_failed,
+            BillingEventType.invoice_payment_failed: self._handle_payment_failed,
             BillingEventType.refund_created: self._handle_refund_created,
             BillingEventType.refund_updated: self._handle_refund_created,
             BillingEventType.refund_failed: self._handle_refund_created,
@@ -250,6 +271,11 @@ class BillingService:
         input: BillingSubscriptionChangeInput,
     ) -> BillingSubscriptionChange:
         return self._store.create_billing_subscription_change(input)
+
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str
+    ) -> BillingSubscriptionChange | None:
+        return self._store.find_billing_subscription_change(provider, provider_subscription_id, operation_key)
 
     def get_open_billing_subscription_change(
         self, provider: str, provider_subscription_id: str
@@ -349,8 +375,16 @@ class BillingService:
         """Insert or update billing preferences for a user."""
         self._store.upsert_billing_preferences(prefs)
 
-    def list_billing_invoices(self, user_id: str) -> list[BillingInvoiceRecord]:
-        return self._store.list_billing_invoices(user_id)
+    def list_billing_invoices(
+        self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage:
+        return self._store.list_billing_invoices(user_id, limit=limit, cursor=cursor)
+
+    def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool:
+        return self._store.has_billing_invoice(user_id, provider, invoice_id)
+
+    def get_billing_payment(self, provider: str, provider_payment_id: str) -> BillingPaymentRecord | None:
+        return self._store.get_billing_payment(provider, provider_payment_id)
 
     def upsert_billing_subscription(self, state: BillingSubscriptionState) -> None:
         self._store.upsert_billing_subscription(state)
@@ -534,9 +568,21 @@ class BillingService:
         if not claim.claim_token:
             return BillingEventResult(handled=False, error="claim_token_missing")
 
+        if isinstance(self._store, BillingStore) and event.event_type in {
+            BillingEventType.payment_succeeded,
+            BillingEventType.payment_failed,
+            BillingEventType.invoice_payment_failed,
+            BillingEventType.invoice_paid,
+            BillingEventType.refund_created,
+            BillingEventType.refund_updated,
+            BillingEventType.refund_failed,
+        }:
+            event.billing_event_id = claim.billing_event_id
+            return self._process_claimed_financial_event(event, claim.claim_token)
+
         try:
             event.billing_event_id = claim.billing_event_id
-            result = self._route_event(event)
+            result = self._route_event(event, fire_callbacks=False)
         except Exception as exc:
             return self._record_billing_event_failure(event, claim.claim_token, exc)
 
@@ -570,7 +616,72 @@ class BillingService:
                 "billing_event_completion_rejected",
                 trusted_code=True,
             )
+        if result.action not in {"ignored", "stale_subscription_event", "stale_payment_event"}:
+            self._fire_event_handlers(event, event.account_id)
         return result
+
+    def _process_claimed_financial_event(self, event: BillingEvent, claim_token: str) -> BillingEventResult:
+        def process_payment() -> BillingEventResult:
+            outcome = (
+                "paid"
+                if event.event_type == BillingEventType.invoice_paid
+                else "failed"
+                if event.event_type in {BillingEventType.payment_failed, BillingEventType.invoice_payment_failed}
+                else None
+            )
+            accepted = True
+            if outcome and event.invoice and event.subscription and event.subscription.cycle_payment is not False:
+                accepted = self._store.observe_billing_invoice_outcome(
+                    event.provider, event.invoice.provider_invoice_id, outcome
+                )
+            result = (
+                self._route_event(event, fire_callbacks=False)
+                if accepted
+                else self._record_stale_invoice_payment(event)
+            )
+            if not result.handled:
+                raise _BillingEventRejectedError(result)
+            if not self._store.complete_billing_event(event.provider, event.event_id, claim_token):
+                raise _BillingEventRejectedError(
+                    BillingEventResult(handled=False, error="billing_event_completion_rejected")
+                )
+            return result
+
+        try:
+            result = self._store.run_billing_event_transaction(process_payment)
+        except _BillingEventRejectedError as exc:
+            self._record_billing_event_failure(
+                event, claim_token, exc.result.error, log_as_error=False, trusted_code=True
+            )
+            return exc.result
+        except Exception as exc:
+            return self._record_billing_event_failure(event, claim_token, exc)
+        if result.action not in {"stale_payment_event", "stale_subscription_event"}:
+            self._fire_event_handlers(event, event.account_id)
+        return result
+
+    def _record_stale_invoice_payment(self, event: BillingEvent) -> BillingEventResult:
+        payment = event.payment
+        if payment and event.invoice and payment.provider_payment_id != event.invoice.provider_invoice_id:
+            uid = self._resolve_account_id(event)
+            if not uid:
+                return BillingEventResult(handled=False, error="account_not_found")
+            if not self._store.get_billing_payment(event.provider, payment.provider_payment_id):
+                self._store.upsert_billing_payment(
+                    BillingPaymentUpsert(
+                        provider=event.provider,
+                        provider_payment_id=payment.provider_payment_id,
+                        provider_invoice_id=event.invoice.provider_invoice_id,
+                        user_id=uid,
+                        amount_minor=payment.amount_minor,
+                        tax_minor=payment.tax_minor,
+                        currency=payment.currency,
+                        purpose=payment.purpose,
+                        status="failed",
+                        provider_updated_at=event.occurred_at,
+                    )
+                )
+        return BillingEventResult(handled=True, action="stale_payment_event")
 
     def _record_billing_event_failure(
         self,
@@ -611,7 +722,7 @@ class BillingService:
             )
         return BillingEventResult(handled=False, error=message)
 
-    def _route_event(self, event: BillingEvent) -> BillingEventResult:
+    def _route_event(self, event: BillingEvent, *, fire_callbacks: bool = True) -> BillingEventResult:
         handler = self._handlers.get(event.event_type)
         if handler is None:
             if event.event_type in IGNORED_EVENT_TYPES:
@@ -627,7 +738,11 @@ class BillingService:
             )
             return BillingEventResult(handled=False, error="unhandled_event_type")
         result = handler(event)
-        if result.handled and result.action != "stale_subscription_event":
+        if (
+            fire_callbacks
+            and result.handled
+            and result.action not in {"stale_subscription_event", "stale_payment_event"}
+        ):
             self._fire_event_handlers(event, event.account_id)
         return result
 
@@ -638,9 +753,12 @@ class BillingService:
     ) -> None:
         intent_id = event.metadata.get("checkout_intent_id") if event.metadata else None
         if isinstance(intent_id, str) and intent_id:
+            account_id = self._resolve_account_id(event)
+            if not account_id:
+                raise StoreError("checkout_intent_account_unresolved")
             self._store.update_checkout_intent(
                 intent_id,
-                CheckoutIntentUpdate(status=status),
+                CheckoutIntentUpdate(status=status, expected_provider=event.provider, expected_account_id=account_id),
             )
 
     def _fire_event_handlers(self, event: BillingEvent, account_id: str | None) -> None:
@@ -771,6 +889,7 @@ class BillingService:
             _status = "incomplete"
 
         return BillingSubscriptionState(
+            billing_event_id=event.billing_event_id,
             user_id=uid,
             provider=event.provider,
             provider_subscription_id=sub.provider_subscription_id,
@@ -948,7 +1067,11 @@ class BillingService:
         existing = self._store.get_billing_subscription(event.provider, sub_id)
 
         blocking_statuses = {"active", "trialing", "past_due", "incomplete"}
-        all_user_subs = self._store.get_user_subscriptions(uid)
+        all_user_subs = (
+            self._store.get_user_subscriptions(uid)
+            if (event.subscription.status or BillingSubscriptionStatus.incomplete) in blocking_statuses
+            else []
+        )
         existing_for_provider = next(
             (
                 s
@@ -986,9 +1109,8 @@ class BillingService:
         )
         try:
             self._store.upsert_billing_subscription(subscription_state)
-        except Exception as exc:
-            pgcode = getattr(exc, "pgcode", None)
-            if pgcode != "23505":
+        except StoreError as exc:
+            if not exc.details or exc.details.get("reason") != "blocking_subscription_conflict":
                 raise
             concurrent = next(
                 (
@@ -1172,9 +1294,37 @@ class BillingService:
         self._resolve_account_id(event)
         return BillingEventResult(handled=True, action="trial_will_end_notified")
 
+    def _handle_invoice_document(self, event: BillingEvent) -> BillingEventResult:
+        if event.invoice is None:
+            return BillingEventResult(handled=False, error="no_invoice_data")
+        uid = self._resolve_account_id(event)
+        if not uid:
+            return BillingEventResult(handled=False, error="account_not_found")
+        invoice = event.invoice
+        self._store.upsert_billing_invoice(
+            BillingInvoiceUpsert(
+                provider=event.provider,
+                provider_invoice_id=invoice.provider_invoice_id,
+                provider_subscription_id=event.subscription.provider_subscription_id if event.subscription else None,
+                user_id=uid,
+                status=invoice.status,
+                amount_paid_minor=invoice.amount_paid_minor,
+                amount_due_minor=invoice.amount_due_minor,
+                currency=invoice.currency,
+                period_start=invoice.period_start,
+                period_end=invoice.period_end,
+                provider_updated_at=event.occurred_at,
+                metadata=event.metadata,
+            )
+        )
+        return BillingEventResult(handled=True, action=event.event_type.value.replace(".", "_"))
+
     def _handle_invoice_paid(self, event: BillingEvent) -> BillingEventResult:
         if event.invoice is None:
             return BillingEventResult(handled=False, error="no_invoice_data")
+        uid = self._resolve_account_id(event)
+        if not uid:
+            return BillingEventResult(handled=False, error="account_not_found")
         renewal_result = (
             self._handle_subscription_renewed(event)
             if event.subscription and event.subscription.cycle_payment is not False
@@ -1182,7 +1332,6 @@ class BillingService:
         )
         if not renewal_result.handled:
             return renewal_result
-        uid = self._resolve_account_id(event)
         if uid:
             self._store.upsert_billing_invoice(
                 BillingInvoiceUpsert(
@@ -1202,39 +1351,28 @@ class BillingService:
                     metadata=event.metadata,
                 )
             )
+        if event.subscription is None or event.subscription.cycle_payment is not False:
+            self._update_checkout_intent_from_event(event, "completed")
         return renewal_result
+
+    @staticmethod
+    def _payment_credits_per_unit(provider: str, amount: Decimal) -> str:
+        if provider != "dodo":
+            return str(amount)
+        result = format(amount, "f")
+        return result.rstrip("0").rstrip(".") if "." in result else result
 
     def _handle_payment_succeeded(self, event: BillingEvent) -> BillingEventResult:
         if not event.payment:
             return BillingEventResult(handled=False, error="no_payment_data")
 
         uid = self._resolve_account_id(event)
+        if not uid:
+            return BillingEventResult(handled=False, error="account_not_found")
 
-        topup_config = None
-        intent_id = (
-            event.metadata.get("checkout_intent_id")
-            if event.metadata and event.payment.purpose == "credit_topup"
-            else None
-        )
-        attempt_id = (
-            event.metadata.get("auto_recharge_attempt_id")
-            if event.metadata and event.payment.purpose == "credit_topup"
-            else None
-        )
-        if (intent_id is not None and (not isinstance(intent_id, str) or not uid)) or (
-            attempt_id is not None and (not isinstance(attempt_id, str) or not uid)
-        ):
-            return BillingEventResult(handled=False, error="invalid_checkout_intent")
-        if event.payment.purpose == "credit_topup" and event.payment.refs:
-            topup_config = self._store.resolve_credit_topup(
-                event.provider,
-                product_id=event.payment.refs.product_id,
-                price_id=event.payment.refs.price_id,
-                checkout_intent_id=intent_id,
-                subject_id=uid,
-                provider_payment_id=event.payment.provider_payment_id,
-                recharge_attempt_id=attempt_id,
-            )
+        topup_config, charge_amount, error = self._resolve_paid_topup(event, uid)
+        if error:
+            return BillingEventResult(handled=False, error=error)
 
         payment_id: str | None = None
         subscription = event.subscription if event.payment.purpose == "subscription" else None
@@ -1243,10 +1381,11 @@ class BillingService:
             payment_metadata: dict | None = None
             if topup_config and event.payment.purpose == "credit_topup":
                 payment_metadata = {
-                    "credits_per_unit": str(topup_config.credits_per_unit),
+                    "credits_per_unit": self._payment_credits_per_unit(event.provider, topup_config.credits_per_unit),
                 }
             payment_id = self._store.upsert_billing_payment(
                 BillingPaymentUpsert(
+                    billing_event_id=event.billing_event_id,
                     provider=event.provider,
                     provider_payment_id=event.payment.provider_payment_id,
                     provider_invoice_id=invoice_id if subscription else None,
@@ -1261,53 +1400,16 @@ class BillingService:
                     metadata=payment_metadata,
                 )
             )
+            payment = self._store.get_billing_payment(event.provider, event.payment.provider_payment_id)
+            if payment is None:
+                return BillingEventResult(handled=False, error="payment_not_found")
+            if payment.status != "succeeded":
+                return BillingEventResult(handled=True, action="stale_payment_event")
 
-        if (intent_id or attempt_id) and not topup_config:
-            return BillingEventResult(handled=False, error="topup_reference_unresolved")
-        if topup_config and event.payment.purpose == "credit_topup" and uid:
-            amt = event.payment.amount_minor
-            below_minimum = amt < topup_config.min_amount_minor
-            above_maximum = amt > topup_config.max_amount_minor
-            if below_minimum or above_maximum:
-                self._logger.warn(
-                    "topup amount outside configured bounds",
-                    {
-                        "amount_minor": amt,
-                        "min_amount_minor": topup_config.min_amount_minor,
-                        "max_amount_minor": topup_config.max_amount_minor,
-                    },
-                )
-                return BillingEventResult(handled=True, action="payment_succeeded_out_of_bounds")
-            credits = self._store.compute_topup_credits(amt, topup_config)
-            unit_amount = topup_config.amount_minor
-            quantity = amt // unit_amount if unit_amount and amt % unit_amount == 0 else 0
-            if credits > 0 and payment_id and quantity > 0:
-                grant_id = self._store.create_billing_credit_grant(
-                    BillingCreditGrantCreate(
-                        payment_id=payment_id,
-                        topup_id=topup_config.topup_id,
-                        configured_credits=topup_config.credits_per_unit,
-                        quantity=quantity,
-                    )
-                )
-                posting = self._store.grant_billing_credit(grant_id, f"billing:payment:{payment_id}:topup")
-                if posting.error_code:
-                    return BillingEventResult(handled=False, error=posting.error_code)
-                self._logger.info(
-                    "granted topup credits",
-                    {
-                        "credits": credits,
-                        "user_id": uid,
-                        "provider_payment_id": event.payment.provider_payment_id,
-                    },
-                )
-            self._store.update_auto_recharge_attempt_by_provider_payment(
-                AutoRechargeProviderPaymentUpdate(
-                    provider=event.provider,
-                    provider_payment_id=event.payment.provider_payment_id,
-                    state="succeeded",
-                )
-            )
+        if topup_config and event.payment.purpose == "credit_topup":
+            result = self._post_topup_payment(event, payment_id, charge_amount, topup_config)
+            if result is not None:
+                return result
 
         if subscription and uid:
             if subscription.cycle_payment is not False:
@@ -1336,11 +1438,75 @@ class BillingService:
 
         return BillingEventResult(handled=True, action="payment_succeeded")
 
+    def _resolve_paid_topup(self, event: BillingEvent, uid: str) -> tuple[BillingTopupResult | None, int, str | None]:
+        payment = event.payment
+        if payment is None:
+            return None, 0, "no_payment_data"
+        amount = payment.amount_minor
+        if payment.purpose != "credit_topup":
+            return None, amount, None
+        intent_id = event.metadata.get("checkout_intent_id") if event.metadata else None
+        attempt_id = event.metadata.get("auto_recharge_attempt_id") if event.metadata else None
+        if (intent_id is not None and not isinstance(intent_id, str)) or (
+            attempt_id is not None and not isinstance(attempt_id, str)
+        ):
+            return None, amount, "invalid_checkout_intent"
+        if not payment.refs:
+            return None, amount, "topup_reference_unresolved"
+        topup = self._store.resolve_credit_topup(
+            event.provider,
+            product_id=payment.refs.product_id,
+            price_id=payment.refs.price_id,
+            checkout_intent_id=intent_id,
+            subject_id=uid,
+            provider_payment_id=payment.provider_payment_id,
+            recharge_attempt_id=attempt_id,
+            billing_event_id=event.billing_event_id,
+            lookup_key=payment.refs.lookup_key,
+        )
+        if not topup:
+            return None, amount, "topup_reference_unresolved"
+        if payment.currency != topup.currency:
+            return None, amount, "topup_currency_mismatch"
+        if topup.tax_behavior == "inclusive":
+            amount += payment.tax_minor
+        if not topup.min_amount_minor <= amount <= topup.max_amount_minor:
+            return None, amount, "topup_amount_out_of_bounds"
+        if self._store.compute_topup_credits(amount, topup) <= 0:
+            return None, amount, "invalid_topup_quantity"
+        return topup, amount, None
+
+    def _post_topup_payment(
+        self, event: BillingEvent, payment_id: str | None, amount: int, topup: BillingTopupResult
+    ) -> BillingEventResult | None:
+        if not payment_id or not event.payment:
+            return BillingEventResult(handled=False, error="payment_not_found")
+        quantity = amount // topup.amount_minor
+        grant_id = self._store.create_billing_credit_grant(
+            BillingCreditGrantCreate(
+                payment_id=payment_id,
+                topup_id=topup.topup_id,
+                configured_credits=topup.credits_per_unit,
+                quantity=quantity,
+            )
+        )
+        posting = self._store.grant_billing_credit(grant_id, f"billing:payment:{payment_id}:topup")
+        if posting.error_code:
+            return BillingEventResult(handled=False, error=posting.error_code)
+        self._store.update_auto_recharge_attempt_by_provider_payment(
+            AutoRechargeProviderPaymentUpdate(
+                provider=event.provider, provider_payment_id=event.payment.provider_payment_id, state="succeeded"
+            )
+        )
+        return None
+
     def _handle_payment_failed(self, event: BillingEvent) -> BillingEventResult:
-        if event.payment is None:
+        if event.payment is None and event.invoice is None:
             return BillingEventResult(handled=False, error="no_payment_data")
         uid = self._resolve_account_id(event)
-        if uid:
+        if not uid:
+            return BillingEventResult(handled=False, error="account_not_found")
+        if uid and event.payment:
             self._store.upsert_billing_payment(
                 BillingPaymentUpsert(
                     provider=event.provider,
@@ -1354,27 +1520,36 @@ class BillingService:
                     provider_updated_at=event.occurred_at,
                 )
             )
-        self._store.update_auto_recharge_attempt_by_provider_payment(
-            AutoRechargeProviderPaymentUpdate(
-                provider=event.provider,
-                provider_payment_id=event.payment.provider_payment_id,
-                state="failed",
-                failure_code="provider_payment_failed",
+            payment = self._store.get_billing_payment(event.provider, event.payment.provider_payment_id)
+            if payment is None:
+                return BillingEventResult(handled=False, error="payment_not_found")
+            if payment.status not in {"failed", "canceled"} or (
+                datetime.fromisoformat(payment.provider_updated_at) > datetime.fromisoformat(event.occurred_at)
+            ):
+                return BillingEventResult(handled=True, action="stale_payment_event")
+        if event.payment:
+            self._store.update_auto_recharge_attempt_by_provider_payment(
+                AutoRechargeProviderPaymentUpdate(
+                    provider=event.provider,
+                    provider_payment_id=event.payment.provider_payment_id,
+                    state="failed",
+                    failure_code="provider_payment_failed",
+                )
             )
-        )
-        if uid and event.subscription:
+        if uid and event.subscription and event.subscription.cycle_payment is not False:
             existing = self._store.get_billing_subscription(event.provider, event.subscription.provider_subscription_id)
             grace_base = datetime.fromisoformat(event.occurred_at)
             grace_ends_at = (grace_base + timedelta(milliseconds=self._past_due_grace_period_ms)).isoformat()
-            self._store.upsert_billing_subscription(
-                self._subscription_state(
-                    event,
-                    uid,
-                    existing,
-                    status="past_due",
-                    grace_ends_at=grace_ends_at,
-                ).model_copy(update={"grace_expired_at": None})
-            )
+            state = self._subscription_state(
+                event,
+                uid,
+                existing,
+                status="past_due",
+                grace_ends_at=grace_ends_at,
+            ).model_copy(update={"grace_expired_at": None})
+            self._store.upsert_billing_subscription(state)
+            if self._reconcile_subscription_event(uid, event, state) == "stale":
+                return BillingEventResult(handled=True, action="stale_subscription_event")
         intent_id = event.metadata.get("checkout_intent_id") if event.metadata else None
         if intent_id:
             self._store.update_checkout_intent(

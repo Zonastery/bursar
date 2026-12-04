@@ -12,6 +12,23 @@ import (
 
 const postgresStateCoverageTenant = "00000000-0000-4000-8000-000000000001"
 
+func TestInvoicePageRejectsMalformedInputsBeforeQuery(t *testing.T) {
+	store := (*PostgresStore)(nil)
+	ctx := context.Background()
+	for _, options := range []ListBillingInvoicesOptions{
+		{Limit: -1}, {Limit: 101},
+		{Cursor: &BillingInvoiceCursor{SortAt: "invalid", ID: postgresStateCoverageTenant}},
+		{Cursor: &BillingInvoiceCursor{SortAt: "2026-01-01T00:00:00Z", ID: "invalid"}},
+	} {
+		if _, err := store.ListBillingInvoices(ctx, postgresStateCoverageTenant, options); err == nil {
+			t.Fatalf("accepted options %+v", options)
+		}
+	}
+	if _, err := store.HasBillingInvoice(ctx, "invalid", "stripe", "invoice"); err == nil {
+		t.Fatal("accepted invalid account")
+	}
+}
+
 func TestPostgresBillingStateValidationCoverage(t *testing.T) {
 	ctx := context.Background()
 	store := (*PostgresStore)(nil)
@@ -228,8 +245,11 @@ func TestPostgresCommerceStateValidationCoverage(t *testing.T) {
 		{"preferences account", func() error { _, err := store.GetBillingPreferences(ctx, ""); return err }},
 		{"preferences uuid", func() error { _, err := store.GetBillingPreferences(ctx, "bad"); return err }},
 		{"preferences upsert account", func() error { return store.UpsertBillingPreferences(ctx, BillingPreferences{}) }},
-		{"invoice list account", func() error { _, err := store.ListBillingInvoices(ctx, ""); return err }},
-		{"invoice list uuid", func() error { _, err := store.ListBillingInvoices(ctx, "bad"); return err }},
+		{"invoice list account", func() error { _, err := store.ListBillingInvoices(ctx, "", ListBillingInvoicesOptions{}); return err }},
+		{"invoice list uuid", func() error {
+			_, err := store.ListBillingInvoices(ctx, "bad", ListBillingInvoicesOptions{})
+			return err
+		}},
 		{"auto topup provider", func() error { _, err := store.ResolveAutoRechargeTopup(ctx, AutoRechargeTopupLookup{}); return err }},
 		{"auto customer user", func() error { _, err := store.GetAutoRechargeCustomer(ctx, "", "stripe"); return err }},
 		{"auto customer provider", func() error {

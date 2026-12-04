@@ -56,44 +56,32 @@ export class CatalogRepository {
   }
 
   async publishAndActivateCatalog(
-    config: string,
+    config: JsonObject,
     label: string | null,
     rollout: JsonObject,
-  ): Promise<CatalogRevisionRow> {
+  ): Promise<string> {
     return this.publishRevision(config, label, true, rollout);
   }
 
-  async publishCatalogDraft(config: string, label: string | null): Promise<CatalogRevisionRow> {
+  async publishCatalogDraft(config: JsonObject, label: string | null): Promise<string> {
     return this.publishRevision(config, label, false, { plans: {} });
   }
 
   private async publishRevision(
-    config: string,
+    config: JsonObject,
     label: string | null,
     activate = false,
     rollout: JsonObject = { plans: {} },
-  ): Promise<CatalogRevisionRow> {
+  ): Promise<string> {
     const published = safeParse(
       PublishedRevisionSchema,
       requireRecordRow(
-        await this.callproc("publish_and_activate_catalog", [
-          1,
-          JSON.parse(config),
-          label,
-          activate,
-          rollout,
-        ]),
+        await this.callproc("publish_and_activate_catalog", [1, config, label, activate, rollout]),
         "CatalogRepository.publishRevision",
       ),
       "CatalogRepository.publishRevision",
     );
-    const revision = await this.getCatalogRevision(published.revision_no);
-    if (!revision) {
-      throw new StoreError(
-        `Catalog revision ${published.revision_no} disappeared after publication`,
-      );
-    }
-    return revision;
+    return published.revision_id;
   }
 
   async getCatalogHistory(): Promise<CatalogRevisionRow[]> {

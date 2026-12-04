@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any, Literal, Protocol, cast
 
 from pydantic import ValidationError
@@ -22,8 +23,10 @@ from bursar.billing.types import (
     BillingCustomerRecord,
     BillingEvent,
     BillingEventType,
-    BillingInvoiceRecord,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingOfferResult,
+    BillingPaymentRecord,
     BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
@@ -93,7 +96,7 @@ from bursar.credits.types import (
     LedgerPage,
     UsageChargePage,
 )
-from bursar.errors import ProviderResponseError
+from bursar.errors import ProviderResponseError, StoreError
 from bursar.providers.types import (
     ChangePlanLineItem,
     ChangePlanParams,
@@ -102,6 +105,7 @@ from bursar.providers.types import (
     CheckoutStatusProvider,
     CheckoutTrial,
     CustomerPortalProvider,
+    InvoiceDocumentReference,
     InvoiceUrlProvider,
     PaymentMethodSetupParams,
     PaymentMethodSetupProvider,
@@ -111,6 +115,7 @@ from bursar.providers.types import (
     PlanChangeProvider,
     PortalParams,
     PreviewChangePlanParams,
+    ProviderOperationOutcomeUnknownError,
     ProviderUrlResult,
     ScheduledPlanChangeCancellationProvider,
     SubscriptionCancellationProvider,
@@ -122,6 +127,7 @@ from bursar.providers.types import (
 from bursar.shared.diagnostics import persisted_diagnostic_summary
 from bursar.shared.idempotency import require_stable_key, scope_stable_key
 from bursar.shared.logger import NormalizedLogger, normalize_logger
+from bursar.shared.provider_rejection import is_definitive_provider_rejection
 
 _TERMINAL_CHECKOUT_STATUSES = {
     "failed",
@@ -138,6 +144,24 @@ _DEFAULT_PREFERENCES = {
     "usage_alerts": True,
     "invoice_reminders": False,
 }
+
+
+def _js_decimal_string(value: Decimal) -> str:
+    if not value:
+        return "0"
+    with localcontext() as context:
+        context.prec = 50
+        normalized = value.normalize()
+        exponent = normalized.adjusted()
+        if -6 <= exponent < 21:
+            return format(normalized, "f")
+        mantissa = normalized.scaleb(-exponent).normalize()
+        return f"{format(mantissa, 'f')}e{'+' if exponent >= 0 else ''}{exponent}"
+
+
+def _js_json_bytes(value: object) -> bytes:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "".join(f"\\u{ord(ch):04x}" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text).encode()
 
 
 def _require_capability[Capability](value: Capability | None, message: str) -> Capability:
@@ -237,6 +261,10 @@ class _CommerceBillingPort(BillingEventSink, Protocol):
 
     def resolve_offer_by_lookup(self, provider: str, lookup_key: str, /) -> BillingOfferResult | None: ...
 
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str, /
+    ) -> BillingSubscriptionChange | None: ...
+
     def get_open_billing_subscription_change(
         self,
         provider: str,
@@ -261,7 +289,13 @@ class _CommerceBillingPort(BillingEventSink, Protocol):
 
     def update_user_preferences(self, prefs: BillingPreferences, /) -> None: ...
 
-    def list_billing_invoices(self, account_id: str, /) -> list[BillingInvoiceRecord]: ...
+    def list_billing_invoices(
+        self, account_id: str, /, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage: ...
+
+    def has_billing_invoice(self, account_id: str, provider: str, invoice_id: str, /) -> bool: ...
+
+    def get_billing_payment(self, provider: str, provider_payment_id: str, /) -> BillingPaymentRecord | None: ...
 
     def get_auto_recharge_profile(self, account_id: str, /) -> BillingAutoRechargeProfile | None: ...
 
@@ -562,13 +596,12 @@ class CommerceService:
             raise CheckoutConflictError(
                 "This checkout operation is terminal; start a new checkout with a new operation key"
             )
+        if datetime.fromisoformat(intent.expires_at) <= datetime.now(UTC):
+            self.billing.update_checkout_intent(intent.id, CheckoutIntentUpdate(status="expired"))
+            raise CheckoutConflictError(
+                "This checkout operation expired; start a new checkout with a new operation key"
+            )
         if intent.checkout_url:
-            locally_expired = datetime.fromisoformat(intent.expires_at) <= datetime.now(UTC)
-            if locally_expired:
-                self.billing.update_checkout_intent(intent.id, CheckoutIntentUpdate(status="expired"))
-                raise CheckoutConflictError(
-                    "This checkout operation expired; start a new checkout with a new operation key"
-                )
             if intent.provider_session_id and isinstance(provider, CheckoutStatusProvider):
                 state = await provider.get_checkout_session_status(intent.provider_session_id)
                 payment_status = state.payment_status if state else None
@@ -650,22 +683,26 @@ class CommerceService:
             metadata["billing_interval"] = offer.billing_interval.unit
             checkout_kind = "subscription"
         else:
-            metadata["credits"] = str(offer.credits_per_unit * quantity)
+            with localcontext() as context:
+                context.prec = 50
+                metadata["credits"] = _js_decimal_string(offer.credits_per_unit * quantity)
             metadata["quantity"] = str(quantity)
             checkout_kind = "credit_topup"
 
         digest_value = {
             "accountId": input.account_id,
+            "cancelUrl": input.cancel_url,
             "checkoutKind": "subscription" if checkout_kind == "subscription" else "topup",
+            "email": input.email,
+            "metadata": sorted(metadata.items(), key=lambda entry: entry[0].encode("utf-16-be", "surrogatepass")),
             "offerKey": offer_key,
             "provider": provider.provider,
             "quantity": quantity,
+            "returnUrl": input.return_url,
         }
         if input.region is not None:
             digest_value["region"] = input.region
-        request_digest = hashlib.sha256(
-            json.dumps(digest_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
-        ).hexdigest()
+        request_digest = hashlib.sha256(_js_json_bytes(digest_value)).hexdigest()
 
         def create_intent() -> CheckoutIntent:
             return self.billing.create_or_get_checkout_intent(
@@ -677,6 +714,7 @@ class CommerceService:
                     checkout_kind=checkout_kind,
                     product_key=offer_key,
                     request_digest=request_digest,
+                    provider_customer_id=provider_customer.provider_customer_id if provider_customer else None,
                     region=input.region,
                     expected_revision_id=snapshot,
                     expires_at=(
@@ -688,8 +726,6 @@ class CommerceService:
         try:
             intent = replay[0] if replay else create_intent()
         except Exception as exc:
-            from bursar.errors import StoreError
-
             if attempt == 0 and (
                 (isinstance(exc, StoreError) and exc.details and exc.details.get("sql_state") == "40001")
                 or self._find_checkout_winner(input)
@@ -705,7 +741,7 @@ class CommerceService:
         session = await provider.create_checkout_session(
             CheckoutParams(
                 account_id=input.account_id,
-                customer_id=(provider_customer.provider_customer_id if provider_customer else None),
+                customer_id=intent.provider_customer_id,
                 email=input.email,
                 product_id=_external_id(reference, self.options.provider_environment),
                 type=("subscription" if isinstance(offer, SubscriptionOffer) else "credit_pack"),
@@ -800,7 +836,9 @@ class CommerceService:
             )
         await provider.cancel_subscription(
             subscription.provider_subscription_id,
-            operation_key,
+            scope_stable_key(
+                operation_key, "cancel-subscription", subscription.provider, subscription.provider_subscription_id
+            ),
         )
         self.billing.ingest_billing_event(
             BillingEvent(
@@ -840,7 +878,9 @@ class CommerceService:
             )
         await provider.reactivate_subscription(
             subscription.provider_subscription_id,
-            operation_key,
+            scope_stable_key(
+                operation_key, "reactivate-subscription", subscription.provider, subscription.provider_subscription_id
+            ),
         )
         self.billing.ingest_billing_event(
             BillingEvent(
@@ -945,7 +985,8 @@ class CommerceService:
                 plan_key=plan_key,
                 interval=cast(Literal["month", "year"], interval),
                 effective_at=pending.effective_at,
-                scheduled=pending.effective == "renewal",
+                scheduled=pending.effective == "renewal" and pending.error_message != "provider_outcome_unknown",
+                provider_outcome_unknown=pending.error_message == "provider_outcome_unknown",
                 provider_operation_id=pending.provider_operation_id,
             )
         status = subscription.status if subscription else None
@@ -1143,7 +1184,31 @@ class CommerceService:
             quote_fingerprint=_quote_fingerprint(preview),
         )
 
-    async def confirm_plan_change(
+    def _replay_plan_change(
+        self, change: BillingSubscriptionChange, offer_key: str, quote_fingerprint: str, region: str | None
+    ) -> ConfirmPlanChangeResult:
+        if (
+            change.to_offer.offer_key != offer_key
+            or change.region != (region.strip().upper() if region is not None else None)
+            or change.quote_fingerprint != quote_fingerprint
+        ):
+            raise CheckoutConflictError("Plan change operation key was reused with different parameters")
+        if change.state in ("failed", "canceled"):
+            raise CheckoutConflictError("Plan change operation is terminal; use a new operation key")
+        applied = change.state == "applied"
+        unknown = not applied and change.error_message == "provider_outcome_unknown"
+        return ConfirmPlanChangeResult(
+            success=True,
+            pending=not applied,
+            unchanged=applied,
+            scheduled=not applied and change.effective == "renewal" and not unknown,
+            provider_outcome_unknown=unknown,
+            effective_at=change.effective_at,
+            plan_id=change.to_offer.plan,
+            interval=change.to_offer.interval.value,
+        )
+
+    async def confirm_plan_change(  # noqa: C901
         self,
         account_id: str,
         operation_key: str,
@@ -1153,6 +1218,13 @@ class CommerceService:
         region: str | None = None,
     ) -> ConfirmPlanChangeResult:
         operation_key = require_stable_key(operation_key, "operation_key")
+        subscription = self.billing.get_active_subscription(account_id)
+        if subscription is not None:
+            prior = self.billing.find_billing_subscription_change(
+                subscription.provider, subscription.provider_subscription_id, operation_key
+            )
+            if prior is not None:
+                return self._replay_plan_change(prior, offer_key, quote_fingerprint, region)
         context = await self._plan_context(account_id, offer_key, region)
         offer = cast(SubscriptionOffer, context["offer"])
         if context["classification"] == "unchanged":
@@ -1162,6 +1234,14 @@ class CommerceService:
                 plan_id=offer.plan,
                 interval=context["target_interval"],
             )
+        subscription = cast(BillingSubscriptionState, context["subscription"])
+        existing = self.billing.get_open_billing_subscription_change(
+            subscription.provider, subscription.provider_subscription_id
+        )
+        if existing is not None:
+            if existing.idempotency_key == operation_key:
+                return self._replay_plan_change(existing, offer_key, quote_fingerprint, region)
+            raise CheckoutConflictError("A plan change is already awaiting reconciliation")
         preview = await self._refresh_plan_preview(context)
         refreshed = PlanChangePreviewResult(
             unchanged=False,
@@ -1196,15 +1276,6 @@ class CommerceService:
                 )
             reactivation_provider = provider
             cancellation_provider = provider
-        existing = self.billing.get_open_billing_subscription_change(
-            subscription.provider,
-            subscription.provider_subscription_id,
-        )
-        if existing is not None and existing.state == "scheduled" and existing.effective == "renewal":
-            raise CheckoutConflictError("Cancel the existing plan change before choosing another plan")
-        if existing is not None:
-            raise CheckoutConflictError("A plan change is already awaiting payment")
-
         scheduled = context["policy"].effective == "renewal"
         effective_at = preview.next_billing_date if scheduled else preview.effective_at or datetime.now(UTC).isoformat()
         if not effective_at:
@@ -1215,25 +1286,36 @@ class CommerceService:
                 provider_subscription_id=subscription.provider_subscription_id,
                 to_offer_id=context["persisted"].offer_id,
                 region=region,
+                quote_fingerprint=quote_fingerprint,
                 effective_at=effective_at,
                 effective=context["policy"].effective,
                 idempotency_key=operation_key,
                 proration_behavior=("none" if context["policy"].proration == "none" else "invoice_immediately"),
             )
         )
+        if change.created is False:
+            return self._replay_plan_change(change, offer_key, quote_fingerprint, region)
+        if change.created is not True:
+            raise StoreError("Plan change creation did not establish ownership", indeterminate=True)
+        provider_key = scope_stable_key(
+            change.id, "plan-change", subscription.provider, subscription.provider_subscription_id
+        )
         cancellation_was_reactivated = False
+        provider_mutation_started = False
         try:
             if subscription.cancel_at_period_end:
                 reactivation = _require_capability(
                     reactivation_provider,
                     "Subscription reactivation capability disappeared during plan change",
                 )
+                provider_mutation_started = True
                 await reactivation.reactivate_subscription(
                     subscription.provider_subscription_id,
-                    scope_stable_key(operation_key, "keep", field="operation_key"),
+                    scope_stable_key(provider_key, "keep"),
                 )
                 cancellation_was_reactivated = True
             provider_effective, proration = _plan_change_provider_args(context["policy"])
+            provider_mutation_started = True
             result = await provider.change_plan(
                 ChangePlanParams.model_validate(
                     {
@@ -1247,16 +1329,38 @@ class CommerceService:
                             "plan_slug": offer.plan,
                             "billing_interval": context["target_interval"],
                         },
-                        "idempotency_key": operation_key,
+                        "idempotency_key": provider_key,
                     }
                 )
             )
             operation_id = result.provider_operation_id if result is not None else None
-            self.billing.update_billing_subscription_change(
-                change.id,
-                BillingSubscriptionChangeUpdate(provider_operation_id=operation_id),
-            )
         except Exception as exc:
+            settled = self.billing.find_billing_subscription_change(
+                subscription.provider, subscription.provider_subscription_id, operation_key
+            )
+            if settled is not None and settled.state == "applied":
+                return self._replay_plan_change(settled, offer_key, quote_fingerprint, region)
+            if isinstance(exc, ProviderOperationOutcomeUnknownError):
+                with suppress(Exception):
+                    self.billing.update_billing_subscription_change(
+                        change.id,
+                        BillingSubscriptionChangeUpdate(
+                            state="scheduled" if scheduled else "awaiting_payment",
+                            provider_operation_id=exc.provider_operation_id,
+                            error_message="provider_outcome_unknown",
+                        ),
+                    )
+                raise
+            if provider_mutation_started and not is_definitive_provider_rejection(exc):
+                with suppress(Exception):
+                    self.billing.update_billing_subscription_change(
+                        change.id,
+                        BillingSubscriptionChangeUpdate(
+                            state="scheduled" if scheduled else "awaiting_payment",
+                            error_message="provider_outcome_unknown",
+                        ),
+                    )
+                raise
             failure: Exception = exc
             if cancellation_was_reactivated:
                 try:
@@ -1266,13 +1370,20 @@ class CommerceService:
                     )
                     await cancellation.cancel_subscription(
                         subscription.provider_subscription_id,
-                        scope_stable_key(operation_key, "restore-cancellation", field="operation_key"),
+                        scope_stable_key(provider_key, "restore-cancellation"),
                     )
                 except Exception as compensation_error:
-                    failure = ExceptionGroup(
+                    self.billing.update_billing_subscription_change(
+                        change.id,
+                        BillingSubscriptionChangeUpdate(
+                            state="scheduled" if scheduled else "awaiting_payment",
+                            error_message="provider_outcome_unknown",
+                        ),
+                    )
+                    raise ExceptionGroup(
                         "Plan change failed and the original subscription cancellation could not be restored",
                         [exc, compensation_error],
-                    )
+                    ) from exc
             self.billing.update_billing_subscription_change(
                 change.id,
                 BillingSubscriptionChangeUpdate(
@@ -1280,9 +1391,21 @@ class CommerceService:
                     error_message=persisted_diagnostic_summary(failure, "subscription_change_failed"),
                 ),
             )
-            if failure is exc:
-                raise
-            raise failure from exc
+            raise
+        try:
+            self.billing.update_billing_subscription_change(
+                change.id,
+                BillingSubscriptionChangeUpdate(
+                    state="scheduled" if scheduled else "awaiting_payment", provider_operation_id=operation_id
+                ),
+            )
+        except Exception:
+            settled = self.billing.find_billing_subscription_change(
+                subscription.provider, subscription.provider_subscription_id, operation_key
+            )
+            if settled is not None and settled.state == "applied":
+                return self._replay_plan_change(settled, offer_key, quote_fingerprint, region)
+            raise
         return ConfirmPlanChangeResult(
             success=True,
             pending=True,
@@ -1316,7 +1439,7 @@ class CommerceService:
         await provider.cancel_scheduled_plan_change(
             subscription.provider_subscription_id,
             change.provider_operation_id,
-            idempotency_key=operation_key,
+            idempotency_key=scope_stable_key(operation_key, "cancel-plan-change", subscription.provider, change.id),
         )
         self.billing.update_billing_subscription_change(
             change.id,
@@ -1487,7 +1610,7 @@ class CommerceService:
             usage_available = False
             usage = []
         try:
-            invoices = self.billing.list_billing_invoices(account_id)
+            invoices = self.billing.list_billing_invoices(account_id).items
         except Exception:
             documents_available = False
             invoices = []
@@ -1625,20 +1748,15 @@ class CommerceService:
     ) -> ProviderUrlResult:
         provider_name: str
         provider_document_id: str
+        invoice_id: str | None = None
+        payment: BillingPaymentRecord | None = None
+        ledger_metadata: dict[str, Any] = {}
         if document.kind == "provider_invoice":
-            owned = next(
-                (
-                    invoice
-                    for invoice in self.billing.list_billing_invoices(account_id)
-                    if invoice.provider == document.provider
-                    and invoice.provider_invoice_id == document.provider_document_id
-                ),
-                None,
-            )
-            if owned is None:
+            if not self.billing.has_billing_invoice(account_id, document.provider, document.provider_document_id):
                 raise CommerceResourceNotFoundError("Invoice not found")
             provider_name = document.provider
-            provider_document_id = owned.provider_invoice_id
+            provider_document_id = document.provider_document_id
+            invoice_id = provider_document_id
         else:
             entry = self.credits.get_ledger_entry(
                 account_id,
@@ -1651,13 +1769,40 @@ class CommerceService:
                 raise CommerceResourceNotFoundError("No provider document is associated with the ledger entry")
             provider_name = owned.provider
             provider_document_id = owned.provider_document_id
+            ledger_metadata = entry.metadata or {}
+            if self.billing.has_billing_invoice(account_id, provider_name, provider_document_id):
+                invoice_id = provider_document_id
+        payment_id = ledger_metadata.get("provider_payment_id") or provider_document_id
+        if (
+            document.kind == "ledger_entry" and (invoice_id is None or ledger_metadata.get("provider_payment_id"))
+        ) or provider_name == "dodo":
+            if isinstance(payment_id, str):
+                candidate = self.billing.get_billing_payment(provider_name, payment_id)
+                if (
+                    candidate is not None
+                    and candidate.user_id == account_id
+                    and candidate.provider == provider_name
+                    and candidate.provider_payment_id == payment_id
+                    and provider_document_id in {candidate.provider_payment_id, candidate.provider_invoice_id}
+                    and (provider_name != "dodo" or invoice_id is None or candidate.provider_invoice_id == invoice_id)
+                ):
+                    payment = candidate
+            if payment is None and (invoice_id is None or provider_name == "dodo"):
+                raise CommerceResourceNotFoundError("Invoice not found")
+        if invoice_id is None and payment is not None:
+            invoice_id = payment.provider_invoice_id
         provider = await self._providers.get(provider_name)
         if not isinstance(provider, InvoiceUrlProvider):
             raise ProviderCapabilityNotSupportedError(
                 provider.provider,
                 "get_invoice_url",
             )
-        result = await provider.get_invoice_url(provider_document_id)
+        result = await provider.get_invoice_url(
+            InvoiceDocumentReference(
+                provider_invoice_id=invoice_id,
+                provider_payment_id=payment.provider_payment_id if payment else None,
+            )
+        )
         if result is None:
             raise CommerceResourceNotFoundError("No invoice URL is available")
         return result

@@ -764,15 +764,13 @@ def test_terminal_lease_replay_cannot_authorize_work() -> None:
     assert result.error == "settled_lease"
 
 
-def test_committed_lease_detail_read_failure_is_indeterminate() -> None:
-    from bursar.errors import StoreError
-
+def test_lease_detail_read_preserves_original_error() -> None:
     def callproc(name: str, params: list[object]) -> list[object]:
         if name == "create_lease_for_operation":
             return [{"lease_id": LEASE_ID, "status": "active", "reserved_amount": "1", "error_code": None}]
         raise RuntimeError("read unavailable")
 
-    with pytest.raises(StoreError) as caught:
+    with pytest.raises(RuntimeError, match="read unavailable"):
         LeaseRepository(callproc).create_lease(
             CreateLeaseParams(
                 user_id=USER_ID,
@@ -784,8 +782,43 @@ def test_committed_lease_detail_read_failure_is_indeterminate() -> None:
                 dimensions="{}",
             )
         )
-    assert caught.value.indeterminate
-    assert isinstance(caught.value.cause, RuntimeError)
+
+
+def test_charge_detail_read_preserves_store_error_classification() -> None:
+    from bursar.errors import StoreUnavailableError
+
+    failure = StoreUnavailableError("details unavailable")
+
+    def callproc(name: str, params: list[object]) -> list[object]:
+        if name == "charge_usage_for_operation":
+            return [
+                {
+                    "charge_id": USAGE_ID,
+                    "ledger_entry_id": ENTRY_ID,
+                    "charged": "1",
+                    "allowance_covered": "0",
+                    "replayed": False,
+                    "error_code": None,
+                }
+            ]
+        raise failure
+
+    with pytest.raises(StoreUnavailableError) as caught:
+        DeductionRepository(callproc).deduct_with_allowance(
+            DeductParams(
+                user_id=USER_ID,
+                operation="completion",
+                amount="1",
+                idempotency_key="key",
+                feature=None,
+                model=None,
+                region=None,
+                metadata="{}",
+                measures="{}",
+                dimensions="{}",
+            )
+        )
+    assert caught.value is failure
 
 
 def test_decimal_adapter_rejects_lossy_float_before_pydantic_coercion() -> None:
@@ -804,7 +837,7 @@ def test_decimal_adapter_rejects_lossy_float_before_pydantic_coercion() -> None:
     }
 
 
-def test_empty_committed_lease_details_are_indeterminate() -> None:
+def test_empty_lease_details_are_rejected_before_commit() -> None:
     def callproc(name: str, params: list[object]) -> list[object]:
         if name == "create_lease_for_operation":
             return [{"lease_id": LEASE_ID, "status": "active", "reserved_amount": "1", "error_code": None}]
@@ -822,7 +855,7 @@ def test_empty_committed_lease_details_are_indeterminate() -> None:
                 dimensions="{}",
             )
         )
-    assert caught.value.indeterminate
+    assert not caught.value.indeterminate
 
 
 def test_team_repository_rejects_mismatched_committed_amount() -> None:
@@ -844,7 +877,7 @@ def test_team_repository_rejects_mismatched_committed_amount() -> None:
     assert caught.value.indeterminate
 
 
-def test_settlement_rejects_mismatched_committed_amount() -> None:
+def test_settlement_rejects_mismatched_amount_before_commit() -> None:
     def callproc(name: str, params: list[object]) -> list[object]:
         return [
             {
@@ -868,7 +901,7 @@ def test_settlement_rejects_mismatched_committed_amount() -> None:
                 dimensions="{}",
             )
         )
-    assert caught.value.indeterminate
+    assert not caught.value.indeterminate
 
 
 def test_malformed_team_success_is_indeterminate() -> None:
@@ -890,7 +923,7 @@ def test_malformed_team_success_is_indeterminate() -> None:
     assert caught.value.indeterminate
 
 
-def test_committed_settlement_missing_details_is_indeterminate() -> None:
+def test_settlement_missing_details_is_rejected_before_commit() -> None:
     def callproc(name: str, params: list[object]) -> list[object]:
         if name == "settle_lease":
             return [
@@ -917,7 +950,7 @@ def test_committed_settlement_missing_details_is_indeterminate() -> None:
                 dimensions="{}",
             )
         )
-    assert caught.value.indeterminate
+    assert not caught.value.indeterminate
     assert caught.value.cause is not None
 
 

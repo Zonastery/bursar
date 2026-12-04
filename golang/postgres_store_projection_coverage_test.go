@@ -114,8 +114,13 @@ func TestPostgresStorePureProjections(t *testing.T) {
 
 		settled := map[string]any{"settled_amount": "1.5", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": false}
 		details := map[string]any{"balance_after": "6.5", "allowance_covered": "0.5", "bucket_breakdown": `{"general":1}`}
-		if got, err := settlementResultFromRows("user", settled, details); err != nil || got.EntryID != "entry" || got.BalanceAfter == nil {
+		if got, err := settlementResultFromRows("user", settled, details); err != nil || got.EntryID != "entry" || got.BalanceAfter == nil || !got.Amount.Equal(MustAmount("1")) {
 			t.Fatalf("settlement = %+v, %v", got, err)
+		}
+		covered := map[string]any{"settled_amount": "1", "ledger_entry_id": nil, "charge_id": "charge", "replayed": false}
+		coveredDetails := map[string]any{"balance_after": "8", "allowance_covered": "1", "bucket_breakdown": `{}`}
+		if got, err := settlementResultFromRows("user", covered, coveredDetails); err != nil || !got.Amount.IsZero() || got.EntryID != "" {
+			t.Fatalf("fully covered settlement = %+v, %v", got, err)
 		}
 		if got, err := settlementResultFromRows("user", map[string]any{"settled_amount": "0", "error_code": "missing", "balance_after": "8"}, nil); err != nil || got.ErrorCode != "missing" {
 			t.Fatalf("settlement denial = %+v, %v", got, err)

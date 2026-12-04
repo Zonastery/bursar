@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -22,11 +22,13 @@ from bursar.providers.types import (
     CheckoutSessionStatus,
     CreateCustomerParams,
     CreateCustomerResult,
+    InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
     PortalParams,
     PreviewChangePlanParams,
     ProviderLogger,
+    ProviderOperationOutcomeUnknownError,
     ProviderUrlResult,
     SavedPaymentChargeParams,
     SavedPaymentChargeQuote,
@@ -42,6 +44,7 @@ from bursar.providers.types import (
 from bursar.shared.diagnostics import persisted_diagnostic_summary
 from bursar.shared.idempotency import require_stable_key, scope_stable_key
 from bursar.shared.numbers import MAX_SAFE_INTEGER
+from bursar.shared.provider_rejection import is_definitive_provider_rejection
 
 if TYPE_CHECKING:
     from stripe.params import CustomerCreateParams, SubscriptionScheduleUpdateParams, SubscriptionUpdateParams
@@ -577,9 +580,11 @@ class StripeProvider:
         )
         return CreateCustomerResult(customer_id=_require_stripe_text(customer.id, "create_customer", "customer.id"))
 
-    async def get_invoice_url(self, provider_payment_id: str) -> ProviderUrlResult | None:
+    async def get_invoice_url(self, document: InvoiceDocumentReference) -> ProviderUrlResult | None:
+        if not document.provider_invoice_id:
+            return None
         stripe = self._get_stripe()
-        invoice = await stripe.v1.invoices.retrieve_async(provider_payment_id)
+        invoice = await stripe.v1.invoices.retrieve_async(document.provider_invoice_id)
         if invoice.hosted_invoice_url is None:
             return None
         return ProviderUrlResult(
@@ -598,38 +603,65 @@ class StripeProvider:
             )
         item_id = _require_stripe_text(item.id, "change_plan", "subscription.items.id")
         if params.effective_at == "next_billing_date":
+
+            async def retry_immediately(request: Callable[[], Awaitable[Any]]) -> Any:
+                try:
+                    return await request()
+                except Exception as error:
+                    if is_definitive_provider_rejection(error):
+                        raise
+                    try:
+                        return await request()
+                    except Exception as retry_error:
+                        raise RuntimeError("Stripe request outcome remains unknown after retry") from retry_error
+
             create_key = _scoped_idempotency_key(params.idempotency_key, "schedule-create")
-            schedule = await stripe.v1.subscription_schedules.create_async(
-                {"from_subscription": params.provider_subscription_id},
-                _request_options(create_key),
-            )
-            current_phase = schedule.phases[0] if schedule.phases else None
-            if current_phase is None:
-                raise ProviderResponseError(
-                    "stripe",
-                    "change_plan",
-                    details={"field": "schedule.phases"},
+            schedule = await retry_immediately(
+                lambda: stripe.v1.subscription_schedules.create_async(
+                    {"from_subscription": params.provider_subscription_id}, _request_options(create_key)
                 )
-            update_kwargs: dict[str, Any] = {
-                "phases": [
-                    _schedule_phase_params(current_phase),
-                    {
-                        "items": [{"price": params.product_id, "quantity": params.quantity}],
-                        "start_date": current_phase.end_date,
-                        "proration_behavior": "none",
-                        **({"metadata": params.metadata} if params.metadata else {}),
-                    },
-                ],
-                "proration_behavior": "none",
-            }
-            update_key = _scoped_idempotency_key(params.idempotency_key, "schedule-update")
-            schedule_id = _require_stripe_text(schedule.id, "change_plan", "schedule.id")
-            await stripe.v1.subscription_schedules.update_async(
-                schedule_id,
-                cast("SubscriptionScheduleUpdateParams", update_kwargs),
-                _request_options(update_key),
             )
-            return ChangePlanResult(provider_operation_id=schedule_id)
+            schedule_id = _require_stripe_text(schedule.id, "change_plan", "schedule.id")
+            update_started = False
+            try:
+                current_phase = schedule.phases[0] if schedule.phases else None
+                if current_phase is None:
+                    raise ProviderResponseError("stripe", "change_plan", details={"field": "schedule.phases"})
+                update_kwargs: dict[str, Any] = {
+                    "phases": [
+                        _schedule_phase_params(current_phase),
+                        {
+                            "items": [{"price": params.product_id, "quantity": params.quantity}],
+                            "start_date": current_phase.end_date,
+                            "proration_behavior": "none",
+                            **({"metadata": params.metadata} if params.metadata else {}),
+                        },
+                    ],
+                    "proration_behavior": "none",
+                }
+                update_key = _scoped_idempotency_key(params.idempotency_key, "schedule-update")
+                update_started = True
+                await retry_immediately(
+                    lambda: stripe.v1.subscription_schedules.update_async(
+                        schedule_id,
+                        cast("SubscriptionScheduleUpdateParams", update_kwargs),
+                        _request_options(update_key),
+                    )
+                )
+                return ChangePlanResult(provider_operation_id=schedule_id)
+            except Exception as error:
+                if not update_started or is_definitive_provider_rejection(error):
+                    try:
+                        release_key = _scoped_idempotency_key(params.idempotency_key, "schedule-release")
+                        await retry_immediately(
+                            lambda: stripe.v1.subscription_schedules.release_async(
+                                schedule_id, {}, _request_options(release_key)
+                            )
+                        )
+                    except Exception as release_error:
+                        raise ProviderOperationOutcomeUnknownError(schedule_id) from release_error
+                    raise
+                raise ProviderOperationOutcomeUnknownError(schedule_id) from error
         kwargs: dict[str, Any] = {
             "items": [{"id": item_id, "price": params.product_id, "quantity": params.quantity}],
             "proration_behavior": _stripe_proration_behavior(params.proration_billing_mode),

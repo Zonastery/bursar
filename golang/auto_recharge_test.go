@@ -54,7 +54,7 @@ func TestAutoRechargeProcessSubmitsPersistedAttempt(t *testing.T) {
 	}
 }
 
-func TestAutoRechargeUnknownAttemptReusesPersistedKey(t *testing.T) {
+func TestAutoRechargeUnknownAttemptIsNotResubmitted(t *testing.T) {
 	t.Parallel()
 	store := &autoRechargeStoreStub{
 		topup:    &AutoRechargeTopup{ID: "topup-1"},
@@ -75,11 +75,11 @@ func TestAutoRechargeUnknownAttemptReusesPersistedKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProcessIfNeeded() error = %v", err)
 	}
-	if result.Outcome != AutoRechargeOutcomeSubmitted {
-		t.Fatalf("outcome = %q, want submitted", result.Outcome)
+	if result.Outcome != AutoRechargeOutcomeAlreadyProcessing {
+		t.Fatalf("outcome = %q, want already_processing", result.Outcome)
 	}
-	if len(provider.charges) != 1 || provider.charges[0].IdempotencyKey != "persisted-provider-key" {
-		t.Fatalf("charges = %#v", provider.charges)
+	if len(provider.charges) != 0 || len(store.updates) != 0 {
+		t.Fatalf("unknown attempt must not be resubmitted: charges=%d updates=%d", len(provider.charges), len(store.updates))
 	}
 }
 

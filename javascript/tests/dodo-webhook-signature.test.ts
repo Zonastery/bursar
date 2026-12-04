@@ -1,4 +1,5 @@
-import { NotFoundError } from "dodopayments";
+import DodoPayments, { NotFoundError } from "dodopayments";
+import { createHmac } from "node:crypto";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { BillingEventSink } from "../src/billing/contracts.js";
 import { assertBillingEvent, type BillingEvent } from "../src/billing/types/index.js";
@@ -47,6 +48,68 @@ function recordedEvent(index = 0): BillingEvent {
 describe("DodoProvider webhook signature verification", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it.each([new Date("2026-09-01T00:00:00.123Z"), "2026-09-01T00:00:00.123Z"])(
+    "recovers an exact verified raw timestamp after adapter decoding %s",
+    async (decodedTimestamp) => {
+      const data = { subscription_id: "sub_raw_precision", status: "active" };
+      const unwrap = vi.fn().mockReturnValue({
+        type: "subscription.active",
+        data,
+        timestamp: decodedTimestamp,
+      });
+      const provider = webhookProvider(unwrap);
+      await provider.handleWebhook({
+        rawBody: JSON.stringify({
+          type: "subscription.active",
+          data,
+          timestamp: "2026-09-01T00:00:00.123400123Z",
+        }),
+        headers: {},
+      });
+      expect(recordedEvent().eventId).toBe(
+        "dodo:subscription.active:sub_raw_precision:2026-09-01T00:00:00.123400123Z",
+      );
+      expect(recordedEvent().dodoIdentityVersion).toBe(2);
+    },
+  );
+
+  it("keeps distinct signed submicrosecond webhook identities through the official SDK", async () => {
+    const secret = Buffer.from("dodo-signed-precision-test");
+    const provider = new DodoProvider({
+      getClient: () => new DodoPayments({ bearerToken: "test" }),
+      webhookKey: `whsec_${secret.toString("base64")}`,
+      eventSink: mockSink,
+    });
+    for (const [index, fraction] of ["123400123", "123400124", "123000000"].entries()) {
+      const rawBody = JSON.stringify({
+        type: "subscription.updated",
+        timestamp: `2026-09-01T00:00:00.${fraction}Z`,
+        data: { subscription_id: "sub_signed_precision", status: "active" },
+      });
+      const id = `msg_${index}`;
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", secret)
+        .update(`${id}.${timestamp}.${rawBody}`)
+        .digest("base64");
+      expect(
+        (
+          await provider.handleWebhook({
+            rawBody,
+            headers: {
+              "webhook-id": id,
+              "webhook-timestamp": timestamp,
+              "webhook-signature": `v1,${signature}`,
+            },
+          })
+        ).received,
+      ).toBe(true);
+    }
+    expect(recordedEvent(0).eventId).not.toBe(recordedEvent(1).eventId);
+    expect(recordedEvent(0).dodoIdentityVersion).toBe(2);
+    expect(recordedEvent(1).dodoIdentityVersion).toBe(2);
+    expect(recordedEvent(2).dodoIdentityVersion).toBe(3);
   });
 
   it("returns received:true when the SDK unwrap succeeds", async () => {

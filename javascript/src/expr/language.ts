@@ -63,7 +63,7 @@ export function validateCalls(node: Node): void {
 export function collectVariables(node: Node): Set<string> {
   const variables = new Set<string>();
   const visit = (current: Node): void => {
-    if (current.type === "identifier" && !ALLOWED_FUNCTIONS.has(current.name)) {
+    if (current.type === "identifier") {
       variables.add(current.name);
     }
     for (const child of children(current)) visit(child);

@@ -17,6 +17,20 @@ const starter = {
 };
 
 describe("configuration shortcuts", () => {
+  it("accepts operation identifiers that are inherited Object property names", () => {
+    const input = {
+      ...starter,
+      plans: { free: { display_name: "Free", allowed_operations: ["constructor"] } },
+      pricing: {
+        operations: { constructor: { charge: { type: "flat", amount: "2" } } },
+        rate_cards: { custom: { operations: {} } },
+      },
+    };
+    expect(
+      PricingEngine.fromDict(input).calculate({ operation: "constructor" }).total.toString(),
+    ).toBe("2");
+  });
+
   it("leaves caller input unchanged and round-trips canonical output", () => {
     const input = structuredClone(starter);
     const before = structuredClone(input);

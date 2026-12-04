@@ -23,6 +23,7 @@ export interface BillingTopupResult {
   creditsPerUnit: Decimal;
   depositTo: string;
   amountMinor: number;
+  taxBehavior: "inclusive" | "exclusive" | "unspecified";
   currency: string;
   minQuantity: number;
   maxQuantity: number;

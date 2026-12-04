@@ -22,6 +22,7 @@ const BillingTopupRowSchema = z
     credits_per_unit: PositiveDecimalSchema,
     bucket_key: z.string().min(1),
     amount_minor: SafeMinorUnitsSchema,
+    tax_behavior: z.enum(["inclusive", "exclusive", "unspecified"]),
     currency: z.string().regex(/^[A-Z]{3}$/),
     min_quantity: z.number().int().positive(),
     max_quantity: z.number().int().positive(),
@@ -57,6 +58,7 @@ export class BillingTopupRepository {
     subjectId?: string | null,
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
+    billingEventId?: string | null,
   ): Promise<BillingTopupRow | null> {
     const lookupType = priceId !== null ? "price_id" : "product_id";
     return this.resolve(
@@ -68,6 +70,7 @@ export class BillingTopupRepository {
       subjectId,
       providerPaymentId,
       rechargeAttemptId,
+      billingEventId,
     );
   }
 
@@ -84,6 +87,7 @@ export class BillingTopupRepository {
     subjectId?: string | null,
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
+    billingEventId?: string | null,
   ): Promise<BillingTopupRow | null> {
     if (!provider.trim()) throw new TypeError("provider must not be empty");
     if (!lookupValue?.trim()) return null;
@@ -92,7 +96,7 @@ export class BillingTopupRepository {
     const rows =
       providerPaymentId && subjectId
         ? await this.query(
-            "SELECT * FROM bursar.resolve_purchase_catalog_topup($1::uuid, $2, $3, $4, $5, $6::uuid, $7::uuid)",
+            "SELECT * FROM bursar.resolve_purchase_catalog_topup($1::uuid, $2, $3, $4, $5, $6::uuid, $7::uuid, $8::uuid)",
             [
               subjectId,
               provider,
@@ -101,6 +105,7 @@ export class BillingTopupRepository {
               lookupValue,
               checkoutIntentId ?? null,
               rechargeAttemptId ?? null,
+              billingEventId ?? null,
             ],
           )
         : await this.query("SELECT * FROM bursar.resolve_catalog_topup($1, $2, $3)", [
@@ -123,6 +128,7 @@ export class BillingTopupRepository {
         credits_per_unit: raw.credits_per_unit,
         bucket_key: raw.bucket_key,
         amount_minor: raw.amount_minor,
+        tax_behavior: raw.tax_behavior,
         currency: raw.currency,
         min_quantity: raw.min_quantity,
         max_quantity: raw.max_quantity,

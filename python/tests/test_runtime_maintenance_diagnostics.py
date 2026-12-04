@@ -358,6 +358,42 @@ class _Pool:
         self.closeall = Mock()
 
 
+def test_tenant_only_runtime_checks_tenant_pool_and_reports_operator_unsupported() -> None:
+    pool = _Pool()
+    runtime = create_bursar_runtime(
+        BursarRuntimeOptions(postgres=pool, tenant_id=TENANT_ID, provider_environment="test")
+    )
+    runtime.start(BursarRuntimeStartOptions(load_catalog=False))
+    with pytest.raises(Exception, match="operator_postgres"):
+        _ = runtime.operator_maintenance
+    with pytest.raises(Exception, match="operator_postgres"):
+        _ = runtime.outbox_recovery
+    assert runtime.check_dependencies().outbox.status == "unsupported"
+    assert pool.getconn.call_count > 0
+    runtime.close()
+    pool.closeall.assert_not_called()
+
+
+def test_tenant_only_runtime_rejects_local_operator_features() -> None:
+    with pytest.raises(ValueError, match="operator_postgres"):
+        create_bursar_runtime(
+            BursarRuntimeOptions(
+                postgres=_Pool(), tenant_id=TENANT_ID, provider_environment="test", tenant_slug="tenant"
+            )
+        )
+
+
+def test_tenant_only_external_archive_requires_outbox_disabled() -> None:
+    archive = SimpleNamespace(archive=lambda _event: None)
+    options = {"postgres": _Pool(), "tenant_id": TENANT_ID, "provider_environment": "test", "s3": archive}
+    with pytest.raises(ValueError, match="operator_postgres"):
+        create_bursar_runtime(BursarRuntimeOptions(**options))
+    runtime = create_bursar_runtime(BursarRuntimeOptions(**options, outbox=False))
+    runtime.start(BursarRuntimeStartOptions(load_catalog=False))
+    assert runtime.worker is None
+    runtime.close()
+
+
 def test_runtime_owns_facades_and_reads_exact_stats(monkeypatch: Any) -> None:
     stats = Mock(
         return_value=OutboxStats(

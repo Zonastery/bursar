@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from bursar.billing.types import (
@@ -45,6 +46,33 @@ _DODO_SUBSCRIPTION_STATUS: dict[str, BillingSubscriptionStatus] = {
     "expired": BillingSubscriptionStatus.expired,
 }
 
+_DODO_EXACT_TIMESTAMP = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(Z|[+-]\d{2}:?\d{2})$",
+    re.IGNORECASE,
+)
+
+
+def _exact_submicro_timestamp(raw: object) -> tuple[str, str] | None:
+    if not isinstance(raw, str):
+        return None
+    match = _DODO_EXACT_TIMESTAMP.fullmatch(raw.strip())
+    if not match:
+        return None
+    fraction = match.group(2)
+    if len(fraction) <= 6 or not fraction[6:].strip("0"):
+        return None
+    try:
+        base = datetime.fromisoformat(match.group(1) + match.group(3)).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    exact = f"{base.strftime('%Y-%m-%dT%H:%M:%S')}.{fraction.rstrip('0')}Z"
+    micros = int(fraction[:6])
+    tail = fraction[6:]
+    if tail[0] > "5" or (tail[0] == "5" and (tail[1:].strip("0") or micros % 2)):
+        micros += 1
+    rounded = (base + timedelta(microseconds=micros)).isoformat()
+    return exact, rounded
+
 
 def _dispute_status(
     event_type: str,
@@ -74,6 +102,9 @@ def _normalize_interval(value: object, field: str) -> Literal["day", "week", "mo
 def _normalize_date(raw: Any) -> str | None:
     if not raw:
         return None
+    exact = _exact_submicro_timestamp(raw)
+    if exact:
+        return exact[1]
     s = str(raw)
     try:
         parsed = datetime.fromisoformat(s)
@@ -120,13 +151,12 @@ def _optional_object(value: object, field: str) -> dict[str, Any] | None:
 
 def _product_id(data: dict[str, Any]) -> str | None:
     direct = optional_provider_string(data.get("product_id"), "Dodo product_id")
-    if direct:
-        return direct
     product_cart = data.get("product_cart")
     if product_cart is None:
-        return None
+        return direct
     if not isinstance(product_cart, list):
         raise ValueError("Dodo product_cart must be an array")
+    product = direct
     for item in product_cart:
         if not isinstance(item, dict):
             raise ValueError("Dodo product_cart item must be an object")
@@ -134,9 +164,61 @@ def _product_id(data: dict[str, Any]) -> str | None:
             item.get("product_id"),
             "Dodo product_cart item.product_id",
         )
-        if product_id:
-            return product_id
-    return None
+        if product and product_id and product != product_id:
+            raise ValueError("Dodo payment must identify at most one product")
+        product = product or product_id
+    return product
+
+
+def _payment_subscription_id(data: dict[str, Any]) -> str | None:
+    subscription_id = optional_provider_string(data.get("subscription_id"), "Dodo payment.subscription_id")
+    if data.get("is_multi_subscription") is True:
+        raise ValueError("Dodo payment must identify at most one subscription")
+    if "subscription_ids" in data:
+        values = data["subscription_ids"]
+        if not isinstance(values, list) or len(values) > 1:
+            raise ValueError("Dodo payment must identify at most one subscription")
+        if values:
+            listed = optional_provider_string(values[0], "Dodo payment.subscription_ids")
+            if subscription_id and listed != subscription_id:
+                raise ValueError("Dodo payment subscription IDs conflict")
+            subscription_id = subscription_id or listed
+    periods = data.get("service_periods")
+    if periods is not None and not isinstance(periods, list):
+        raise ValueError("Dodo payment.service_periods must be an array")
+    if not subscription_id and (
+        data.get("is_update_payment_method") is True or data.get("charge_type") is not None or periods
+    ):
+        raise ValueError("Dodo subscription payment must identify a subscription")
+    return subscription_id
+
+
+def _payment_cycle(data: dict[str, Any], subscription_id: str, *, succeeded: bool) -> bool | None:
+    if not any(key in data for key in ("charge_type", "is_update_payment_method", "service_periods")):
+        return None
+    periods = data.get("service_periods")
+    return (
+        data.get("is_update_payment_method") is not True
+        and data.get("charge_type") in ("new", "renewal")
+        and (
+            not succeeded
+            or "service_periods" not in data
+            or (
+                isinstance(periods, list)
+                and any(
+                    isinstance(period, dict) and period.get("subscription_id") == subscription_id for period in periods
+                )
+            )
+        )
+    )
+
+
+def _payment_amounts(data: dict[str, Any]) -> tuple[int, int, str]:
+    total = require_minor_units(data.get("total_amount"), "Dodo payment.total_amount")
+    tax = require_minor_units(data.get("tax") if data.get("tax") is not None else 0, "Dodo payment.tax")
+    if tax > total:
+        raise ValueError("Dodo payment.tax must not exceed total_amount")
+    return total - tax, tax, require_currency(data.get("currency"), "Dodo payment.currency")
 
 
 def _subscription_refs(data: dict[str, Any], metadata: dict[str, str]) -> ProviderRef | None:
@@ -243,10 +325,14 @@ def dodo_billing_event_id(
     if source_id is None:
         source_id = data.get("id")
     object_id = require_provider_string(source_id, "Dodo webhook object identifier")
-    occurred_at = _normalize_date(event_timestamp)
+    exact = _exact_submicro_timestamp(event_timestamp)
+    occurred_at = exact[0] if exact else _normalize_date(event_timestamp)
     if occurred_at is None:
         raise ValueError("Dodo webhook timestamp must be a valid instant")
-    return f"dodo:{event_type}:{object_id}:{occurred_at}"
+    event_id = f"dodo:{event_type}:{object_id}:{occurred_at}"
+    if len(event_id.encode("utf-8")) > 255:
+        raise ValueError("Dodo webhook event ID exceeds 255 bytes")
+    return event_id
 
 
 def _base_event(
@@ -256,14 +342,20 @@ def _base_event(
     event_timestamp: object,
     metadata: dict[str, str] | None = None,
 ) -> dict:
-    occurred_at = _normalize_date(event_timestamp)
+    exact = _exact_submicro_timestamp(event_timestamp)
+    occurred_at = exact[1] if exact else _normalize_date(event_timestamp)
     if occurred_at is None:
         raise ValueError("Dodo webhook timestamp must be a valid instant")
+    fraction = re.search(r"[Tt ]\d{2}:\d{2}:\d{2}\.(\d+)", str(event_timestamp))
+    precise_identity = isinstance(event_timestamp, str) and (fraction is None or not fraction.group(1)[6:].strip("0"))
     result: dict[str, Any] = {
         "provider": "dodo",
         "event_id": dodo_billing_event_id(event_type, data, event_timestamp),
         "occurred_at": occurred_at,
         "customer": customer_info,
+        "dodo_precise_identity": precise_identity,
+        "dodo_exact_identity": exact is not None,
+        "dodo_trusted_identity": precise_identity,
     }
     if metadata:
         result["metadata"] = metadata
@@ -521,44 +613,16 @@ async def _handle_payment_succeeded(
 ) -> None:
     customer_info = _make_customer_info(data)
     payment_id = require_provider_string(data.get("payment_id"), "Dodo payment.payment_id")
-    subscription_id = optional_provider_string(
-        data.get("subscription_id"),
-        "Dodo payment.subscription_id",
-    )
-    if data.get("is_multi_subscription") is True:
-        raise ValueError("Dodo payment must identify at most one subscription")
-    if "subscription_ids" in data:
-        subscription_ids = data["subscription_ids"]
-        if not isinstance(subscription_ids, list) or len(subscription_ids) > 1:
-            raise ValueError("Dodo payment must identify at most one subscription")
-        if subscription_ids:
-            listed_id = optional_provider_string(subscription_ids[0], "Dodo payment.subscription_ids")
-            if subscription_id and listed_id != subscription_id:
-                raise ValueError("Dodo payment subscription IDs conflict")
-            subscription_id = subscription_id or listed_id
-    if not subscription_id and (
-        data.get("is_update_payment_method") is True
-        or data.get("charge_type") is not None
-        or data.get("service_periods") not in (None, [])
-    ):
-        raise ValueError("Dodo subscription payment must identify a subscription")
+    subscription_id = _payment_subscription_id(data)
     product_id = _product_id(data)
     refs = ProviderRef(product_id=product_id) if product_id else None
+    amount, tax, currency = _payment_amounts(data)
 
     payment_info = BillingPaymentInfo(
         provider_payment_id=payment_id,
-        amount_minor=require_minor_units(
-            data.get("settlement_amount"),
-            "Dodo payment.settlement_amount",
-        ),
-        tax_minor=require_minor_units(
-            0 if data.get("settlement_tax") is None else data.get("settlement_tax"),
-            "Dodo payment.settlement_tax",
-        ),
-        currency=require_currency(
-            data.get("settlement_currency"),
-            "Dodo payment.settlement_currency",
-        ),
+        amount_minor=amount,
+        tax_minor=tax,
+        currency=currency,
         purpose="subscription" if subscription_id else "credit_topup",
         status="succeeded",
         refs=refs,
@@ -570,20 +634,9 @@ async def _handle_payment_succeeded(
         "payment": payment_info,
     }
     if subscription_id:
-        cycle_payment: bool | None = None
-        if any(key in data for key in ("charge_type", "is_update_payment_method", "service_periods")):
-            cycle_payment = data.get("charge_type") in ("new", "renewal")
-        if data.get("is_update_payment_method") is True:
-            cycle_payment = False
-        if "service_periods" in data:
-            periods = data["service_periods"]
-            if not isinstance(periods, list) or not any(
-                isinstance(period, dict) and period.get("subscription_id") == subscription_id for period in periods
-            ):
-                cycle_payment = False
         kw["subscription"] = BillingSubscriptionInfo(
             provider_subscription_id=subscription_id,
-            cycle_payment=cycle_payment,
+            cycle_payment=_payment_cycle(data, subscription_id, succeeded=True),
             refs=refs,
             status=(
                 BillingSubscriptionStatus.active
@@ -613,10 +666,7 @@ async def _handle_payment_failed(
 ) -> None:
     customer_info = _make_customer_info(data)
     payment_id = require_provider_string(data.get("payment_id"), "Dodo payment.payment_id")
-    subscription_id = optional_provider_string(
-        data.get("subscription_id"),
-        "Dodo payment.subscription_id",
-    )
+    subscription_id = _payment_subscription_id(data)
 
     kw: dict[str, Any] = {
         **_base_event(data, customer_info, event_type, event_timestamp, metadata),
@@ -625,22 +675,15 @@ async def _handle_payment_failed(
     if subscription_id:
         kw["subscription"] = BillingSubscriptionInfo(
             provider_subscription_id=subscription_id,
+            cycle_payment=_payment_cycle(data, subscription_id, succeeded=False),
         )
     product_id = _product_id(data)
+    amount, tax, currency = _payment_amounts(data)
     kw["payment"] = BillingPaymentInfo(
         provider_payment_id=payment_id,
-        amount_minor=require_minor_units(
-            data.get("total_amount"),
-            "Dodo payment.total_amount",
-        ),
-        tax_minor=require_minor_units(
-            0 if data.get("tax") is None else data.get("tax"),
-            "Dodo payment.tax",
-        ),
-        currency=require_currency(
-            data.get("currency"),
-            "Dodo payment.currency",
-        ),
+        amount_minor=amount,
+        tax_minor=tax,
+        currency=currency,
         purpose="subscription" if subscription_id else "credit_topup",
         status="canceled" if event_type == "payment.cancelled" else "failed",
         refs=ProviderRef(product_id=product_id) if product_id else None,

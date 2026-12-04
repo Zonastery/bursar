@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -293,12 +294,48 @@ func (s *CommerceService) ConfirmPlanChange(ctx context.Context, input ConfirmPl
 	if err != nil {
 		return ConfirmPlanChangeResult{}, err
 	}
+	accountID, err := requireText(input.AccountID, "account ID")
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	state, err := s.requireState()
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	lookup, ok := state.(BillingSubscriptionChangeLookup)
+	if !ok {
+		return ConfirmPlanChangeResult{}, NewStoreError("plan change receipt lookup is unavailable", ErrorOptions{})
+	}
+	subscription, err := state.GetBillingSubscription(ctx, accountID, currentSubscriptionStatuses)
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	if subscription == nil || strings.TrimSpace(subscription.ProviderSubscriptionID) == "" {
+		return ConfirmPlanChangeResult{}, NewError("no active subscription was found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+	}
+	receipt, err := lookup.FindBillingSubscriptionChange(ctx, subscription.Provider, subscription.ProviderSubscriptionID, operationKey)
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	if receipt != nil {
+		return replayPlanChange(*receipt, input)
+	}
 	planContext, err := s.planChangeContext(ctx, PreviewPlanChangeInput{AccountID: input.AccountID, OfferKey: input.OfferKey, Region: input.Region})
 	if err != nil {
 		return ConfirmPlanChangeResult{}, err
 	}
 	if planContext.classification == PlanChangeUnchanged {
 		return ConfirmPlanChangeResult{Success: true, Unchanged: true, PlanKey: planContext.targetPlan, Interval: planContext.targetInterval}, nil
+	}
+	existing, err := state.GetOpenBillingSubscriptionChange(ctx, planContext.subscription.Provider, planContext.subscription.ProviderSubscriptionID)
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	if existing != nil {
+		if existing.OperationKey == operationKey {
+			return replayPlanChange(*existing, input)
+		}
+		return ConfirmPlanChangeResult{}, NewError("a subscription change is already pending", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict, Details: map[string]any{"subscription_change_id": existing.ID}})
 	}
 	previewProvider, ok := planContext.provider.(PlanChangePreviewProvider)
 	if !ok {
@@ -312,19 +349,8 @@ func (s *CommerceService) ConfirmPlanChange(ctx context.Context, input ConfirmPl
 	if err != nil {
 		return ConfirmPlanChangeResult{}, err
 	}
-	if strings.TrimSpace(input.QuoteFingerprint) == "" || !strings.EqualFold(input.QuoteFingerprint, fingerprint) {
+	if strings.TrimSpace(input.QuoteFingerprint) == "" || input.QuoteFingerprint != fingerprint {
 		return ConfirmPlanChangeResult{}, NewError("the financial preview changed", ErrorOptions{Code: ErrorCodeQuoteChanged, Category: ErrorCategoryConflict, Details: map[string]any{"quote_fingerprint": fingerprint}})
-	}
-	state, err := s.requireState()
-	if err != nil {
-		return ConfirmPlanChangeResult{}, err
-	}
-	existing, err := state.GetOpenBillingSubscriptionChange(ctx, planContext.subscription.Provider, planContext.subscription.ProviderSubscriptionID)
-	if err != nil {
-		return ConfirmPlanChangeResult{}, err
-	}
-	if existing != nil {
-		return ConfirmPlanChangeResult{}, NewError("a subscription change is already pending", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict, Details: map[string]any{"subscription_change_id": existing.ID}})
 	}
 	scheduled := planContext.policy.Effective == "renewal"
 	effectiveAt := preview.EffectiveAt
@@ -350,9 +376,20 @@ func (s *CommerceService) ConfirmPlanChange(ctx context.Context, input ConfirmPl
 		EffectiveAt:            effectiveAt,
 		ProrationBehavior:      planContext.policy.Proration,
 		OperationKey:           operationKey,
+		QuoteFingerprint:       fingerprint,
 	})
 	if err != nil {
 		return ConfirmPlanChangeResult{}, err
+	}
+	if !change.Created {
+		return replayPlanChange(change, input)
+	}
+	providerChangeKey, err := commerceScopedKey(change.ID, "plan-change:"+subscription.Provider+":"+subscription.ProviderSubscriptionID)
+	if err != nil {
+		return ConfirmPlanChangeResult{}, err
+	}
+	if change.State != "awaiting_payment" && change.State != "scheduled" {
+		return ConfirmPlanChangeResult{}, NewError("plan change operation is terminal; use a new operation key", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict})
 	}
 	var reactivated bool
 	if planContext.subscription.CancelAtPeriodEnd {
@@ -363,28 +400,55 @@ func (s *CommerceService) ConfirmPlanChange(ctx context.Context, input ConfirmPl
 			_ = state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: stringPointer("failed"), ErrorMessage: &message})
 			return ConfirmPlanChangeResult{}, failure
 		}
-		keepKey, keyErr := commerceScopedKey(operationKey, "keep-cancellation")
+		if _, ok := planContext.provider.(SubscriptionCancellationProvider); !ok {
+			failure := providerCapabilityError(planContext.provider.Name(), "cancel_subscription")
+			message := failure.Error()
+			_ = state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: stringPointer("failed"), ErrorMessage: &message})
+			return ConfirmPlanChangeResult{}, failure
+		}
+		keepKey, keyErr := commerceScopedKey(providerChangeKey, "keep-cancellation")
 		if keyErr != nil {
 			message := keyErr.Error()
 			_ = state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: stringPointer("failed"), ErrorMessage: &message})
 			return ConfirmPlanChangeResult{}, keyErr
 		}
 		if err := provider.ReactivateSubscription(ctx, planContext.subscription.ProviderSubscriptionID, keepKey); err != nil {
+			latest, readErr := lookup.FindBillingSubscriptionChange(context.WithoutCancel(ctx), subscription.Provider, subscription.ProviderSubscriptionID, operationKey)
+			if readErr != nil {
+				return ConfirmPlanChangeResult{}, errors.Join(err, readErr)
+			}
+			if latest != nil && latest.State == "applied" {
+				return replayPlanChange(*latest, input)
+			}
+			if !definitivePlanChangeError(err) {
+				return ConfirmPlanChangeResult{}, markPlanChangeUnknown(ctx, state, change, err)
+			}
 			message := err.Error()
 			_ = state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: stringPointer("failed"), ErrorMessage: &message})
 			return ConfirmPlanChangeResult{}, err
 		}
 		reactivated = true
 	}
-	_, providerErr := changeProvider.ChangePlan(ctx, planContext.providerRequest(operationKey))
+	providerResult, providerErr := changeProvider.ChangePlan(ctx, planContext.providerRequest(providerChangeKey))
 	if providerErr != nil {
+		latest, readErr := lookup.FindBillingSubscriptionChange(context.WithoutCancel(ctx), subscription.Provider, subscription.ProviderSubscriptionID, operationKey)
+		if readErr != nil {
+			return ConfirmPlanChangeResult{}, errors.Join(providerErr, readErr)
+		}
+		if latest != nil && latest.State == "applied" {
+			return replayPlanChange(*latest, input)
+		}
+		if !definitivePlanChangeError(providerErr) {
+			return ConfirmPlanChangeResult{}, markPlanChangeUnknown(ctx, state, change, providerErr)
+		}
 		failure := providerErr
 		if reactivated {
 			if provider, ok := planContext.provider.(SubscriptionCancellationProvider); ok {
-				restoreKey, keyErr := commerceScopedKey(operationKey, "restore-cancellation")
+				restoreKey, keyErr := commerceScopedKey(providerChangeKey, "restore-cancellation")
 				if keyErr == nil {
 					if restoreErr := provider.CancelSubscription(ctx, planContext.subscription.ProviderSubscriptionID, restoreKey); restoreErr != nil {
 						failure = fmt.Errorf("plan change failed: %w; restoring cancellation: %v", providerErr, restoreErr)
+						return ConfirmPlanChangeResult{}, markPlanChangeUnknown(ctx, state, change, failure)
 					}
 				}
 			}
@@ -393,11 +457,62 @@ func (s *CommerceService) ConfirmPlanChange(ctx context.Context, input ConfirmPl
 		_ = state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: stringPointer("failed"), ErrorMessage: &message})
 		return ConfirmPlanChangeResult{}, failure
 	}
-	// The database creates renewal changes in scheduled state and immediate
-	// changes in awaiting_payment state. Both terminal transitions are applied
-	// by verified provider webhooks; issuing a same-state update would be an
-	// intentional database no-op and could not persist an operation ID alone.
+	var providerOperationID *string
+	if providerResult.ProviderOperationID != "" {
+		providerOperationID = &providerResult.ProviderOperationID
+	}
+	if err := state.UpdateBillingSubscriptionChange(ctx, change.ID, BillingSubscriptionChangeUpdate{State: &change.State, ProviderOperationID: providerOperationID}); err != nil {
+		latest, readErr := lookup.FindBillingSubscriptionChange(context.WithoutCancel(ctx), subscription.Provider, subscription.ProviderSubscriptionID, operationKey)
+		if readErr == nil && latest != nil && latest.State == "applied" {
+			return replayPlanChange(*latest, input)
+		}
+		return ConfirmPlanChangeResult{}, errors.Join(err, readErr)
+	}
 	return ConfirmPlanChangeResult{Success: true, Pending: true, Scheduled: scheduled, EffectiveAt: &effectiveAt, PlanKey: planContext.targetPlan, Interval: planContext.targetInterval}, nil
+}
+
+func replayPlanChange(change BillingSubscriptionChange, input ConfirmPlanChangeInput) (ConfirmPlanChangeResult, error) {
+	region := strings.ToUpper(strings.TrimSpace(pointerText(input.Region)))
+	if change.ToOfferKey != strings.TrimSpace(input.OfferKey) || change.Region != region || change.QuoteFingerprint == "" || change.QuoteFingerprint != input.QuoteFingerprint {
+		return ConfirmPlanChangeResult{}, NewError("plan change operation key was reused with different parameters", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict})
+	}
+	result := ConfirmPlanChangeResult{Success: true, EffectiveAt: &change.EffectiveAt, PlanKey: change.ToPlanKey, Interval: change.ToInterval}
+	switch change.State {
+	case "applied":
+		result.Unchanged = true
+	case "awaiting_payment", "scheduled":
+		result.Pending = true
+		result.ProviderOutcomeUnknown = change.ErrorMessage == "provider_outcome_unknown"
+		result.Scheduled = change.Effective == "renewal" && !result.ProviderOutcomeUnknown
+	default:
+		return ConfirmPlanChangeResult{}, NewError("plan change operation is terminal; use a new operation key", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict})
+	}
+	return result, nil
+}
+
+func definitivePlanChangeError(err error) bool {
+	var providerErr *BursarError
+	if !errors.As(err, &providerErr) || providerErr.Indeterminate || providerErr.Retryable {
+		return false
+	}
+	switch providerErr.Category {
+	case ErrorCategoryPaymentRequired, ErrorCategoryInvalidRequest, ErrorCategoryNotFound, ErrorCategoryForbidden:
+		return true
+	default:
+		return false
+	}
+}
+
+func markPlanChangeUnknown(ctx context.Context, state CommerceStateStore, change BillingSubscriptionChange, cause error) error {
+	marker := "provider_outcome_unknown"
+	// A timeout from the provider often cancels the request context. Retain a
+	// bounded opportunity to record the uncertainty before returning it.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := state.UpdateBillingSubscriptionChange(recordCtx, change.ID, BillingSubscriptionChangeUpdate{State: &change.State, ErrorMessage: &marker}); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // CancelScheduledPlanChange cancels an account-owned renewal-scheduled change
@@ -428,6 +543,9 @@ func (s *CommerceService) CancelScheduledPlanChange(ctx context.Context, account
 	}
 	if change == nil || change.State != "scheduled" || change.Effective != "renewal" {
 		return NewError("no scheduled plan change was found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+	}
+	if change.ErrorMessage == "provider_outcome_unknown" {
+		return NewError("plan change outcome is awaiting reconciliation", ErrorOptions{Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict})
 	}
 	provider, err := s.providers.Get(ctx, subscription.Provider)
 	if err != nil {
@@ -552,23 +670,15 @@ func (s *CommerceService) GetInvoiceLink(ctx context.Context, input GetInvoiceLi
 	if err != nil {
 		return "", err
 	}
-	var providerName, documentID string
+	var providerName, documentID, paymentID string
+	state, err := s.requireState()
+	if err != nil {
+		return "", err
+	}
+	ownedInvoice := false
 	switch input.Document.Kind {
 	case "provider_invoice":
-		state, stateErr := s.requireState()
-		if stateErr != nil {
-			return "", stateErr
-		}
-		invoices, listErr := state.ListBillingInvoices(ctx, accountID)
-		if listErr != nil {
-			return "", listErr
-		}
-		for _, invoice := range invoices {
-			if invoice.Provider == input.Document.Provider && invoice.ID == input.Document.ProviderDocumentID {
-				providerName, documentID = invoice.Provider, invoice.ID
-				break
-			}
-		}
+		providerName, documentID = input.Document.Provider, input.Document.ProviderDocumentID
 	case "ledger_entry":
 		entry, entryErr := s.credits.GetLedgerEntry(ctx, accountID, input.Document.LedgerEntryID)
 		if entryErr != nil {
@@ -577,11 +687,57 @@ func (s *CommerceService) GetInvoiceLink(ctx context.Context, input GetInvoiceLi
 		if entry != nil {
 			providerName = metadataText(entry.Metadata, "provider")
 			documentID = firstNonEmpty(metadataText(entry.Metadata, "provider_document_id"), metadataText(entry.Metadata, "provider_invoice_id"), metadataText(entry.Metadata, "provider_payment_id"))
+			paymentID = metadataText(entry.Metadata, "provider_payment_id")
 		}
 	default:
 		return "", NewError("invoice document kind is invalid", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
 	if strings.TrimSpace(providerName) == "" || strings.TrimSpace(documentID) == "" {
+		return "", NewError("invoice was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+	}
+	ownedInvoice, err = state.HasBillingInvoice(ctx, accountID, providerName, documentID)
+	if err != nil {
+		return "", err
+	}
+	var ref InvoiceReference
+	if ownedInvoice {
+		ref.ProviderInvoiceID = documentID
+	}
+	requireInvoiceLink := ownedInvoice && providerName == "dodo"
+	if requireInvoiceLink || (input.Document.Kind == "ledger_entry" && (!ownedInvoice || paymentID != "")) {
+		type paymentLookup interface {
+			GetBillingPaymentByProvider(context.Context, string, string) (*BillingPaymentRecord, error)
+		}
+		var paymentStore paymentLookup
+		if s.billing != nil {
+			paymentStore, _ = s.billing.store.(paymentLookup)
+		}
+		ok := paymentStore != nil
+		if !ok && (!ownedInvoice || requireInvoiceLink) {
+			return "", NewError("invoice was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+		}
+		if ok {
+			paymentID = firstNonEmpty(paymentID, documentID)
+			payment, paymentErr := paymentStore.GetBillingPaymentByProvider(ctx, providerName, paymentID)
+			if paymentErr != nil {
+				return "", paymentErr
+			}
+			validPayment := payment != nil && payment.AccountID == accountID && payment.Provider == providerName && payment.ProviderPaymentID == paymentID && (documentID == payment.ProviderPaymentID || documentID == payment.ProviderInvoiceID)
+			if requireInvoiceLink && validPayment && payment.ProviderInvoiceID != documentID {
+				validPayment = false
+			}
+			if !validPayment && (!ownedInvoice || requireInvoiceLink) {
+				return "", NewError("invoice was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+			}
+			if validPayment {
+				ref.ProviderPaymentID = payment.ProviderPaymentID
+				if !ownedInvoice {
+					ref.ProviderInvoiceID = payment.ProviderInvoiceID
+				}
+			}
+		}
+	}
+	if !ownedInvoice && ref.ProviderPaymentID == "" {
 		return "", NewError("invoice was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
 	}
 	provider, err := s.providers.Get(ctx, providerName)
@@ -592,7 +748,7 @@ func (s *CommerceService) GetInvoiceLink(ctx context.Context, input GetInvoiceLi
 	if !ok {
 		return "", providerCapabilityError(provider.Name(), "invoice_url")
 	}
-	url, err := invoices.GetInvoiceURL(ctx, documentID)
+	url, err := invoices.GetInvoiceURL(ctx, ref)
 	if err != nil {
 		return "", err
 	}
@@ -669,10 +825,10 @@ func (s *CommerceService) GetAccountOverview(ctx context.Context, accountID stri
 	}
 	documentsAvailable := true
 	invoices := []BillingInvoice{}
-	if listed, listErr := state.ListBillingInvoices(ctx, accountID); listErr != nil {
+	if listed, listErr := state.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{}); listErr != nil {
 		documentsAvailable = false
 	} else {
-		invoices = listed
+		invoices = listed.Items
 	}
 
 	paymentMethods := []PaymentMethodInfo{}

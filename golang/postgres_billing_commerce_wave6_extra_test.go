@@ -133,6 +133,15 @@ func TestPostgresBillingClaimAndAccountBoundaries(t *testing.T) {
 }
 
 func TestPostgresCommerceCheckoutDigestAndScalarBoundaries(t *testing.T) {
+	email := "a@example.com"
+	shared, err := checkoutRequestDigest(CheckoutIntentCreate{AccountID: "acct", CancelURL: "https://c/?x=<", CheckoutKind: "credit_topup", Email: &email, Metadata: map[string]string{"a": "x&y", "𐀀": "z", "": "v"}, ProductKey: "pack", Provider: "stripe", Quantity: 2, Region: "IN", ReturnURL: "https://r/\u2028"})
+	if err != nil || hex.EncodeToString(shared[:]) != "02d02c01bcc4a2cd58a8d3162c32ef1984791ce07181c6d39658d2230cf69875" {
+		t.Fatalf("checkout digest does not match JS: %x %v", shared, err)
+	}
+	literal, err := checkoutRequestDigest(CheckoutIntentCreate{AccountID: "acct", CancelURL: "c", CheckoutKind: "subscription", Metadata: map[string]string{"key": `\u2028`}, ProductKey: "pack", Provider: "stripe", Quantity: 1, ReturnURL: "r"})
+	if err != nil || hex.EncodeToString(literal[:]) != "f1638a3fe9094c1e6ff15ff6d3be2d7802bdb5c090035bd78f2733f6e95f060f" {
+		t.Fatalf("literal escape digest mismatch: %x %v", literal, err)
+	}
 	input := CheckoutIntentCreate{AccountID: storageTestTenant, Provider: "stripe", CheckoutKind: "credit_topup", ProductKey: "starter", Quantity: 2, IdempotencyKey: "key"}
 	digest, err := checkoutRequestDigest(input)
 	if err != nil {

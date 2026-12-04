@@ -1045,6 +1045,7 @@ DECLARE
     v_stale_lease record;
     v_expected_plan uuid;
     v_expected_revision uuid;
+    v_negative_estimate boolean := p_estimate < 0;
 BEGIN
     p_estimate := round(p_estimate, 6);
     p_minimum_balance := CASE
@@ -1058,7 +1059,7 @@ BEGIN
        OR NOT bursar.is_bounded_text(p_operation, 255)
        OR p_estimate IS NULL
        OR NOT bursar.is_credit_numeric(p_estimate)
-       OR p_estimate < 0
+       OR v_negative_estimate
        OR NOT bursar.is_nonempty_text(p_idempotency_key)
        OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
        OR (
@@ -1716,6 +1717,7 @@ DECLARE
     v_settlement_digest bytea;
     v_quota_error text;
     v_event_at timestamptz;
+    v_negative_actual boolean := p_actual < 0;
 BEGIN
     p_actual := round(p_actual, 6);
 
@@ -1723,7 +1725,7 @@ BEGIN
        OR p_lease_id IS NULL
        OR p_actual IS NULL
        OR NOT bursar.is_credit_numeric(p_actual)
-       OR p_actual < 0
+       OR v_negative_actual
        OR NOT bursar.is_nonempty_text(p_idempotency_key)
        OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
        OR (
@@ -1787,6 +1789,9 @@ BEGIN
         RETURN;
     END IF;
 
+    -- Lease metadata is compacted after terminal retention. Digest the
+    -- settlement caller's metadata, not the merged reporting payload, so an
+    -- exact retry stays comparable after compaction while changes still conflict.
     v_settlement_digest := extensions.digest(
         convert_to(
             jsonb_build_object(
@@ -1798,7 +1803,7 @@ BEGIN
                 'region', p_region,
                 'measures', COALESCE(p_measures, '{}'::jsonb),
                 'dimensions', COALESCE(p_dimensions, '{}'::jsonb),
-                'metadata', v_metadata
+                'metadata', COALESCE(p_metadata, '{}'::jsonb)
             )::text,
             'UTF8'
         ),

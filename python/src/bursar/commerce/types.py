@@ -143,6 +143,7 @@ class NormalizedPendingPlanChange(_CommerceModel):
     interval: Literal["day", "week", "month", "year"]
     effective_at: str
     scheduled: bool
+    provider_outcome_unknown: bool = False
     provider_operation_id: str | None = None
 
 
@@ -216,6 +217,7 @@ class ConfirmPlanChangeResult(_CommerceModel):
     unchanged: bool | None = None
     pending: bool | None = None
     scheduled: bool | None = None
+    provider_outcome_unknown: bool = False
     effective_at: str | None = None
 
 

@@ -88,6 +88,10 @@ func TestCatalogBoundaryErrorsNeverUseStaleFinancialState(t *testing.T) {
 	if err := service.RefreshIfStale(ctx); err != nil {
 		t.Fatalf("zero-TTL refresh should remain disabled: %v", err)
 	}
+	service.Invalidate()
+	if err := service.RefreshIfStale(ctx); !errors.Is(err, storeError) {
+		t.Fatalf("explicit invalidation must refresh even at zero TTL: %v", err)
+	}
 	if err := service.Load(ctx); !errors.Is(err, storeError) {
 		t.Fatalf("load error = %v", err)
 	}

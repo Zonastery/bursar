@@ -53,6 +53,8 @@ DECLARE v_account uuid;
  v_rate_card text;
  v_ledger_metadata jsonb;
  v_dimensions jsonb;
+ v_negative_requested boolean := p_requested < 0;
+ v_negative_allowance boolean := p_allowance < 0 OR p_allowance_requested < 0;
 
 BEGIN
     PERFORM bursar.current_usage_backend();
@@ -74,8 +76,8 @@ BEGIN
        OR NOT bursar.is_credit_numeric(p_requested)
        OR NOT bursar.is_credit_numeric(p_allowance)
        OR NOT bursar.is_credit_numeric(p_allowance_requested)
-       OR p_requested < 0
-       OR p_allowance < 0
+       OR v_negative_requested
+       OR v_negative_allowance
        OR p_allowance > p_requested
        OR p_allowance_requested < p_allowance
        OR p_allowance_requested > p_requested
@@ -395,6 +397,7 @@ DECLARE
     v_rate_card text;
     v_event_at timestamptz := now();
     v_dimensions jsonb;
+    v_negative_requested boolean := p_requested < 0;
 BEGIN
     PERFORM bursar.current_usage_backend();
     p_requested := round(p_requested, 6);
@@ -406,7 +409,7 @@ BEGIN
     IF p_subject_id IS NULL
        OR p_requested IS NULL
        OR NOT bursar.is_credit_numeric(p_requested)
-       OR p_requested < 0
+       OR v_negative_requested
        OR NOT bursar.is_nonempty_text(p_operation)
        OR NOT bursar.is_bounded_text(p_operation, 255)
        OR NOT bursar.is_nonempty_text(p_idempotency_key)

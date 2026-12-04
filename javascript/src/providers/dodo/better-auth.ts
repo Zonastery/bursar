@@ -13,6 +13,7 @@ import {
   type DodoBetterAuthWebhookPayload,
   type DodoBetterAuthWebhookPlugin,
 } from "./better-auth-core.js";
+import { restoreVerifiedPaymentFields } from "./verified-payment-payload.js";
 import type { DodoWebhookBridgeOptions } from "./webhook-bridge.js";
 
 export type {
@@ -41,11 +42,29 @@ export function dodoBetterAuthWebhooks(options: DodoBetterAuthWebhookOptions) {
   const createPlugin: DodoBetterAuthWebhookAdapter =
     adapter ??
     ((config) => {
-      return officialDodoWebhooks({
-        ...config.eventHandlers,
-        webhookKey: config.webhookKey,
-        onPayload: config.onPayload,
-      });
+      const official = (onPayload: typeof config.onPayload) =>
+        officialDodoWebhooks({
+          ...config.eventHandlers,
+          webhookKey: config.webhookKey,
+          onPayload,
+        });
+      return (pluginConfig) => {
+        const plugin = official(config.onPayload)(pluginConfig);
+        const endpoint = plugin.dodopaymentsWebhooks;
+        const wrapped: typeof endpoint = Object.assign(
+          async (...args: Parameters<typeof endpoint>) => {
+            const request = args[0]?.request;
+            if (!request) return endpoint(...args);
+            const signedBody = await request.clone().text();
+            const scoped = official((payload) =>
+              config.onPayload(payload, restoreVerifiedPaymentFields(payload, signedBody)),
+            )(pluginConfig);
+            return scoped.dodopaymentsWebhooks(...args);
+          },
+          endpoint,
+        );
+        return { ...plugin, dodopaymentsWebhooks: wrapped };
+      };
     });
   return dodoBetterAuthWebhooksCore({
     ...coreOptions,

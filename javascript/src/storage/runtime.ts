@@ -61,8 +61,8 @@ export interface BursarRuntimeBursarOptions {
 export interface BursarRuntimeOptions {
   /** Tenant-scoped caller with SET-only membership in bursar_client. */
   postgres: string | PostgresPool;
-  /** Cross-tenant caller with SET-only membership in bursar_operator. */
-  operatorPostgres: string | PostgresPool;
+  /** Operator caller; required for local outbox delivery, recovery, maintenance and slug verification. */
+  operatorPostgres?: string | PostgresPool;
   /** Explicit financial namespace shared by persistence and provider factories. */
   providerEnvironment: ProviderEnvironment;
   /** Applied to SDK-owned pools and per-transaction statement deadlines. */
@@ -74,7 +74,9 @@ export interface BursarRuntimeOptions {
    */
   tenantSlug?: string;
   s3?: BillingPayloadArchive | S3BillingArchiveOptions;
-  clickhouse?: (UsageEventSink & UsageAnalyticsStore) | ClickHouseUsageStoreOptions;
+  clickhouse?:
+    | (UsageEventSink & UsageAnalyticsStore & UsageChargeStore)
+    | ClickHouseUsageStoreOptions;
   /**
    * Background delivery configuration. Set false only when another process
    * consumes Bursar's outbox.
@@ -182,25 +184,25 @@ class UsageWriteBatcher {
  * Node composition root for Bursar's stores and optional data infrastructure.
  *
  * Without S3 or ClickHouse it constructs the same PostgreSQL-only Bursar and
- * no outbox polling loop. Tenant and operator work always use distinct pools.
+ * no outbox polling loop. When configured, operator work uses a distinct pool.
  */
 export class BursarRuntime {
   readonly bursar: Bursar;
   readonly creditStore: PostgresStore;
   readonly billingStore: PostgresBillingStore;
   readonly maintenance: BursarMaintenance;
-  readonly operatorMaintenance: BursarOperatorMaintenance;
   readonly worker: OutboxWorker | null;
-  readonly outboxRecovery: OutboxRecoveryStore;
-  readonly clickhouse: (UsageEventSink & UsageAnalyticsStore) | null;
+  readonly clickhouse: RuntimeClickhouseHistoryStore | null;
   readonly s3: BillingPayloadArchive | null;
 
   private readonly pool: PostgresPool;
-  private readonly operatorPool: PostgresPool;
+  private readonly operatorPool: PostgresPool | null;
   private readonly ownsPool: boolean;
   private readonly ownsOperatorPool: boolean;
-  private readonly postgres: PostgresClient;
-  private readonly query: QueryFn;
+  private readonly postgres: PostgresClient | null;
+  private readonly query: QueryFn | null;
+  private readonly operatorMaintenanceValue: BursarOperatorMaintenance | null;
+  private readonly outboxRecoveryValue: OutboxRecoveryStore | null;
   private readonly tenantId: string;
   private readonly tenantSlug: string | null;
   private readonly diagnosticsTracker: RuntimeDiagnosticsTracker;
@@ -213,11 +215,22 @@ export class BursarRuntime {
 
   /** Construct a runtime while keeping pool ownership inside the SDK. */
   static async create(options: BursarRuntimeOptions): Promise<BursarRuntime> {
-    if (options.operatorPostgres === undefined || options.operatorPostgres === null) {
-      throw new TypeError("operatorPostgres is required");
-    }
+    if (options.operatorPostgres === null) throw new TypeError("operatorPostgres must not be null");
+    if (options.operatorPostgres === undefined && options.tenantSlug !== undefined)
+      throw new TypeError("operatorPostgres is required to verify tenantSlug");
+    if (
+      options.operatorPostgres === undefined &&
+      (options.clickhouse || options.s3) &&
+      options.outbox !== false
+    )
+      throw new TypeError(
+        "operatorPostgres is required for local outbox delivery; set outbox to false for external delivery",
+      );
     const postgresConnection = connectionStringValue(options.postgres);
-    const operatorPostgresConnection = connectionStringValue(options.operatorPostgres);
+    const operatorPostgresConnection =
+      options.operatorPostgres === undefined
+        ? null
+        : connectionStringValue(options.operatorPostgres);
     const ownsPool = postgresConnection !== null;
     const ownsOperatorPool = operatorPostgresConnection !== null;
     if (postgresConnection !== null && !postgresConnection.trim()) {
@@ -226,7 +239,7 @@ export class BursarRuntime {
     if (operatorPostgresConnection !== null && !operatorPostgresConnection.trim()) {
       throw new TypeError("operatorPostgres connection string must not be empty");
     }
-    if (options.postgres === options.operatorPostgres) {
+    if (options.operatorPostgres !== undefined && options.postgres === options.operatorPostgres) {
       throw new TypeError("postgres and operatorPostgres must use distinct connections");
     }
 
@@ -246,21 +259,15 @@ export class BursarRuntime {
       if ((ownsPool || ownsOperatorPool) && pg === undefined) {
         throw new BursarImportError("pg is required for the Bursar runtime: npm install pg");
       }
-      pool = ownsPool
-        ? createOwnedPool(
-            pg,
-            postgresConnection ?? requiredConnectionString(options.postgres),
-            options.postgresOptions,
-          )
-        : providedPool(options.postgres);
-      operatorPool = ownsOperatorPool
-        ? createOwnedPool(
-            pg,
-            operatorPostgresConnection ?? requiredConnectionString(options.operatorPostgres),
-            options.postgresOptions,
-          )
-        : providedPool(options.operatorPostgres);
-      return new BursarRuntime(pool, ownsPool, operatorPool, ownsOperatorPool, options);
+      pool = isPostgresConnectionString(options.postgres)
+        ? createOwnedPool(pg, options.postgres, options.postgresOptions)
+        : options.postgres;
+      if (options.operatorPostgres !== undefined) {
+        operatorPool = isPostgresConnectionString(options.operatorPostgres)
+          ? createOwnedPool(pg, options.operatorPostgres, options.postgresOptions)
+          : options.operatorPostgres;
+      }
+      return new BursarRuntime(pool, ownsPool, operatorPool ?? null, ownsOperatorPool, options);
     } catch (error) {
       await Promise.allSettled([
         ...(ownsPool && pool ? [pool.end()] : []),
@@ -273,7 +280,7 @@ export class BursarRuntime {
   private constructor(
     pool: PostgresPool,
     ownsPool: boolean,
-    operatorPool: PostgresPool,
+    operatorPool: PostgresPool | null,
     ownsOperatorPool: boolean,
     options: BursarRuntimeOptions,
   ) {
@@ -317,11 +324,15 @@ export class BursarRuntime {
     ) {
       throw new TypeError("ClickHouse tenantId must match runtime tenantId");
     }
-    this.clickhouse = options.clickhouse
+    const clickhouse = options.clickhouse
       ? "writeUsage" in options.clickhouse
         ? options.clickhouse
         : new ClickHouseUsageStore({ ...options.clickhouse, tenantId: this.tenantId })
       : null;
+    if (clickhouse && !supportsUsageHistory(clickhouse)) {
+      throw new TypeError("ClickHouse usage store must support listUsageCharges");
+    }
+    this.clickhouse = clickhouse;
     this.usageBatcher = this.clickhouse ? new UsageWriteBatcher(this.clickhouse) : null;
     this.s3 = options.s3
       ? "archive" in options.s3
@@ -370,11 +381,9 @@ export class BursarRuntime {
     const guardedHistory: UsageChargeStore | undefined = usage
       ? {
           listUsageCharges: (userId, options) =>
-            this.creditStore.withUsageBackend("clickhouse", () => {
-              if (!supportsUsageHistory(usage))
-                throw new Error("ClickHouse usage receipt history is not configured");
-              return usage.listUsageCharges(userId, options);
-            }),
+            this.creditStore.withUsageBackend("clickhouse", () =>
+              usage.listUsageCharges(userId, options),
+            ),
         }
       : undefined;
     this.bursar = new Bursar({
@@ -389,15 +398,17 @@ export class BursarRuntime {
       },
     });
 
-    this.postgres = new PostgresClient(operatorPool, {
-      ...(options.postgresOptions ?? {}),
-      tenantId: this.tenantId,
-      providerEnvironment: this.providerEnvironment,
-      accessRole: "bursar_operator",
-      usageBackend: this.clickhouse ? "clickhouse" : "postgres",
-      billingPayloadBackend: this.s3 ? "s3" : "postgres",
-    });
-    this.query = this.postgres.query;
+    this.postgres =
+      operatorPool &&
+      new PostgresClient(operatorPool, {
+        ...(options.postgresOptions ?? {}),
+        tenantId: this.tenantId,
+        providerEnvironment: this.providerEnvironment,
+        accessRole: "bursar_operator",
+        usageBackend: this.clickhouse ? "clickhouse" : "postgres",
+        billingPayloadBackend: this.s3 ? "s3" : "postgres",
+      });
+    this.query = this.postgres?.query ?? null;
     this.maintenance = new BursarMaintenance({
       expireLeases: (limit) => this.creditStore.expireLeases(limit),
       expireCredits: async (limit) =>
@@ -411,10 +422,10 @@ export class BursarRuntime {
         ? undefined
         : "billing is not configured",
     });
-    this.operatorMaintenance = new BursarOperatorMaintenance(this.query);
-    const repository = new PostgresStorageRepository(this.query, this.tenantId);
-    this.outboxRecovery = repository;
-    const handlers = this.createHandlers(repository);
+    this.operatorMaintenanceValue = this.query ? new BursarOperatorMaintenance(this.query) : null;
+    const repository = this.query ? new PostgresStorageRepository(this.query, this.tenantId) : null;
+    this.outboxRecoveryValue = repository;
+    const handlers = repository ? this.createHandlers(repository) : [];
     const configuredOutboxOptions =
       options.outbox === false || options.outbox === undefined ? {} : options.outbox;
     const originalOnError = configuredOutboxOptions.onError;
@@ -427,31 +438,34 @@ export class BursarRuntime {
       },
     };
     this.worker =
-      handlers.length > 0 && options.outbox !== false
+      repository && handlers.length > 0 && options.outbox !== false
         ? new OutboxWorker(repository, handlers, workerOptions)
         : null;
     this.diagnosticsTracker = new RuntimeDiagnosticsTracker(
       {
-        checkPostgres: async () => {
-          const rows = await this.query("SELECT 1 AS bursar_reachable");
-          const row = rows[0];
-          if (
-            !row ||
-            !z.number().int().safeParse(row.bursar_reachable).success ||
-            row.bursar_reachable !== 1
-          ) {
-            throw new Error("PostgreSQL reachability check returned an invalid result");
-          }
-        },
+        checkPostgres: () => this.creditStore.checkReachability(),
         getCatalogRevision: async () => {
           const revision = await this.bursar.catalog.getActive();
           return revision ? { id: revision.id, version: revision.version } : null;
         },
-        getOutboxStatus: outboxStatusProvider(repository),
+        getOutboxStatus: repository ? outboxStatusProvider(repository) : undefined,
+        outboxUnavailableReason: repository ? undefined : "operatorPostgres is not configured",
       },
       this.worker !== null,
     );
     diagnosticsTracker = this.diagnosticsTracker;
+  }
+
+  get operatorMaintenance(): BursarOperatorMaintenance {
+    if (!this.operatorMaintenanceValue)
+      throw new ConfigError("operatorPostgres is required for operator maintenance");
+    return this.operatorMaintenanceValue;
+  }
+
+  get outboxRecovery(): OutboxRecoveryStore {
+    if (!this.outboxRecoveryValue)
+      throw new ConfigError("operatorPostgres is required for outbox recovery");
+    return this.outboxRecoveryValue;
   }
 
   start(options: BursarRuntimeStartOptions = {}): Promise<void> {
@@ -561,7 +575,7 @@ export class BursarRuntime {
       Promise.resolve().then(() => this.s3?.close?.()),
       Promise.resolve().then(() => this.creditStore.close()),
       Promise.resolve().then(() => this.billingStore.close()),
-      Promise.resolve().then(() => this.postgres.close()),
+      Promise.resolve().then(() => this.postgres?.close()),
     ]);
     for (const result of resources) {
       if (result.status === "rejected") failures.push(result.reason);
@@ -576,7 +590,7 @@ export class BursarRuntime {
     }
     if (this.ownsOperatorPool) {
       try {
-        await this.operatorPool.end();
+        await this.operatorPool?.end();
       } catch (error) {
         failures.push(error);
       }
@@ -628,7 +642,7 @@ export class BursarRuntime {
           if (stored?.objectKey) return;
           const event =
             outboxEvent.topic === "billing.webhook_received"
-              ? billingExportFromOutbox(outboxEvent.payload)
+              ? billingExportFromOutbox(outboxEvent.payload, outboxEvent.rawEnvelope)
               : stored;
           if (!event) {
             throw new Error(`Billing event ${outboxEvent.aggregateId} is unavailable for archive`);
@@ -657,6 +671,7 @@ export class BursarRuntime {
 
   private async verifyTenantIdentity(): Promise<void> {
     if (!this.tenantSlug) return;
+    if (!this.query) throw new ConfigError("operatorPostgres is required to verify tenantSlug");
     const rows = await this.query(
       "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id",
       [this.tenantSlug],
@@ -692,14 +707,6 @@ function connectionStringValue(value: PostgresConnectionInput): string | null {
   return parsed.success ? parsed.data : null;
 }
 
-function requiredConnectionString(value: PostgresConnectionInput): string {
-  const parsed = z.string().min(1).safeParse(value);
-  if (!parsed.success) {
-    throw new TypeError("an owned PostgreSQL pool requires a connection string");
-  }
-  return parsed.data;
-}
-
 function createOwnedPool(
   pg: typeof import("pg") | undefined,
   connectionString: string,
@@ -711,13 +718,6 @@ function createOwnedPool(
   // SAFETY: the runtime's PostgresPool contract is the subset used by Bursar,
   // and the node-postgres Pool is created from the validated connection options above.
   return new pg.Pool(postgresPoolConfig(connectionString, options)) as PostgresPool;
-}
-
-function providedPool(value: PostgresConnectionInput): PostgresPool {
-  if (isPostgresConnectionString(value)) {
-    throw new TypeError("a connection string cannot be used as an external PostgreSQL pool");
-  }
-  return value;
 }
 
 type RuntimeClickhouseStore = UsageEventSink & UsageAnalyticsStore;
@@ -830,11 +830,14 @@ function usageExportFromOutbox(
   return usage;
 }
 
-function billingExportFromOutbox(payload: JsonObject): BillingEventPayloadExport | null {
+function billingExportFromOutbox(
+  payload: JsonObject,
+  rawEnvelope?: string,
+): BillingEventPayloadExport | null {
   const parsed = billingOutboxPayloadSchema.safeParse(payload);
   if (!parsed.success) return null;
   const value = parsed.data;
-  return {
+  const result: BillingEventPayloadExport = {
     tenantId: value.tenant_id,
     eventId: value.event_id,
     provider: value.provider,
@@ -849,4 +852,6 @@ function billingExportFromOutbox(payload: JsonObject): BillingEventPayloadExport
     objectVersion: value.object_version ?? null,
     archivedAt: value.archived_at ?? null,
   };
+  if (rawEnvelope !== undefined) result.rawEnvelope = rawEnvelope;
+  return result;
 }

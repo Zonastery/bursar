@@ -533,6 +533,12 @@ class StringFeature(StrictModel):
             re.compile(value)
         return value
 
+    @model_validator(mode="after")
+    def validate_default_pattern(self) -> StringFeature:
+        if self.pattern is not None and re.search(self.pattern, self.default) is None:
+            raise ValueError("string feature default does not match pattern")
+        return self
+
 
 FeatureDefinition = Annotated[
     BooleanFeature | EnumFeature | IntegerFeature | StringFeature,
@@ -903,6 +909,76 @@ class _StandardJsonSchema(GenerateJsonSchema):
 def public_config_json_schema() -> dict[str, Any]:
     """Return the shared public catalog schema for tools and editors."""
     schema = BursarConfig.model_json_schema(schema_generator=_StandardJsonSchema)
+    # These fields are projected to PostgreSQL integer columns. Keep bigint
+    # money fields and JSON-only feature/plan integers at their safe-JS limits.
+    int4_fields = {
+        "AdmissionPolicy": ("max_in_flight",),
+        "OperationAdmission": ("max_in_flight",),
+        "BucketDefinition": ("priority",),
+        "CreditAllowance": ("priority",),
+        "BillingInterval": ("count",),
+        "CalendarWindow": ("count",),
+        "Duration": ("count",),
+        "GrantProgram": ("max_awards_per_subject",),
+        "AutoRechargeLimits": ("max_purchases", "max_consecutive_failures"),
+        "IntegerRange": ("minimum", "maximum", "default"),
+        "QuantityBounds": ("minimum", "maximum", "default"),
+        "SubscriptionOffer": ("sort_order",),
+        "TopupOffer": ("sort_order",),
+    }
+    for definition, fields in int4_fields.items():
+        for field in fields:
+            prop = schema["$defs"][definition]["properties"][field]
+            integer = next((item for item in prop.get("anyOf", []) if item.get("type") == "integer"), prop)
+            integer["maximum"] = min(integer.get("maximum", 2147483647), 2147483647)
+            integer["minimum"] = max(integer.get("minimum", -2147483648), -2147483648)
+    nonnegative_fields = {
+        "FlatCharge": ("amount",),
+        "PerUnitCharge": ("rate",),
+        "PackageCharge": ("amount",),
+        "GraduatedTier": ("rate",),
+        "CreditAllowance": ("amount",),
+        "QuotaDefinition": ("limit",),
+        "DecimalRange": ("minimum", "maximum", "default"),
+    }
+    positive_fields = {
+        "PerUnitCharge": ("unit_size",),
+        "PackageCharge": ("units",),
+        "GraduatedTier": ("up_to",),
+        "CreditLinePolicy": ("limit",),
+        "GrantAward": ("amount",),
+        "CycleGrant": ("amount",),
+        "TopupOffer": ("credits_per_unit",),
+        "AutoRechargeGuardrails": ("rearm_above",),
+        "CreditDisplay": ("units_per_major",),
+        "CreditsConfig": ("on_signup",),
+    }
+    stored_credit_fields = {
+        "CreditLinePolicy": ("limit",),
+        "CreditAllowance": ("amount",),
+        "QuotaDefinition": ("limit",),
+        "GrantAward": ("amount",),
+        "CycleGrant": ("amount",),
+        "TopupOffer": ("credits_per_unit",),
+        "DecimalRange": ("minimum", "maximum", "default"),
+        "AutoRechargeGuardrails": ("rearm_above",),
+        "CreditsConfig": ("on_signup",),
+    }
+    for positive, definitions in ((False, nonnegative_fields), (True, positive_fields)):
+        for definition, fields in definitions.items():
+            for field in fields:
+                prop = schema["$defs"][definition]["properties"][field]
+                string = next(
+                    (item for item in prop.get("anyOf", []) if item.get("type") == "string"),
+                    prop,
+                )
+                bounded = field in stored_credit_fields.get(definition, ())
+                integer = r"(?:0|[1-9]\d{0,13})" if bounded else r"(?:0|[1-9]\d*)"
+                fraction = r"(?:\.\d{1,6}0*)?" if bounded else r"(?:\.\d+)?"
+                # Negative zero is accepted by the runtime's non-negative check.
+                string["pattern"] = rf"^(?:-0(?:\.0+)?|{integer}{fraction})$"
+                if positive:
+                    string["not"] = {"pattern": r"^-?0(?:\.0+)?$"}
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["$id"] = "https://zonastery.github.io/bursar/pricing-config.schema.json"
     schema["$comment"] = "Structural schema. Run `bursar config validate` for cross-reference and pricing semantics."

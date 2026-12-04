@@ -33,7 +33,9 @@ def clickhouse():
     driver = importlib.import_module("clickhouse_connect")
     DockerContainer = importlib.import_module("testcontainers.core.container").DockerContainer
     container = (
-        DockerContainer("clickhouse/clickhouse-server:25.8.33.6")
+        DockerContainer(
+            "clickhouse/clickhouse-server:26.11.7@sha256:307d2af270723594bc712088f1dc752c57701966d3d161e3ef64816db9b7ea3e"
+        )
         .with_env("CLICKHOUSE_USER", "cutover")
         .with_env("CLICKHOUSE_PASSWORD", "disposable")
         .with_env("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")

@@ -14,6 +14,7 @@ const EXPIRING_USER_ID = "00000000-0000-0000-0000-000000000951";
 const RENEWING_USER_ID = "00000000-0000-0000-0000-000000000952";
 const MONITORED_USER_ID = "00000000-0000-0000-0000-000000000953";
 const FACADE_USER_ID = "00000000-0000-0000-0000-000000000954";
+const ALLOWANCE_USER_ID = "00000000-0000-0000-0000-000000000955";
 
 const CONFIG: BursarConfigData = {
   version: 1,
@@ -79,6 +80,75 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
   beforeAll(() => applyMigrations(pool), 60_000);
   beforeEach(() => truncateBursarTables(pool));
   afterAll(() => pool.end());
+
+  it("replays settlements after terminal lease metadata is compacted", async () => {
+    const credits = new CreditsService(store);
+    await credits.publishAndActivateCatalog(CONFIG);
+    await credits.addCredits(EXPIRING_USER_ID, "5", { idempotencyKey: "compact-funding" });
+    const lease = await credits.reserve(EXPIRING_USER_ID, "2", {
+      idempotencyKey: "compact-reserve",
+      metadata: { reserveOnly: "original" },
+    });
+    const options = { idempotencyKey: "compact-settle", metadata: { settleOnly: "same" } };
+    const first = await credits.settle(EXPIRING_USER_ID, lease.leaseId, "2", options);
+    await pool.query("SELECT bursar.run_storage_maintenance(now() + interval '31 days')");
+    const stored = await pool.query("SELECT metadata FROM bursar.credit_leases WHERE id = $1", [
+      lease.leaseId,
+    ]);
+    expect(stored.rows[0]?.metadata).toEqual({});
+    const replay = await credits.settle(EXPIRING_USER_ID, lease.leaseId, "2", options);
+    expect(replay.idempotent).toBe(true);
+    expect(replay.entryId).toBe(first.entryId);
+    await expect(
+      credits.settle(EXPIRING_USER_ID, lease.leaseId, "2", {
+        ...options,
+        metadata: { settleOnly: "changed" },
+      }),
+    ).rejects.toThrow(/settlement_conflict/);
+  });
+
+  it("reports net settlement debits and low-balance crossings through the facade", async () => {
+    const config = structuredClone(CONFIG);
+    config.plans!.pro!.credit_allowance = {
+      amount: "5",
+      priority: 5,
+      window: { type: "calendar", unit: "month", count: 1, timezone: "UTC" },
+    };
+    const onTrigger = vi.fn();
+    const bursar = new Bursar({
+      creditStore: store,
+      creditsOptions: { lowBalance: { thresholds: ["10"], onTrigger } },
+    });
+    await bursar.catalog.publishAndActivate(config);
+    await bursar.credits.setUserPlan(ALLOWANCE_USER_ID, "pro");
+    await bursar.credits.addCredits(ALLOWANCE_USER_ID, "12", { idempotencyKey: "allowance-seed" });
+    const first = await bursar.credits.reserve(ALLOWANCE_USER_ID, "4", {
+      idempotencyKey: "reserve-first",
+      operationType: "completion",
+    });
+    const only = await bursar.credits.settle(ALLOWANCE_USER_ID, first.leaseId, "4", {
+      idempotencyKey: "settle-first",
+    });
+    expect(only.amount.toString()).toBe("0");
+    expect(only.allowanceConsumed.toString()).toBe("4");
+    expect(onTrigger).not.toHaveBeenCalled();
+    const second = await bursar.credits.reserve(ALLOWANCE_USER_ID, "4", {
+      idempotencyKey: "reserve-second",
+      operationType: "completion",
+    });
+    const partial = await bursar.credits.settle(ALLOWANCE_USER_ID, second.leaseId, "4", {
+      idempotencyKey: "settle-second",
+    });
+    const replay = await bursar.credits.settle(ALLOWANCE_USER_ID, second.leaseId, "4", {
+      idempotencyKey: "settle-second",
+    });
+    expect(partial.amount.toString()).toBe("3");
+    expect(partial.allowanceConsumed.toString()).toBe("1");
+    expect(replay.amount.toString()).toBe("3");
+    expect(replay.idempotent).toBe(true);
+    expect(onTrigger).toHaveBeenCalledOnce();
+    expect((await bursar.credits.getBalance(ALLOWANCE_USER_ID)).balance.toString()).toBe("9");
+  });
 
   it("expires a stale lot on the next balance read and emits one expiry event", async () => {
     const events: string[] = [];

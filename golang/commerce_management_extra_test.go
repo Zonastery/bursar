@@ -210,8 +210,11 @@ func (s *commerceManagementStateStub) GetOpenBillingSubscriptionChange(context.C
 func (s *commerceManagementStateStub) UpdateBillingSubscriptionChange(context.Context, string, BillingSubscriptionChangeUpdate) error {
 	return nil
 }
-func (s *commerceManagementStateStub) ListBillingInvoices(context.Context, string) ([]BillingInvoice, error) {
-	return nil, nil
+func (s *commerceManagementStateStub) ListBillingInvoices(context.Context, string, ListBillingInvoicesOptions) (BillingInvoicePage, error) {
+	return BillingInvoicePage{}, nil
+}
+func (s *commerceManagementStateStub) HasBillingInvoice(context.Context, string, string, string) (bool, error) {
+	return false, nil
 }
 
 func newCommerceManagementTestService(t *testing.T, store *checkoutStoreStub, provider PaymentProvider) *CommerceService {

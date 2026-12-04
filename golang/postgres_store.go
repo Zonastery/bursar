@@ -165,11 +165,27 @@ func (s *PostgresStore) Close() error {
 	return s.client.Close()
 }
 
+type postgresStoreTxKey struct{}
+type postgresStoreTxContext struct {
+	client      *PostgresClient
+	tx          *PostgresTransaction
+	tenantID    string
+	environment ProviderEnvironment
+}
+
 func (s *PostgresStore) withTx(ctx context.Context, callback func(context.Context, *PostgresTransaction) error) error {
 	if s == nil || s.client == nil {
 		return NewError("PostgreSQL store is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
-	return s.client.WithTx(ctx, callback)
+	if active, ok := ctx.Value(postgresStoreTxKey{}).(postgresStoreTxContext); ok {
+		if active.client != s.client || active.tenantID != s.tenantID || active.environment != s.providerEnvironment {
+			return NewStoreError("cannot combine different PostgreSQL stores in one transaction", ErrorOptions{})
+		}
+		return callback(ctx, active.tx)
+	}
+	return s.client.WithTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		return callback(context.WithValue(ctx, postgresStoreTxKey{}, postgresStoreTxContext{client: s.client, tx: tx, tenantID: s.tenantID, environment: s.providerEnvironment}), tx)
+	})
 }
 
 func rowRequired(rows []map[string]any, operation string) (map[string]any, error) {
@@ -184,6 +200,11 @@ func rowOptional(rows []map[string]any) map[string]any {
 		return nil
 	}
 	for _, value := range rows[0] {
+		// JSON null is scanned as a typed nil byte slice, which is non-nil
+		// as an interface but still represents a SQL NULL field.
+		if raw, ok := value.([]byte); ok && raw == nil {
+			continue
+		}
 		if value != nil {
 			return rows[0]
 		}
@@ -938,11 +959,8 @@ func (s *PostgresStore) DeductWithAllowance(ctx context.Context, userID string, 
 		}
 		var details map[string]any
 		if optionalRowText(row, "error_code") == "" {
-			entryID, err := requiredRowText(row, "ledger_entry_id", "charge_usage_for_operation")
-			if err != nil {
-				return err
-			}
-			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, entryID, idempotencyKey)
+			entryID := optionalRowText(row, "ledger_entry_id")
+			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, nullableText(entryID), idempotencyKey)
 			if err != nil {
 				return err
 			}
@@ -969,9 +987,9 @@ func deductionResultFromRows(userID string, row, details map[string]any) (Deduct
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
 		return DeductionResult{UserID: userID, Amount: charged, AllowanceConsumed: allowance, ErrorCode: errorCode}, nil
 	}
-	entryID, err := requiredRowText(row, "ledger_entry_id", "charge_usage_for_operation")
-	if err != nil {
-		return DeductionResult{}, err
+	entryID := optionalRowText(row, "ledger_entry_id")
+	if (entryID == "") != charged.IsZero() {
+		return DeductionResult{}, NewStoreError("charge ledger entry does not match charged amount", ErrorOptions{})
 	}
 	chargeID, err := requiredRowText(row, "charge_id", "charge_usage_for_operation")
 	if err != nil {
@@ -1117,6 +1135,10 @@ func (s *PostgresStore) CreateLease(ctx context.Context, userID string, amount A
 		if err != nil {
 			return err
 		}
+		if status := optionalRowText(row, "status"); optionalRowText(row, "error_code") != "" || (status != "" && status != "active") {
+			result, err = createLeaseResultFromRows(userID, mode, row, AvailableResult{}, nil)
+			return err
+		}
 		availabilityState, err := s.creditState(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -1234,11 +1256,15 @@ func (s *PostgresStore) SettleLease(ctx context.Context, userID, leaseID string,
 		}
 		var details map[string]any
 		if optionalRowText(row, "error_code") == "" {
-			entryID, err := requiredRowText(row, "ledger_entry_id", "settle_lease")
+			settled, err := rowAmount(row, "settled_amount", "settle_lease")
 			if err != nil {
 				return err
 			}
-			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, entryID, idempotencyKey)
+			if !settled.Equal(QuantizeMoney(amount)) {
+				return NewStoreError("settle_lease returned an unexpected amount", ErrorOptions{})
+			}
+			entryID := optionalRowText(row, "ledger_entry_id")
+			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, nullableText(entryID), idempotencyKey)
 			if err != nil {
 				return err
 			}
@@ -1265,10 +1291,7 @@ func settlementResultFromRows(userID string, row, details map[string]any) (Deduc
 		}
 		return DeductionResult{UserID: userID, Amount: settled, BalanceAfter: balanceAfter, AllowanceConsumed: DecimalZero, ErrorCode: errorCode}, nil
 	}
-	entryID, err := requiredRowText(row, "ledger_entry_id", "settle_lease")
-	if err != nil {
-		return DeductionResult{}, err
-	}
+	entryID := optionalRowText(row, "ledger_entry_id")
 	chargeID, err := requiredRowText(row, "charge_id", "settle_lease")
 	if err != nil {
 		return DeductionResult{}, err
@@ -1288,11 +1311,18 @@ func settlementResultFromRows(userID string, row, details map[string]any) (Deduc
 	if err != nil {
 		return DeductionResult{}, err
 	}
+	if allowance.IsNegative() || allowance.GreaterThan(settled) {
+		return DeductionResult{}, NewStoreError("invalid settlement allowance", ErrorOptions{})
+	}
+	net := settled.Sub(allowance)
+	if (entryID == "") != net.IsZero() {
+		return DeductionResult{}, NewStoreError("settlement ledger entry does not match charged amount", ErrorOptions{})
+	}
 	breakdown, err := amountMap(rowValue(details, "bucket_breakdown"), "get_credit_operation_details.bucket_breakdown")
 	if err != nil {
 		return DeductionResult{}, err
 	}
-	return DeductionResult{EntryID: entryID, UsageChargeID: chargeID, UserID: userID, Amount: settled, BalanceAfter: creditAmountPointer(balanceAfter), AllowanceConsumed: allowance, Idempotent: idempotent, BucketBreakdown: breakdown}, nil
+	return DeductionResult{EntryID: entryID, UsageChargeID: chargeID, UserID: userID, Amount: net, BalanceAfter: creditAmountPointer(balanceAfter), AllowanceConsumed: allowance, Idempotent: idempotent, BucketBreakdown: breakdown}, nil
 }
 
 // GetLeasePricingContext retrieves the immutable pricing snapshot captured at
@@ -1394,6 +1424,10 @@ func (s *PostgresStore) RenewLease(ctx context.Context, userID, leaseID string, 
 		}
 		row, err := rowRequired(rows, "renew_lease")
 		if err != nil {
+			return err
+		}
+		if optionalRowText(row, "error_code") != "" {
+			result, err = renewedLeaseResultFromRows(userID, row, AvailableResult{}, nil)
 			return err
 		}
 		availabilityState, err := s.creditState(ctx, tx, userID)
@@ -1813,24 +1847,8 @@ func (s *PostgresStore) PublishAndActivateCatalog(ctx context.Context, config ma
 		if err != nil {
 			return err
 		}
-		version, err := rowInt(published, "revision_no", "publish_and_activate_catalog")
-		if err != nil {
-			return err
-		}
-		revisionRows, err := tx.Call(ctx, "catalog_revision_by_number", version)
-		if err != nil {
-			return err
-		}
-		revisionRow, err := rowRequired(revisionRows, "catalog_revision_by_number")
-		if err != nil {
-			return err
-		}
-		revision, err := catalogRevisionFromRow(revisionRow, "catalog_revision_by_number")
-		if err != nil {
-			return err
-		}
-		result = revision.ID
-		return nil
+		result, err = requiredRowText(published, "revision_id", "publish_and_activate_catalog")
+		return err
 	})
 	return result, err
 }
@@ -1858,24 +1876,8 @@ func (s *PostgresStore) PublishCatalogDraft(ctx context.Context, config map[stri
 		if err != nil {
 			return err
 		}
-		version, err := rowInt(published, "revision_no", "publish_and_activate_catalog")
-		if err != nil {
-			return err
-		}
-		revisionRows, err := tx.Call(ctx, "catalog_revision_by_number", version)
-		if err != nil {
-			return err
-		}
-		revisionRow, err := rowRequired(revisionRows, "catalog_revision_by_number")
-		if err != nil {
-			return err
-		}
-		revision, err := catalogRevisionFromRow(revisionRow, "catalog_revision_by_number")
-		if err != nil {
-			return err
-		}
-		result = revision.ID
-		return nil
+		result, err = requiredRowText(published, "revision_id", "publish_and_activate_catalog")
+		return err
 	})
 	return result, err
 }
@@ -3391,7 +3393,7 @@ func teamDeductionResultFromRow(requested Amount, row map[string]any) (TeamDeduc
 	errorCode := optionalRowText(row, "error_code")
 	requested = QuantizeMoney(requested)
 	if errorCode == "" && !committed.Equal(requested) {
-		return TeamDeductionResult{}, NewStoreError("deduct_team committed amount differs from request", ErrorOptions{Indeterminate: true})
+		return TeamDeductionResult{}, NewStoreError("deduct_team amount differs from request", ErrorOptions{})
 	}
 	return TeamDeductionResult{EntryID: optionalRowText(row, "entry_id"), TeamID: optionalRowText(row, "team_id"), UserID: optionalRowText(row, "subject_id"), Amount: committed, TeamBalanceAfter: balanceAfter, Idempotent: idempotent, ErrorCode: errorCode}, nil
 }

@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { BillingCapability, BillingEventSink } from "../billing/contracts.js";
 import type {
   BillingPreferences,
+  BillingSubscriptionChange,
   BillingSubscriptionState,
   CheckoutIntent,
 } from "../billing/types/index.js";
@@ -31,6 +32,7 @@ import type {
   UsageChargePage,
 } from "../credits/types/index.js";
 import { ProviderResponseError, StoreError } from "../errors.js";
+import { ProviderOperationOutcomeUnknownError } from "../providers/types.js";
 import type {
   ChangePlanPreview,
   CheckoutParams,
@@ -40,6 +42,7 @@ import type {
 } from "../providers/types.js";
 import { normalizeLogger } from "../shared/logger.js";
 import { requireStableKey, scopedStableKey } from "../shared/idempotency.js";
+import { isDefinitiveProviderRejection } from "../shared/provider-rejection.js";
 import { normalizeProviderEnvironment } from "../providers/environment.js";
 import { persistedDiagnosticSummary } from "../shared/diagnostics.js";
 import type { JsonValue } from "../shared/json.js";
@@ -253,11 +256,15 @@ function providerPlanChangeParams(
 
 interface CheckoutDigest {
   accountId: string;
+  cancelUrl: string;
   checkoutKind: string;
+  email: string | null;
+  metadata: [string, string][];
   offerKey: string;
   provider: string;
   quantity: number;
   region?: string;
+  returnUrl: string;
 }
 
 interface ResolvedOffer {
@@ -558,15 +565,23 @@ export class CommerceService {
 
     const digestValue: CheckoutDigest = {
       accountId: input.accountId,
+      cancelUrl: input.cancelUrl,
       checkoutKind: resolved.offer.type,
+      email: input.email ?? null,
+      metadata: Object.entries(metadata).sort(([left], [right]) =>
+        left < right ? -1 : left > right ? 1 : 0,
+      ),
       offerKey: resolved.offerKey,
       provider: provider.provider,
       quantity,
+      returnUrl: input.returnUrl,
     };
     if (input.region !== undefined) digestValue.region = input.region;
-    const requestDigest = createHash("sha256")
-      .update(JSON.stringify(digestValue, Object.keys(digestValue).sort()))
-      .digest("hex");
+    const digest = (value: CheckoutDigest) =>
+      createHash("sha256")
+        .update(JSON.stringify(value, Object.keys(value).sort()))
+        .digest("hex");
+    const requestDigest = digest(digestValue);
     const expiresAt = () =>
       new Date(
         Date.now() + (this.options.checkoutIntentTtlMs ?? DEFAULT_CHECKOUT_INTENT_TTL_MS),
@@ -580,6 +595,7 @@ export class CommerceService {
         checkoutKind: resolved.offer.type === "subscription" ? "subscription" : "credit_topup",
         productKey: resolved.offerKey,
         requestDigest,
+        providerCustomerId: customer?.providerCustomerId ?? null,
         expiresAt: expiresAt(),
       };
       if (input.region !== undefined) request.region = input.region;
@@ -613,16 +629,13 @@ export class CommerceService {
         "This checkout operation is terminal; start a new checkout with a new operation key",
       );
     }
+    if (new Date(intent.expiresAt).getTime() <= Date.now()) {
+      await this.billing.updateCheckoutIntent(intent.id, { status: "expired" });
+      throw new CheckoutConflictError(
+        "This checkout operation expired; start a new checkout with a new operation key",
+      );
+    }
     if (intent.checkoutUrl) {
-      const locallyExpired = new Date(intent.expiresAt).getTime() <= Date.now();
-      if (locallyExpired) {
-        await this.billing.updateCheckoutIntent(intent.id, {
-          status: "expired",
-        });
-        throw new CheckoutConflictError(
-          "This checkout operation expired; start a new checkout with a new operation key",
-        );
-      }
       if (intent.providerSessionId && provider.getCheckoutSessionStatus) {
         const providerState = await provider.getCheckoutSessionStatus(intent.providerSessionId);
         if (providerState?.paymentStatus === "succeeded") {
@@ -663,7 +676,7 @@ export class CommerceService {
     };
     if (resolved.offer.type === "subscription" && resolved.offer.trial)
       checkoutParams.trial = resolved.offer.trial;
-    if (customer?.providerCustomerId) checkoutParams.customerId = customer.providerCustomerId;
+    if (intent.providerCustomerId) checkoutParams.customerId = intent.providerCustomerId;
     if (input.email) checkoutParams.email = input.email;
     const session = await provider.createCheckoutSession(checkoutParams);
     // Complete every fallible local write before publishing the session on the
@@ -721,7 +734,13 @@ export class CommerceService {
     if (!provider.cancelSubscription) {
       throw new ProviderCapabilityNotSupportedError(provider.provider, "cancelSubscription");
     }
-    await provider.cancelSubscription(subscription.providerSubscriptionId, input.operationKey);
+    await provider.cancelSubscription(
+      subscription.providerSubscriptionId,
+      scopedStableKey(input.operationKey, "cancel-subscription", [
+        subscription.provider,
+        subscription.providerSubscriptionId,
+      ]),
+    );
     await this.billing.ingestBillingEvent({
       provider: subscription.provider,
       eventId: `cancel_${input.accountId}_${input.operationKey}`,
@@ -756,7 +775,13 @@ export class CommerceService {
     if (!provider.reactivateSubscription) {
       throw new ProviderCapabilityNotSupportedError(provider.provider, "reactivateSubscription");
     }
-    await provider.reactivateSubscription(subscription.providerSubscriptionId, input.operationKey);
+    await provider.reactivateSubscription(
+      subscription.providerSubscriptionId,
+      scopedStableKey(input.operationKey, "reactivate-subscription", [
+        subscription.provider,
+        subscription.providerSubscriptionId,
+      ]),
+    );
     await this.billing.ingestBillingEvent({
       provider: subscription.provider,
       eventId: `reactivate_${input.accountId}_${input.operationKey}`,
@@ -861,7 +886,9 @@ export class CommerceService {
         interval,
         intervalCount: pending.toOffer.intervalCount,
         effectiveAt: pending.effectiveAt,
-        scheduled: pending.effective === "renewal",
+        scheduled:
+          pending.effective === "renewal" && pending.errorMessage !== "provider_outcome_unknown",
+        providerOutcomeUnknown: pending.errorMessage === "provider_outcome_unknown",
         providerOperationId: pending.providerOperationId ?? null,
       };
     }
@@ -1030,8 +1057,48 @@ export class CommerceService {
     };
   }
 
+  private replayPlanChange(
+    change: BillingSubscriptionChange,
+    input: ConfirmPlanChangeInput,
+  ): ConfirmPlanChangeResult {
+    if (
+      change.toOffer.offerKey !== input.offerKey ||
+      (change.region ?? null) !== (input.region?.trim().toUpperCase() ?? null) ||
+      change.quoteFingerprint !== input.quoteFingerprint
+    ) {
+      throw new CheckoutConflictError(
+        "Plan change operation key was reused with different parameters",
+      );
+    }
+    if (change.state === "failed" || change.state === "canceled") {
+      throw new CheckoutConflictError("Plan change operation is terminal; use a new operation key");
+    }
+    const applied = change.state === "applied";
+    const unknown = !applied && change.errorMessage === "provider_outcome_unknown";
+    return {
+      success: true,
+      pending: !applied,
+      unchanged: applied,
+      scheduled: !applied && change.effective === "renewal" && !unknown,
+      providerOutcomeUnknown: unknown,
+      effectiveAt: change.effectiveAt ?? undefined,
+      planId: change.toOffer.plan,
+      interval: change.toOffer.interval,
+      intervalCount: change.toOffer.intervalCount,
+    };
+  }
+
   async confirmPlanChange(input: ConfirmPlanChangeInput): Promise<ConfirmPlanChangeResult> {
     requireStableKey(input.operationKey, "operationKey");
+    const subscription = await this.billing.getActiveSubscription(input.accountId);
+    if (subscription) {
+      const prior = await this.billing.findBillingSubscriptionChange(
+        subscription.provider,
+        subscription.providerSubscriptionId,
+        input.operationKey,
+      );
+      if (prior) return this.replayPlanChange(prior, input);
+    }
     const context = await this.planChangeContext(input);
     if (context.classification === "unchanged") {
       return {
@@ -1041,6 +1108,16 @@ export class CommerceService {
         interval: context.targetInterval,
         intervalCount: context.targetOffer.billingInterval.count,
       };
+    }
+    const existing = await this.billing.getOpenBillingSubscriptionChange(
+      context.subscription.provider,
+      context.subscription.providerSubscriptionId,
+    );
+    if (existing) {
+      if (existing.idempotencyKey === input.operationKey) {
+        return this.replayPlanChange(existing, input);
+      }
+      throw new CheckoutConflictError("A plan change is already awaiting reconciliation");
     }
     const preview = await this.refreshPlanPreview(context);
     const fingerprint = quoteFingerprint(preview);
@@ -1061,18 +1138,6 @@ export class CommerceService {
       throw new ProviderCapabilityNotSupportedError(context.provider.provider, "changePlan");
     }
 
-    const existing = await this.billing.getOpenBillingSubscriptionChange(
-      context.subscription.provider,
-      context.subscription.providerSubscriptionId,
-    );
-    if (existing?.state === "scheduled" && existing.effective === "renewal") {
-      throw new CheckoutConflictError(
-        "Cancel the existing plan change before choosing another plan",
-      );
-    } else if (existing) {
-      throw new CheckoutConflictError("A plan change is already awaiting payment");
-    }
-
     const scheduled = context.policy!.effective === "renewal";
     const effectiveAt = scheduled ? preview.nextBillingDate : preview.effectiveAt;
     if (!effectiveAt) {
@@ -1087,12 +1152,24 @@ export class CommerceService {
       effectiveAt,
       effective: context.policy!.effective,
       idempotencyKey: input.operationKey,
+      quoteFingerprint: input.quoteFingerprint,
       prorationBehavior: context.policy!.proration === "none" ? "none" : "invoice_immediately",
     };
     if (input.region !== undefined) changeInput.region = input.region;
     const change = await this.billing.createBillingSubscriptionChange(changeInput);
+    if (change.created === false) return this.replayPlanChange(change, input);
+    if (change.created !== true)
+      throw new StoreError("Plan change creation did not establish ownership", {
+        indeterminate: true,
+      });
+    const providerChangeKey = scopedStableKey(change.id, "plan-change", [
+      context.subscription.provider,
+      context.subscription.providerSubscriptionId,
+    ]);
 
     let cancellationWasReactivated = false;
+    let providerOperationId: string | null = null;
+    let providerMutationStarted = false;
     try {
       if (context.subscription.cancelAtPeriodEnd) {
         if (!context.provider.reactivateSubscription) {
@@ -1107,12 +1184,14 @@ export class CommerceService {
             "cancelSubscription",
           );
         }
+        providerMutationStarted = true;
         await context.provider.reactivateSubscription(
           context.subscription.providerSubscriptionId,
-          scopedStableKey(input.operationKey, "keep"),
+          scopedStableKey(providerChangeKey, "keep"),
         );
         cancellationWasReactivated = true;
       }
+      providerMutationStarted = true;
       const result = await context.provider.changePlan({
         providerSubscriptionId: context.subscription.providerSubscriptionId,
         productId: context.targetProductId,
@@ -1123,22 +1202,54 @@ export class CommerceService {
           plan_slug: context.targetOffer.plan,
           billing_interval: context.targetInterval,
         },
-        idempotencyKey: input.operationKey,
+        idempotencyKey: providerChangeKey,
       });
-      await this.billing.updateBillingSubscriptionChange(change.id, {
-        providerOperationId:
-          result && "providerOperationId" in result ? (result.providerOperationId ?? null) : null,
-      });
+      providerOperationId =
+        result && "providerOperationId" in result ? (result.providerOperationId ?? null) : null;
     } catch (error) {
-      let failure = error;
+      const settled = await this.billing.findBillingSubscriptionChange(
+        context.subscription.provider,
+        context.subscription.providerSubscriptionId,
+        input.operationKey,
+      );
+      if (settled?.state === "applied") return this.replayPlanChange(settled, input);
+      if (error instanceof ProviderOperationOutcomeUnknownError) {
+        try {
+          await this.billing.updateBillingSubscriptionChange(change.id, {
+            state: scheduled ? "scheduled" : "awaiting_payment",
+            providerOperationId: error.providerOperationId,
+            errorMessage: "provider_outcome_unknown",
+          });
+        } catch {
+          // A verified webhook may have settled the change concurrently.
+        }
+        throw error;
+      }
+      if (providerMutationStarted && !isDefinitiveProviderRejection(error)) {
+        // A webhook may already have settled the receipt. Never regress it.
+        try {
+          await this.billing.updateBillingSubscriptionChange(change.id, {
+            state: scheduled ? "scheduled" : "awaiting_payment",
+            errorMessage: "provider_outcome_unknown",
+          });
+        } catch {
+          // Preserve the provider error; the original receipt remains the fence.
+        }
+        throw error;
+      }
+      const failure = error;
       if (cancellationWasReactivated) {
         try {
           await context.provider.cancelSubscription!(
             context.subscription.providerSubscriptionId,
-            scopedStableKey(input.operationKey, "restore-cancellation"),
+            scopedStableKey(providerChangeKey, "restore-cancellation"),
           );
         } catch (compensationError) {
-          failure = new AggregateError(
+          await this.billing.updateBillingSubscriptionChange(change.id, {
+            state: scheduled ? "scheduled" : "awaiting_payment",
+            errorMessage: "provider_outcome_unknown",
+          });
+          throw new AggregateError(
             [error, compensationError],
             "Plan change failed and the original subscription cancellation could not be restored",
           );
@@ -1149,6 +1260,22 @@ export class CommerceService {
         errorMessage: persistedDiagnosticSummary(failure, "subscription_change_failed"),
       });
       throw failure;
+    }
+    // A local write failure after provider acceptance must leave the change
+    // open for webhook reconciliation rather than restoring cancellation.
+    try {
+      await this.billing.updateBillingSubscriptionChange(change.id, {
+        state: scheduled ? "scheduled" : "awaiting_payment",
+        providerOperationId,
+      });
+    } catch (error) {
+      const settled = await this.billing.findBillingSubscriptionChange(
+        context.subscription.provider,
+        context.subscription.providerSubscriptionId,
+        input.operationKey,
+      );
+      if (settled?.state === "applied") return this.replayPlanChange(settled, input);
+      throw error;
     }
     return {
       success: true,
@@ -1182,7 +1309,7 @@ export class CommerceService {
     await provider.cancelScheduledPlanChange(
       subscription.providerSubscriptionId,
       change.providerOperationId,
-      input.operationKey,
+      scopedStableKey(input.operationKey, "cancel-plan-change", [subscription.provider, change.id]),
     );
     await this.billing.updateBillingSubscriptionChange(change.id, {
       state: "canceled",
@@ -1335,14 +1462,14 @@ export class CommerceService {
         limit: 100,
         includeRecordOnly: false,
       }),
-      this.billing.listBillingInvoices(accountId),
+      this.billing.listBillingInvoices(accountId, { limit: 100 }),
     ]);
     const transactions =
       transactionsResult.status === "fulfilled"
         ? transactionsResult.value.items.filter((entry) => entry.entryType !== "usage")
         : [];
     const usage = usageResult.status === "fulfilled" ? usageResult.value.items : [];
-    const invoices = invoicesResult.status === "fulfilled" ? invoicesResult.value : [];
+    const invoices = invoicesResult.status === "fulfilled" ? invoicesResult.value.items : [];
     const documents: BillingDocumentRef[] = [
       ...invoices.flatMap((invoice) => {
         return [
@@ -1475,17 +1602,30 @@ export class CommerceService {
 
   async getInvoiceLink(input: GetInvoiceLinkInput): Promise<{ url: string }> {
     let providerName: string;
-    let providerDocumentId: string;
+    let providerInvoiceId: string | null = null;
+    let payment: {
+      providerPaymentId: string;
+      providerInvoiceId: string | null;
+    } | null = null;
     if (input.document.kind === "provider_invoice") {
       const document = input.document;
-      const owned = (await this.billing.listBillingInvoices(input.accountId)).find(
-        (invoice) =>
-          invoice.provider === document.provider &&
-          invoice.providerInvoiceId === document.providerDocumentId,
+      const owned = await this.billing.hasBillingInvoice(
+        input.accountId,
+        document.provider,
+        document.providerDocumentId,
       );
       if (!owned) throw new CommerceResourceNotFoundError("Invoice not found");
       providerName = document.provider;
-      providerDocumentId = owned.providerInvoiceId;
+      providerInvoiceId = document.providerDocumentId;
+      if (document.provider === "dodo") {
+        payment = await this.billing.getOwnedBillingPaymentDocument(
+          input.accountId,
+          document.provider,
+          document.providerDocumentId,
+          document.providerDocumentId,
+          { requireInvoiceLink: true },
+        );
+      }
     } else {
       const entry = await this.credits.getLedgerEntry(
         input.accountId,
@@ -1498,14 +1638,46 @@ export class CommerceService {
           "No provider document is associated with the ledger entry",
         );
       }
+      const metadataPaymentId = z
+        .string()
+        .min(1)
+        .safeParse(entry.metadata?.provider_payment_id).data;
+      const paymentId = metadataPaymentId ?? owned.providerDocumentId;
+      const invoiceOwned = await this.billing.hasBillingInvoice(
+        input.accountId,
+        owned.provider,
+        owned.providerDocumentId,
+      );
+      if (invoiceOwned && owned.provider === "dodo") {
+        payment = await this.billing.getOwnedBillingPaymentDocument(
+          input.accountId,
+          owned.provider,
+          paymentId,
+          owned.providerDocumentId,
+          { requireInvoiceLink: true },
+        );
+      } else if (!invoiceOwned || metadataPaymentId) {
+        payment = await this.billing.getOwnedBillingPaymentDocument(
+          input.accountId,
+          owned.provider,
+          paymentId,
+          owned.providerDocumentId,
+        );
+      }
+      if (!invoiceOwned && !payment) throw new CommerceResourceNotFoundError("Invoice not found");
       providerName = owned.provider;
-      providerDocumentId = owned.providerDocumentId;
+      providerInvoiceId = invoiceOwned
+        ? owned.providerDocumentId
+        : (payment?.providerInvoiceId ?? null);
     }
     const provider = await this.providers.get(providerName);
     if (!provider.getInvoiceUrl) {
       throw new ProviderCapabilityNotSupportedError(provider.provider, "getInvoiceUrl");
     }
-    const result = await provider.getInvoiceUrl(providerDocumentId);
+    const result = await provider.getInvoiceUrl({
+      providerInvoiceId,
+      providerPaymentId: payment?.providerPaymentId ?? null,
+    });
     if (!result) throw new CommerceResourceNotFoundError("No invoice URL is available");
     return result;
   }

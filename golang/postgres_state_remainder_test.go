@@ -181,7 +181,7 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 	if preferences, err := store.GetBillingPreferences(ctx, uuid.NewString()); err != nil || preferences != nil {
 		t.Fatalf("empty preferences lookup = %+v, error = %v", preferences, err)
 	}
-	if invoices, err := store.ListBillingInvoices(ctx, uuid.NewString()); err != nil || len(invoices) != 0 {
+	if invoices, err := store.ListBillingInvoices(ctx, uuid.NewString(), ListBillingInvoicesOptions{}); err != nil || len(invoices.Items) != 0 {
 		t.Fatalf("empty invoice list = %+v, error = %v", invoices, err)
 	}
 	if change, err := store.GetOpenBillingSubscriptionChange(ctx, "alpha", "missing-subscription-"+uuid.NewString()); err != nil || change != nil {

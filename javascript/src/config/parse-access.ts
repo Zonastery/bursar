@@ -50,11 +50,13 @@ function parseFeatureDefinition(value: JsonValue, path: string): FeatureDefiniti
       const pattern =
         feature.pattern == null ? undefined : asString(feature.pattern, `${path}.pattern`);
       if (pattern != null) {
+        let expression: RegExp;
         try {
-          new RegExp(pattern);
+          expression = new RegExp(pattern);
         } catch {
           semanticError(`${path}.pattern must be a valid regular expression`);
         }
+        if (!expression.test(defaultValue)) semanticError(`${path}.default must match pattern`);
       }
       return pattern == null
         ? { type, default: defaultValue }

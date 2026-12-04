@@ -73,6 +73,10 @@ COMMENT ON TABLE bursar.usage_daily_rollups IS 'Bounded exact daily usage aggreg
 
 COMMENT ON FUNCTION bursar.uuid_v7()
 IS 'Generate an RFC 9562 UUIDv7 with millisecond time locality for database row identifiers.';
+COMMENT ON FUNCTION bursar.observe_billing_invoice_outcome(text, text, text)
+IS 'Read the durable outcome associated with a provider invoice and its billing lifecycle events.';
+COMMENT ON FUNCTION bursar.spend_by_user(timestamptz, timestamptz, integer)
+IS 'Return bounded per-user credit spending for the requested time interval.';
 COMMENT ON FUNCTION bursar.is_nonempty_bounded_text(text, integer)
 IS 'Validate trimmed non-empty text against an explicit character limit.';
 COMMENT ON FUNCTION bursar.catalog_document_shape_schema() IS
@@ -253,6 +257,8 @@ COMMENT ON FUNCTION bursar.list_billing_invoices(
     integer
 )
 IS 'List one bounded keyset page of invoices for a subject and provider environment.';
+COMMENT ON FUNCTION bursar.has_billing_invoice(uuid, text, text)
+IS 'Check whether a subject owns a provider invoice in the current provider environment.';
 COMMENT ON FUNCTION bursar.resolve_catalog_offer(text, text, text, uuid, uuid)
 IS 'Resolve an active provider reference to its catalog subscription offer.';
 COMMENT ON FUNCTION bursar.resolve_catalog_topup(text, text, text)
@@ -271,12 +277,13 @@ COMMENT ON FUNCTION bursar.create_checkout_intent(
     text,
     text,
     uuid,
-    uuid
+    uuid,
+    text
 )
 IS
 'Create or replay one checkout intent bound to the caller operation key and '
 'a stored request digest that callers compare before provider side effects.';
-COMMENT ON FUNCTION bursar.advance_checkout_intent(uuid, text, text, text)
+COMMENT ON FUNCTION bursar.advance_checkout_intent(uuid, text, text, text, text, uuid)
 IS 'Advance an open checkout intent and reject data attachment to terminal intents.';
 COMMENT ON FUNCTION bursar.create_team(uuid, text, text, numeric)
 IS 'Create or return one team bound to a tenant-scoped idempotency key and immutable request digest.';
@@ -323,7 +330,7 @@ COMMENT ON FUNCTION bursar.upsert_billing_customer(uuid, text, text, text) IS
 COMMENT ON FUNCTION bursar.upsert_billing_subscription(
     uuid, text, text, text, uuid, bursar.billing_subscription_status,
     timestamptz, timestamptz, boolean, jsonb, timestamptz, timestamptz,
-    timestamptz, timestamptz, timestamptz
+    timestamptz, timestamptz, timestamptz, uuid
 ) IS
 'Reconcile provider subscription truth with immutable subject identity, '
 'replaceable customer context, and update ordering.';
@@ -331,7 +338,7 @@ COMMENT ON FUNCTION bursar.list_expired_grace_subscriptions(timestamptz, integer
 'List one bounded tenant batch across provider environments whose entitlement grace deadline elapsed.';
 COMMENT ON FUNCTION bursar.upsert_billing_payment(
     uuid, text, text, bigint, bigint, text, text,
-    bursar.billing_payment_status, timestamptz, text, jsonb, uuid
+    bursar.billing_payment_status, timestamptz, text, jsonb, uuid, uuid
 ) IS
 'Reconcile provider payment truth with immutable subject, currency, purpose, and environment identity.';
 
@@ -476,16 +483,17 @@ COMMENT ON FUNCTION bursar.start_plan_migration(uuid, uuid) IS
 COMMENT ON FUNCTION bursar.migrate_plan_batch(uuid, integer) IS
 'Advance one plan migration through a bounded account batch and stable cursor.';
 COMMENT ON FUNCTION bursar.open_subscription_change(
-    uuid, uuid, timestamptz, text, text, text, text
+    uuid, uuid, timestamptz, text, text, text, text, text
 ) IS
-'Create or replay an immutable tenant-scoped offer transition. New transitions enforce target availability
-against the trusted region; replays require the same normalized region.';
+'Create or replay a tenant-scoped offer transition and identify ownership of the provider mutation.';
+COMMENT ON FUNCTION bursar.find_billing_subscription_change(text, text, text) IS
+'Find an environment-scoped plan change by subscription and operation key.';
 COMMENT ON FUNCTION bursar.advance_subscription_change(bigint, text, text, text) IS
 'Advance an open transition through a legal outcome and store the latest non-null provider operation ID.';
 
 COMMENT ON FUNCTION bursar.find_checkout_intent(uuid, text, text) IS
 'Recover checkout intent and its immutable catalog document by operation key.';
-COMMENT ON FUNCTION bursar.resolve_purchase_catalog_topup(uuid, text, text, text, text, uuid, uuid) IS
+COMMENT ON FUNCTION bursar.resolve_purchase_catalog_topup(uuid, text, text, text, text, uuid, uuid, uuid) IS
 'Resolve payment top-up terms from the bound payment, checkout, or active catalog.';
 
 COMMENT ON FUNCTION bursar.check_usage_backend(text) IS

@@ -503,7 +503,7 @@ BEGIN
         policy_entry.value->>'type',
         CASE policy_entry.value->>'type'
             WHEN 'credit_line'
-                THEN round((policy_entry.value->>'limit')::numeric, 6)
+                THEN (policy_entry.value->>'limit')::numeric
         END,
         policy_entry.value
     FROM jsonb_each(
@@ -623,9 +623,9 @@ BEGIN
             END
         ),
         CASE WHEN plan_entry.value ? 'credit_allowance'
-            THEN round((
+            THEN (
                 plan_entry.value #>> '{credit_allowance,amount}'
-            )::numeric, 6)
+            )::numeric
         END,
         CASE WHEN plan_entry.value ? 'credit_allowance'
             THEN (
@@ -726,7 +726,7 @@ BEGIN
         quota_entry.key,
         quota_entry.value->>'operation',
         quota_entry.value->>'measure',
-        round((quota_entry.value->>'limit')::numeric, 6),
+        (quota_entry.value->>'limit')::numeric,
         quota_entry.value->'window',
         quota_entry.value->>'enforcement',
         ARRAY(
@@ -793,7 +793,7 @@ BEGIN
         program.id,
         award.ordinality::integer - 1,
         COALESCE(award.value->>'recipient', 'subject'),
-        round((award.value->>'amount')::numeric, 6),
+        (award.value->>'amount')::numeric,
         award.value->>'bucket',
         award.value->'expiry',
         award.value
@@ -853,9 +853,9 @@ BEGIN
             1
         ),
         offer_entry.value->'trial',
-        round((
+        (
             offer_entry.value #>> '{cycle_grant,amount}'
-        )::numeric, 6),
+        )::numeric,
         offer_entry.value #>> '{cycle_grant,bucket}',
         offer_entry.value #>> '{cycle_grant,renewal}',
         offer_entry.value #> '{cycle_grant,expiry}',
@@ -900,7 +900,7 @@ BEGIN
             offer_entry.value #>> '{price,tax_behavior}',
             'unspecified'
         ),
-        round((offer_entry.value->>'credits_per_unit')::numeric, 6),
+        (offer_entry.value->>'credits_per_unit')::numeric,
         offer_entry.value->>'bucket',
         COALESCE(
             (offer_entry.value #>> '{quantity,minimum}')::integer,
@@ -1013,22 +1013,22 @@ BEGIN
                 p_source_document
                     #>> '{commerce,auto_recharge,quantity,default}'
             )::integer,
-            round((
+            (
                 p_source_document
                     #>> '{commerce,auto_recharge,balance_below,minimum}'
-            )::numeric, 6),
-            round((
+            )::numeric,
+            (
                 p_source_document
                     #>> '{commerce,auto_recharge,balance_below,maximum}'
-            )::numeric, 6),
-            round((
+            )::numeric,
+            (
                 p_source_document
                     #>> '{commerce,auto_recharge,balance_below,default}'
-            )::numeric, 6),
-            round((
+            )::numeric,
+            (
                 p_source_document
                     #>> '{commerce,auto_recharge,rearm_above}'
-            )::numeric, 6),
+            )::numeric,
             (
                 p_source_document
                     #>> '{commerce,auto_recharge,limits,max_purchases}'

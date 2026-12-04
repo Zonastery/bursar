@@ -27,11 +27,6 @@ export interface PostDeductionContext {
 export interface LowBalanceConfig {
   thresholds?: ExactAmount[] | null;
   onTrigger?: ((event: CreditEvent) => void | Promise<void>) | null;
-  /**
-   * Maximum number of subjects whose breached-threshold state is retained in
-   * memory. Defaults to 100,000.
-   */
-  maxTrackedUsers?: number;
 }
 
 export interface CreditsServiceOptions {

@@ -39,7 +39,7 @@ const catalog = {
   },
 };
 
-it("resubmits an unknown auto-recharge outcome with its original provider key", async () => {
+it("does not resubmit an unknown auto-recharge outcome", async () => {
   const chargeSavedPaymentMethod = vi.fn().mockResolvedValue({
     providerPaymentId: "payment-1",
     status: "succeeded" as const,
@@ -133,23 +133,9 @@ it("resubmits an unknown auto-recharge outcome with its original provider key", 
       provider,
       balance: new Decimal(50),
     }),
-  ).resolves.toMatchObject({ outcome: "submitted" });
-  expect(chargeSavedPaymentMethod).toHaveBeenCalledWith(
-    expect.objectContaining({
-      idempotencyKey: "auto-recharge:original",
-      metadata: {
-        auto_recharge_attempt_id: "00000000-0000-0000-0000-000000000020",
-        bursar_account_id: "00000000-0000-0000-0000-000000000001",
-        purpose: "credit_topup",
-      },
-    }),
-  );
-  expect(updateAutoRechargeAttempt).toHaveBeenCalledWith(
-    expect.objectContaining({
-      state: "processing",
-      providerAttemptId: "payment-1",
-    }),
-  );
+  ).resolves.toMatchObject({ outcome: "already_processing" });
+  expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
+  expect(updateAutoRechargeAttempt).not.toHaveBeenCalled();
   const reordered = structuredClone(catalog);
   const other = structuredClone(reordered.commerce.offers.small_pack);
   other.providers.stripe.price_id = "price_other";
@@ -171,9 +157,7 @@ it("resubmits an unknown auto-recharge outcome with its original provider key", 
       expectedQuantity: 1,
     }),
   );
-  expect(chargeSavedPaymentMethod).toHaveBeenCalledWith(
-    expect.objectContaining({ productId: "price_pack", quantity: 1 }),
-  );
+  expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
 
   for (const guardrail of ["charge", "threshold"] as const) {
     const changed = structuredClone(catalog);
@@ -218,4 +202,39 @@ it("resubmits an unknown auto-recharge outcome with its original provider key", 
     expect(billing.claimAutoRechargeAttempt).not.toHaveBeenCalled();
     expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
   }
+
+  // A transport failure after provider acceptance must fence subsequent runs.
+  vi.mocked(billing.getActiveCatalogDocument).mockResolvedValue(catalog);
+  let accepted = 0;
+  chargeSavedPaymentMethod.mockImplementation(async () => {
+    accepted += 1;
+    throw new Error("connection lost after acceptance");
+  });
+  const previousAttempt = await billing.claimAutoRechargeAttempt({
+    userId: "00000000-0000-0000-0000-000000000001",
+    idempotencyKey: "fixture",
+    expectedProductId: "price_pack",
+    expectedQuantity: 1,
+    expectedTopupKey: "small_pack",
+  });
+  if (!previousAttempt) throw new Error("Expected an existing attempt fixture");
+  let claimedKey = "";
+  vi.mocked(billing.claimAutoRechargeAttempt).mockImplementation(async (input) => {
+    if (!claimedKey) claimedKey = input.idempotencyKey;
+    return { ...previousAttempt, id: "attempt-timeout", idempotencyKey: claimedKey };
+  });
+  const service = new AutoRechargeService(billing);
+  const input = {
+    userId: "00000000-0000-0000-0000-000000000001",
+    provider,
+    balance: new Decimal(50),
+  };
+  await expect(service.processIfNeeded(input)).rejects.toThrow("connection lost");
+  expect(updateAutoRechargeAttempt).toHaveBeenLastCalledWith(
+    expect.objectContaining({ state: "unknown" }),
+  );
+  await expect(service.processIfNeeded(input)).resolves.toMatchObject({
+    outcome: "already_processing",
+  });
+  expect(accepted).toBe(1);
 });

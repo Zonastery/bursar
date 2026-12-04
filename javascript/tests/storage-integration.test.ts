@@ -424,6 +424,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -540,6 +541,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -585,6 +587,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -747,6 +750,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -827,6 +831,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -937,6 +942,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       spendByModel: async () => [],
       topUsers: async () => [],
       dailySpend: async () => [],
+      listUsageCharges: async () => ({ items: [], nextCursor: null }),
       aggregateStats: async () => ({
         totalCreditsConsumed: new Decimal(0),
         activeUsers: 0,
@@ -1017,6 +1023,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
         spendByModel: async () => [],
         topUsers: async () => [],
         dailySpend: async () => [],
+        listUsageCharges: async () => ({ items: [], nextCursor: null }),
         aggregateStats: async () => ({
           totalCreditsConsumed: new Decimal(0),
           activeUsers: 0,

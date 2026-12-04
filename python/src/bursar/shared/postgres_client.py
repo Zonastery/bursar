@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from math import ceil, isfinite
-from threading import RLock
+from threading import RLock, local
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
@@ -165,6 +165,7 @@ class PostgresClient:
             instrumentation=instrumentation,
         )
         self._instrumentation = self._options.instrumentation or get_default_instrumentation()
+        self._transaction_local = local()
         self._exact_json_numbers = False
         self._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         self._access_role = _normalize_access_role(access_role, self._tenant_id)
@@ -220,6 +221,7 @@ class PostgresClient:
             instrumentation=instrumentation,
         )
         instance._instrumentation = instance._options.instrumentation or get_default_instrumentation()
+        instance._transaction_local = local()
         instance._exact_json_numbers = False
         instance._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         instance._access_role = _normalize_access_role(access_role, instance._tenant_id)
@@ -235,14 +237,33 @@ class PostgresClient:
     def query(self, text: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         """Execute parameterized SQL in a bounded, tenant-scoped transaction."""
 
+        cursor = getattr(self._transaction_local, "cursor", None)
         return self._instrumentation.run(
             "postgres.query",
             {"bursar.backend": "postgres"},
-            lambda: self._run(
-                lambda cursor: self._fetch_query(cursor, text, params),
-                operation_name="query",
+            lambda: (
+                self._fetch_query(cursor, text, params)
+                if cursor is not None
+                else self._run(
+                    lambda active_cursor: self._fetch_query(active_cursor, text, params),
+                    operation_name="query",
+                )
             ),
         )
+
+    def run_in_transaction(self, callback: Callable[[], Any]) -> Any:
+        """Run related queries on one tenant-scoped transaction in this thread."""
+        if getattr(self._transaction_local, "cursor", None) is not None:
+            return callback()
+
+        def run(cursor: Any) -> Any:
+            self._transaction_local.cursor = cursor
+            try:
+                return callback()
+            finally:
+                del self._transaction_local.cursor
+
+        return self._run(run, operation_name="transaction")
 
     def callproc(self, name: str, params: Sequence[Any] | None = None) -> list[Any]:
         """Execute a PostgreSQL function and preserve scalar/table result shape."""
@@ -255,10 +276,13 @@ class PostgresClient:
             rows = cursor.fetchall() if cursor.description else []
             return [next(iter(row.values())) if len(row) == 1 else dict(row) for row in (rows or [])]
 
+        cursor = getattr(self._transaction_local, "cursor", None)
         return self._instrumentation.run(
             "postgres.rpc",
             {"bursar.backend": "postgres"},
-            lambda: self._run(execute, operation_name=f"database RPC {name!r}"),
+            lambda: (
+                execute(cursor) if cursor is not None else self._run(execute, operation_name=f"database RPC {name!r}")
+            ),
         )
 
     def close(self) -> None:
@@ -316,6 +340,11 @@ class PostgresClient:
             return result
         except BaseException as error:
             rollback_failed = False
+            # psycopg2 starts transactions implicitly on the first command;
+            # a failed begin/configure or commit can leave connection state
+            # uncertain even if a subsequent rollback appears to succeed.
+            if phase in {"begin", "configure", "commit"}:
+                discard = True
             try:
                 conn.rollback()
             except BaseException:

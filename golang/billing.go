@@ -82,27 +82,29 @@ type ProviderRef struct {
 
 // BillingSubscription is provider-neutral persisted subscription state.
 type BillingSubscription struct {
-	ProviderSubscriptionID string         `json:"provider_subscription_id,omitempty"`
-	ID                     string         `json:"id,omitempty"`
-	Provider               string         `json:"provider"`
-	AccountID              string         `json:"account_id"`
-	CustomerID             string         `json:"customer_id,omitempty"`
-	Plan                   string         `json:"plan,omitempty"`
-	Status                 string         `json:"status"`
-	Interval               string         `json:"interval,omitempty"`
-	IntervalCount          int            `json:"interval_count,omitempty"`
-	CurrentPeriodStart     *time.Time     `json:"current_period_start,omitempty"`
-	CurrentPeriodEnd       *time.Time     `json:"current_period_end,omitempty"`
-	PeriodStart            *time.Time     `json:"period_start,omitempty"`
-	PeriodEnd              *time.Time     `json:"period_end,omitempty"`
-	TrialEnd               *time.Time     `json:"trial_end,omitempty"`
-	CancelAt               *time.Time     `json:"cancel_at,omitempty"`
-	EndedAt                *time.Time     `json:"ended_at,omitempty"`
-	CancelAtPeriodEnd      bool           `json:"cancel_at_period_end,omitempty"`
-	CyclePayment           *bool          `json:"cycle_payment,omitempty"`
-	CanceledAt             *time.Time     `json:"canceled_at,omitempty"`
-	Refs                   *ProviderRef   `json:"refs,omitempty"`
-	Metadata               map[string]any `json:"metadata,omitempty"`
+	ProviderSubscriptionID string     `json:"provider_subscription_id,omitempty"`
+	ID                     string     `json:"id,omitempty"`
+	Provider               string     `json:"provider"`
+	AccountID              string     `json:"account_id"`
+	CustomerID             string     `json:"customer_id,omitempty"`
+	Plan                   string     `json:"plan,omitempty"`
+	Status                 string     `json:"status"`
+	Interval               string     `json:"interval,omitempty"`
+	IntervalCount          int        `json:"interval_count,omitempty"`
+	CurrentPeriodStart     *time.Time `json:"current_period_start,omitempty"`
+	CurrentPeriodEnd       *time.Time `json:"current_period_end,omitempty"`
+	PeriodStart            *time.Time `json:"period_start,omitempty"`
+	PeriodEnd              *time.Time `json:"period_end,omitempty"`
+	TrialEnd               *time.Time `json:"trial_end,omitempty"`
+	CancelAt               *time.Time `json:"cancel_at,omitempty"`
+	EndedAt                *time.Time `json:"ended_at,omitempty"`
+	CancelAtPeriodEnd      bool       `json:"cancel_at_period_end,omitempty"`
+	// CancelAtPeriodEndPresent distinguishes an explicit false from omission.
+	CancelAtPeriodEndPresent bool           `json:"-"`
+	CyclePayment             *bool          `json:"cycle_payment,omitempty"`
+	CanceledAt               *time.Time     `json:"canceled_at,omitempty"`
+	Refs                     *ProviderRef   `json:"refs,omitempty"`
+	Metadata                 map[string]any `json:"metadata,omitempty"`
 }
 
 // BillingInvoice captures the provider invoice information Bursar needs for
@@ -173,21 +175,24 @@ type BillingDispute struct {
 // BillingEvent is a verified, normalized provider event. Provider adapters
 // must construct it only after validating the raw webhook signature.
 type BillingEvent struct {
-	EventID        string               `json:"event_id,omitempty"`
-	ID             string               `json:"id,omitempty"`
-	Provider       string               `json:"provider"`
-	Type           BillingEventType     `json:"type"`
-	OccurredAt     time.Time            `json:"occurred_at"`
-	AccountID      string               `json:"account_id,omitempty"`
-	BillingEventID string               `json:"billing_event_id,omitempty"`
-	Customer       *BillingCustomer     `json:"customer,omitempty"`
-	Subscription   *BillingSubscription `json:"subscription,omitempty"`
-	Invoice        *BillingInvoice      `json:"invoice,omitempty"`
-	Payment        *BillingPayment      `json:"payment,omitempty"`
-	Refund         *BillingRefund       `json:"refund,omitempty"`
-	Dispute        *BillingDispute      `json:"dispute,omitempty"`
-	Metadata       map[string]any       `json:"metadata,omitempty"`
-	RawPayload     json.RawMessage      `json:"-"`
+	EventID             string               `json:"event_id,omitempty"`
+	ID                  string               `json:"id,omitempty"`
+	Provider            string               `json:"provider"`
+	Type                BillingEventType     `json:"type"`
+	OccurredAt          time.Time            `json:"occurred_at"`
+	AccountID           string               `json:"account_id,omitempty"`
+	BillingEventID      string               `json:"billing_event_id,omitempty"`
+	Customer            *BillingCustomer     `json:"customer,omitempty"`
+	Subscription        *BillingSubscription `json:"subscription,omitempty"`
+	Invoice             *BillingInvoice      `json:"invoice,omitempty"`
+	Payment             *BillingPayment      `json:"payment,omitempty"`
+	Refund              *BillingRefund       `json:"refund,omitempty"`
+	Dispute             *BillingDispute      `json:"dispute,omitempty"`
+	Metadata            map[string]any       `json:"metadata,omitempty"`
+	RawPayload          json.RawMessage      `json:"-"`
+	DodoPreciseIdentity bool                 `json:"-"`
+	DodoExactIdentity   bool                 `json:"-"`
+	DodoTrustedIdentity bool                 `json:"-"`
 }
 
 // Validate checks the common event envelope before Bursar claims it. Provider
@@ -320,6 +325,15 @@ func billingEventClaimEnvelope(event BillingEvent) map[string]any {
 		"provider":  strings.TrimSpace(event.Provider),
 		"eventType": string(event.Type),
 	}
+	if event.Provider == "dodo" {
+		if event.DodoExactIdentity {
+			envelope["__bursarDodoIdentity"] = 2
+		} else if event.DodoTrustedIdentity {
+			envelope["__bursarDodoIdentity"] = 3
+		} else if event.DodoPreciseIdentity {
+			envelope["__bursarDodoIdentity"] = 1
+		}
+	}
 	if accountID := strings.TrimSpace(event.AccountID); accountID != "" {
 		envelope["accountId"] = accountID
 	}
@@ -336,7 +350,10 @@ func billingEventClaimEnvelope(event BillingEvent) map[string]any {
 	if event.Subscription != nil {
 		subscription := map[string]any{
 			"providerSubscriptionId": event.Subscription.canonicalProviderSubscriptionID(),
-			"cancelAtPeriodEnd":      event.Subscription.CancelAtPeriodEnd,
+		}
+		if event.Subscription.CancelAtPeriodEnd || event.Subscription.CancelAtPeriodEndPresent ||
+			event.Type == BillingEventSubscriptionCancellationScheduled || event.Type == BillingEventSubscriptionCancellationUnscheduled {
+			subscription["cancelAtPeriodEnd"] = event.Subscription.CancelAtPeriodEnd
 		}
 		setBillingEnvelopeText(subscription, "status", event.Subscription.Status)
 		if event.Subscription.CyclePayment != nil {
@@ -775,12 +792,13 @@ func (s *BillingService) Ingest(ctx context.Context, event BillingEvent) (result
 	}
 	s.mu.RUnlock()
 	var lifecycleResult *BillingEventResult
+	completedInLifecycle := false
 	if handler != nil {
 		if err := handler(ctx, event, accountID); err != nil {
 			return s.fail(ctx, event, claim.ClaimToken, err)
 		}
 	} else if processor, ok := s.store.(configuredBillingLifecycleProcessor); ok && IsBillingLifecycleEventType(event.Type) {
-		processed, processErr := processor.processBillingEvent(ctx, event, accountID, s.provisioning, s.autoSelectEntitlementSource, s.pastDueGracePeriod)
+		processed, processErr := processor.processBillingEvent(ctx, event, accountID, s.provisioning, s.autoSelectEntitlementSource, s.pastDueGracePeriod, claim.ClaimToken)
 		if processErr != nil {
 			return s.fail(ctx, event, claim.ClaimToken, processErr)
 		}
@@ -791,6 +809,7 @@ func (s *BillingService) Ingest(ctx context.Context, event BillingEvent) (result
 			processed.AccountID = accountID
 		}
 		lifecycleResult = &processed
+		completedInLifecycle = true
 	} else if processor, ok := s.store.(BillingLifecycleProcessor); ok && IsBillingLifecycleEventType(event.Type) {
 		processed, processErr := processor.ProcessBillingEvent(ctx, event, accountID)
 		if processErr != nil {
@@ -810,27 +829,35 @@ func (s *BillingService) Ingest(ctx context.Context, event BillingEvent) (result
 			if event.Type == BillingEventCheckoutExpired {
 				if intentID := billingMetadataString(event.Metadata, "checkout_intent_id"); intentID != "" {
 					if intents, ok := s.store.(interface {
-						UpdateCheckoutIntent(context.Context, string, string, CheckoutIntentUpdate) error
+						AdvanceCheckoutForBillingEvent(context.Context, string, string, string, string) error
 					}); ok {
-						if err := intents.UpdateCheckoutIntent(ctx, intentID, accountID, CheckoutIntentUpdate{Status: "expired"}); err != nil {
+						if err := intents.AdvanceCheckoutForBillingEvent(ctx, intentID, event.Provider, accountID, "expired"); err != nil {
 							return s.fail(ctx, event, claim.ClaimToken, err)
 						}
+					} else {
+						return s.fail(ctx, event, claim.ClaimToken, errors.New("checkout event ownership verification is unavailable"))
 					}
 				}
 			}
-			if _, err := s.store.CompleteBillingEvent(ctx, event.Provider, event.canonicalEventID(), claim.ClaimToken); err != nil {
+			completed, err := s.store.CompleteBillingEvent(ctx, event.Provider, event.canonicalEventID(), claim.ClaimToken)
+			if err != nil {
 				return result, fmt.Errorf("bursar: complete ignored billing event: %w", err)
+			}
+			if !completed {
+				return result, fmt.Errorf("bursar: billing event %s completion claim was lost", event.canonicalEventID())
 			}
 			return BillingEventResult{Handled: true, Ignored: true, AccountID: accountID}, nil
 		}
 		return s.fail(ctx, event, claim.ClaimToken, fmt.Errorf("no handler for billing event %q", event.Type))
 	}
-	completed, err := s.store.CompleteBillingEvent(ctx, event.Provider, event.canonicalEventID(), claim.ClaimToken)
-	if err != nil {
-		return result, fmt.Errorf("bursar: complete billing event: %w", err)
-	}
-	if !completed {
-		return result, fmt.Errorf("bursar: billing event %s completion claim was lost", event.canonicalEventID())
+	if !completedInLifecycle {
+		completed, err := s.store.CompleteBillingEvent(ctx, event.Provider, event.canonicalEventID(), claim.ClaimToken)
+		if err != nil {
+			return result, fmt.Errorf("bursar: complete billing event: %w", err)
+		}
+		if !completed {
+			return result, fmt.Errorf("bursar: billing event %s completion claim was lost", event.canonicalEventID())
+		}
 	}
 	if lifecycleResult != nil {
 		if !lifecycleResult.Ignored {

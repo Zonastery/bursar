@@ -115,9 +115,6 @@ CREATE TABLE bursar.billing_subscriptions (
         provider_environment,
         provider_subscription_id
     ),
-    UNIQUE (id, subject_id),
-    UNIQUE (id, subject_id, provider_environment),
-    UNIQUE (id, subject_id, provider, provider_environment),
     CHECK (
         current_period_end IS NULL
         OR current_period_start IS NULL
@@ -233,9 +230,7 @@ CREATE TABLE bursar.billing_payments (
         provider,
         provider_environment,
         provider_payment_id
-    ),
-    UNIQUE (id, subject_id),
-    UNIQUE (id, subject_id, provider, provider_environment)
+    )
 );
 
 -- Deduplicate webhook envelopes by provider identity and retain explicit lease,
@@ -258,6 +253,15 @@ CREATE TABLE bursar.billing_events (
         cycle_reference IS NULL
         OR bursar.is_nonempty_bounded_text(cycle_reference, 512)
     ),
+    settlement_reference text CHECK (
+        settlement_reference IS NULL
+        OR bursar.is_nonempty_bounded_text(settlement_reference, 512)
+    ),
+    resolved_topup_id uuid,
+    -- Present only for versioned, precision-preserving generated Dodo IDs.
+    dodo_precise_identity text,
+    -- NULL on an existing marked identity denotes the original v1 contract.
+    dodo_identity_version smallint CHECK (dodo_identity_version IN (1, 2, 3)),
     envelope_digest bytea NOT NULL CHECK (octet_length(envelope_digest) = 32),
     payload_received_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(payload_received_at)),
@@ -479,7 +483,7 @@ CREATE TABLE bursar.billing_refund_grants (
     amount_minor bigint NOT NULL
     CHECK (bursar.is_positive_safe_integer(amount_minor)),
     credit_amount bursar.credit_numeric NOT NULL
-    CHECK (credit_amount > 0),
+    CHECK (credit_amount >= 0),
     ledger_entry_id uuid,
     PRIMARY KEY (refund_id, grant_id)
 );
@@ -524,6 +528,9 @@ CREATE TABLE bursar.billing_subscription_changes (
     CHECK (bursar.is_finite_timestamptz(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(updated_at)),
+    quote_fingerprint text CHECK (
+        quote_fingerprint IS NULL OR bursar.is_nonempty_bounded_text(quote_fingerprint, 255)
+    ),
     UNIQUE (subscription_id, idempotency_key),
     CHECK (from_offer_id <> to_offer_id),
     CHECK (effective_at IS NOT NULL OR state = 'awaiting_payment')
@@ -710,6 +717,10 @@ CREATE TABLE bursar.billing_checkout_intents (
     provider_session_id text CHECK (
         provider_session_id IS NULL
         OR bursar.is_nonempty_bounded_text(provider_session_id, 255)
+    ),
+    provider_customer_id text CHECK (
+        provider_customer_id IS NULL
+        OR bursar.is_nonempty_bounded_text(provider_customer_id, 255)
     ),
     checkout_url text CHECK (
         checkout_url IS NULL

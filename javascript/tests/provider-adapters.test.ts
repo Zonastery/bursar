@@ -95,6 +95,7 @@ describe("payment provider adapter contracts", () => {
 
   it("maps Dodo requests, idempotency, and response DTOs", async () => {
     const calls: ExternalValue[][] = [];
+    const invoicePaymentIds: string[] = [];
     const customerCreate = vi.fn(async () => ({ customer_id: "cus_1" }));
     const updatePaymentMethod = vi.fn(async () => ({
       payment_link: "https://update-payment-method.test",
@@ -150,8 +151,9 @@ describe("payment provider adapter contracts", () => {
         create: customerCreate,
       },
       payments: {
-        retrieve: async (id: string) =>
-          id === "pay_auto"
+        retrieve: async (id: string) => {
+          invoicePaymentIds.push(id);
+          return id === "pay_auto"
             ? {
                 payment_id: id,
                 status: "succeeded",
@@ -161,7 +163,8 @@ describe("payment provider adapter contracts", () => {
             : {
                 invoice_url: "https://invoice.test/document.pdf",
                 payment_link: "https://checkout.test/not-an-invoice",
-              },
+              };
+        },
       },
       subscriptions: {
         update: async (...args: ExternalValue[]) => calls.push(args),
@@ -281,9 +284,21 @@ describe("payment provider adapter contracts", () => {
       providerPaymentId: "pay_auto",
       status: "succeeded",
     });
-    await expect(provider.getInvoiceUrl("pay_1")).resolves.toEqual({
+    await expect(
+      provider.getInvoiceUrl({
+        providerPaymentId: "pay_1",
+        providerInvoiceId: "inv_1",
+      }),
+    ).resolves.toEqual({
       url: "https://invoice.test/document.pdf",
     });
+    await expect(
+      provider.getInvoiceUrl({
+        providerPaymentId: null,
+        providerInvoiceId: "inv_1",
+      }),
+    ).resolves.toBeNull();
+    expect(invoicePaymentIds.at(-1)).toBe("pay_1");
     await expect(
       provider.createCustomer({
         email: "u1@example.com",
@@ -456,11 +471,10 @@ describe("payment provider adapter contracts", () => {
       requestOptions("charge:1"),
     );
     expect(customerCreate).toHaveBeenCalledWith(expect.any(Object), requestOptions("customer:1"));
-    expect(changePlan).toHaveBeenCalledWith(
-      "sub_1",
-      expect.any(Object),
-      requestOptions("change-plan:1"),
-    );
+    expect(changePlan).toHaveBeenCalledWith("sub_1", expect.any(Object), {
+      ...requestOptions("change-plan:1"),
+      maxRetries: 0,
+    });
   });
 
   it("transports explicit idempotency headers through the installed Dodo SDK", async () => {
@@ -501,6 +515,7 @@ describe("payment provider adapter contracts", () => {
     const customerCalls: ExternalValue[][] = [];
     const checkoutCalls: ExternalValue[][] = [];
     const paymentIntentCalls: ExternalValue[][] = [];
+    const invoiceIds: string[] = [];
     const stripe = {
       customers: {
         create: async (...args: ExternalValue[]) => {
@@ -560,7 +575,10 @@ describe("payment provider adapter contracts", () => {
         },
       },
       invoices: {
-        retrieve: async () => ({ hosted_invoice_url: "https://invoice.test" }),
+        retrieve: async (id: string) => {
+          invoiceIds.push(id);
+          return { hosted_invoice_url: "https://invoice.test" };
+        },
       },
       subscriptions: {
         update: async (...args: ExternalValue[]) => calls.push({ args }),
@@ -635,9 +653,21 @@ describe("payment provider adapter contracts", () => {
     await expect(provider.getCheckoutSessionStatus("sess_1")).resolves.toEqual({
       paymentStatus: "cancelled",
     });
-    await expect(provider.getInvoiceUrl("pay_1")).resolves.toEqual({
+    await expect(
+      provider.getInvoiceUrl({
+        providerPaymentId: "pay_1",
+        providerInvoiceId: "inv_1",
+      }),
+    ).resolves.toEqual({
       url: "https://invoice.test",
     });
+    await expect(
+      provider.getInvoiceUrl({
+        providerPaymentId: "pay_1",
+        providerInvoiceId: null,
+      }),
+    ).resolves.toBeNull();
+    expect(invoiceIds).toEqual(["inv_1"]);
     await expect(provider.listPaymentMethods("cus_1")).resolves.toHaveLength(1);
     await expect(
       provider.chargeSavedPaymentMethod({
@@ -677,6 +707,7 @@ describe("payment provider adapter contracts", () => {
       ],
     }));
     const scheduleUpdate = vi.fn(async () => ({}));
+    const scheduleRelease = vi.fn(async () => ({}));
     const stripe = {
       checkout: {
         sessions: {
@@ -708,6 +739,7 @@ describe("payment provider adapter contracts", () => {
       subscriptionSchedules: {
         create: scheduleCreate,
         update: scheduleUpdate,
+        release: scheduleRelease,
       },
     };
     const typedStripe = testStripeClient(stripe);
@@ -755,6 +787,67 @@ describe("payment provider adapter contracts", () => {
       }),
       { idempotencyKey: "plan_1:schedule-update" },
     );
+
+    scheduleUpdate.mockRejectedValueOnce(new Error("connection reset after acceptance"));
+    await expect(
+      provider.changePlan({
+        providerSubscriptionId: "sub_1",
+        productId: "price_new",
+        prorationBillingMode: "do_not_bill",
+        effectiveAt: "next_billing_date",
+        idempotencyKey: "plan_recover",
+      }),
+    ).resolves.toEqual({ providerOperationId: "sub_sched_1" });
+    expect(scheduleUpdate).toHaveBeenLastCalledWith("sub_sched_1", expect.anything(), {
+      idempotencyKey: "plan_recover:schedule-update",
+    });
+    scheduleUpdate.mockRejectedValueOnce(Object.assign(new Error("declined"), { statusCode: 400 }));
+    await expect(
+      provider.changePlan({
+        providerSubscriptionId: "sub_1",
+        productId: "price_new",
+        prorationBillingMode: "do_not_bill",
+        effectiveAt: "next_billing_date",
+        idempotencyKey: "plan_partial",
+      }),
+    ).rejects.toThrow("declined");
+    expect(scheduleRelease).toHaveBeenCalledWith(
+      "sub_sched_1",
+      {},
+      {
+        idempotencyKey: "plan_partial:schedule-release",
+      },
+    );
+
+    scheduleUpdate.mockRejectedValue(new Error("connection lost"));
+    await expect(
+      provider.changePlan({
+        providerSubscriptionId: "sub_1",
+        productId: "price_new",
+        prorationBillingMode: "do_not_bill",
+        effectiveAt: "next_billing_date",
+        idempotencyKey: "plan_unknown",
+      }),
+    ).rejects.toMatchObject({
+      name: "ProviderOperationOutcomeUnknownError",
+      providerOperationId: "sub_sched_1",
+    });
+    expect(scheduleRelease).toHaveBeenCalledTimes(1);
+    scheduleUpdate.mockReset();
+    scheduleUpdate.mockRejectedValueOnce(Object.assign(new Error("declined"), { statusCode: 400 }));
+    scheduleRelease.mockRejectedValue(new Error("release timed out"));
+    await expect(
+      provider.changePlan({
+        providerSubscriptionId: "sub_1",
+        productId: "price_new",
+        prorationBillingMode: "do_not_bill",
+        effectiveAt: "next_billing_date",
+        idempotencyKey: "plan_release_unknown",
+      }),
+    ).rejects.toMatchObject({
+      name: "ProviderOperationOutcomeUnknownError",
+      providerOperationId: "sub_sched_1",
+    });
 
     await provider.changePlan({
       providerSubscriptionId: "sub_1",
@@ -850,7 +943,12 @@ describe("payment provider adapter contracts", () => {
         returnUrl: "https://setup",
       }),
     ).resolves.toEqual({ url: "https://setup" });
-    await expect(provider.getInvoiceUrl("pay_1")).resolves.toEqual({
+    await expect(
+      provider.getInvoiceUrl({
+        providerPaymentId: "pay_1",
+        providerInvoiceId: "pay_1",
+      }),
+    ).resolves.toEqual({
       url: "https://example.com/invoice",
     });
     await expect(provider.listPaymentMethods("cus_1")).resolves.toEqual([]);

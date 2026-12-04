@@ -102,6 +102,10 @@ class S3BillingArchive:
         )
         self._put_object = self._put_object_options(put_object)
         self._client_lock = threading.Lock()
+        self._condition = threading.Condition(self._client_lock)
+        self._active_writes = 0
+        self._closing = False
+        self._closed = False
 
     def archive(self, event: BillingEventPayloadExport) -> BillingPayloadArchiveResult:
         if event.envelope is None:
@@ -141,19 +145,33 @@ class S3BillingArchive:
             "completedAt": event.completed_at,
             "envelope": event.envelope,
         }
-        result = self._get_client().put_object(
-            **self._put_object,
-            Bucket=self._bucket,
-            Key=key,
-            Body=json.dumps(document, separators=(",", ":")).encode(),
-            ContentType="application/json",
-            Metadata={
-                "bursar-tenant-id": event.tenant_id,
-                "bursar-event-id": event.event_id,
-                "bursar-provider": event.provider,
-                "bursar-environment": event.provider_environment,
-            },
-        )
+        with self._condition:
+            if self._closing or self._closed:
+                raise RuntimeError("S3 billing archive has been closed")
+            if self._client is None:
+                self._client = self._client_factory() if self._client_factory is not None else self._create_client()
+            client = self._client
+            if client is None:
+                raise RuntimeError("S3 client factory returned no client")
+            self._active_writes += 1
+        try:
+            result = client.put_object(
+                **self._put_object,
+                Bucket=self._bucket,
+                Key=key,
+                Body=json.dumps(document, separators=(",", ":")).encode(),
+                ContentType="application/json",
+                Metadata={
+                    "bursar-tenant-id": event.tenant_id,
+                    "bursar-event-id": event.event_id,
+                    "bursar-provider": event.provider,
+                    "bursar-environment": event.provider_environment,
+                },
+            )
+        finally:
+            with self._condition:
+                self._active_writes -= 1
+                self._condition.notify_all()
         version_id = result.get("VersionId")
         return BillingPayloadArchiveResult(
             key=key,
@@ -161,21 +179,26 @@ class S3BillingArchive:
         )
 
     def close(self) -> None:
-        with self._client_lock:
+        with self._condition:
+            while self._closing:
+                self._condition.wait()
+            if self._closed:
+                return
+            self._closing = True
+            while self._active_writes:
+                self._condition.wait()
             client = self._client
             self._client = None
-        if client is not None and self._owns_client:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
-
-    def _get_client(self) -> Any:
-        if self._client is not None:
-            return self._client
-        with self._client_lock:
-            if self._client is None:
-                self._client = self._client_factory() if self._client_factory is not None else self._create_client()
-        return self._client
+        try:
+            if client is not None and self._owns_client:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+        finally:
+            with self._condition:
+                self._closed = True
+                self._closing = False
+                self._condition.notify_all()
 
     def _create_client(self) -> Any:
         import boto3

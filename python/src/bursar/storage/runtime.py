@@ -130,7 +130,7 @@ class BursarRuntimeBursarOptions(_RuntimeModel):
 
 class BursarRuntimeOptions(_RuntimeModel):
     postgres: str | SkipValidation[PostgresPool]
-    operator_postgres: str | SkipValidation[PostgresPool]
+    operator_postgres: str | SkipValidation[PostgresPool] | None = None
     tenant_id: UUID
     provider_environment: ProviderEnvironment
     tenant_slug: str | None = None
@@ -252,9 +252,7 @@ class BursarRuntime:
     credit_store: PostgresStore
     billing_store: PostgresBillingStore
     maintenance: BursarMaintenance
-    operator_maintenance: BursarOperatorMaintenance
     worker: OutboxWorker | None
-    outbox_recovery: OutboxRecoveryStore
     clickhouse: UsageAnalyticsSink | None
     s3: BillingPayloadArchive | None
 
@@ -266,13 +264,20 @@ class BursarRuntime:
         if isinstance(options.operator_postgres, str) and not options.operator_postgres.strip():
             msg = "operator_postgres connection string must not be empty"
             raise ValueError(msg)
-        if options.postgres is options.operator_postgres or (
-            isinstance(options.postgres, str)
-            and isinstance(options.operator_postgres, str)
-            and options.postgres == options.operator_postgres
+        if options.operator_postgres is not None and (
+            options.postgres is options.operator_postgres
+            or (
+                isinstance(options.postgres, str)
+                and isinstance(options.operator_postgres, str)
+                and options.postgres == options.operator_postgres
+            )
         ):
             msg = "postgres and operator_postgres must use distinct connections"
             raise ValueError(msg)
+        if options.operator_postgres is None and options.tenant_slug is not None:
+            raise ValueError("operator_postgres is required when tenant_slug is configured")
+        if options.operator_postgres is None and options.outbox is not False and (options.s3 or options.clickhouse):
+            raise ValueError("operator_postgres is required for local outbox delivery")
 
         pool: PostgresPool | None = None
         operator_pool: PostgresPool | None = None
@@ -294,7 +299,7 @@ class BursarRuntime:
                     postgres_options=options.postgres_options,
                 )
                 owns_operator_pool = True
-            else:
+            elif options.operator_postgres is not None:
                 operator_pool = options.operator_postgres
 
             self._initialize(
@@ -325,7 +330,7 @@ class BursarRuntime:
         self,
         pool: PostgresPool,
         owns_pool: bool,
-        operator_pool: PostgresPool,
+        operator_pool: PostgresPool | None,
         owns_operator_pool: bool,
         options: BursarRuntimeOptions,
     ) -> None:
@@ -402,16 +407,20 @@ class BursarRuntime:
             emitter=options.bursar.emitter,
         )
 
-        self._postgres = PostgresClient.from_pool(
-            operator_pool,
-            tenant_id=options.tenant_id,
-            access_role="bursar_operator",
-            provider_environment=options.provider_environment,
-            usage_backend="clickhouse" if self.clickhouse is not None else "postgres",
-            billing_payload_backend="s3" if self.s3 is not None else "postgres",
-            postgres_options=options.postgres_options,
+        self._postgres = (
+            PostgresClient.from_pool(
+                operator_pool,
+                tenant_id=options.tenant_id,
+                access_role="bursar_operator",
+                provider_environment=options.provider_environment,
+                usage_backend="clickhouse" if self.clickhouse is not None else "postgres",
+                billing_payload_backend="s3" if self.s3 is not None else "postgres",
+                postgres_options=options.postgres_options,
+            )
+            if operator_pool is not None
+            else None
         )
-        self._query = self._postgres.query
+        self._query = self._postgres.query if self._postgres is not None else self._operator_unavailable
         self._tenant_id = str(options.tenant_id)
         self._tenant_slug = options.tenant_slug
         self.maintenance = BursarMaintenance(
@@ -434,13 +443,17 @@ class BursarRuntime:
                 ),
             )
         )
-        self.operator_maintenance = BursarOperatorMaintenance(self._query)
-        repository = PostgresStorageRepository(
-            self._query,
-            options.tenant_id,
+        self._operator_maintenance = BursarOperatorMaintenance(self._query) if operator_pool is not None else None
+        repository = (
+            PostgresStorageRepository(
+                self._query,
+                options.tenant_id,
+            )
+            if operator_pool is not None
+            else None
         )
-        self.outbox_recovery = repository
-        handlers = self._create_handlers(repository)
+        self._outbox_recovery = repository
+        handlers = self._create_handlers(repository) if repository is not None else []
         worker_options = options.outbox if isinstance(options.outbox, OutboxWorkerOptions) else None
         original_on_error = worker_options.on_error if worker_options is not None else None
 
@@ -456,14 +469,14 @@ class BursarRuntime:
         )
         self.worker = (
             OutboxWorker(repository, handlers, effective_worker_options)
-            if handlers and options.outbox is not False
+            if repository is not None and handlers and options.outbox is not False
             else None
         )
         self._diagnostics = RuntimeDiagnosticsTracker(
             RuntimeDiagnosticsOperations(
                 check_postgres=self._check_postgres,
                 get_catalog_revision=self._get_catalog_revision,
-                get_outbox_status=_outbox_status_provider(repository),
+                get_outbox_status=_outbox_status_provider(repository) if repository is not None else None,
             ),
             worker_configured=self.worker is not None,
         )
@@ -508,6 +521,18 @@ class BursarRuntime:
                 self.worker.start()
                 self._diagnostics.mark_worker_started()
             self._started = True
+
+    @property
+    def operator_maintenance(self) -> BursarOperatorMaintenance:
+        if self._operator_maintenance is None:
+            raise ConfigError("operator_postgres is required for operator maintenance")
+        return self._operator_maintenance
+
+    @property
+    def outbox_recovery(self) -> OutboxRecoveryStore:
+        if self._outbox_recovery is None:
+            raise ConfigError("operator_postgres is required for outbox recovery")
+        return self._outbox_recovery
 
     def state(self) -> BursarRuntimeState:
         with self._lifecycle_lock:
@@ -567,10 +592,12 @@ class BursarRuntime:
                 close = getattr(self.s3, "close", None)
                 if callable(close):
                     resources.append(close)
-            resources.extend((self.credit_store.close, self.billing_store.close, self._postgres.close))
+            resources.extend((self.credit_store.close, self.billing_store.close))
+            if self._postgres is not None:
+                resources.append(self._postgres.close)
             if self._owns_pool:
                 resources.append(self._pool.closeall)
-            if self._owns_operator_pool:
+            if self._owns_operator_pool and self._operator_pool is not None:
                 resources.append(self._operator_pool.closeall)
 
             for close_resource in resources:
@@ -614,9 +641,13 @@ class BursarRuntime:
             raise ConfigError(f"Bursar tenant slug '{self._tenant_slug}' resolves to a different tenant ID")
 
     def _check_postgres(self) -> None:
-        rows = self._query("SELECT 1 AS bursar_reachable")
+        rows = self.credit_store._client.query("SELECT 1 AS bursar_reachable")
         if len(rows) != 1 or rows[0].get("bursar_reachable") != 1:
             raise RuntimeError("PostgreSQL reachability check returned an invalid result")
+
+    @staticmethod
+    def _operator_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("operator_postgres is not configured")
 
     def _get_catalog_revision(self) -> CatalogRevisionSnapshot | None:
         revision = self.bursar.catalog.get_active()

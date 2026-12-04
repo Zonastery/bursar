@@ -10,7 +10,10 @@ export type DodoNextWebhookPayload = Parameters<OfficialOnPayload>[0];
 export interface DodoNextWebhookAdapterConfig {
   webhookKey: string;
   eventHandlers?: Omit<OfficialWebhookConfig, "webhookKey" | "onPayload">;
-  onPayload(payload: DodoNextWebhookPayload): Promise<void>;
+  onPayload(
+    payload: DodoNextWebhookPayload,
+    verifiedPayload?: DodoNextWebhookPayload,
+  ): Promise<void>;
 }
 
 export type DodoNextWebhookAdapter = (
@@ -30,8 +33,8 @@ export function createDodoNextWebhookHandlerCore(options: DodoNextWebhookCoreOpt
   return adapter({
     webhookKey,
     eventHandlers,
-    onPayload: async (payload) => {
-      const result = await processPayload(payload);
+    onPayload: async (payload, verifiedPayload) => {
+      const result = await processPayload(verifiedPayload ?? payload);
       await onProcessed?.(result, payload);
     },
   });

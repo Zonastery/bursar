@@ -27,7 +27,7 @@ export const DeductionRowSchema = z
     if (row.error === null && (row.charge_id === null || row.balance_after === null)) {
       context.addIssue({
         code: "custom",
-        message: "successful usage charges require a receipt and committed balance",
+        message: "successful usage charges require a receipt and balance",
       });
     }
     if (

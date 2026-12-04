@@ -285,10 +285,12 @@ export class AutoRechargeService {
       expectedTopupKey: policy.topupKey,
     });
     if (!attempt) return { outcome: "limit_reached" };
-    // A transport error leaves the provider outcome unknown. The database
-    // returns that in-flight attempt on the next claim; replay the provider
-    // request with its original key so a committed charge cannot be duplicated.
-    if (attempt.idempotencyKey !== idempotencyKey && attempt.state !== "unknown") {
+    // An existing attempt may have reached the provider. Its original request
+    // is not stored and provider idempotency keys can expire, so reconstructing
+    // and resending it could charge twice. If no payment ID was bound before
+    // the response was lost, an operator must verify and bind it before replaying
+    // the verified payment webhook.
+    if (attempt.idempotencyKey !== idempotencyKey) {
       return { outcome: "already_processing" };
     }
 

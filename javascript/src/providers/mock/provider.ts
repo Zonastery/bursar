@@ -98,7 +98,11 @@ export class MockPaymentProvider implements PaymentProvider {
     return { customerId: `mock_cus_${idempotencyKey}` };
   }
 
-  async getInvoiceUrl(_providerPaymentId: string): Promise<{ url: string } | null> {
+  async getInvoiceUrl(document: {
+    providerInvoiceId: string | null;
+    providerPaymentId: string | null;
+  }): Promise<{ url: string } | null> {
+    if (!document.providerInvoiceId && !document.providerPaymentId) return null;
     return { url: "https://example.com/invoice" };
   }
 

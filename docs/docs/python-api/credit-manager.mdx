@@ -64,6 +64,10 @@ changed. Reusing it for different usage or metadata raises
 `IdempotencyConflictError`. A replay uses its original priced amount if the
 catalog or plan has changed.
 
+`catalog_cache_ttl_ms` controls automatic catalog refresh. Setting it to `0`
+disables automatic refresh; an explicitly invalidated catalog still reloads on
+the next refresh.
+
 The PostgreSQL store checks that the plan and catalog revision used to price a
 new request still match at commit time. If they change, the SDK refreshes the
 quote and retries once; a second change raises retryable `StaleQuoteError`.
@@ -126,6 +130,9 @@ follow the configured retention policy. When ClickHouse is enabled, those
 payloads and usage analytics are projected there instead. Operational AI
 telemetry—including prompts, completions, latency, retries, errors, and router
 decisions—belongs in OpenTelemetry/Langfuse.
+
+Configured low-balance thresholds fire when a committed debit crosses from
+above to at or below a threshold. A replay does not fire another notification.
 
 ## Leases
 

@@ -18,6 +18,7 @@ import type {
   SubscriptionEntitlementOutcome,
   CheckoutIntent,
   BillingTopupResult,
+  ListBillingInvoicesOptions,
 } from "../types/index.js";
 import { BillingStore } from "../billing-store.js";
 import type {
@@ -108,6 +109,7 @@ const CheckoutIntentRowSchema = z
     request_digest: z.instanceof(Uint8Array).refine((value) => value.byteLength === 32),
     status: z.enum(["open", "completed", "failed", "expired"]),
     provider_session_id: z.string().min(1).nullable(),
+    provider_customer_id: z.string().min(1).nullable(),
     checkout_url: z.string().min(1).nullable(),
     expires_at: z.union([z.string().datetime({ offset: true }), z.date()]),
   })
@@ -152,9 +154,16 @@ export interface PostgresBillingStoreOptions extends Omit<
   billingPayloadBackend?: "postgres" | "s3";
 }
 
+const transactionScope = Symbol("billing transaction scope");
+type ScopedBillingOptions = PostgresBillingStoreOptions & {
+  [transactionScope]?: { postgres: PostgresClient; query: QueryFn };
+};
+
 export class PostgresBillingStore extends BillingStore {
   readonly tenantId: string;
   private readonly postgres: PostgresClient;
+  private readonly scoped: boolean;
+  private readonly options: PostgresBillingStoreOptions;
   readonly providerEnvironment: ProviderEnvironment;
 
   private readonly queryFn: QueryFn;
@@ -173,6 +182,10 @@ export class PostgresBillingStore extends BillingStore {
 
   constructor(options: PostgresBillingStoreOptions) {
     super();
+    // SAFETY: Only this module can attach the private transaction scope symbol.
+    const scope = (options as ScopedBillingOptions)[transactionScope];
+    this.options = { ...options };
+    this.scoped = scope !== undefined;
     if (!z.object({}).safeParse(options).success) {
       throw new TypeError("PostgresBillingStore options are required");
     }
@@ -181,22 +194,24 @@ export class PostgresBillingStore extends BillingStore {
     }
     this.tenantId = normalizeTenantId(options.tenantId);
     this.providerEnvironment = normalizeProviderEnvironment(options.providerEnvironment);
-    this.postgres = new PostgresClient(options.postgres, {
-      tenantId: this.tenantId,
-      providerEnvironment: this.providerEnvironment,
-      poolConstructor: options.poolConstructor,
-      billingPayloadBackend: options.billingPayloadBackend,
-      connectionTimeoutMs: options.connectionTimeoutMs,
-      statementTimeoutMs: options.statementTimeoutMs,
-      idleTransactionTimeoutMs: options.idleTransactionTimeoutMs,
-      idleTimeoutMs: options.idleTimeoutMs,
-      maxConnections: options.maxConnections,
-      applicationName: options.applicationName,
-      onPoolError: options.onPoolError,
-      instrumentation: options.instrumentation,
-      closedError: () => new StoreClosedError("Billing store has been closed"),
-    });
-    this.queryFn = this.postgres.query;
+    this.postgres =
+      scope?.postgres ??
+      new PostgresClient(options.postgres, {
+        tenantId: this.tenantId,
+        providerEnvironment: this.providerEnvironment,
+        poolConstructor: options.poolConstructor,
+        billingPayloadBackend: options.billingPayloadBackend,
+        connectionTimeoutMs: options.connectionTimeoutMs,
+        statementTimeoutMs: options.statementTimeoutMs,
+        idleTransactionTimeoutMs: options.idleTransactionTimeoutMs,
+        idleTimeoutMs: options.idleTimeoutMs,
+        maxConnections: options.maxConnections,
+        applicationName: options.applicationName,
+        onPoolError: options.onPoolError,
+        instrumentation: options.instrumentation,
+        closedError: () => new StoreClosedError("Billing store has been closed"),
+      });
+    this.queryFn = scope?.query ?? this.postgres.query;
     this.billingOffer = new BillingOfferRepository(this.queryFn);
     this.billingTopup = new BillingTopupRepository(this.queryFn);
     this.billingCustomer = new BillingCustomerRepository(this.queryFn);
@@ -211,7 +226,43 @@ export class PostgresBillingStore extends BillingStore {
     this.billingSubscriptionChange = new BillingSubscriptionChangeRepository(this.queryFn);
   }
 
+  override async withBillingEventTransaction<T>(
+    action: (store: BillingStore) => Promise<T>,
+  ): Promise<T> {
+    if (this.scoped) throw new TypeError("Nested billing event transactions are not supported");
+    return this.postgres.withTransaction(async (transactionQuery) => {
+      let active = true;
+      const queryFn: QueryFn = (text, params) => {
+        if (!active) throw new StoreClosedError("Billing transaction has ended");
+        return transactionQuery(text, params);
+      };
+      const options: ScopedBillingOptions = {
+        ...this.options,
+        [transactionScope]: { postgres: this.postgres, query: queryFn },
+      };
+      const scoped = new PostgresBillingStore(options);
+      try {
+        return await action(scoped);
+      } finally {
+        active = false;
+      }
+    });
+  }
+
+  override async observeBillingInvoiceOutcome(
+    provider: string,
+    invoiceId: string,
+    outcome: "paid" | "failed",
+  ): Promise<boolean> {
+    const rows = await this.queryFn(
+      "SELECT bursar.observe_billing_invoice_outcome($1, $2, $3) AS accepted",
+      [provider, invoiceId, outcome],
+    );
+    return requireResultField(rows, "accepted", pgBoolean, "observeBillingInvoiceOutcome");
+  }
+
   async close(): Promise<void> {
+    if (this.scoped) throw new TypeError("Cannot close a scoped billing store");
     await this.postgres.close();
   }
 
@@ -222,7 +273,7 @@ export class PostgresBillingStore extends BillingStore {
     }
     const rows = await this.queryFn(
       `SELECT bursar.create_checkout_intent(
-         $1::uuid, $2, $3, $4, $5, decode($6, 'hex'), $7::timestamptz, NULL, NULL, $8, $9::uuid, $10::uuid
+         $1::uuid, $2, $3, $4, $5, decode($6, 'hex'), $7::timestamptz, NULL, NULL, $8, $9::uuid, $10::uuid, $11
        ) AS id`,
       [
         input.subjectId,
@@ -235,6 +286,7 @@ export class PostgresBillingStore extends BillingStore {
         input.region ?? null,
         input.expectedRevisionId ?? null,
         input.accountId ?? input.subjectId,
+        input.providerCustomerId ?? null,
       ],
     );
     const id = requireResultField(
@@ -255,8 +307,15 @@ export class PostgresBillingStore extends BillingStore {
 
   async updateCheckoutIntent(id: string, update: CheckoutIntentUpdate): Promise<void> {
     const rows = await this.queryFn(
-      `SELECT bursar.advance_checkout_intent($1::uuid, $2, $3, $4) AS advanced`,
-      [id, update.status ?? null, update.providerSessionId ?? null, update.checkoutUrl ?? null],
+      `SELECT bursar.advance_checkout_intent($1::uuid, $2, $3, $4, $5, $6::uuid) AS advanced`,
+      [
+        id,
+        update.status ?? null,
+        update.providerSessionId ?? null,
+        update.checkoutUrl ?? null,
+        update.expectedOwner?.provider ?? null,
+        update.expectedOwner?.accountId ?? null,
+      ],
     );
     if (
       !requireResultField(rows, "advanced", pgBoolean, "PostgresBillingStore.updateCheckoutIntent")
@@ -317,6 +376,7 @@ export class PostgresBillingStore extends BillingStore {
           request_digest: row.request_digest,
           status: row.status,
           provider_session_id: row.provider_session_id,
+          provider_customer_id: row.provider_customer_id,
           checkout_url: row.checkout_url,
           expires_at: row.expires_at,
         },
@@ -335,6 +395,7 @@ export class PostgresBillingStore extends BillingStore {
       requestDigest: Buffer.from(row.request_digest).toString("hex"),
       status: row.status,
       providerSessionId: row.provider_session_id,
+      providerCustomerId: row.provider_customer_id,
       checkoutUrl: row.checkout_url,
       expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at,
     };
@@ -365,7 +426,11 @@ export class PostgresBillingStore extends BillingStore {
     provider: string,
     productId?: string | null,
     priceId?: string | null,
-    checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
+    checkout?: {
+      accountId: string;
+      intentId: string;
+      lookupKey?: string | null;
+    },
   ): Promise<BillingOfferResult | null> {
     const r = await this.billingOffer.resolveByPrice(
       provider,
@@ -491,6 +556,14 @@ export class PostgresBillingStore extends BillingStore {
     return this.billingSubscriptionChange.create(subscription.id, input);
   }
 
+  async findBillingSubscriptionChange(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null> {
+    return this.billingSubscriptionChange.find(provider, subscriptionId, operationKey);
+  }
+
   async getOpenBillingSubscriptionChange(
     provider: string,
     providerSubscriptionId: string,
@@ -585,6 +658,7 @@ export class PostgresBillingStore extends BillingStore {
       creditsPerUnit: r.credits_per_unit,
       depositTo: r.bucket_key,
       amountMinor: r.amount_minor,
+      taxBehavior: r.tax_behavior,
       currency: r.currency,
       minQuantity: r.min_quantity,
       maxQuantity: r.max_quantity,
@@ -602,6 +676,7 @@ export class PostgresBillingStore extends BillingStore {
     subjectId?: string | null,
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
+    billingEventId?: string | null,
   ): Promise<BillingTopupResult | null> {
     const r = await this.billingTopup.resolveByPrice(
       provider,
@@ -611,6 +686,7 @@ export class PostgresBillingStore extends BillingStore {
       subjectId,
       providerPaymentId,
       rechargeAttemptId,
+      billingEventId,
     );
     return this.rowToTopup(r);
   }
@@ -623,37 +699,8 @@ export class PostgresBillingStore extends BillingStore {
     return this.rowToTopup(r);
   }
 
-  async computeTopupCredits(
-    amountMinor: number,
-    topupConfig: BillingTopupResult,
-  ): Promise<Decimal> {
-    if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) {
-      throw new TypeError("amountMinor must be a non-negative safe integer");
-    }
-    const unitAmount = topupConfig.amountMinor;
-    if (unitAmount <= 0 || amountMinor % unitAmount !== 0) return new PricingDecimal(0);
-    const quantity = amountMinor / unitAmount;
-    if (quantity < topupConfig.minQuantity || quantity > topupConfig.maxQuantity) {
-      return new PricingDecimal(0);
-    }
-    return topupConfig.creditsPerUnit.mul(quantity);
-  }
-
   async upsertBillingPayment(options: BillingPaymentUpsert): Promise<string> {
-    return this.billingPayment.upsert(
-      options.provider,
-      options.providerPaymentId,
-      options.providerInvoiceId ?? null,
-      options.userId,
-      options.amountMinor,
-      options.taxMinor,
-      options.currency,
-      options.purpose,
-      options.metadata ? JSON.stringify(options.metadata) : null,
-      options.status,
-      options.providerUpdatedAt,
-      options.topupId ?? null,
-    );
+    return this.billingPayment.upsert(options);
   }
 
   async createBillingCreditGrant(input: BillingCreditGrantCreate): Promise<string> {
@@ -756,8 +803,12 @@ export class PostgresBillingStore extends BillingStore {
     );
   }
 
-  async listBillingInvoices(userId: string) {
-    return this.billingInvoice.listForUser(userId);
+  async listBillingInvoices(userId: string, options?: ListBillingInvoicesOptions) {
+    return this.billingInvoice.listForUser(userId, options);
+  }
+
+  async hasBillingInvoice(userId: string, provider: string, providerInvoiceId: string) {
+    return this.billingInvoice.hasForUser(userId, provider, providerInvoiceId);
   }
 
   async upsertBillingDispute(options: BillingDisputeUpsert): Promise<void> {
@@ -848,7 +899,10 @@ export class PostgresBillingStore extends BillingStore {
     };
   }
 
-  async getActiveCatalogRevision(): Promise<{ id: string; config: JsonObject } | null> {
+  async getActiveCatalogRevision(): Promise<{
+    id: string;
+    config: JsonObject;
+  } | null> {
     const rows = await this.queryFn("SELECT * FROM bursar.active_catalog_revision()", []);
     const row = optionalRecordRow(rows, "PostgresBillingStore.getActiveCatalogRevision");
     if (row === null) return null;
@@ -914,7 +968,7 @@ export class PostgresBillingStore extends BillingStore {
 
   async updateAutoRechargeAttemptByProviderPayment(
     input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<void> {
+  ): Promise<boolean> {
     return this.billingAutoRecharge.updateAttemptByProviderPayment(input);
   }
 

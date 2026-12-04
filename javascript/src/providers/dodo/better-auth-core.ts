@@ -10,7 +10,10 @@ export type DodoBetterAuthWebhookPayload = Parameters<OfficialOnPayload>[0];
 export interface DodoBetterAuthWebhookAdapterConfig {
   webhookKey: string;
   eventHandlers?: Omit<OfficialWebhookConfig, "webhookKey" | "onPayload">;
-  onPayload(payload: DodoBetterAuthWebhookPayload): Promise<void>;
+  onPayload(
+    payload: DodoBetterAuthWebhookPayload,
+    verifiedPayload?: DodoBetterAuthWebhookPayload,
+  ): Promise<void>;
 }
 
 export type DodoBetterAuthWebhookAdapter = (
@@ -33,8 +36,8 @@ export function dodoBetterAuthWebhooksCore(options: DodoBetterAuthWebhookCoreOpt
   return adapter({
     webhookKey,
     eventHandlers,
-    onPayload: async (payload) => {
-      const result = await processPayload(payload);
+    onPayload: async (payload, verifiedPayload) => {
+      const result = await processPayload(verifiedPayload ?? payload);
       await onProcessed?.(result, payload);
     },
   });

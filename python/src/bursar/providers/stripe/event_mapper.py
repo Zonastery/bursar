@@ -183,14 +183,14 @@ def _invoice_metadata(invoice: Any) -> dict[str, str]:
     }
 
 
-def _invoice_payment_id(invoice: Any) -> str:
+def _invoice_payment_id(invoice: Any) -> str | None:
     payments = _value(_value(invoice, "payments", {}), "data", []) or []
     for invoice_payment in payments:
         payment = _value(invoice_payment, "payment", {}) or {}
         payment_intent_id = _expandable_id(_value(payment, "payment_intent"))
         if payment_intent_id:
             return payment_intent_id
-    return require_provider_string(_value(invoice, "id"), "Stripe invoice.id")
+    return None
 
 
 def _invoice_tax_minor(invoice: Any) -> int:
@@ -500,27 +500,42 @@ async def _handle_invoice_payment_failed(
     sub = await stripe.v1.subscriptions.retrieve_async(subscription_id)
     metadata = {**_metadata(_value(sub, "metadata")), **event_metadata, **_invoice_metadata(data)}
     customer_id = _expandable_id(_value(data, "customer"))
+    payment_id = _invoice_payment_id(data)
+    missing = object()
+    billing_reason = _value(data, "billing_reason", missing)
+    cycle_payment = (
+        None if billing_reason is missing else billing_reason in ("subscription_create", "subscription_cycle")
+    )
     call_billing_event_sink(
         sink,
         BillingEvent(
             provider="stripe",
             event_id=event_id,
-            event_type=BillingEventType.payment_failed,
+            event_type=BillingEventType.payment_failed if payment_id else BillingEventType.invoice_payment_failed,
             occurred_at=occurred_at,
             account_id=account_id
             or metadata.get("bursar_account_id")
             or _metadata(_value(sub, "metadata")).get("bursar_account_id"),
             customer=(BillingCustomerInfo(provider_customer_id=customer_id) if customer_id else None),
-            subscription=_subscription_info(sub),
+            subscription=_subscription_info(sub).model_copy(update={"cycle_payment": cycle_payment}),
+            invoice=BillingInvoiceInfo(
+                provider_invoice_id=require_provider_string(_value(data, "id"), "Stripe invoice.id"),
+                status="open",
+                amount_paid_minor=require_minor_units(_value(data, "amount_paid"), "Stripe invoice.amount_paid"),
+                amount_due_minor=require_minor_units(_value(data, "amount_due"), "Stripe invoice.amount_due"),
+                currency=require_currency(_value(data, "currency"), "Stripe invoice.currency"),
+            ),
             payment=BillingPaymentInfo(
-                provider_payment_id=_invoice_payment_id(data),
+                provider_payment_id=payment_id,
                 amount_minor=require_minor_units(_value(data, "subtotal"), "Stripe invoice.subtotal"),
                 tax_minor=_invoice_tax_minor(data),
                 currency=require_currency(_value(data, "currency"), "Stripe invoice.currency"),
                 purpose="subscription",
                 status="failed",
                 refs=_subscription_refs(sub),
-            ),
+            )
+            if payment_id
+            else None,
             metadata=metadata,
         ),
     )

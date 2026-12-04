@@ -68,7 +68,7 @@ export function normalizeValidatedConfig(
         if (!object(operations))
           throw new ConfigError(`pricing.rate_cards.${cardKey}.operations must be an object`);
         for (const [key, value] of Object.entries(shorthand)) {
-          if (key in operations)
+          if (Object.hasOwn(operations, key))
             throw new ConfigError(
               `pricing.operations.${key}.charge conflicts with pricing.rate_cards.${cardKey}.operations.${key}`,
             );

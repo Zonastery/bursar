@@ -3,6 +3,7 @@ import { PricingDecimal } from "../src/pricing-decimal.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { CreditsService } from "../src/credits/service.js";
+import { CreditEventEmitter } from "../src/credits/events.js";
 import type { CreditStore } from "../src/credits/store.js";
 import type { PricingEngine } from "../src/engine.js";
 import type { DeductionResult, LeaseResult } from "../src/credits/types/index.js";
@@ -64,6 +65,65 @@ function testPricingEngine<TEngine>(engine: TEngine): PricingEngine {
 }
 
 describe("credit lease workflow", () => {
+  it("signals raw, team, and net usage crossings from their committed balances", async () => {
+    const onTrigger = vi.fn();
+    const store = testCreditStore({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+      addCredits: vi.fn().mockResolvedValue({
+        entryId: "entry",
+        amount: new Decimal(-2),
+        newBalance: new Decimal(9),
+        idempotent: false,
+      }),
+      deductTeam: vi.fn().mockResolvedValue({
+        error: null,
+        amount: new Decimal(2),
+        teamBalanceAfter: new Decimal(9),
+        idempotent: false,
+      }),
+      deductWithAllowance: vi.fn().mockResolvedValue(
+        deductionResult({
+          amount: new Decimal(2),
+          allowanceConsumed: new Decimal(3),
+          balanceAfter: new Decimal(9),
+        }),
+      ),
+    });
+    const engine = testPricingEngine({
+      calculate: vi.fn().mockReturnValue({ total: new Decimal(5) }),
+    });
+    const service = new CreditsService(store, engine, null, {
+      lowBalance: { thresholds: ["10"], onTrigger },
+    });
+    await service.deductCredits("user", "2", { idempotencyKey: "raw" });
+    await service.deductTeam("team", "user", { operation: "usage" }, { idempotencyKey: "team" });
+    await service.deduct("user", { operation: "usage" }, { idempotencyKey: "usage" });
+    expect(onTrigger).toHaveBeenCalledTimes(3);
+    expect(onTrigger.mock.calls[1]?.[0].data.teamId).toBe("team");
+  });
+
+  it("only loads quota notifications when an emitter is configured", async () => {
+    const listQuotaEvents = vi.fn().mockResolvedValue([]);
+    const store = testCreditStore({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+      createLease: vi.fn().mockResolvedValue(leaseResult()),
+      deductWithAllowance: vi.fn().mockResolvedValue(deductionResult()),
+      listQuotaEvents,
+    });
+    const engine = testPricingEngine({
+      calculate: vi.fn().mockReturnValue({ total: new Decimal(1) }),
+    });
+    const withoutEmitter = new CreditsService(store, engine);
+    await withoutEmitter.reserve("user-1", new Decimal(1), { idempotencyKey: "reserve" });
+    await withoutEmitter.deduct("user-1", { operation: "usage" }, { idempotencyKey: "charge" });
+    expect(listQuotaEvents).not.toHaveBeenCalled();
+
+    const withEmitter = new CreditsService(store, engine, new CreditEventEmitter());
+    await withEmitter.reserve("user-1", new Decimal(1), { idempotencyKey: "reserve" });
+    await withEmitter.deduct("user-1", { operation: "usage" }, { idempotencyKey: "charge" });
+    expect(listQuotaEvents).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["deduct", "reserve", "recordUsage", "deductTeam"] as const)(
     "maps %s idempotency conflicts to a public conflict error",
     async (method) => {
@@ -131,7 +191,12 @@ describe("credit lease workflow", () => {
   });
 
   it("canonicalizes team pricing metadata without losing exact measures or dimension types", async () => {
-    const deductTeam = vi.fn().mockResolvedValue({ error: null });
+    const deductTeam = vi.fn().mockResolvedValue({
+      error: null,
+      amount: new Decimal(0),
+      teamBalanceAfter: new Decimal(0),
+      idempotent: false,
+    });
     const service = new CreditsService(
       testCreditStore({
         getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
@@ -322,6 +387,20 @@ describe("credit lease workflow", () => {
     } finally {
       Decimal.set({ minE, maxE });
     }
+  });
+
+  it("accepts signed zero for a zero-cost reservation", async () => {
+    const createLease = vi.fn().mockResolvedValue(leaseResult());
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+      createLease,
+      listQuotaEvents: vi.fn().mockResolvedValue([]),
+    });
+    await service.reserve("user-1", "-0", { idempotencyKey: "negative-zero" });
+    expect(createLease.mock.calls[0]?.[1].isZero()).toBe(true);
+    await expect(
+      service.reserve("user-1", "-0.0000001", { idempotencyKey: "negative" }),
+    ).rejects.toThrow(/non-negative/);
   });
 
   it("derives overdraft policy from the preset when the user has no plan", async () => {

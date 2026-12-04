@@ -91,6 +91,12 @@ type S3BillingArchive struct {
 	factory    ClientFactory
 	ownsClient bool
 	putObject  PutObjectOptions
+	lifecycle  sync.Mutex
+	closed     bool
+	inFlight   int
+	drained    chan struct{}
+	closeDone  chan struct{}
+	closeErr   error
 	mu         sync.Mutex
 	client     Client
 }
@@ -180,6 +186,24 @@ func (a *S3BillingArchive) Archive(ctx context.Context, event bursar.BillingEven
 	if a == nil {
 		return bursar.BillingPayloadArchiveResult{}, errors.New("S3 billing archive is not initialized")
 	}
+	a.lifecycle.Lock()
+	if a.closed {
+		a.lifecycle.Unlock()
+		return bursar.BillingPayloadArchiveResult{}, errors.New("S3 billing archive is closed")
+	}
+	if a.inFlight == 0 {
+		a.drained = make(chan struct{})
+	}
+	a.inFlight++
+	a.lifecycle.Unlock()
+	defer func() {
+		a.lifecycle.Lock()
+		a.inFlight--
+		if a.inFlight == 0 {
+			close(a.drained)
+		}
+		a.lifecycle.Unlock()
+	}()
 	if err := ctx.Err(); err != nil {
 		return bursar.BillingPayloadArchiveResult{}, err
 	}
@@ -269,10 +293,43 @@ func (a *S3BillingArchive) Archive(ctx context.Context, event bursar.BillingEven
 
 // Start keeps client creation lazy; it exists so the archive can participate in
 // BursarRuntime ownership when desired.
-func (*S3BillingArchive) Start(ctx context.Context) error { return ctx.Err() }
+func (a *S3BillingArchive) Start(ctx context.Context) error {
+	if a == nil {
+		return ctx.Err()
+	}
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closed {
+		return errors.New("S3 billing archive is closed")
+	}
+	return ctx.Err()
+}
 
-// Flush is a no-op because PutObject completes before Archive returns.
-func (*S3BillingArchive) Flush(ctx context.Context) error { return ctx.Err() }
+// Flush waits for writes already in progress.
+func (a *S3BillingArchive) Flush(ctx context.Context) error {
+	if a == nil {
+		return ctx.Err()
+	}
+	a.lifecycle.Lock()
+	if a.closed {
+		a.lifecycle.Unlock()
+		return errors.New("S3 billing archive is closed")
+	}
+	var drained <-chan struct{}
+	if a.inFlight > 0 {
+		drained = a.drained
+	}
+	a.lifecycle.Unlock()
+	if drained == nil {
+		return ctx.Err()
+	}
+	select {
+	case <-drained:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // Close releases an owned custom client when it exposes Close() error. The AWS
 // SDK's standard S3 client has no close requirement.
@@ -283,17 +340,42 @@ func (a *S3BillingArchive) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	a.mu.Lock()
-	client := a.client
-	a.client = nil
-	a.mu.Unlock()
-	if !a.ownsClient || client == nil {
-		return nil
+	a.lifecycle.Lock()
+	if !a.closed {
+		a.closed = true
+		a.closeDone = make(chan struct{})
+		var drained <-chan struct{}
+		if a.inFlight > 0 {
+			drained = a.drained
+		}
+		go func() {
+			if drained != nil {
+				<-drained
+			}
+			a.mu.Lock()
+			client := a.client
+			a.client = nil
+			a.mu.Unlock()
+			var closeErr error
+			if closer, ok := client.(interface{ Close() error }); a.ownsClient && ok {
+				closeErr = closer.Close()
+			}
+			a.lifecycle.Lock()
+			a.closeErr = closeErr
+			close(a.closeDone)
+			a.lifecycle.Unlock()
+		}()
 	}
-	if closer, ok := client.(interface{ Close() error }); ok {
-		return closer.Close()
+	done := a.closeDone
+	a.lifecycle.Unlock()
+	select {
+	case <-done:
+		a.lifecycle.Lock()
+		defer a.lifecycle.Unlock()
+		return a.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 func (a *S3BillingArchive) getClient(ctx context.Context) (Client, error) {

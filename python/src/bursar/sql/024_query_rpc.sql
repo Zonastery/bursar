@@ -502,25 +502,33 @@ BEGIN
 END
 $$;
 
--- Aggregate charged usage by subject for the current tenant and half-open interval.
+-- Aggregate charged usage with an optional bound applied in PostgreSQL.
 CREATE FUNCTION bursar.spend_by_user(
     p_start timestamptz,
-    p_end timestamptz
+    p_end timestamptz,
+    p_limit integer
 )
-RETURNS TABLE (
-    subject_id uuid,
-    total_spend numeric,
-    charge_count bigint
-)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
-    SELECT
-        account.subject_id,
-        sum(usage.charged),
-        sum(usage.charge_count)::bigint
+RETURNS TABLE (subject_id uuid, total_spend numeric, charge_count bigint)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+BEGIN
+    IF p_limit IS NOT NULL AND (p_limit < 1 OR p_limit > 10000) THEN
+        RAISE EXCEPTION 'limit must be between 1 and 10000' USING ERRCODE = '22023';
+    END IF;
+    RETURN QUERY
+    SELECT account.subject_id, sum(usage.charged), sum(usage.charge_count)::bigint
     FROM bursar.usage_analytics_slice(p_start, p_end) AS usage
     JOIN bursar.credit_accounts AS account ON account.id = usage.account_id
     GROUP BY account.subject_id
-    ORDER BY sum(usage.charged) DESC
+    ORDER BY sum(usage.charged) DESC, account.subject_id
+    LIMIT p_limit;
+END
+$$;
+
+-- Preserve the unbounded two-argument RPC used by existing clients.
+CREATE FUNCTION bursar.spend_by_user(p_start timestamptz, p_end timestamptz)
+RETURNS TABLE (subject_id uuid, total_spend numeric, charge_count bigint)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+    SELECT * FROM bursar.spend_by_user(p_start, p_end, NULL::integer)
 $$;
 
 -- Aggregate charged usage by model for the current tenant and half-open interval.
@@ -540,7 +548,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
         sum(charge_count)::bigint
     FROM bursar.usage_analytics_slice(p_start, p_end)
     GROUP BY COALESCE(model, 'unknown')
-    ORDER BY sum(charged) DESC
+    ORDER BY sum(charged) DESC, COALESCE(model, 'unknown')
 $$;
 
 -- Aggregate exact charged usage into UTC calendar days for the current tenant.
@@ -836,7 +844,8 @@ $$;
 CREATE FUNCTION bursar.resolve_purchase_catalog_topup(
     p_subject_id uuid, p_provider text, p_payment_id text,
     p_lookup_type text, p_lookup_value text, p_intent_id uuid DEFAULT NULL,
-    p_attempt_id uuid DEFAULT NULL
+    p_attempt_id uuid DEFAULT NULL,
+    p_billing_event_id uuid DEFAULT NULL
 ) RETURNS SETOF bursar.catalog_topups
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE v_topup uuid; v_intent_revision uuid; v_intent_key text; v_attempt_topup uuid;
@@ -850,8 +859,12 @@ BEGIN
    FROM bursar.billing_auto_recharge_attempts AS attempt
    WHERE attempt.id = p_attempt_id AND attempt.subject_id = p_subject_id
      AND attempt.provider = p_provider
-     AND attempt.provider_environment = bursar.current_provider_environment();
-   IF NOT FOUND OR (v_topup IS NOT NULL AND v_topup <> v_attempt_topup)
+     AND attempt.provider_environment = bursar.current_provider_environment()
+     AND attempt.provider_attempt_id = p_payment_id;
+   -- Metadata alone is not payment proof. Retry after the provider response
+   -- or verified operator reconciliation binds the payment to this attempt.
+   IF NOT FOUND THEN RETURN; END IF;
+   IF v_topup IS NOT NULL AND v_topup <> v_attempt_topup
      THEN RAISE EXCEPTION 'invalid recharge attempt' USING ERRCODE='22023'; END IF;
    v_topup := v_attempt_topup;
  END IF;
@@ -862,6 +875,21 @@ BEGIN
      AND intent.provider = p_provider AND intent.checkout_kind = 'credit_topup'
      AND intent.provider_environment = bursar.current_provider_environment();
    IF NOT FOUND THEN RAISE EXCEPTION 'invalid checkout intent' USING ERRCODE='22023'; END IF;
+ END IF;
+ IF v_topup IS NULL AND p_intent_id IS NULL AND p_attempt_id IS NULL
+    AND p_billing_event_id IS NOT NULL THEN
+   SELECT event.resolved_topup_id INTO v_topup
+   FROM bursar.billing_events AS event
+   WHERE event.tenant_id = bursar.require_tenant_id()
+     AND event.id = p_billing_event_id
+     AND event.provider = p_provider
+     AND event.provider_environment = bursar.current_provider_environment()
+     AND event.event_type = 'payment.succeeded'
+     AND event.status = 'processing'
+     AND event.claim_expires_at > clock_timestamp()
+     AND (event.subject_id IS NULL OR event.subject_id = p_subject_id)
+     AND event.settlement_reference = 'payment:' || p_payment_id;
+   IF NOT FOUND THEN RAISE EXCEPTION 'invalid purchase event' USING ERRCODE='22023'; END IF;
  END IF;
  RETURN QUERY
  SELECT topup.* FROM bursar.catalog_topups AS topup
@@ -1729,6 +1757,30 @@ AS $$
     LIMIT 1
 $$;
 
+-- Find a transition by provider subscription and operation key.
+CREATE FUNCTION bursar.find_billing_subscription_change(
+    p_provider text,
+    p_provider_subscription_id text,
+    p_idempotency_key text
+)
+RETURNS SETOF bursar.billing_subscription_changes
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+    SELECT change.*
+    FROM bursar.billing_subscription_changes AS change
+    JOIN bursar.billing_subscriptions AS subscription
+      ON subscription.id = change.subscription_id
+    WHERE subscription.provider = p_provider
+      AND subscription.provider_subscription_id = p_provider_subscription_id
+      AND subscription.provider_environment = bursar.current_provider_environment()
+      AND change.idempotency_key = p_idempotency_key
+    ORDER BY change.created_at DESC
+    LIMIT 1
+$$;
+
 -- Fetch one tenant-owned subscription transition by internal identity.
 CREATE FUNCTION bursar.get_billing_subscription_change(
     p_change_id bigint
@@ -1759,6 +1811,20 @@ AS $$
     WHERE payment_id = p_payment_id
     ORDER BY created_at, id
     LIMIT 1
+$$;
+
+-- Test ownership without reading or exposing another subject's invoices.
+CREATE FUNCTION bursar.has_billing_invoice(
+    p_subject_id uuid, p_provider text, p_provider_invoice_id text
+)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM bursar.billing_invoices AS invoice
+        WHERE invoice.subject_id = p_subject_id
+          AND invoice.provider_environment = bursar.current_provider_environment()
+          AND invoice.provider = p_provider
+          AND invoice.provider_invoice_id = p_provider_invoice_id
+    )
 $$;
 
 -- Page one subject's environment-scoped invoices by stable sort-time/ID cursor.

@@ -17,7 +17,7 @@ import { isAmount, rejectNativeCreditAmount, toDecimal } from "./amount.js";
 
 function toNonNegativeAmount(value: ExactAmount): Decimal {
   const amount = toDecimal(value);
-  if (!amount.isFinite() || amount.isNegative()) {
+  if (!amount.isFinite() || amount.lt(0)) {
     throw new RangeError("amount must be finite and non-negative");
   }
   return amount;
@@ -27,8 +27,11 @@ function toNonNegativeAmount(value: ExactAmount): Decimal {
 export class CatalogRuntime {
   private engine: PricingEngine | null;
   private generation = 0;
+  private invalidated = false;
   private readonly cache: LRUCache<string, PricingEngine>;
-  private readonly versionEngines = new Map<number, PricingEngine>();
+  private readonly versionEngines = new LRUCache<number, PricingEngine>({
+    max: 100,
+  });
   private readonly engineVersions = new WeakMap<PricingEngine, number>();
 
   constructor(
@@ -53,6 +56,7 @@ export class CatalogRuntime {
         // Calling cache.set() from inside fetchMethod aborts the in-flight
         // refresh with a "replaced" error.
         this.engine = engine;
+        this.invalidated = false;
         this.versionEngines.clear();
         return engine;
       },
@@ -90,11 +94,13 @@ export class CatalogRuntime {
   }
 
   async refreshIfStale(): Promise<void> {
-    if (this.cacheTtlMs === 0) return;
+    if (this.cacheTtlMs === 0 && !this.invalidated) return;
     await this.cache.fetch("catalog");
   }
 
   invalidate(): void {
+    this.generation++;
+    this.invalidated = true;
     this.cache.delete("catalog");
   }
 
@@ -202,14 +208,13 @@ export class CatalogRuntime {
   private setEngine(engine: PricingEngine): void {
     this.generation++;
     this.engine = engine;
+    this.invalidated = false;
     this.versionEngines.clear();
     this.cache.set("catalog", engine);
   }
 
   async engineForPlan(plan: GetUserPlanResult | null): Promise<PricingEngine> {
-    if (plan == null) return this.requireEngine();
-
-    const catalogVersion = plan.catalogVersion ?? null;
+    const catalogVersion = plan?.catalogVersion ?? null;
     if (catalogVersion == null) {
       await this.refreshIfStale();
       return this.requireEngine();

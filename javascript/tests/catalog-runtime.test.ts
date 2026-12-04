@@ -61,6 +61,76 @@ function testStore(value: Partial<CreditStore>): CreditStore {
 }
 
 describe("CatalogRuntime lease pricing", () => {
+  it("waits for invalidated active pricing when there is no plan", async () => {
+    const singleCardConfig = {
+      ...CONFIG,
+      pricing: { ...CONFIG.pricing, rate_cards: { captured: CONFIG.pricing.rate_cards.captured } },
+    };
+    const response = Promise.withResolvers<{
+      id: string;
+      version: number;
+      config: typeof singleCardConfig;
+    }>();
+    const runtime = new CatalogRuntime(
+      testStore({ getActiveCatalog: vi.fn(() => response.promise) }),
+      PricingEngine.fromDict(singleCardConfig),
+      noopLogger,
+      0,
+    );
+    runtime.invalidate();
+    let settled = false;
+    const quote = runtime
+      .costOf({ operation: "completion", measures: { tokens: 1 } })
+      .then((value) => {
+        settled = true;
+        return value;
+      });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    response.resolve({ id: "revision-2", version: 2, config: singleCardConfig });
+    await expect(quote).resolves.toMatchObject({ catalogVersion: 2 });
+    expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
+  });
+
+  it("refreshes explicitly invalidated catalogs even when automatic refresh is disabled", async () => {
+    const getActiveCatalog = vi
+      .fn()
+      .mockResolvedValue({ id: "revision-2", version: 2, config: CONFIG });
+    const runtime = new CatalogRuntime(
+      testStore({ getActiveCatalog }),
+      PricingEngine.fromDict(CONFIG),
+      noopLogger,
+      0,
+    );
+    await runtime.refreshIfStale();
+    expect(getActiveCatalog).not.toHaveBeenCalled();
+    runtime.invalidate();
+    await runtime.refreshIfStale();
+    expect(getActiveCatalog).toHaveBeenCalledOnce();
+    expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
+  });
+
+  it("prevents a refresh started before invalidation from installing stale pricing", async () => {
+    const oldRead = Promise.withResolvers<{
+      id: string;
+      version: number;
+      config: typeof CONFIG;
+    }>();
+    const getActiveCatalog = vi
+      .fn()
+      .mockReturnValueOnce(oldRead.promise)
+      .mockResolvedValueOnce({ id: "revision-2", version: 2, config: CONFIG });
+    const runtime = new CatalogRuntime(testStore({ getActiveCatalog }), null, noopLogger, 0);
+    runtime.invalidate();
+    const oldRefresh = runtime.refreshIfStale();
+    const oldOutcome = oldRefresh.catch((error: unknown) => error);
+    runtime.invalidate();
+    await runtime.refreshIfStale();
+    oldRead.resolve({ id: "revision-1", version: 1, config: CONFIG });
+    expect(await oldOutcome).toBeInstanceOf(Error);
+    expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
+  });
+
   it("retries a confirmed stale quote only once, even with cache TTL zero", async () => {
     const runtime = new CatalogRuntime(
       testStore({}),
@@ -165,7 +235,11 @@ describe("CatalogRuntime lease pricing", () => {
       const getActiveCatalog = vi
         .fn()
         .mockImplementationOnce(() => oldRead.promise)
-        .mockResolvedValueOnce({ id: "revision-2", version: 2, config: CONFIG });
+        .mockResolvedValueOnce({
+          id: "revision-2",
+          version: 2,
+          config: CONFIG,
+        });
       const runtime = new CatalogRuntime(
         testStore({
           getActiveCatalog,
@@ -204,7 +278,11 @@ describe("CatalogRuntime lease pricing", () => {
           entered.resolve();
           return oldRead.promise;
         })
-        .mockResolvedValueOnce({ id: "revision-3", version: 3, config: CONFIG });
+        .mockResolvedValueOnce({
+          id: "revision-3",
+          version: 3,
+          config: CONFIG,
+        });
       const runtime = new CatalogRuntime(
         testStore({
           getActiveCatalog,

@@ -402,6 +402,13 @@ CREATE INDEX active_leases_idx
 ON bursar.credit_leases (account_id, expires_at)
 WHERE status = 'active';
 
+-- The tenant-scoped expiry worker has no account filter and claims the oldest
+-- due leases first. Keep its bounded scan independent of other tenants and
+-- already-terminal leases.
+CREATE INDEX active_lease_expiry_worker_idx
+ON bursar.credit_leases (tenant_id, expires_at, id)
+WHERE status = 'active';
+
 CREATE INDEX active_operation_leases_idx
 ON bursar.credit_leases (account_id, operation, expires_at)
 WHERE status = 'active';
@@ -540,6 +547,13 @@ WHERE status IN ('processing', 'failed');
 CREATE INDEX billing_events_subject_idx
 ON bursar.billing_events (subject_id, created_at DESC)
 WHERE subject_id IS NOT null;
+
+-- Reuse the first catalog pin across deliveries for one provider payment.
+CREATE INDEX billing_events_topup_claim_idx
+ON bursar.billing_events (
+    tenant_id, provider, provider_environment, settlement_reference, created_at, id
+)
+WHERE event_type = 'payment.succeeded' AND resolved_topup_id IS NOT null;
 
 CREATE INDEX billing_event_payload_event_idx
 ON bursar.billing_event_payloads (event_id, received_at);
@@ -775,6 +789,16 @@ CREATE INDEX billing_event_payloads_tenant_id_event_id_received_at_idx
 ON ONLY bursar.billing_event_payloads (tenant_id, event_id, received_at);
 CREATE INDEX billing_events_tenant_id_subject_id_idx
 ON bursar.billing_events (tenant_id, subject_id);
+
+CREATE INDEX billing_events_tenant_resolved_topup_idx
+ON bursar.billing_events (tenant_id, resolved_topup_id);
+
+CREATE UNIQUE INDEX billing_events_dodo_precise_identity_idx
+ON bursar.billing_events (tenant_id, provider_environment, dodo_precise_identity text_pattern_ops)
+WHERE dodo_precise_identity IS NOT null;
+CREATE INDEX billing_events_dodo_legacy_id_idx
+ON bursar.billing_events (tenant_id, provider_environment, provider_event_id text_pattern_ops)
+WHERE provider = 'dodo';
 CREATE INDEX billing_invoices_tenant_id_subject_id_idx
 ON bursar.billing_invoices (tenant_id, subject_id);
 CREATE INDEX billing_invoices_tenant_id_subscription_id_subject_id__b9d1bc23

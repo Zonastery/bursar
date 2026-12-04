@@ -11,6 +11,8 @@ import type {
   BillingEventResult,
   BillingInvoiceInfo,
   BillingInvoiceRecord,
+  BillingInvoicePage,
+  ListBillingInvoicesOptions,
   BillingOfferResult,
   BillingPaymentInfo,
   BillingPreferences,
@@ -31,6 +33,7 @@ export interface CheckoutIntentCreate {
   productKey: string;
   region?: string;
   requestDigest: string;
+  providerCustomerId?: string | null;
   expiresAt: string;
   expectedRevisionId?: string;
 }
@@ -39,6 +42,8 @@ export interface CheckoutIntentUpdate {
   status?: "open" | "completed" | "failed" | "expired";
   providerSessionId?: string | null;
   checkoutUrl?: string | null;
+  /** Bind a webhook transition to the provider and financial account. */
+  expectedOwner?: { provider: string; accountId: string };
 }
 
 export interface BillingSubscriptionChangeUpdate {
@@ -57,6 +62,7 @@ export interface BillingSubscriptionConflictCreate {
 }
 
 export interface BillingPaymentUpsert {
+  billingEventId?: string | null;
   provider: string;
   providerPaymentId: string;
   providerInvoiceId?: string | null;
@@ -138,6 +144,8 @@ export interface AutoRechargeAttemptUpdate {
 export interface AutoRechargeProviderPaymentUpdate {
   provider: string;
   providerPaymentId: string;
+  expectedAttemptId?: string;
+  expectedUserId?: string;
   state: BillingAutoRechargeAttemptState;
   failureCode?: string | null;
   failureMessage?: string | null;
@@ -165,13 +173,36 @@ export interface BillingCapability extends BillingEventSink {
   getBlockingSubscription(userId: string): Promise<BillingSubscriptionState | null>;
   getUserPreferences(userId: string): Promise<BillingPreferences | null>;
   getActiveCatalogDocument(): Promise<JsonObject | null>;
-  getActiveCatalogRevision(): Promise<{ id: string; config: JsonObject } | null>;
+  getActiveCatalogRevision(): Promise<{
+    id: string;
+    config: JsonObject;
+  } | null>;
   listCancellableProviderSubscriptionIds(userId: string): Promise<string[]>;
   listCancellableSubscriptions(userId: string): Promise<BillingSubscriptionState[]>;
-  listBillingInvoices(userId: string): Promise<BillingInvoiceRecord[]>;
+  listBillingInvoices(
+    userId: string,
+    options?: ListBillingInvoicesOptions,
+  ): Promise<BillingInvoicePage>;
+  hasBillingInvoice(userId: string, provider: string, providerInvoiceId: string): Promise<boolean>;
+  getOwnedBillingPaymentDocument(
+    userId: string,
+    provider: string,
+    providerPaymentId: string,
+    providerDocumentId: string,
+    options?: { requireInvoiceLink?: boolean },
+  ): Promise<{
+    providerPaymentId: string;
+    providerInvoiceId: string | null;
+  } | null>;
   createBillingSubscriptionChange(
     input: BillingSubscriptionChangeInput,
   ): Promise<BillingSubscriptionChange>;
+  findBillingSubscriptionChange(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null>;
+
   getOpenBillingSubscriptionChange(
     provider: string,
     providerSubscriptionId: string,
@@ -194,7 +225,7 @@ export interface BillingCapability extends BillingEventSink {
   updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<void>;
   updateAutoRechargeAttemptByProviderPayment(
     input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<void>;
+  ): Promise<boolean>;
   countAutoRechargeAttempts(userId: string, since: string | Date): Promise<number>;
   expirePastDueGracePeriods(now?: Date): Promise<number>;
   invalidateOfferCache(): void;

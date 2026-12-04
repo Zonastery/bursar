@@ -109,6 +109,7 @@ bursar config schema                     # print the config JSON Schema
 Configuration files accept one JSON or YAML document with string mapping keys. Duplicate keys, YAML aliases, and YAML version directives are rejected. Quote monetary amounts to preserve their exact decimal value.
 
 JavaScript developers can run `npx bursar-config init`, `npx bursar-config validate`, and `npx bursar-config quote` locally.
+The JavaScript quote prints JSON with a six-decimal `total` string and a `breakdown` object. On failure, the JavaScript CLI exits with status 1 and writes a JSON `error` object to stderr; its `code` is `CONFIG_ERROR` for configuration errors and `CLI_ERROR` for other failures.
 
 Then select the database-backed financial namespace:
 

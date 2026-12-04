@@ -358,11 +358,11 @@ func (e *PricingEngine) evaluateCharge(charge Charge, measures map[string]Amount
 		if err != nil {
 			return decimal.Zero, err
 		}
-		units, err := decimalDiv(measure, charge.UnitSize)
+		amount, err := decimalArithmetic(measure, charge.Rate, '*')
 		if err != nil {
 			return decimal.Zero, err
 		}
-		return decimalArithmetic(units, charge.Rate, '*')
+		return decimalDiv(amount, charge.UnitSize)
 	case "package":
 		measure, err := requiredMeasure(charge.Measure)
 		if err != nil {

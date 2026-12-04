@@ -1,7 +1,11 @@
 import { z } from "zod";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import type { JsonObject } from "../../../shared/json.js";
-import type { BillingInvoiceRecord } from "../../types/index.js";
+import type {
+  BillingInvoicePage,
+  BillingInvoiceRecord,
+  ListBillingInvoicesOptions,
+} from "../../types/index.js";
 import {
   postgresUuid,
   requireResultField,
@@ -36,9 +40,33 @@ const InvoiceRowSchema = z
 export class BillingInvoiceRepository {
   constructor(private query: QueryFn) {}
 
-  async listForUser(userId: string): Promise<BillingInvoiceRecord[]> {
-    const rows = await this.query(`SELECT * FROM bursar.list_billing_invoices($1::uuid)`, [userId]);
-    return rows.map((row) => {
+  async listForUser(
+    userId: string,
+    options: ListBillingInvoicesOptions = {},
+  ): Promise<BillingInvoicePage> {
+    const pageSize = options.limit ?? 100;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) {
+      throw new TypeError("invoice limit must be an integer between 1 and 100");
+    }
+    const beforeSortAt = options.cursor
+      ? safeParse(
+          z.string().datetime({ offset: true }),
+          options.cursor.sortAt,
+          "invoice cursor sortAt",
+        )
+      : null;
+    const beforeId = options.cursor
+      ? safeParse(postgresUuid, options.cursor.id, "invoice cursor id")
+      : null;
+    // Format the cursor in PostgreSQL: pg's Date conversion truncates
+    // microseconds and can otherwise skip invoices at the page boundary.
+    const rows = await this.query(
+      `SELECT i.*, to_char(COALESCE(i.period_end, i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_sort_at
+         FROM bursar.list_billing_invoices($1::uuid, $2::timestamptz, $3::uuid, $4) i
+         ORDER BY COALESCE(i.period_end, i.created_at) DESC, i.id DESC`,
+      [userId, beforeSortAt, beforeId, pageSize + 1],
+    );
+    const items = rows.slice(0, pageSize).map((row) => {
       const parsed = safeParse(
         InvoiceRowSchema,
         {
@@ -64,6 +92,28 @@ export class BillingInvoiceRepository {
         periodEnd: parsed.period_end,
       } satisfies BillingInvoiceRecord;
     });
+    const last = rows[pageSize - 1];
+    const nextCursor =
+      rows.length > pageSize && last
+        ? {
+            sortAt: safeParse(
+              z.string().datetime({ offset: true }),
+              last.cursor_sort_at,
+              "BillingInvoiceRepository.listForUser.cursor",
+            ),
+            id: safeParse(postgresUuid, last.id, "BillingInvoiceRepository.listForUser.id"),
+          }
+        : null;
+    return { items, nextCursor };
+  }
+
+  async hasForUser(userId: string, provider: string, providerInvoiceId: string): Promise<boolean> {
+    const rows = await this.query("SELECT bursar.has_billing_invoice($1::uuid, $2, $3) AS found", [
+      userId,
+      provider,
+      providerInvoiceId,
+    ]);
+    return requireResultField(rows, "found", z.boolean(), "BillingInvoiceRepository.hasForUser");
   }
 
   async upsert(

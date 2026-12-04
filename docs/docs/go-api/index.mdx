@@ -41,7 +41,7 @@ The complete exported signatures are available on
 Google ADK users install
 `github.com/Zonastery/bursar/golang/integrations/googleadk/v2` separately and
 register its plugin through ADK's `runner.PluginConfig`. Both modules require
-Go 1.26.11 or later. See
+Go 1.27.4 or later. See
 [Meter Google ADK model calls](../guides/google-adk.mdx) for the complete
 registration and financial-lifecycle example.
 
@@ -96,6 +96,11 @@ PostgreSQL, the loaded catalog revision, bounded outbox status, dead letters,
 and configured component health.
 The operator connection is deliberately unscoped and separate from the
 tenant-bound primary connection.
+For a tenant-only runtime, omit both `OperatorDatabaseURL` and `OperatorPool`.
+Tenant slug verification and local outbox delivery require an operator
+connection. To use S3 or ClickHouse with external outbox delivery, also set
+`DisableOutbox: true`. Operator maintenance and outbox recovery require an
+operator connection; outbox diagnostics report `unsupported` without one.
 
 The root `bursar.NewBursarRuntime` is the lightweight alternative. It accepts
 an already constructed `*bursar.Bursar` plus optional `RuntimeComponent`
@@ -162,8 +167,9 @@ releases the lease; retryable settlement reuses the same idempotency context.
 refresh (five minutes by default; zero disables automatic refresh), and
 `LazyExpiry` enables expiry handling during normal credit reads.
 `LowBalanceConfig` adds edge-triggered `CreditEventHandler` notifications via
-its `Thresholds`, `OnTrigger`, and bounded `MaxTrackedUsers` fields. The
-concise `LowBalance` thresholds remain available without a callback.
+its `Thresholds` and `OnTrigger` fields. A notification fires when a committed
+debit crosses a threshold; replays do not fire. The concise `LowBalance`
+thresholds remain available without a callback.
 
 The lower-level exact-amount methods remain available for administrative or
 already-priced operations: `AddCredits`, `Deduct`, `Reserve`, `Settle`,
@@ -189,6 +195,13 @@ attaches `Billing.AutoRecharge` for profile, quote, enable/disable, retry, and
 post-deduction processing. `CommerceService` adds checkout, verified webhook,
 subscription commands, plan changes, portals, invoice links, and account
 overview operations.
+
+`ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})` returns a
+bounded page; pass its `NextCursor` in the next options value to continue.
+Invoice links require a matching account-owned invoice or payment. Custom
+`InvoiceProvider` implementations receive an `InvoiceReference` containing
+verified invoice and payment IDs and return an empty URL when their required ID
+is unavailable. Checkout intents retain the original provider customer on replay.
 
 Register post-completion billing notifications with
 `BillingServiceOptions.EventHandlers` (or `BillingService.OnEvent`). These

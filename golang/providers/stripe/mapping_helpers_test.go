@@ -14,7 +14,7 @@ import (
 	"time"
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
-	stripego "github.com/stripe/stripe-go/v84"
+	stripego "github.com/stripe/stripe-go/v87"
 )
 
 func TestStripeMappingHelpersCoverFinancialIdentifiersAndPeriods(t *testing.T) {
@@ -472,7 +472,7 @@ func TestStripePlanPreviewAndScheduleValidationMatrix(t *testing.T) {
 		Lines: &stripego.InvoiceLineItemList{Data: []*stripego.InvoiceLineItem{{
 			Description: "Pro", Currency: stripego.CurrencyUSD, Quantity: 1, Subtotal: 1000,
 			Parent:  &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}},
-			Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: "price_1"}},
+			Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: &stripego.Price{ID: "price_1"}}},
 		}}},
 	}
 	validPrice := &stripego.Price{ID: "price_1", UnitAmount: 1000, Currency: stripego.CurrencyUSD}
@@ -516,9 +516,9 @@ func TestStripePlanPreviewAndScheduleValidationMatrix(t *testing.T) {
 	}
 	for _, line := range []*stripego.InvoiceLineItem{
 		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{}}, Description: "Pro", Currency: stripego.CurrencyUSD, Quantity: 1},
-		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: "price_1"}}, Description: "", Currency: stripego.CurrencyUSD, Quantity: 1},
-		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: "price_1"}}, Description: "Pro", Currency: "US1", Quantity: 1},
-		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: "price_1"}}, Description: "Pro", Currency: stripego.CurrencyUSD, Quantity: -1},
+		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: &stripego.Price{ID: "price_1"}}}, Description: "", Currency: stripego.CurrencyUSD, Quantity: 1},
+		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: &stripego.Price{ID: "price_1"}}}, Description: "Pro", Currency: "US1", Quantity: 1},
+		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: &stripego.InvoiceLineItemPricing{PriceDetails: &stripego.InvoiceLineItemPricingPriceDetails{Price: &stripego.Price{ID: "price_1"}}}, Description: "Pro", Currency: stripego.CurrencyUSD, Quantity: -1},
 		{Parent: &stripego.InvoiceLineItemParent{SubscriptionItemDetails: &stripego.InvoiceLineItemParentSubscriptionItemDetails{}}, Pricing: nil, Description: "Pro", Currency: stripego.CurrencyUSD, Quantity: 1},
 	} {
 		invoice := *validInvoice

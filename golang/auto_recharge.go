@@ -700,7 +700,9 @@ func (s *AutoRechargeService) ProcessIfNeeded(ctx context.Context, provider Paym
 	if err := validateAutoRechargeAttempt(attempt, providerName, userID); err != nil {
 		return AutoRechargeProcessResult{}, err
 	}
-	if attempt.IdempotencyKey != idempotencyKey && attempt.State != AutoRechargeAttemptUnknown {
+	// An earlier attempt may already have reached the provider, whose
+	// idempotency retention can expire. Only webhooks may resolve it safely.
+	if attempt.IdempotencyKey != idempotencyKey || attempt.State != AutoRechargeAttemptClaimed {
 		return AutoRechargeProcessResult{Outcome: AutoRechargeOutcomeAlreadyProcessing}, nil
 	}
 

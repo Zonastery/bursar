@@ -15,6 +15,45 @@ function completionPricing(config: BursarConfigData) {
 }
 
 describe("typed pricing engine", () => {
+  it("rounds per-unit half-micro prices after multiplying before dividing", () => {
+    const config = mutableConfig();
+    completionPricing(config).rules = [];
+    completionPricing(config).unmatched = {
+      action: "charge",
+      charge: { type: "per_unit", measure: "input_tokens", unit_size: "11", rate: "0.0000165" },
+    };
+    const engine = PricingEngine.fromDict(config);
+    expect(
+      engine
+        .calculate({
+          operation: "completion",
+          measures: { input_tokens: 5 },
+          dimensions: { model: "other" },
+        })
+        .total.toFixed(6),
+    ).toBe("0.000008");
+    expect(
+      engine
+        .calculate({
+          operation: "completion",
+          measures: { input_tokens: -0 },
+          dimensions: { model: "other" },
+        })
+        .total.isZero(),
+    ).toBe(true);
+  });
+
+  it("reports invalid decimal usage as a configuration error", () => {
+    const engine = PricingEngine.fromDict(baseConfig());
+    expect(() =>
+      engine.calculate({
+        operation: "completion",
+        measures: { input_tokens: "bad" },
+        dimensions: { model: "other" },
+      }),
+    ).toThrow(ConfigError);
+  });
+
   it("isolates pricing and breakdown arithmetic from host Decimal settings", () => {
     const config = mutableConfig();
     completionPricing(config).rules = [];
@@ -181,6 +220,9 @@ describe("typed pricing engine", () => {
       },
     };
     expect(() => PricingEngine.fromDict(config)).toThrow(/unmatched.charge.rate.*non-negative/);
+    expect(() => PricingEngine.fromDict(config)).toThrow(
+      "pricing.rate_cards.standard.operations.completion.unmatched.charge.rate must be a non-negative decimal",
+    );
     completionPricing(config).unmatched = {
       action: "charge",
       charge: {
@@ -193,6 +235,15 @@ describe("typed pricing engine", () => {
     expect(() => PricingEngine.fromDict(config)).toThrow(
       /unmatched.charge.unit_size.*greater than zero/,
     );
+    try {
+      PricingEngine.fromDict(config);
+      throw new Error("expected configuration validation to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      if (!(error instanceof ConfigError)) throw error;
+      expect(error.message).not.toContain("unknown field");
+      expect(error.validationErrors.length).toBeGreaterThan(1);
+    }
   });
 
   it("rejects inherited names as unknown measures, dimensions, operations, and rate cards", () => {

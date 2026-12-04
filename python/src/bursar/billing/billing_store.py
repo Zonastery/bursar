@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -24,7 +25,8 @@ from bursar.billing.types import (
     BillingCreditPostingResult,
     BillingCustomerRecord,
     BillingEventClaim,
-    BillingInvoiceRecord,
+    BillingInvoiceCursor,
+    BillingInvoicePage,
     BillingOfferResult,
     BillingPaymentRecord,
     BillingPreferences,
@@ -39,6 +41,13 @@ from bursar.billing.types import (
 
 
 class BillingStore(ABC):
+    def run_billing_event_transaction(self, callback: Callable[[], Any]) -> Any:
+        """Run an event atomically when the backend supports transactions."""
+        return callback()
+
+    def observe_billing_invoice_outcome(self, _provider: str, _invoice_id: str, _outcome: str) -> bool:
+        return True
+
     @abstractmethod
     def get_active_catalog_document(self) -> dict[str, Any] | None: ...
 
@@ -149,6 +158,11 @@ class BillingStore(ABC):
     ) -> BillingSubscriptionChange: ...
 
     @abstractmethod
+    def find_billing_subscription_change(
+        self, provider: str, provider_subscription_id: str, operation_key: str
+    ) -> BillingSubscriptionChange | None: ...
+
+    @abstractmethod
     def get_open_billing_subscription_change(
         self,
         provider: str,
@@ -172,6 +186,8 @@ class BillingStore(ABC):
         subject_id: str | None = None,
         provider_payment_id: str | None = None,
         recharge_attempt_id: str | None = None,
+        billing_event_id: str | None = None,
+        lookup_key: str | None = None,
     ) -> BillingTopupResult | None: ...
 
     @abstractmethod
@@ -207,7 +223,12 @@ class BillingStore(ABC):
     ) -> None: ...
 
     @abstractmethod
-    def list_billing_invoices(self, user_id: str) -> list[BillingInvoiceRecord]: ...
+    def list_billing_invoices(
+        self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
+    ) -> BillingInvoicePage: ...
+
+    @abstractmethod
+    def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool: ...
 
     @abstractmethod
     def upsert_billing_dispute(

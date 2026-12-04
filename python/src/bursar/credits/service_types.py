@@ -59,7 +59,6 @@ class PostDeductionContext(_CreditsServiceModel):
 class LowBalanceConfig(_CreditsServiceModel):
     thresholds: list[ExactAmount] | None = None
     on_trigger: Callable[[CreditEvent], None | Awaitable[None]] | None = None
-    max_tracked_users: int = Field(default=100_000, strict=True, ge=1)
 
     @field_validator("thresholds", mode="before")
     @classmethod

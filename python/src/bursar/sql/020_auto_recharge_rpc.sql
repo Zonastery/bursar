@@ -372,6 +372,7 @@ BEGIN
         ('action_required','processing'),
         ('action_required','succeeded'),
         ('action_required','failed'),
+        ('failed','succeeded'),
         ('claimed','canceled'),
         ('submitted','canceled'),
         ('processing','canceled'),

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import type { PostgresRow } from "../../../shared/json.js";
+import type { BillingPaymentUpsert } from "../../contracts.js";
 import {
   optionalRecordRow,
   postgresUuid,
@@ -24,7 +25,16 @@ const BillingPaymentRowSchema = z
     tax_minor: PgSafeMinorUnitsSchema,
     currency: z.string().regex(/^[A-Z]{3}$/),
     purpose: z.enum(["subscription", "credit_topup"]),
-    status: z.enum(["pending", "succeeded", "failed", "canceled"]),
+    status: z.enum([
+      "pending",
+      "requires_action",
+      "succeeded",
+      "failed",
+      "canceled",
+      "refunded",
+      "partially_refunded",
+      "disputed",
+    ]),
     provider_updated_at: z.union([z.string().datetime({ offset: true }), z.date()]),
     metadata: z.record(z.string(), z.json()),
   })
@@ -55,50 +65,39 @@ function parsePaymentRow(row: PostgresRow, context: string): BillingPaymentRow {
 
 export class BillingPaymentRepository {
   constructor(private query: QueryFn) {}
-  async upsert(
-    provider: string,
-    providerPaymentId: string,
-    providerInvoiceId: string | null,
-    userId: string,
-    amountMinor: number,
-    taxMinor: number,
-    currency: string,
-    purpose: "subscription" | "credit_topup",
-    metadata: string | null,
-    status: "pending" | "succeeded" | "failed" | "canceled",
-    providerUpdatedAt: string,
-    topupId: string | null,
-  ): Promise<string> {
+  async upsert(input: BillingPaymentUpsert): Promise<string> {
+    const { userId, purpose } = input;
     if (!userId) throw new TypeError("billing payment requires a subject");
     if (purpose !== "subscription" && purpose !== "credit_topup") {
       throw new TypeError("billing payment requires a known purpose");
     }
     const rows = await this.query(
       `SELECT bursar.upsert_billing_payment(
-         $1::uuid,$2,$3,$4,$5,$6,$7,$8::bursar.billing_payment_status,$9,$10,$11::jsonb,$12::uuid
+         $1::uuid,$2,$3,$4,$5,$6,$7,$8::bursar.billing_payment_status,$9,$10,$11::jsonb,$12::uuid,$13::uuid
        ) AS id`,
       [
         userId,
-        provider,
-        providerPaymentId,
-        amountMinor,
-        taxMinor,
-        currency,
+        input.provider,
+        input.providerPaymentId,
+        input.amountMinor,
+        input.taxMinor,
+        input.currency,
         purpose,
-        status,
-        providerUpdatedAt,
-        providerInvoiceId,
-        metadata ?? "{}",
-        topupId,
+        input.status,
+        input.providerUpdatedAt,
+        input.providerInvoiceId ?? null,
+        JSON.stringify(input.metadata ?? {}),
+        input.topupId ?? null,
+        input.billingEventId ?? null,
       ],
     );
     return requireResultField(rows, "id", postgresUuid, "BillingPaymentRepository.upsert");
   }
   async getForRefund(provider: string, providerPaymentId: string): Promise<ForRefundRow | null> {
-    const rows = await this.query("SELECT * FROM bursar.get_billing_payment_by_provider($1,$2)", [
-      provider,
-      providerPaymentId,
-    ]);
+    const rows = await this.query(
+      `SELECT p.*, to_char(p.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at FROM bursar.get_billing_payment_by_provider($1,$2) p`,
+      [provider, providerPaymentId],
+    );
     const row = optionalRecordRow(rows, "BillingPaymentRepository.getForRefund");
     return row === null ? null : parsePaymentRow(row, "BillingPaymentRepository.getForRefund");
   }

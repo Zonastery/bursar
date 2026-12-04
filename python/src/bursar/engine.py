@@ -191,7 +191,7 @@ class PricingEngine:
         if isinstance(charge, FlatCharge):
             return charge.amount
         if isinstance(charge, PerUnitCharge):
-            return measures[charge.measure] / charge.unit_size * charge.rate
+            return measures[charge.measure] * charge.rate / charge.unit_size
         if isinstance(charge, PackageCharge):
             packages = measures[charge.measure] / charge.units
             rounding = {

@@ -59,6 +59,19 @@ enable billing. Commerce additionally requires `commerce_options=` with the
 provider environment and factories. The store is lazily imported from the top
 level and requires the `[postgres]` extra.
 
+`list_billing_invoices(user_id, limit=100, cursor=None)` returns a page with
+`items` and `next_cursor`. Pass the cursor back to read the next page; limits
+range from 1 to 100. Invoice document links verify account and provider
+ownership using persisted invoice or payment records. Provider adapters receive
+an `InvoiceDocumentReference` with separately verified invoice and payment IDs.
+Billing callbacks run after event completion and are best effort; a crash or a
+callback failure can leave a notification undelivered. Use a durable outbox
+when delivery must be guaranteed.
+
+Checkout retries bind the operation key to the account, offer, quantity,
+provider, URLs, email, region, and effective metadata. The original provider
+customer is stored with the intent and reused during retries.
+
 ## The CreditStore contract
 
 `CreditStore` is the abstract base class for a custom backend. Implementations

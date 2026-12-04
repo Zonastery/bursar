@@ -14,7 +14,8 @@ import type {
   SubscriptionEntitlementOutcome,
   CheckoutIntent,
   BillingTopupResult,
-  BillingInvoiceRecord,
+  BillingInvoicePage,
+  ListBillingInvoicesOptions,
 } from "./types/index.js";
 import type {
   AutoRechargeAttemptClaim,
@@ -30,7 +31,6 @@ import type {
   CheckoutIntentCreate,
   CheckoutIntentUpdate,
 } from "./contracts.js";
-import type { Decimal } from "decimal.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
 import type { JsonObject } from "../shared/json.js";
 
@@ -45,6 +45,16 @@ export abstract class BillingStore {
   readonly tenantId?: string;
   /** Exposed by environment-partitioned stores so composition can reject drift. */
   readonly providerEnvironment?: ProviderEnvironment;
+
+  /** Atomically apply event writes and finalization. The scoped store must not escape the callback. */
+  abstract withBillingEventTransaction<T>(action: (store: BillingStore) => Promise<T>): Promise<T>;
+
+  /** Serialize and order payment outcomes for an invoice within the event transaction. */
+  abstract observeBillingInvoiceOutcome(
+    provider: string,
+    invoiceId: string,
+    outcome: "paid" | "failed",
+  ): Promise<boolean>;
 
   abstract createOrGetCheckoutIntent(input: CheckoutIntentCreate): Promise<CheckoutIntent>;
 
@@ -62,7 +72,11 @@ export abstract class BillingStore {
     provider: string,
     productId?: string | null,
     priceId?: string | null,
-    checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
+    checkout?: {
+      accountId: string;
+      intentId: string;
+      lookupKey?: string | null;
+    },
   ): Promise<BillingOfferResult | null>;
 
   abstract claimBillingEvent(
@@ -104,6 +118,12 @@ export abstract class BillingStore {
   abstract createBillingSubscriptionChange(
     input: BillingSubscriptionChangeInput,
   ): Promise<BillingSubscriptionChange>;
+
+  abstract findBillingSubscriptionChange(
+    provider: string,
+    subscriptionId: string,
+    operationKey: string,
+  ): Promise<BillingSubscriptionChange | null>;
 
   abstract getOpenBillingSubscriptionChange(
     provider: string,
@@ -151,6 +171,7 @@ export abstract class BillingStore {
     subjectId?: string | null,
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
+    billingEventId?: string | null,
   ): Promise<BillingTopupResult | null>;
   abstract resolveCreditTopupByLookup(
     provider: string,
@@ -161,11 +182,6 @@ export abstract class BillingStore {
     provider: string,
     lookupKey: string,
   ): Promise<BillingOfferResult | null>;
-
-  abstract computeTopupCredits(
-    amountMinor: number,
-    topupConfig: BillingTopupResult,
-  ): Promise<Decimal>;
 
   abstract upsertBillingPayment(options: BillingPaymentUpsert): Promise<string>;
   abstract createBillingCreditGrant(input: BillingCreditGrantCreate): Promise<string>;
@@ -181,7 +197,15 @@ export abstract class BillingStore {
     idempotencyKey: string,
   ): Promise<BillingCreditPostingResult>;
 
-  abstract listBillingInvoices(userId: string): Promise<BillingInvoiceRecord[]>;
+  abstract listBillingInvoices(
+    userId: string,
+    options?: ListBillingInvoicesOptions,
+  ): Promise<BillingInvoicePage>;
+  abstract hasBillingInvoice(
+    userId: string,
+    provider: string,
+    providerInvoiceId: string,
+  ): Promise<boolean>;
 
   abstract upsertBillingRefund(options: BillingRefundUpsert): Promise<string>;
 
@@ -195,7 +219,10 @@ export abstract class BillingStore {
   ): Promise<BillingPaymentRecord | null>;
 
   abstract getActiveCatalogDocument(): Promise<JsonObject | null>;
-  abstract getActiveCatalogRevision(): Promise<{ id: string; config: JsonObject } | null>;
+  abstract getActiveCatalogRevision(): Promise<{
+    id: string;
+    config: JsonObject;
+  } | null>;
 
   abstract pseudonymizeFinancialSubject(userId: string): Promise<boolean>;
 
@@ -218,7 +245,7 @@ export abstract class BillingStore {
   abstract updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<void>;
   abstract updateAutoRechargeAttemptByProviderPayment(
     input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<void>;
+  ): Promise<boolean>;
   abstract getAutoRechargeOperationalWindow(userId: string): Promise<{
     maxRecharges: number;
     windowStart: string;

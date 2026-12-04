@@ -282,6 +282,48 @@ describe("Stripe webhook mapper", () => {
     });
   });
 
+  it("uses the amount actually charged after discounts", async () => {
+    const target = sink();
+    await handleStripeWebhook(
+      event("checkout.session.async_payment_succeeded", {
+        id: "cs_discount",
+        mode: "payment",
+        payment_intent: "pi_discount",
+        amount_subtotal: 1000,
+        amount_total: 660,
+        total_details: { amount_tax: 60 },
+        currency: "usd",
+      }),
+      target,
+      fakeStripe(),
+    );
+    expect(target.events[0]?.payment).toMatchObject({ amountMinor: 600, taxMinor: 60 });
+  });
+
+  it.each([
+    [{ data: [{ price: { id: "a" } }, { price: { id: "b" } }] }, 0],
+    [{ data: [{ price: { id: "a" } }], has_more: true }, 0],
+    [{ data: [{ price: { id: "a" } }], has_more: false }, 100],
+  ])("rejects ambiguous checkout lines and shipping", async (lineItems, shipping) => {
+    const target = sink();
+    const stripe = fakeStripe({ checkoutRetrieve: vi.fn(async () => ({ line_items: lineItems })) });
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_ambiguous",
+          mode: "payment",
+          payment_intent: "pi_1",
+          amount_total: 1100,
+          total_details: { amount_tax: 0, amount_shipping: shipping },
+          currency: "usd",
+        }),
+        target,
+        stripe,
+      ),
+    ).rejects.toThrow(/line item|shipping/);
+    expect(target.events).toHaveLength(0);
+  });
+
   it("maps subscription checkout and expiration with current object shapes", async () => {
     const target = sink();
     const stripe = fakeStripe();
@@ -331,6 +373,7 @@ describe("Stripe webhook mapper", () => {
     await handleStripeWebhook(
       event("invoice.payment_failed", {
         id: "in_failed",
+        billing_reason: "subscription_update",
         parent: {
           type: "subscription_details",
           subscription_details: {
@@ -340,6 +383,8 @@ describe("Stripe webhook mapper", () => {
         },
         customer: "cus_1",
         subtotal: 1000,
+        amount_paid: 0,
+        amount_due: 1000,
         total_taxes: [{ amount: 180 }],
         currency: "usd",
         payments: {
@@ -352,6 +397,8 @@ describe("Stripe webhook mapper", () => {
 
     expect(target.events[0]).toMatchObject({
       eventType: "payment.failed",
+      invoice: expect.objectContaining({ providerInvoiceId: "in_failed" }),
+      subscription: expect.objectContaining({ cyclePayment: false }),
       payment: {
         providerPaymentId: "pi_failed",
         amountMinor: 1000,
@@ -361,6 +408,68 @@ describe("Stripe webhook mapper", () => {
         refs: { priceId: "price_pro", productId: "prod_pro" },
       },
     });
+  });
+
+  it("retains the invoice identity when a failed invoice has no expanded payment", async () => {
+    const target = sink();
+    await handleStripeWebhook(
+      event("invoice.payment_failed", {
+        id: "in_without_payment",
+        amount_paid: 0,
+        amount_due: 1000,
+        billing_reason: "subscription_cycle",
+        parent: {
+          type: "subscription_details",
+          subscription_details: { subscription: "sub_1", metadata: { bursar_account_id: "u1" } },
+        },
+        customer: "cus_1",
+        subtotal: 1000,
+        currency: "usd",
+      }),
+      target,
+      fakeStripe(),
+    );
+    expect(target.events[0]).toMatchObject({
+      eventType: "invoice.payment_failed",
+      invoice: expect.objectContaining({ providerInvoiceId: "in_without_payment" }),
+    });
+    expect(target.events[0]?.payment).toBeUndefined();
+  });
+
+  it.each([
+    {
+      has_more: false,
+      data: [
+        { payment: { payment_intent: "pi_attempt_1" } },
+        { payment: { payment_intent: "pi_attempt_2" } },
+      ],
+    },
+    { has_more: true, data: [{ payment: { payment_intent: "pi_attempt_1" } }] },
+  ])("does not attribute a failed invoice to an ambiguous payment attempt", async (payments) => {
+    const target = sink();
+    await handleStripeWebhook(
+      event("invoice.payment_failed", {
+        id: "in_ambiguous",
+        billing_reason: "subscription_cycle",
+        parent: {
+          type: "subscription_details",
+          subscription_details: { subscription: "sub_1", metadata: { bursar_account_id: "u1" } },
+        },
+        customer: "cus_1",
+        subtotal: 1000,
+        amount_paid: 0,
+        amount_due: 1000,
+        currency: "usd",
+        payments,
+      }),
+      target,
+      fakeStripe(),
+    );
+    expect(target.events[0]).toMatchObject({
+      eventType: "invoice.payment_failed",
+      invoice: { providerInvoiceId: "in_ambiguous" },
+    });
+    expect(target.events[0]?.payment).toBeUndefined();
   });
 
   it("maps terminal auto-recharge PaymentIntent outcomes", async () => {

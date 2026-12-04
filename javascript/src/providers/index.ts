@@ -24,6 +24,7 @@ export type {
   WebhookResult,
   ProviderLogger,
   ProviderUrlResult,
+  ProviderInvoiceReference,
 } from "./types.js";
 
 export { PROVIDER_ENVIRONMENTS } from "./environment.js";

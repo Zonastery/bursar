@@ -1,13 +1,13 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
-import { pricingDecimal } from "../pricing-decimal.js";
+import { isDecimalValue, pricingDecimal } from "../pricing-decimal.js";
 
 import type { ExactAmount, MetricsOrAmount } from "./service-types.js";
 
 /** Parse an exact public credit amount without accepting IEEE-754 numbers. */
 export function toDecimal(value: ExactAmount): Decimal {
   let amount: Decimal;
-  if (value instanceof Decimal) {
+  if (isDecimalValue(value)) {
     amount = pricingDecimal(value);
   } else if (z.string().min(1).safeParse(value).success) {
     try {
@@ -23,7 +23,7 @@ export function toDecimal(value: ExactAmount): Decimal {
 }
 
 export function isAmount(value: MetricsOrAmount): value is ExactAmount {
-  return value instanceof Decimal || z.string().safeParse(value).success;
+  return isDecimalValue(value) || z.string().safeParse(value).success;
 }
 
 /** Enforce the exact-money contract for untyped JavaScript callers. */

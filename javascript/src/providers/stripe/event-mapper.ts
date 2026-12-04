@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import { z } from "zod";
 import type { BillingEventSink } from "../../bursar.js";
 import type {
+  BillingEvent,
   BillingCustomerInfo,
   BillingDisputeInfo,
   BillingPaymentInfo,
@@ -132,6 +133,12 @@ function checkoutPaymentInfo(
   expandedSession: Stripe.Checkout.Session,
   status: "succeeded" | "failed",
 ): BillingPaymentInfo {
+  if (expandedSession.line_items?.has_more || (expandedSession.line_items?.data.length ?? 0) > 1) {
+    throw new TypeError("Stripe checkout must contain at most one line item");
+  }
+  if ((session.total_details?.amount_shipping ?? 0) !== 0) {
+    throw new TypeError("Stripe checkout shipping charges are not supported");
+  }
   const lineItem = expandedSession.line_items?.data[0];
   const price = lineItem?.price;
   const productId = price?.product;
@@ -140,6 +147,12 @@ function checkoutPaymentInfo(
     session.total_details?.amount_tax ?? 0,
     "Stripe checkout session.total_details.amount_tax",
   );
+  const totalMinor = requireMinorUnits(
+    session.amount_total,
+    "Stripe checkout session.amount_total",
+  );
+  if (taxMinor > totalMinor)
+    throw new TypeError("Stripe checkout tax must not exceed amount_total");
 
   return {
     providerPaymentId: requireProviderString(
@@ -147,10 +160,7 @@ function checkoutPaymentInfo(
       "Stripe checkout session payment identifier",
     ),
     // BillingPaymentInfo represents the pre-tax amount; tax is recorded separately.
-    amountMinor: requireMinorUnits(
-      session.amount_subtotal ?? Math.max(0, (session.amount_total ?? 0) - taxMinor),
-      "Stripe checkout session.amount_subtotal",
-    ),
+    amountMinor: totalMinor - taxMinor,
     taxMinor,
     currency: requireCurrency(session.currency, "Stripe checkout session.currency"),
     purpose: session.mode === "subscription" ? "subscription" : "credit_topup",
@@ -175,18 +185,24 @@ function invoiceMetadata(invoice: Stripe.Invoice) {
   };
 }
 
-function invoicePaymentId(invoice: Stripe.Invoice): string {
-  for (const invoicePayment of invoice.payments?.data ?? []) {
-    const paymentIntentId = expandableId(invoicePayment.payment.payment_intent);
-    if (paymentIntentId) return paymentIntentId;
-  }
-  return invoice.id;
+function invoicePaymentId(invoice: Stripe.Invoice): string | null {
+  const payments = invoice.payments;
+  if (!payments || payments.has_more || payments.data.length !== 1) return null;
+  return expandableId(payments.data[0]?.payment.payment_intent);
 }
 
 function invoiceTaxMinor(invoice: Stripe.Invoice): number {
   return requireMinorUnits(
     invoice.total_taxes?.reduce((total, item) => total + item.amount, 0) ?? 0,
     "Stripe invoice.total_taxes",
+  );
+}
+
+function invoiceCyclePayment(invoice: Stripe.Invoice): boolean | undefined {
+  if (invoice.billing_reason === undefined) return undefined;
+  return (
+    invoice.billing_reason === "subscription_create" ||
+    invoice.billing_reason === "subscription_cycle"
   );
 }
 
@@ -442,11 +458,8 @@ export async function handleStripeWebhook(
         const periodEnd = buildEnd(subscription) ?? buildEndFromInvoice(invoice);
         const periodStart = buildStart(subscription) ?? buildStartFromInvoice(invoice);
         const subscriptionEvent = { ...subscriptionInfo(subscription), periodEnd, periodStart };
-        if (invoice.billing_reason !== undefined) {
-          subscriptionEvent.cyclePayment =
-            invoice.billing_reason === "subscription_create" ||
-            invoice.billing_reason === "subscription_cycle";
-        }
+        const cyclePayment = invoiceCyclePayment(invoice);
+        if (cyclePayment !== undefined) subscriptionEvent.cyclePayment = cyclePayment;
 
         await callBillingEventSink(sink, {
           provider: "stripe",
@@ -481,27 +494,41 @@ export async function handleStripeWebhook(
         }
         const subscription = await stripe.subscriptions.retrieve(subscriptionId);
         const metadata = { ...(subscription.metadata ?? {}), ...invoiceMetadata(invoice) };
-        await callBillingEventSink(sink, {
+        const subscriptionEvent = subscriptionInfo(subscription);
+        const paymentId = invoicePaymentId(invoice);
+        const cyclePayment = invoiceCyclePayment(invoice);
+        if (cyclePayment !== undefined) subscriptionEvent.cyclePayment = cyclePayment;
+        const failure: BillingEvent = {
           provider: "stripe",
           eventId: event.id,
-          eventType: "payment.failed",
+          eventType: paymentId ? "payment.failed" : "invoice.payment_failed",
           occurredAt,
           accountId: metadata.bursar_account_id ?? subscription.metadata?.bursar_account_id,
           customer: {
             providerCustomerId: customerId(invoice.customer),
           },
-          subscription: subscriptionInfo(subscription),
-          payment: {
-            providerPaymentId: invoicePaymentId(invoice),
+          subscription: subscriptionEvent,
+          invoice: {
+            providerInvoiceId: invoice.id,
+            status: "open",
+            amountPaidMinor: requireMinorUnits(invoice.amount_paid, "Stripe invoice.amount_paid"),
+            amountDueMinor: requireMinorUnits(invoice.amount_due, "Stripe invoice.amount_due"),
+            currency: requireCurrency(invoice.currency, "Stripe invoice.currency"),
+          },
+          metadata,
+        };
+        if (paymentId) {
+          failure.payment = {
+            providerPaymentId: paymentId,
             amountMinor: requireMinorUnits(invoice.subtotal, "Stripe invoice.subtotal"),
             taxMinor: invoiceTaxMinor(invoice),
             currency: requireCurrency(invoice.currency, "Stripe invoice.currency"),
             purpose: "subscription",
             status: "failed",
             refs: subscriptionRefs(subscription),
-          },
-          metadata,
-        });
+          };
+        }
+        await callBillingEventSink(sink, failure);
         break;
       }
 

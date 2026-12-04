@@ -259,12 +259,7 @@ export class LeaseRepository {
         quantizeMoney(new PricingDecimal(params.amount)),
       )
     ) {
-      throw new StoreError(
-        "LeaseRepository.settleLease: committed amount differs from the request",
-        {
-          indeterminate: true,
-        },
-      );
+      throw new StoreError("LeaseRepository.settleLease: settled amount differs from the request");
     }
     const charge =
       row.error_code == null
@@ -277,13 +272,29 @@ export class LeaseRepository {
             "LeaseRepository.settleLease.details",
           )
         : null;
+    let netAmount = params.amount;
+    if (row.error_code === null) {
+      const allowance = decimal.safeParse(charge?.allowance_covered);
+      if (!allowance.success) {
+        throw new StoreError("LeaseRepository.settleLease: missing settlement allowance");
+      }
+      try {
+        const gross = new PricingDecimal(row.settled_amount);
+        const covered = new PricingDecimal(allowance.data);
+        if (!gross.isFinite() || !covered.isFinite() || covered.lt(0) || covered.gt(gross))
+          throw new Error("invalid allowance");
+        netAmount = gross.minus(covered).toString();
+      } catch {
+        throw new StoreError("LeaseRepository.settleLease: invalid settlement allowance");
+      }
+    }
     return safeParse(
       DeductionRowSchema,
       {
         charge_id: row.charge_id,
         user_id: params.userId,
         entry_id: row.ledger_entry_id,
-        amount: row.error_code === null ? row.settled_amount : params.amount,
+        amount: netAmount,
         allowance_consumed: row.error_code === null ? charge?.allowance_covered : "0",
         balance_after: row.error_code === null ? charge?.balance_after : null,
         bucket_breakdown: row.error_code === null ? charge?.bucket_breakdown : null,

@@ -4,12 +4,15 @@
 package bursar
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // PostgresStore implements the durable checkout-intent boundary used by
@@ -90,6 +93,7 @@ func (s *PostgresStore) CreateOrGetCheckoutIntent(ctx context.Context, input Che
 			nullableText(strings.ToUpper(strings.TrimSpace(input.Region))),
 			expectedRevision,
 			typedAccountID,
+			nullableText(input.ProviderCustomerID),
 		)
 		if callErr != nil {
 			return callErr
@@ -302,20 +306,21 @@ func checkoutIntentFromRows(rows []map[string]any) (*CheckoutIntent, error) {
 		return nil, err
 	}
 	return &CheckoutIntent{
-		ID:                id,
-		SubjectID:         userID,
-		OfferKey:          productKey,
-		Provider:          provider,
-		CheckoutKind:      kind,
-		ProductKey:        productKey,
-		ProviderSessionID: optionalRowText(row, "provider_session_id"),
-		ProviderURL:       optionalRowText(row, "checkout_url"),
-		Status:            status,
-		IdempotencyKey:    optionalRowText(row, "operation_key"),
-		RequestDigest:     requestDigest,
-		ExpiresAt:         expiresAt,
-		CreatedAt:         createdAt,
-		UpdatedAt:         updatedAt,
+		ID:                 id,
+		SubjectID:          userID,
+		OfferKey:           productKey,
+		Provider:           provider,
+		CheckoutKind:       kind,
+		ProductKey:         productKey,
+		ProviderSessionID:  optionalRowText(row, "provider_session_id"),
+		ProviderURL:        optionalRowText(row, "checkout_url"),
+		Status:             status,
+		IdempotencyKey:     optionalRowText(row, "operation_key"),
+		RequestDigest:      requestDigest,
+		ProviderCustomerID: optionalRowText(row, "provider_customer_id"),
+		ExpiresAt:          expiresAt,
+		CreatedAt:          createdAt,
+		UpdatedAt:          updatedAt,
 	}, nil
 }
 
@@ -328,18 +333,68 @@ func checkoutRequestDigest(input CheckoutIntentCreate) ([32]byte, error) {
 	if kind == "credit_topup" {
 		kind = "topup"
 	}
+	keys := make([]string, 0, len(input.Metadata))
+	for key := range input.Metadata {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := utf16.Encode([]rune(keys[i])), utf16.Encode([]rune(keys[j]))
+		for n := 0; n < len(a) && n < len(b); n++ {
+			if a[n] != b[n] {
+				return a[n] < b[n]
+			}
+		}
+		return len(a) < len(b)
+	})
+	metadata := make([][2]string, 0, len(keys))
+	for _, key := range keys {
+		metadata = append(metadata, [2]string{key, input.Metadata[key]})
+	}
 	payload := map[string]any{
 		"accountId":    input.AccountID,
+		"cancelUrl":    input.CancelURL,
 		"checkoutKind": kind,
+		"email":        input.Email,
+		"metadata":     metadata,
 		"offerKey":     input.ProductKey,
 		"provider":     input.Provider,
 		"quantity":     input.Quantity,
+		"returnUrl":    input.ReturnURL,
 	}
-	encoded, err := json.Marshal(payload)
+	if input.Region != "" {
+		payload["region"] = input.Region
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(payload)
 	if err != nil {
 		return [32]byte{}, NewError("serialize checkout request", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
-	return sha256.Sum256(encoded), nil
+	encoded := bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))
+	// encoding/json escapes U+2028 and U+2029; JSON.stringify writes them
+	// literally. Preserve escaped backslashes while converting those escapes.
+	var canonical bytes.Buffer
+	for i := 0; i < len(encoded); i++ {
+		if encoded[i] == '\\' && i+1 < len(encoded) {
+			if encoded[i+1] == '\\' {
+				canonical.Write(encoded[i : i+2])
+				i++
+				continue
+			}
+			if i+6 <= len(encoded) && (string(encoded[i:i+6]) == `\u2028` || string(encoded[i:i+6]) == `\u2029`) {
+				if encoded[i+5] == '8' {
+					canonical.WriteRune('\u2028')
+				} else {
+					canonical.WriteRune('\u2029')
+				}
+				i += 5
+				continue
+			}
+		}
+		canonical.WriteByte(encoded[i])
+	}
+	return sha256.Sum256(canonical.Bytes()), nil
 }
 
 func textFromScalar(value any, operation string) (string, error) {

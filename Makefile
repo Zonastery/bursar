@@ -15,7 +15,7 @@ SHELL := /bin/bash
 .PHONY: help test test-python test-js test-go test-go-coverage test-go-adk-coverage go-format go-vet go-staticcheck test-pg-build test-pg-up test-pg-down test-integration
 .DEFAULT_GOAL := help
 
-GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.19.0
+GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.23.1
 
 TEST_PG_NAME ?= bursar-test-pg
 TEST_PG_IMAGE ?= bursar/postgres-test:17.12-pg-jsonschema-0.3.4

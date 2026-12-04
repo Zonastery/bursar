@@ -71,6 +71,42 @@ END $$;
 
 -- Reconcile one provider subscription using provider-update ordering, immutable
 -- subject identity, replaceable customer context, catalog, and grace invariants.
+-- A settled receipt may supersede a previously reconciled failure for that
+-- same receipt at the same provider timestamp.
+CREATE FUNCTION bursar.is_settled_subscription_receipt(
+    p_subscription_id uuid,
+    p_billing_event_id uuid
+)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM bursar.billing_subscriptions AS subscription
+        JOIN bursar.billing_events AS previous
+          ON previous.tenant_id = subscription.tenant_id
+         AND previous.id = subscription.entitlement_billing_event_id
+        JOIN bursar.billing_events AS current_event
+          ON current_event.tenant_id = subscription.tenant_id
+         AND current_event.id = p_billing_event_id
+        WHERE subscription.tenant_id = bursar.require_tenant_id()
+          AND subscription.id = p_subscription_id
+          AND subscription.entitlement_provider_updated_at = subscription.provider_updated_at
+          AND previous.provider = subscription.provider
+          AND current_event.provider = subscription.provider
+          AND previous.provider_environment = subscription.provider_environment
+          AND current_event.provider_environment = subscription.provider_environment
+          AND (previous.subject_id IS NULL OR previous.subject_id = subscription.subject_id)
+          AND (current_event.subject_id IS NULL OR current_event.subject_id = subscription.subject_id)
+          AND previous.event_type IN ('payment.failed', 'invoice.payment_failed')
+          AND previous.status = 'completed'
+          AND current_event.event_type IN ('payment.succeeded', 'invoice.paid')
+          AND current_event.status = 'processing'
+          AND current_event.claim_expires_at > clock_timestamp()
+          AND previous.settlement_reference IS NOT NULL
+          AND previous.settlement_reference = current_event.settlement_reference
+    )
+$$;
+
 CREATE FUNCTION bursar.upsert_billing_subscription(
     p_subject_id uuid,
     p_provider text,
@@ -86,7 +122,8 @@ CREATE FUNCTION bursar.upsert_billing_subscription(
     p_cancel_at timestamptz,
     p_ended_at timestamptz,
     p_provider_updated_at timestamptz,
-    p_grace_ends_at timestamptz
+    p_grace_ends_at timestamptz,
+    p_billing_event_id uuid DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
@@ -175,6 +212,31 @@ BEGIN
     WHERE id = p_subject_id
     FOR UPDATE;
 
+    -- The subject lock serializes competing webhook upserts. Return a distinct
+    -- non-error result so callers can record the conflict inside a transaction
+    -- without leaving that transaction aborted by a uniqueness exception.
+    IF p_status IN ('active', 'trialing', 'past_due', 'incomplete') AND EXISTS (
+        SELECT 1 FROM bursar.billing_events AS event
+        WHERE event.id = p_billing_event_id
+          AND event.provider = p_provider
+          AND event.provider_environment = v_environment
+          AND event.event_type IN ('subscription.created', 'checkout.completed')
+    ) AND NOT EXISTS (
+        SELECT 1 FROM bursar.billing_subscriptions AS current_subscription
+        WHERE current_subscription.provider = p_provider
+          AND current_subscription.provider_environment = v_environment
+          AND current_subscription.provider_subscription_id = p_provider_subscription_id
+    ) AND EXISTS (
+        SELECT 1 FROM bursar.billing_subscriptions AS other
+        WHERE other.subject_id = p_subject_id
+          AND other.provider = p_provider
+          AND other.provider_environment = v_environment
+          AND other.provider_subscription_id <> p_provider_subscription_id
+          AND other.status IN ('active', 'trialing', 'past_due', 'incomplete')
+    ) THEN
+        RETURN NULL;
+    END IF;
+
     v_metadata := CASE
         WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN '{}'::jsonb
         ELSE COALESCE(p_metadata, '{}'::jsonb)
@@ -234,16 +296,31 @@ BEGIN
             )
             ELSE NULL
         END,
-        provider_updated_at=EXCLUDED.provider_updated_at,
+        -- Keep the latest provider timestamp as the ordering watermark even
+        -- when a matching settled receipt arrives with an earlier timestamp.
+        provider_updated_at=GREATEST(
+            billing_subscriptions.provider_updated_at, EXCLUDED.provider_updated_at
+        ),
         metadata=EXCLUDED.metadata,
         status_changed_at=CASE
             WHEN billing_subscriptions.status IS DISTINCT FROM EXCLUDED.status
-                THEN EXCLUDED.provider_updated_at
+                THEN GREATEST(
+                    billing_subscriptions.provider_updated_at, EXCLUDED.provider_updated_at
+                )
             ELSE billing_subscriptions.status_changed_at
         END
     WHERE billing_subscriptions.subject_id=EXCLUDED.subject_id
-      AND EXCLUDED.provider_updated_at
-            > billing_subscriptions.provider_updated_at
+      AND (
+          EXCLUDED.provider_updated_at > billing_subscriptions.provider_updated_at
+          OR (
+              EXCLUDED.provider_updated_at <= billing_subscriptions.provider_updated_at
+              AND billing_subscriptions.status = 'past_due'
+              AND EXCLUDED.status = 'active'
+              AND bursar.is_settled_subscription_receipt(
+                  billing_subscriptions.id, p_billing_event_id
+              )
+          )
+      )
     RETURNING id INTO v_id;
 
     IF v_id IS NULL THEN
@@ -407,7 +484,8 @@ CREATE FUNCTION bursar.upsert_billing_payment(
     p_provider_updated_at timestamptz,
     p_provider_invoice_id text,
     p_metadata jsonb,
-    p_topup_id uuid DEFAULT NULL
+    p_topup_id uuid DEFAULT NULL,
+    p_billing_event_id uuid DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
@@ -416,6 +494,7 @@ DECLARE
     v_environment text := bursar.current_provider_environment();
     v_existing bursar.billing_payments;
     v_metadata jsonb;
+    v_payment_success_event boolean;
 BEGIN
     IF p_subject_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_provider, 100)
@@ -456,6 +535,47 @@ BEGIN
         ELSE p_metadata
     END;
 
+    -- Earlier Dodo SDKs stored provider metadata and different decimal
+    -- spellings on settled top-ups. Preserve that projection for the same
+    -- catalog quantity; the immutable financial checks below still apply.
+    IF p_provider = 'dodo' AND p_purpose = 'credit_topup'
+       AND p_status = 'succeeded' AND p_topup_id IS NOT NULL
+       AND NOT bursar.is_subject_pseudonymized(p_subject_id)
+    THEN
+        SELECT * INTO v_existing FROM bursar.billing_payments
+        WHERE tenant_id = bursar.require_tenant_id()
+          AND provider = p_provider
+          AND provider_environment = v_environment
+          AND provider_payment_id = p_provider_payment_id;
+        IF FOUND AND v_existing.subject_id = p_subject_id
+           AND v_existing.purpose = 'credit_topup'
+           AND v_existing.status = 'succeeded'
+           AND v_existing.topup_id = p_topup_id
+           AND v_existing.metadata->>'credits_per_unit' ~ '^\d+(\.\d+)?$'
+           AND v_metadata->>'credits_per_unit' ~ '^\d+(\.\d+)?$'
+        THEN
+            IF (v_existing.metadata->>'credits_per_unit')::numeric =
+               (v_metadata->>'credits_per_unit')::numeric
+            THEN
+                v_metadata := v_existing.metadata;
+            END IF;
+        END IF;
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM bursar.billing_events AS event
+        WHERE event.tenant_id = bursar.require_tenant_id()
+          AND event.id = p_billing_event_id
+          AND event.provider = p_provider
+          AND event.provider_environment = v_environment
+          AND (event.subject_id IS NULL OR event.subject_id = p_subject_id)
+          AND event.event_type = 'payment.succeeded'
+          AND event.status = 'processing'
+          AND event.claim_expires_at > clock_timestamp()
+          AND event.settlement_reference = 'payment:' || p_provider_payment_id
+    ) INTO v_payment_success_event;
+
     INSERT INTO bursar.billing_payments(
         subject_id,provider,provider_environment,provider_payment_id,provider_invoice_id,
         amount_minor,tax_minor,currency,purpose,status,provider_updated_at,status_changed_at,
@@ -480,10 +600,14 @@ BEGIN
             billing_payments.provider_invoice_id
         ),
         metadata=EXCLUDED.metadata,
-        provider_updated_at=EXCLUDED.provider_updated_at,
+        provider_updated_at=GREATEST(
+            billing_payments.provider_updated_at, EXCLUDED.provider_updated_at
+        ),
         status_changed_at=CASE
             WHEN billing_payments.status IS DISTINCT FROM EXCLUDED.status
-                THEN EXCLUDED.provider_updated_at
+                THEN GREATEST(
+                    billing_payments.provider_updated_at, EXCLUDED.provider_updated_at
+                )
             ELSE billing_payments.status_changed_at
         END
     WHERE billing_payments.subject_id=EXCLUDED.subject_id
@@ -497,7 +621,20 @@ BEGIN
       )
       AND (billing_payments.topup_id IS NULL OR EXCLUDED.topup_id IS NULL
            OR billing_payments.topup_id = EXCLUDED.topup_id)
+      AND NOT (
+          billing_payments.status IN (
+              'succeeded', 'partially_refunded', 'refunded', 'disputed'
+          )
+          AND EXCLUDED.status IN ('pending', 'requires_action', 'failed', 'canceled')
+      )
+      AND NOT (
+          v_payment_success_event
+          AND EXCLUDED.status = 'succeeded'
+          AND billing_payments.status IN ('partially_refunded', 'refunded', 'disputed')
+      )
       AND (EXCLUDED.provider_updated_at > billing_payments.provider_updated_at
+           OR (EXCLUDED.provider_updated_at <= billing_payments.provider_updated_at
+               AND EXCLUDED.status = 'succeeded' AND billing_payments.status = 'failed')
            OR (EXCLUDED.provider_updated_at = billing_payments.provider_updated_at
                AND billing_payments.topup_id IS NULL AND EXCLUDED.topup_id IS NOT NULL
                AND billing_payments.status = EXCLUDED.status
@@ -542,6 +679,17 @@ BEGIN
         END IF;
 
         IF v_existing.provider_updated_at = p_provider_updated_at
+           AND NOT (
+               v_existing.status IN (
+                   'succeeded', 'partially_refunded', 'refunded', 'disputed'
+               )
+               AND p_status IN ('pending', 'requires_action', 'failed', 'canceled')
+           )
+           AND NOT (
+               v_payment_success_event
+               AND p_status = 'succeeded'
+               AND v_existing.status IN ('partially_refunded', 'refunded', 'disputed')
+           )
            AND ROW(
                v_existing.tax_minor,
                v_existing.status,

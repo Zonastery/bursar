@@ -5,7 +5,6 @@ from decimal import Decimal
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
-    require_mapping_row,
     require_row,
     validate_amount,
     validate_non_empty,
@@ -61,9 +60,8 @@ class LeaseRepository:
         )
         row = validate_row(
             LeaseAcquireRpcRow,
-            require_mapping_row(rows, "LeaseRepository.create_lease"),
+            optional_mapping_row(rows, "LeaseRepository.create_lease"),
             "LeaseRepository.create_lease",
-            indeterminate=True,
         )
         if row.error_code is not None or row.status != "active":
             return validate_row(
@@ -78,15 +76,10 @@ class LeaseRepository:
                 },
                 "LeaseRepository.create_lease",
             )
-        try:
-            lease = require_mapping_row(
-                self._callproc("get_credit_lease", [params.user_id, row.lease_id]),
-                "LeaseRepository.create_lease.details",
-            )
-        except Exception as error:
-            raise StoreError(
-                "lease committed but its details could not be read", cause=error, indeterminate=True
-            ) from error
+        lease = optional_mapping_row(
+            self._callproc("get_credit_lease", [params.user_id, row.lease_id]),
+            "LeaseRepository.create_lease.details",
+        )
         return validate_row(
             LeaseRow,
             {
@@ -98,7 +91,6 @@ class LeaseRepository:
                 "error": None,
             },
             "LeaseRepository.create_lease",
-            indeterminate=True,
         )
 
     def settle_lease(self, params: SettleLeaseParams) -> DeductionRow:
@@ -125,38 +117,41 @@ class LeaseRepository:
         )
         row = validate_row(
             SettleLeaseRpcRow,
-            require_mapping_row(rows, "LeaseRepository.settle_lease"),
+            optional_mapping_row(rows, "LeaseRepository.settle_lease"),
             "LeaseRepository.settle_lease",
-            indeterminate=True,
         )
         if row.error_code is None and Decimal(str(row.settled_amount)) != quantize_money(Decimal(params.amount)):
             raise StoreError(
-                "LeaseRepository.settle_lease: committed amount differs from the request",
-                indeterminate=True,
+                "LeaseRepository.settle_lease: amount differs from the request",
             )
-        try:
-            details = (
-                require_mapping_row(
-                    self._callproc(
-                        "get_credit_operation_details",
-                        [params.user_id, row.ledger_entry_id, params.idempotency_key],
-                    ),
-                    "LeaseRepository.settle_lease.details",
-                )
-                if row.error_code is None
-                else None
+        details = (
+            optional_mapping_row(
+                self._callproc(
+                    "get_credit_operation_details",
+                    [params.user_id, row.ledger_entry_id, params.idempotency_key],
+                ),
+                "LeaseRepository.settle_lease.details",
             )
-        except Exception as error:
-            raise StoreError(
-                "settlement committed but its details could not be read", cause=error, indeterminate=True
-            ) from error
+            if row.error_code is None
+            else None
+        )
+        net_amount = params.amount
+        if row.error_code is None:
+            try:
+                gross = Decimal(str(row.settled_amount))
+                covered = Decimal(str(details["allowance_covered"])) if details is not None else Decimal("NaN")
+                if not gross.is_finite() or not covered.is_finite() or covered < 0 or covered > gross:
+                    raise ValueError("invalid allowance")
+                net_amount = str(gross - covered)
+            except (KeyError, ValueError, ArithmeticError) as error:
+                raise StoreError("LeaseRepository.settle_lease: invalid allowance", cause=error) from error
         return validate_row(
             DeductionRow,
             {
                 "user_id": params.user_id,
                 "charge_id": row.charge_id,
                 "entry_id": row.ledger_entry_id,
-                "amount": row.settled_amount if row.error_code is None else params.amount,
+                "amount": net_amount,
                 "allowance_consumed": (
                     details.get("allowance_covered") if row.error_code is None and details is not None else "0"
                 ),
@@ -170,7 +165,6 @@ class LeaseRepository:
                 "error": row.error_code,
             },
             "LeaseRepository.settle_lease",
-            indeterminate=row.error_code is None,
         )
 
     def get_pricing_context(self, user_id: str, lease_id: str) -> LeasePricingContextRow | None:
@@ -208,9 +202,8 @@ class LeaseRepository:
         rows = self._callproc("renew_lease", [user_id, lease_id, f"{ttl_seconds} seconds"]) or []
         row = validate_row(
             LeaseMutationRpcRow,
-            require_mapping_row(rows, "LeaseRepository.renew_lease"),
+            optional_mapping_row(rows, "LeaseRepository.renew_lease"),
             "LeaseRepository.renew_lease",
-            indeterminate=True,
         )
         if row.error_code is not None:
             return validate_row(

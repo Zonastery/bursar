@@ -300,6 +300,7 @@ BEGIN
     END IF;
 
     IF OLD.status IN ('pending', 'requires_action')
+       OR (OLD.status = 'failed' AND NEW.status = 'succeeded')
        OR (
            OLD.status = 'succeeded'
            AND NEW.status IN (
@@ -1118,6 +1119,15 @@ BEGIN
     END IF;
 
     IF v_duration_seconds > 0 THEN
+        IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+            RAISE EXCEPTION 'rolling quota publication requires read committed isolation'
+                USING ERRCODE = '0A000';
+        END IF;
+        -- Serialize validation with retention changes until publication commits.
+        -- The operator takes the exclusive counterpart before inspecting quotas.
+        PERFORM pg_advisory_xact_lock_shared(
+            hashtextextended('bursar.quota.retention', 0)
+        );
         SELECT *
         INTO v_storage
         FROM bursar.storage_settings
@@ -1387,10 +1397,11 @@ DECLARE
     v_grant_credits numeric;
     v_total_credits numeric;
     v_clawed_back numeric;
+    v_allocated_minor numeric;
 BEGIN
     IF TG_TABLE_NAME = 'billing_refunds' THEN
         SELECT
-            amount_minor,
+            amount_minor::numeric + tax_minor::numeric,
             provider,
             provider_environment,
             currency
@@ -1443,11 +1454,20 @@ BEGIN
               )
           );
 
-        IF v_refunded + NEW.amount_minor > v_original THEN
+        IF NEW.status NOT IN ('failed', 'canceled')
+           AND v_refunded + NEW.amount_minor > v_original THEN
             RAISE EXCEPTION 'refund exceeds payment'
                 USING ERRCODE = '23514';
         END IF;
     ELSE
+        IF TG_OP = 'UPDATE' THEN
+            IF ROW(NEW.refund_id, NEW.grant_id, NEW.amount_minor, NEW.credit_amount)
+               IS DISTINCT FROM ROW(OLD.refund_id, OLD.grant_id, OLD.amount_minor, OLD.credit_amount)
+            THEN
+                RAISE EXCEPTION 'refund allocation is immutable' USING ERRCODE = '23514';
+            END IF;
+            RETURN NEW;
+        END IF;
         SELECT payment_id, amount_minor
         INTO v_payment, v_refund_amount
         FROM bursar.billing_refunds
@@ -1469,7 +1489,7 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
 
-        SELECT amount_minor
+        SELECT amount_minor::numeric + tax_minor::numeric
         INTO v_original
         FROM bursar.billing_payments
         WHERE id = v_payment;
@@ -1498,24 +1518,21 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
 
-        NEW.credit_amount := round(
-            NEW.amount_minor::numeric * v_total_credits / v_original,
-            6
-        );
-
-        IF NEW.credit_amount <= 0 THEN
-            RAISE EXCEPTION 'refund credit amount rounds to zero'
-                USING ERRCODE = '23514';
-        END IF;
-
-        SELECT COALESCE(sum(credit_amount), 0)
-        INTO v_clawed_back
+        SELECT COALESCE(sum(amount_minor), 0), COALESCE(sum(credit_amount), 0)
+        INTO v_allocated_minor, v_clawed_back
         FROM bursar.billing_refund_grants
         WHERE grant_id = NEW.grant_id
-          AND NOT (
-              refund_id = NEW.refund_id
-              AND grant_id = NEW.grant_id
-          );
+          AND NOT (refund_id = NEW.refund_id AND grant_id = NEW.grant_id);
+
+        NEW.credit_amount := round(
+            (v_allocated_minor + NEW.amount_minor)::numeric * v_total_credits / v_original,
+            6
+        ) - v_clawed_back;
+
+        IF NEW.credit_amount < 0 THEN
+            RAISE EXCEPTION 'refund credit amount is negative'
+                USING ERRCODE = '23514';
+        END IF;
 
         IF v_clawed_back + NEW.credit_amount > v_grant_credits THEN
             RAISE EXCEPTION 'refund grant exceeds original grant'
@@ -1532,6 +1549,11 @@ $$;
 -- Referenced tenant-qualified keys, followed by the complete relationship graph.
 CREATE UNIQUE INDEX catalog_topups_tenant_id_id_key
 ON bursar.catalog_topups (tenant_id, id);
+
+ALTER TABLE bursar.billing_events
+ADD CONSTRAINT billing_events_resolved_topup_fkey
+FOREIGN KEY (tenant_id, resolved_topup_id)
+REFERENCES bursar.catalog_topups (tenant_id, id);
 CREATE UNIQUE INDEX allowance_windows_tenant_id_id_key
 ON bursar.allowance_windows (tenant_id, id);
 CREATE UNIQUE INDEX billing_credit_grants_tenant_id_id_key

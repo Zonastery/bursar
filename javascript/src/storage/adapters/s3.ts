@@ -127,6 +127,9 @@ export class S3BillingArchive implements BillingPayloadArchive {
   private readonly ownsClient: boolean;
   private readonly putObject: Readonly<S3PutObjectOptions>;
   private clientPromise: Promise<S3ArchiveClient> | null = null;
+  private readonly activeArchives = new Set<Promise<BillingPayloadArchiveResult>>();
+  private closePromise: Promise<void> | null = null;
+  private closed = false;
 
   constructor(options: S3BillingArchiveOptions) {
     if (options.client && options.clientFactory) {
@@ -178,7 +181,20 @@ export class S3BillingArchive implements BillingPayloadArchive {
     };
   }
 
-  async archive(event: BillingEventPayloadExport): Promise<BillingPayloadArchiveResult> {
+  archive(event: BillingEventPayloadExport): Promise<BillingPayloadArchiveResult> {
+    if (this.closed) return Promise.reject(new Error("S3 billing archive has been closed"));
+    const pending = this.archiveEvent(event);
+    this.activeArchives.add(pending);
+    void pending.then(
+      () => this.activeArchives.delete(pending),
+      () => this.activeArchives.delete(pending),
+    );
+    return pending;
+  }
+
+  private async archiveEvent(
+    event: BillingEventPayloadExport,
+  ): Promise<BillingPayloadArchiveResult> {
     if (!event.envelope) {
       throw new Error(`Billing event ${event.eventId} has no PostgreSQL payload to archive`);
     }
@@ -202,24 +218,34 @@ export class S3BillingArchive implements BillingPayloadArchive {
       import("@aws-sdk/client-s3"),
       this.getClient(),
     ]);
+    let envelope = JSON.stringify(event.envelope);
+    if (event.rawEnvelope !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(event.rawEnvelope);
+      } catch {
+        throw new Error("Billing event raw envelope must be a JSON object");
+      }
+      if (!z.record(z.string(), z.json()).safeParse(parsed).success)
+        throw new Error("Billing event raw envelope must be a JSON object");
+      envelope = event.rawEnvelope;
+    }
+    const header = JSON.stringify({
+      schema: "bursar.billing-event-envelope.v1",
+      tenantId: event.tenantId,
+      eventId: event.eventId,
+      provider: event.provider,
+      providerEnvironment: event.providerEnvironment,
+      providerEventId: event.providerEventId,
+      eventType: event.eventType,
+      receivedAt: event.receivedAt,
+      completedAt: event.completedAt,
+    });
     const command = new PutObjectCommand({
       ...this.putObject,
       Bucket: this.bucket,
       Key: key,
-      Body: new TextEncoder().encode(
-        JSON.stringify({
-          schema: "bursar.billing-event-envelope.v1",
-          tenantId: event.tenantId,
-          eventId: event.eventId,
-          provider: event.provider,
-          providerEnvironment: event.providerEnvironment,
-          providerEventId: event.providerEventId,
-          eventType: event.eventType,
-          receivedAt: event.receivedAt,
-          completedAt: event.completedAt,
-          envelope: event.envelope,
-        }),
-      ),
+      Body: new TextEncoder().encode(`${header.slice(0, -1)},"envelope":${envelope}}`),
       ContentType: "application/json",
       Metadata: {
         "bursar-tenant-id": event.tenantId,
@@ -232,7 +258,15 @@ export class S3BillingArchive implements BillingPayloadArchive {
     return { key, versionId: result.VersionId ?? null };
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    this.closePromise = this.closeClient();
+    return this.closePromise;
+  }
+
+  private async closeClient(): Promise<void> {
+    await Promise.allSettled(this.activeArchives);
     if (!this.clientPromise) return;
     const client = await this.clientPromise;
     this.clientPromise = null;

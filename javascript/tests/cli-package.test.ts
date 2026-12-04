@@ -1,12 +1,16 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const root = resolve(import.meta.dirname, "..");
 let temporary: string;
 let cli: string;
 const run = (...args: string[]) =>
-  spawnSync(process.execPath, [cli, ...args], { cwd: temporary, encoding: "utf8" });
+  spawnSync(process.execPath, [cli, ...args], {
+    cwd: temporary,
+    encoding: "utf8",
+  });
 
 describe("npm package config executable", () => {
   beforeAll(() => {
@@ -45,10 +49,13 @@ describe("npm package config executable", () => {
     const starter = readFileSync(join(temporary, "bursar.yaml"), "utf8");
     expect(starter).toBe(readFileSync(resolve(root, "../python/src/bursar/starter.yaml"), "utf8"));
     expect(starter).toContain('on_signup: "20"');
-    expect(JSON.parse(run("validate", "bursar.yaml").stdout)).toEqual({ valid: true, errors: [] });
-    expect(
-      JSON.parse(run("quote", "bursar.yaml", "--operation", "export_report").stdout).total,
-    ).toBe("2.000000");
+    expect(JSON.parse(run("validate", "bursar.yaml").stdout)).toEqual({
+      valid: true,
+      errors: [],
+    });
+    const quote = JSON.parse(run("quote", "bursar.yaml", "--operation", "export_report").stdout);
+    expect(quote.total).toBe("2.000000");
+    expect(Object.keys(quote).sort()).toEqual(["breakdown", "total"]);
     expect(run("init").status).toBe(1);
     expect(readFileSync(join(temporary, "bursar.yaml"), "utf8")).toBe(starter);
   });
@@ -62,5 +69,25 @@ describe("npm package config executable", () => {
     expect(unknown.status).toBe(1);
     expect(JSON.parse(unknown.stderr).error.message).toContain("--unknown");
     expect(run("--help").stdout).toContain("bursar-config");
+  });
+
+  it("loads the shipped Dodo Next.js bridge with the official adapter", () => {
+    const entry = pathToFileURL(
+      join(temporary, "package", "dist", "providers", "dodo", "nextjs.js"),
+    );
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      const { createDodoNextWebhookHandler } = await import(process.argv[1]);
+      const handler = createDodoNextWebhookHandler({ webhookKey: "whsec_test", getEventSink: () => ({}) });
+      if (typeof handler !== "function") throw new Error("expected a handler");
+    `,
+        entry.href,
+      ],
+      { cwd: temporary, stdio: "pipe" },
+    );
   });
 });

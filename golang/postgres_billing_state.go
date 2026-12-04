@@ -146,6 +146,11 @@ func upsertBillingSubscriptionStateTx(ctx context.Context, tx *PostgresTransacti
 	if err != nil {
 		return "", err
 	}
+	claimID, _ := ctx.Value(billingClaimContextKey{}).(string)
+	typedClaimID, err := nullablePostgresUUID(claimID, "billing event ID")
+	if err != nil {
+		return "", err
+	}
 	rows, err := tx.Call(ctx, "upsert_billing_subscription",
 		typedAccountID,
 		state.Provider,
@@ -162,6 +167,7 @@ func upsertBillingSubscriptionStateTx(ctx context.Context, tx *PostgresTransacti
 		nullableTime(state.EndedAt),
 		state.ProviderUpdatedAt.UTC(),
 		nullableTime(state.GraceEndsAt),
+		typedClaimID,
 	)
 	if err != nil {
 		return "", err
@@ -332,7 +338,7 @@ func (s *PostgresStore) ResolveBillingTopup(ctx context.Context, provider, produ
 	if provider, err = requireText(provider, "billing top-up provider"); err != nil {
 		return nil, err
 	}
-	lookupType, lookupValue := commerceStateOfferLookup(productID, priceID, lookupKey)
+	lookupType, lookupValue := commerceStateTopupLookup(productID, priceID, lookupKey)
 	if lookupType == "" {
 		return nil, nil
 	}
@@ -361,12 +367,17 @@ func (s *PostgresStore) ResolveCheckoutBillingTopup(ctx context.Context, intentI
 	if err != nil {
 		return nil, err
 	}
-	lookupType, lookupValue := commerceStateOfferLookup(productID, priceID, lookupKey)
+	lookupType, lookupValue := commerceStateTopupLookup(productID, priceID, lookupKey)
 	if lookupType == "" {
 		return nil, nil
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "resolve_purchase_catalog_topup", typedSubject, provider, paymentID, lookupType, lookupValue, typedIntent, typedAttempt)
+		claimID, _ := ctx.Value(billingClaimContextKey{}).(string)
+		typedClaimID, claimErr := nullablePostgresUUID(claimID, "billing event ID")
+		if claimErr != nil {
+			return claimErr
+		}
+		rows, callErr := tx.Call(ctx, "resolve_purchase_catalog_topup", typedSubject, provider, paymentID, lookupType, lookupValue, typedIntent, typedAttempt, typedClaimID)
 		if callErr != nil {
 			return callErr
 		}
@@ -404,6 +415,10 @@ func billingTopupResultFromRows(rows []map[string]any, operation string) (*Billi
 	if err != nil || !billingCurrency(currency) {
 		return nil, NewStoreError(operation+" returned invalid currency", ErrorOptions{Cause: err})
 	}
+	taxBehavior := optionalRowText(row, "tax_behavior")
+	if taxBehavior != "" && taxBehavior != "inclusive" && taxBehavior != "exclusive" && taxBehavior != "unspecified" {
+		return nil, NewStoreError(operation+" returned invalid tax behavior", ErrorOptions{})
+	}
 	minQuantity, err := rowInt(row, "min_quantity", operation)
 	if err != nil {
 		return nil, err
@@ -422,7 +437,7 @@ func billingTopupResultFromRows(rows []map[string]any, operation string) (*Billi
 	}
 	return &BillingTopupResult{
 		TopupID: id, TopupKey: key, CreditsPerUnit: credits, DepositTo: optionalRowText(row, "bucket_key"),
-		AmountMinor: amountMinor, Currency: currency, MinQuantity: minQuantity, MaxQuantity: maxQuantity,
+		AmountMinor: amountMinor, Currency: currency, TaxBehavior: taxBehavior, MinQuantity: minQuantity, MaxQuantity: maxQuantity,
 		DefaultQuantity: defaultQuantity, MinAmountMinor: amountMinor * int64(minQuantity), MaxAmountMinor: amountMinor * int64(maxQuantity),
 	}, nil
 }

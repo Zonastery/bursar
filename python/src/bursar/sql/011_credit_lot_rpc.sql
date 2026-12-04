@@ -1395,9 +1395,9 @@ $$;
 -- 4. Operation-scoped revocation
 
 -- Lock the tenant account and revoke every remaining lot sourced by one operation
--- in deterministic allocation order. Per-lot idempotency keys keep repeated calls
--- side-effect safe, while each aggregate result reports only credits revoked by that
--- call. Any child failure rolls back the whole aggregate.
+-- in deterministic allocation order. The account lock serializes repeated calls,
+-- and each aggregate result reports only credits revoked by that call. Any child
+-- failure rolls back the whole aggregate.
 CREATE FUNCTION bursar.revoke_subject_credits_by_operation(
     p_subject_id uuid,
     p_operation text
@@ -1415,6 +1415,7 @@ DECLARE
     v_account uuid;
     v_revoked numeric := 0;
     v_result record;
+    v_invocation_id uuid := gen_random_uuid();
     lot_row record;
 BEGIN
     IF p_subject_id IS NULL
@@ -1455,7 +1456,7 @@ BEGIN
         FROM bursar.revoke_lot(
             lot_row.id,
             lot_row.amount,
-            'operation-revocation:' || lot_row.id::text
+            concat_ws(':', 'operation-revocation', v_invocation_id, lot_row.id)
         );
 
         IF v_result.error_code IS NOT NULL THEN

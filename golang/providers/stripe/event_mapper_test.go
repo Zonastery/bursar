@@ -11,7 +11,7 @@ import (
 	"time"
 
 	bursar "github.com/Zonastery/bursar/golang/v2"
-	stripego "github.com/stripe/stripe-go/v84"
+	stripego "github.com/stripe/stripe-go/v87"
 )
 
 type stripeWebhookResourcesStub struct {
@@ -37,7 +37,7 @@ func TestHandleWebhookVerifiesRawStripeSignatureAndIgnoresUnknown(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := []byte(`{"id":"evt_unknown","object":"event","api_version":"2025-12-15.clover","created":1784351724,"livemode":false,"type":"product.updated","data":{"object":{"id":"prod_1","object":"product"}}}`)
+	payload := []byte(`{"id":"evt_unknown","object":"event","api_version":"2026-11-18.endive","created":1784351724,"livemode":false,"type":"product.updated","data":{"object":{"id":"prod_1","object":"product"}}}`)
 	signed := stripego.GenerateTestSignedPayload(&stripego.UnsignedPayload{Payload: payload, Secret: secret, Timestamp: time.Now()})
 	request := bursar.WebhookRequest{RawBody: payload, Header: http.Header{"Stripe-Signature": []string{signed.Header}}}
 	result, err := p.HandleWebhook(t.Context(), request)
@@ -65,7 +65,7 @@ func TestHandleWebhookRejectsStripeEnvironmentMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := []byte(`{"id":"evt_live","object":"event","api_version":"2025-12-15.clover","created":1784351724,"livemode":true,"type":"product.updated","data":{"object":{"id":"prod_1","object":"product"}}}`)
+	payload := []byte(`{"id":"evt_live","object":"event","api_version":"2026-11-18.endive","created":1784351724,"livemode":true,"type":"product.updated","data":{"object":{"id":"prod_1","object":"product"}}}`)
 	signed := stripego.GenerateTestSignedPayload(&stripego.UnsignedPayload{Payload: payload, Secret: secret, Timestamp: time.Now()})
 	request := bursar.WebhookRequest{RawBody: payload, Header: http.Header{"Stripe-Signature": []string{signed.Header}}}
 	if _, err := p.HandleWebhook(t.Context(), request); err == nil {

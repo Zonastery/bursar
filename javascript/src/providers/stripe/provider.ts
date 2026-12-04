@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { CheckoutPaymentStatus, PaymentProvider } from "../types.js";
 import {
   deduplicatePaymentMethods,
+  ProviderOperationOutcomeUnknownError,
   type ProviderLogger,
   normalizeProviderLogger,
 } from "../types.js";
@@ -26,6 +27,7 @@ import type {
 import type { BillingEventSink } from "../../bursar.js";
 import { ProviderResponseError } from "../../errors.js";
 import { requireStableKey, scopedStableKey } from "../../shared/idempotency.js";
+import { isDefinitiveProviderRejection } from "../../shared/provider-rejection.js";
 import { handleStripeWebhook } from "./event-mapper.js";
 
 function requireStripeText(
@@ -543,9 +545,13 @@ export class StripeProvider implements PaymentProvider {
     };
   }
 
-  async getInvoiceUrl(providerPaymentId: string): Promise<{ url: string } | null> {
+  async getInvoiceUrl(document: {
+    providerInvoiceId: string | null;
+    providerPaymentId: string | null;
+  }): Promise<{ url: string } | null> {
+    if (!document.providerInvoiceId) return null;
     const stripe = this.getStripe();
-    const invoice = await stripe.invoices.retrieve(providerPaymentId);
+    const invoice = await stripe.invoices.retrieve(document.providerInvoiceId);
     return invoice.hosted_invoice_url === null
       ? null
       : {
@@ -564,33 +570,75 @@ export class StripeProvider implements PaymentProvider {
       });
     }
     if (params.effectiveAt === "next_billing_date") {
-      const schedule = await stripe.subscriptionSchedules.create(
-        { from_subscription: params.providerSubscriptionId },
-        requestOptions(scopedStableKey(idempotencyKey, "schedule-create")),
-      );
-      const currentPhase = schedule.phases[0];
-      if (!currentPhase) {
-        throw new ProviderResponseError("stripe", "changePlan", {
-          details: { field: "schedule.phases" },
-        });
-      }
-      const nextPhase: Stripe.SubscriptionScheduleUpdateParams.Phase = {
-        items: [{ price: params.productId, quantity: params.quantity ?? 1 }],
-        start_date: currentPhase.end_date,
-        proration_behavior: "none",
+      // Retry the exact request immediately while Stripe's idempotency key is
+      // fresh; a later replay cannot assume that key is still retained.
+      const retryImmediately = async <T>(request: () => Promise<T>): Promise<T> => {
+        try {
+          return await request();
+        } catch (cause) {
+          if (isDefinitiveProviderRejection(cause)) throw cause;
+          try {
+            return await request();
+          } catch (retryCause) {
+            throw new Error("Stripe request outcome remains unknown after retry", {
+              cause: retryCause,
+            });
+          }
+        }
       };
-      if (params.metadata) nextPhase.metadata = params.metadata;
-      await stripe.subscriptionSchedules.update(
-        schedule.id,
-        {
-          phases: [schedulePhaseParams(currentPhase), nextPhase],
+      const schedule = await retryImmediately(() =>
+        stripe.subscriptionSchedules.create(
+          { from_subscription: params.providerSubscriptionId },
+          requestOptions(scopedStableKey(idempotencyKey, "schedule-create")),
+        ),
+      );
+      // From this point the schedule already exists. Even an explicit failure
+      // of the next request leaves provider state changed and needs recovery.
+      const scheduleId = requireStripeText(schedule.id, "changePlan", "schedule.id");
+      let updateStarted = false;
+      try {
+        const currentPhase = schedule.phases[0];
+        if (!currentPhase) {
+          throw new ProviderResponseError("stripe", "changePlan", {
+            details: { field: "schedule.phases" },
+          });
+        }
+        const nextPhase: Stripe.SubscriptionScheduleUpdateParams.Phase = {
+          items: [{ price: params.productId, quantity: params.quantity ?? 1 }],
+          start_date: currentPhase.end_date,
           proration_behavior: "none",
-        },
-        requestOptions(scopedStableKey(idempotencyKey, "schedule-update")),
-      );
-      return {
-        providerOperationId: requireStripeText(schedule.id, "changePlan", "schedule.id"),
-      };
+        };
+        if (params.metadata) nextPhase.metadata = params.metadata;
+        updateStarted = true;
+        await retryImmediately(() =>
+          stripe.subscriptionSchedules.update(
+            schedule.id,
+            {
+              phases: [schedulePhaseParams(currentPhase), nextPhase],
+              proration_behavior: "none",
+            },
+            requestOptions(scopedStableKey(idempotencyKey, "schedule-update")),
+          ),
+        );
+        return { providerOperationId: scheduleId };
+      } catch (cause) {
+        if (!updateStarted || isDefinitiveProviderRejection(cause)) {
+          try {
+            await retryImmediately(() =>
+              stripe.subscriptionSchedules.release(
+                scheduleId,
+                {},
+                requestOptions(scopedStableKey(idempotencyKey, "schedule-release")),
+              ),
+            );
+            throw cause;
+          } catch (releaseError) {
+            if (releaseError === cause) throw cause;
+            throw new ProviderOperationOutcomeUnknownError(scheduleId, releaseError);
+          }
+        }
+        throw new ProviderOperationOutcomeUnknownError(scheduleId, cause);
+      }
     }
     const updateParams: Stripe.SubscriptionUpdateParams = {
       items: [

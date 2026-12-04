@@ -2,7 +2,6 @@ import { Decimal } from "decimal.js";
 import { PricingDecimal } from "../src/pricing-decimal.js";
 import { describe, expect, it, vi } from "vitest";
 
-import { makeCostBreakdown } from "../src/breakdown.js";
 import { CreditEventEmitter, type CreditEvent } from "../src/credits/events.js";
 import { raiseDeductError } from "../src/credits/service-errors.js";
 import { CreditsService } from "../src/credits/service.js";
@@ -142,7 +141,7 @@ describe("CreditsService mirror regressions", () => {
       listQuotaEvents: vi.fn().mockResolvedValue([]),
     });
     const engine = testEngine({
-      calculate: vi.fn().mockReturnValue(makeCostBreakdown()),
+      calculate: vi.fn().mockReturnValue({ total: new PricingDecimal(0), breakdown: {} }),
     });
     const emitter = new CreditEventEmitter();
     const events: Array<CreditEvent["data"]> = [];
@@ -178,7 +177,10 @@ describe("flat job convenience", () => {
     async (declared) => {
       const { PricingEngine } = await import("../src/engine.js");
       const operation = declared
-        ? { measures: { jobs: { unit: "job" } }, charge: { type: "flat", amount: "2" } }
+        ? {
+            measures: { jobs: { unit: "job" } },
+            charge: { type: "flat", amount: "2" },
+          }
         : { charge: { type: "flat", amount: "2" } };
       const config = {
         version: 1,
@@ -199,9 +201,11 @@ describe("flat job convenience", () => {
         bucketBreakdown: null,
       });
       const store = testStore({
-        getUserPlan: vi
-          .fn()
-          .mockResolvedValue({ planId: "plan-1", catalogVersion: 7, rateCard: "standard" }),
+        getUserPlan: vi.fn().mockResolvedValue({
+          planId: "plan-1",
+          catalogVersion: 7,
+          rateCard: "standard",
+        }),
         getCatalogRevision: vi.fn().mockResolvedValue({ config }),
         listQuotaEvents: vi.fn().mockResolvedValue([]),
         deductWithAllowance,
@@ -212,7 +216,10 @@ describe("flat job convenience", () => {
           ...config,
           pricing: {
             operations: {
-              job: { measures: { jobs: { unit: "job" } }, charge: { type: "flat", amount: "2" } },
+              job: {
+                measures: { jobs: { unit: "job" } },
+                charge: { type: "flat", amount: "2" },
+              },
             },
           },
         }),

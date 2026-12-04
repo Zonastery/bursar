@@ -663,6 +663,7 @@ DECLARE
     v_policy_subject uuid := '00000000-0000-0000-0000-000000000140';
     v_expiry_subject uuid := '00000000-0000-0000-0000-000000000141';
     v_lot_subject uuid := '00000000-0000-0000-0000-000000000142';
+    v_revoke_subject uuid := '00000000-0000-0000-0000-000000009843';
     v_first record;
     v_replay record;
     v_expiring_entry uuid;
@@ -671,6 +672,8 @@ DECLARE
     v_lot uuid;
     v_first_revoke uuid;
     v_second_revoke uuid;
+    v_usage_entry uuid;
+    v_revoke_result record;
 BEGIN
     SELECT revision_id
     INTO v_revision_1
@@ -827,6 +830,30 @@ BEGIN
        ) <> 1
     THEN
         RAISE EXCEPTION 'targeted lot debit was not exactly replayable';
+    END IF;
+
+    -- A refund can restore a lot after an operation-wide revocation. A later
+    -- revocation must debit that restored balance, even when its amount matches
+    -- the earlier revocation's amount.
+    PERFORM bursar.post_credit(
+        v_revoke_subject, 'grant', 8, 'revocable-grant', 'revoke-seed'
+    );
+    SELECT entry_id INTO v_usage_entry
+    FROM bursar.post_credit(
+        v_revoke_subject, 'usage', -4, 'usage', 'revoke-usage'
+    );
+    SELECT * INTO v_revoke_result
+    FROM bursar.revoke_subject_credits_by_operation(v_revoke_subject, 'revocable-grant');
+    IF v_usage_entry IS NULL OR v_revoke_result.error_code IS NOT NULL
+       OR v_revoke_result.revoked <> 4 OR v_revoke_result.balance_after <> 0 THEN
+        RAISE EXCEPTION 'initial operation revocation failed: %', row_to_json(v_revoke_result);
+    END IF;
+    PERFORM bursar.refund_credit_by_entry(v_usage_entry, 4, 'revoke-refund');
+    SELECT * INTO v_revoke_result
+    FROM bursar.revoke_subject_credits_by_operation(v_revoke_subject, 'revocable-grant');
+    IF v_revoke_result.error_code IS NOT NULL OR v_revoke_result.revoked <> 4
+       OR v_revoke_result.balance_after <> 0 THEN
+        RAISE EXCEPTION 'restored lot was not revoked: %', row_to_json(v_revoke_result);
     END IF;
 
     v_doc_2 := jsonb_set(
@@ -1156,7 +1183,10 @@ BEGIN
         '00000000-0000-0000-0000-000000000002',
         now(),
         NULL,
-        'null-effective-behavior'
+        'null-effective-behavior',
+        'provider_default',
+        NULL,
+        NULL
     );
     IF v_result.error_code <> 'invalid_request' THEN
         RAISE EXCEPTION 'open_subscription_change accepted NULL behavior';

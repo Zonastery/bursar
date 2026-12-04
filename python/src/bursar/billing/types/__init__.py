@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ConfigDict, Field, field_validator, model_validator
@@ -169,9 +170,34 @@ class BillingPaymentRecord(BaseModel):
     tax_minor: NonNegativeSafeInteger
     currency: str
     purpose: Literal["subscription", "credit_topup"]
-    status: Literal["pending", "succeeded", "failed", "canceled"]
+    status: Literal[
+        "pending", "requires_action", "succeeded", "failed", "canceled", "refunded", "partially_refunded", "disputed"
+    ]
     provider_updated_at: str
     metadata: dict[str, Any]
+
+
+class BillingInvoiceCursor(BaseModel):
+    sort_at: str
+    id: str
+
+    @field_validator("sort_at")
+    @classmethod
+    def valid_sort_at(cls, value: str) -> str:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError("invoice cursor timestamp must include a timezone")
+        return value
+
+    @field_validator("id")
+    @classmethod
+    def valid_id(cls, value: str) -> str:
+        return str(UUID(value))
+
+
+class BillingInvoicePage(BaseModel):
+    items: list[BillingInvoiceRecord]
+    next_cursor: BillingInvoiceCursor | None = None
 
 
 class BillingCreditPostingResult(BaseModel):
@@ -212,6 +238,9 @@ class BillingEvent(BaseModel):
     event_id: NonEmptyString
     event_type: BillingEventType
     occurred_at: str
+    dodo_precise_identity: bool = Field(default=False, exclude=True)
+    dodo_exact_identity: bool = Field(default=False, exclude=True)
+    dodo_trusted_identity: bool = Field(default=False, exclude=True)
 
     account_id: NonEmptyString | None = None
     customer: BillingCustomerInfo | None = None
@@ -343,6 +372,7 @@ class CheckoutIntent(BaseModel):
     checkout_kind: Literal["subscription", "credit_topup"]
     product_key: str
     request_digest: str
+    provider_customer_id: str | None = None
     status: CheckoutIntentStatus
     provider_session_id: str | None = None
     checkout_url: str | None = None
@@ -350,6 +380,7 @@ class CheckoutIntent(BaseModel):
 
 
 class BillingSubscriptionState(BaseModel):
+    billing_event_id: str | None = None
     cycle_grant_credits: Decimal | None = None
     subscription_id: str | None = None
     user_id: str
@@ -432,6 +463,9 @@ class BillingSubscriptionChange(BaseModel):
     state: BillingSubscriptionChangeState
     proration_behavior: BillingSubscriptionProrationBehavior
     idempotency_key: str
+    region: str | None = None
+    quote_fingerprint: str | None = None
+    created: bool | None = None
     provider_operation_id: str | None = None
     error_message: str | None = None
 
@@ -445,6 +479,7 @@ class BillingSubscriptionChangeInput(BaseModel):
     provider_subscription_id: str
     to_offer_id: str
     region: str | None = None
+    quote_fingerprint: str | None = None
     effective_at: str
     effective: Literal["immediate", "renewal"]
     idempotency_key: str
@@ -480,6 +515,7 @@ class BillingTopupResult(BaseModel):
     credits_per_unit: Decimal = Field(gt=0)
     deposit_to: str = Field(min_length=1)
     amount_minor: NonNegativeSafeInteger
+    tax_behavior: Literal["inclusive", "exclusive", "unspecified"] = "unspecified"
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     min_quantity: PositiveSafeInteger
     max_quantity: PositiveSafeInteger

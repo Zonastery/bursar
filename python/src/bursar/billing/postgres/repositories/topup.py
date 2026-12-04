@@ -15,6 +15,7 @@ _TOPUP_FIELDS = (
     "credits_per_unit",
     "bucket_key",
     "amount_minor",
+    "tax_behavior",
     "currency",
     "min_quantity",
     "max_quantity",
@@ -37,32 +38,36 @@ class BillingTopupRepository:
         subject_id: str | None = None,
         provider_payment_id: str | None = None,
         recharge_attempt_id: str | None = None,
+        billing_event_id: str | None = None,
+        lookup_key: str | None = None,
     ) -> BillingTopupRow | None:
-        lookup_type = "price_id" if price_id is not None else "product_id"
+        lookup_type = "price_id" if price_id is not None else "product_id" if product_id is not None else "one_time"
         return self._resolve(
             provider,
             lookup_type,
-            price_id or product_id,
+            price_id or product_id or lookup_key,
             "resolve_by_price",
             checkout_intent_id,
             subject_id,
             provider_payment_id,
             recharge_attempt_id,
+            billing_event_id,
         )
 
     def resolve_by_lookup(self, provider: str, lookup_key: str) -> BillingTopupRow | None:
-        return self._resolve(provider, "external_id", lookup_key, "resolve_by_lookup")
+        return self._resolve(provider, "one_time", lookup_key, "resolve_by_lookup")
 
     def _resolve(
         self,
         provider: str,
-        lookup_type: Literal["price_id", "product_id", "external_id"],
+        lookup_type: Literal["price_id", "product_id", "one_time"],
         lookup_value: str | None,
         operation: str,
         checkout_intent_id: str | None = None,
         subject_id: str | None = None,
         provider_payment_id: str | None = None,
         recharge_attempt_id: str | None = None,
+        billing_event_id: str | None = None,
     ) -> BillingTopupRow | None:
         validate_non_empty(provider, "provider")
         if lookup_value is None or not lookup_value.strip():
@@ -71,7 +76,8 @@ class BillingTopupRepository:
         context = f"BillingTopupRepository.{operation}"
         if provider_payment_id and subject_id:
             rows = self._execute(
-                "SELECT * FROM bursar.resolve_purchase_catalog_topup(%s::uuid, %s, %s, %s, %s, %s::uuid, %s::uuid)",
+                "SELECT * FROM bursar.resolve_purchase_catalog_topup("
+                "%s::uuid, %s, %s, %s, %s, %s::uuid, %s::uuid, %s::uuid)",
                 [
                     subject_id,
                     provider,
@@ -80,6 +86,7 @@ class BillingTopupRepository:
                     lookup_value,
                     checkout_intent_id,
                     recharge_attempt_id,
+                    billing_event_id,
                 ],
             )
         else:

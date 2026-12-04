@@ -245,9 +245,16 @@ func (p *Provider) ReactivateSubscription(_ context.Context, subscriptionID, ide
 }
 
 // GetInvoiceURL returns a deterministic invoice document URL.
-func (p *Provider) GetInvoiceURL(_ context.Context, invoiceID string) (string, error) {
+func (p *Provider) GetInvoiceURL(_ context.Context, ref bursar.InvoiceReference) (string, error) {
 	if p == nil {
 		return "", mockUninitializedError()
+	}
+	invoiceID := ref.ProviderInvoiceID
+	if invoiceID == "" {
+		invoiceID = ref.ProviderPaymentID
+	}
+	if invoiceID == "" {
+		return "", nil
 	}
 	if err := requireMockText(invoiceID, "invoice ID"); err != nil {
 		return "", err
