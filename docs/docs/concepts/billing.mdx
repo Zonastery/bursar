@@ -141,12 +141,12 @@ across SDKs. Two deliveries for the same resource at `.123456781Z` and
 round to the same microsecond. A repeated successful top-up payment still
 posts a single credit grant per provider payment ID.
 
-| Stored receipt | How to replay it |
-| --- | --- |
-| A current receipt identified from the exact signed timestamp | Pass a fresh signed redelivery through any current SDK. Bursar can verify a matching replay from the stored digest even after payload retention expires. |
+| Stored receipt                                                                                                                                          | How to replay it                                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A current receipt identified from the exact signed timestamp                                                                                            | Pass a fresh signed redelivery through any current SDK. Bursar can verify a matching replay from the stored digest even after payload retention expires.                  |
 | A receipt from an older SDK that saved only milliseconds or microseconds, including older Python receipts marked precise after decoding to a `datetime` | Use the exact Bursar event ID originally stored for this delivery. Both `.123Z` and `.123456+00:00` can hide later digits. A rounded ID can also fall in the next second. |
-| A receipt identified from a decoded date with no record of its original precision, or several historical receipts that could represent the delivery | Use the original ID for the specific receipt. Even a single plausible match under a different ID can return `idempotency_conflict`. |
-| An event submitted directly with an application-defined ID | Replay with the application's original ID. A signed redelivery derives an SDK ID and can create a separate receipt. |
+| A receipt identified from a decoded date with no record of its original precision, or several historical receipts that could represent the delivery     | Use the original ID for the specific receipt. Even a single plausible match under a different ID can return `idempotency_conflict`.                                       |
+| An event submitted directly with an application-defined ID                                                                                              | Replay with the application's original ID. A signed redelivery derives an SDK ID and can create a separate receipt.                                                       |
 
 If redelivery now derives a different ID, recover the original
 `billing_events.provider_event_id` and its verified, normalized billing event
