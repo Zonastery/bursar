@@ -6,7 +6,9 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 2.1.1](https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD).
+See the [comparison with 2.2.0](https://github.com/Zonastery/bursar/compare/v2.2.0...HEAD).
+
+## [2.2.0] - 2026-12-04
 
 ### Changed
 
@@ -230,7 +232,8 @@ See the [comparison with 2.1.1](https://github.com/Zonastery/bursar/compare/v2.1
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
-[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/Zonastery/bursar/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/Zonastery/bursar/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/Zonastery/bursar/compare/v2.0.6...v2.1.0
 [2.0.6]: https://github.com/Zonastery/bursar/compare/v2.0.5...v2.0.6

@@ -3,7 +3,7 @@ module github.com/Zonastery/bursar/golang/integrations/googleadk/v2
 go 1.27.4
 
 require (
-	github.com/Zonastery/bursar/golang/v2 v2.1.1
+	github.com/Zonastery/bursar/golang/v2 v2.2.0
 	google.golang.org/adk/v2 v2.9.0
 	google.golang.org/genai v1.80.0
 )
