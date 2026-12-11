@@ -52,7 +52,7 @@ Changelog = "https://github.com/Zonastery/bursar/releases"
 Security = "https://github.com/Zonastery/bursar/security/policy"
 
 [build-system]
-requires = ["uv_build==0.13.12"]
+requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [project.scripts]
