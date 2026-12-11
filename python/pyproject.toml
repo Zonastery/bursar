@@ -219,12 +219,17 @@ fail_under = 85
 [dependency-groups]
 dev = [
     {include-group = "test-deps"},
+    {include-group = "notebooks"},
     "ipykernel>=7.3.0",
     "lefthook>=2.1.10",
-    "nbconvert>=7.17.1",
-    "nbformat>=5.11.0",
     "pglite>=1.0.14",
     "pytest-asyncio>=1.4.0",
+]
+notebooks = ["nbconvert>=7.17.1", "nbformat>=5.11.0"]
+docs = [
+    {include-group = "notebooks"},
+    "sphinx>=8.2,<10",
+    "sphinx-markdown-builder>=0.6.11,<0.7",
 ]
 # Extras and dependency groups are separate namespaces in uv. Keep this group
 # aligned with the public `test` extra above.

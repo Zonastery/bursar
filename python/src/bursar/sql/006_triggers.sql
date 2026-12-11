@@ -316,7 +316,7 @@ FOR EACH ROW EXECUTE FUNCTION bursar.touch_updated_at();
 -- Payment and webhook status hooks additionally reject invalid provider state
 -- regressions and enqueue each newly completed PostgreSQL-backed webhook once.
 CREATE TRIGGER billing_payment_status_transition
-BEFORE UPDATE OF status ON bursar.billing_payments
+BEFORE UPDATE OF status, amount_minor, tax_minor ON bursar.billing_payments
 FOR EACH ROW EXECUTE FUNCTION bursar.validate_billing_payment_transition();
 
 CREATE TRIGGER billing_event_updated_at

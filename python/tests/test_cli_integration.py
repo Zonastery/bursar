@@ -18,9 +18,9 @@ from psycopg2 import sql
 from psycopg2.extensions import make_dsn
 
 from bursar import __main__ as cli
-from bursar.credits.postgres.store import PostgresStore
+from bursar.credits.postgres.store import PostgresStore, run_migrations
 from bursar.credits.service import CreditsService
-from bursar.credits.store import CreateLeaseOptions
+from bursar.credits.store import CreateLeaseOptions, StoreError
 from bursar.sql import _get_sql_files
 from tests.conftest import TEST_TENANT_ID, _handle_unavailable_postgres, _start_testcontainer
 from tests.test_store_integration import CONFIG
@@ -238,6 +238,30 @@ def cli_database_urls() -> Iterator[CliDatabaseUrls]:
             finally:
                 container.stop()
         assert leaked_sessions == []
+
+
+def test_migration_refuses_schema_collisions_and_ambient_grants(cli_database_urls: CliDatabaseUrls) -> None:
+    urls = cli_database_urls
+    with psycopg2.connect(urls.admin) as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE SCHEMA bursar")
+        cursor.execute("CREATE TABLE bursar.schema_migrations (version text, checksum text)")
+    with pytest.raises(StoreError, match="private migration ledger"):
+        run_migrations(urls.migration)
+
+    with psycopg2.connect(urls.admin) as connection, connection.cursor() as cursor:
+        cursor.execute("DROP TABLE bursar.schema_migrations")
+        cursor.execute(sql.SQL("ALTER SCHEMA bursar OWNER TO {}").format(sql.Identifier(urls.migration_role)))
+    with pytest.raises(StoreError, match="private migration ledger"):
+        run_migrations(urls.migration)
+
+    with psycopg2.connect(urls.migration) as connection, connection.cursor() as cursor:
+        cursor.execute("DROP SCHEMA bursar")
+        cursor.execute("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC")
+    with pytest.raises(StoreError, match="default privileges"):
+        run_migrations(urls.migration)
+    with psycopg2.connect(urls.migration) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT to_regnamespace('bursar')")
+        assert cursor.fetchone() == (None,)
 
 
 def _provision_cli_callers(urls: CliDatabaseUrls) -> None:

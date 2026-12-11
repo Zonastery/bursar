@@ -4,9 +4,6 @@
 -- Depends on: 003_financial_policy_tables.sql.
 -- Security: Scopes every provider identifier by tenant and provider environment.
 
--- Tenant-qualified foreign keys are declared explicitly in 005 after all
--- participating tables exist, including cyclic and forward references.
-
 -- Contents
 --   1. Provider customers and subscriptions
 --   2. Payments and webhook ingestion
@@ -52,7 +49,9 @@ CREATE TABLE bursar.billing_customers (
         subject_id,
         provider,
         provider_environment
-    )
+    ),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- Keep subscription state pinned to its purchased catalog offer and order
@@ -138,7 +137,15 @@ CREATE TABLE bursar.billing_subscriptions (
         + (entitlement_billing_event_id IS NULL)::integer
         + (entitlement_reconciliation_outcome IS NULL)::integer
         IN (0, 3)
-    )
+    ),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, id, subject_id),
+    UNIQUE (tenant_id, id, subject_id, provider_environment),
+    UNIQUE (tenant_id, id, subject_id, provider, provider_environment),
+    FOREIGN KEY (tenant_id, offer_id, catalog_revision_id)
+    REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- Track which subscription supplies entitlements for a subject/environment;
@@ -183,7 +190,11 @@ CREATE TABLE bursar.billing_entitlement_sources (
     CHECK (
         deselected_at IS NULL
         OR (selected_at IS NOT NULL AND deselected_at >= selected_at)
-    )
+    ),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, subscription_id, subject_id, provider_environment)
+    REFERENCES bursar.billing_subscriptions (tenant_id, id, subject_id, provider_environment)
 );
 
 -- 2. Payments and webhook ingestion
@@ -230,7 +241,15 @@ CREATE TABLE bursar.billing_payments (
         provider,
         provider_environment,
         provider_payment_id
-    )
+    ),
+    CHECK (topup_id IS NULL OR purpose = 'credit_topup'),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, id, subject_id),
+    UNIQUE (tenant_id, id, subject_id, provider, provider_environment),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, topup_id)
+    REFERENCES bursar.catalog_topups (tenant_id, id)
 );
 
 -- Deduplicate webhook envelopes by provider identity and retain explicit lease,
@@ -321,8 +340,18 @@ CREATE TABLE bursar.billing_events (
         )
         OR
         (payload_archived_at IS NOT NULL AND payload_object_key IS NOT NULL)
-    )
+    ),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, id, payload_received_at),
+    FOREIGN KEY (tenant_id, resolved_topup_id)
+    REFERENCES bursar.catalog_topups (tenant_id, id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id) ON DELETE RESTRICT
 );
+
+ALTER TABLE bursar.billing_subscriptions
+ADD FOREIGN KEY (tenant_id, entitlement_billing_event_id)
+REFERENCES bursar.billing_events (tenant_id, id) ON DELETE RESTRICT;
 
 
 -- Keep full provider envelopes in a time-partitioned retention tier, separate
@@ -337,7 +366,9 @@ CREATE TABLE bursar.billing_event_payloads (
     CHECK (bursar.is_bounded_json_object(envelope, 1048576)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(created_at)),
-    PRIMARY KEY (received_at, event_id)
+    PRIMARY KEY (received_at, event_id),
+    FOREIGN KEY (tenant_id, event_id, received_at)
+    REFERENCES bursar.billing_events (tenant_id, id, payload_received_at) ON DELETE CASCADE
 ) PARTITION BY RANGE (received_at);
 
 -- Preserve duplicate-subscription conflicts as operator-visible evidence rather
@@ -370,7 +401,13 @@ CREATE TABLE bursar.billing_subscription_conflicts (
         provider,
         provider_environment,
         duplicate_provider_subscription_id
-    )
+    ),
+    FOREIGN KEY (tenant_id, billing_event_id)
+    REFERENCES bursar.billing_events (tenant_id, id),
+    FOREIGN KEY (tenant_id, existing_subscription_id)
+    REFERENCES bursar.billing_subscriptions (tenant_id, id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- 3. Credit grants and refunds
@@ -424,7 +461,20 @@ CREATE TABLE bursar.billing_credit_grants (
             AND cycle_reference IS NOT NULL
         )
     ),
-    UNIQUE NULLS NOT DISTINCT (payment_id, topup_id, billing_event_id, grant_key)
+    UNIQUE NULLS NOT DISTINCT (payment_id, topup_id, billing_event_id, grant_key),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, billing_event_id)
+    REFERENCES bursar.billing_events (tenant_id, id),
+    FOREIGN KEY (tenant_id, ledger_entry_id)
+    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
+    FOREIGN KEY (tenant_id, payment_id, subject_id)
+    REFERENCES bursar.billing_payments (tenant_id, id, subject_id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, subscription_id, subject_id)
+    REFERENCES bursar.billing_subscriptions (tenant_id, id, subject_id),
+    FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
+    REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
 CREATE UNIQUE INDEX billing_credit_grants_subscription_cycle_idx
@@ -470,7 +520,10 @@ CREATE TABLE bursar.billing_refunds (
         provider,
         provider_environment,
         provider_refund_id
-    )
+    ),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, payment_id)
+    REFERENCES bursar.billing_payments (tenant_id, id)
 );
 
 -- Allocate each refund across original credit grants, coupling money returned
@@ -485,7 +538,13 @@ CREATE TABLE bursar.billing_refund_grants (
     credit_amount bursar.credit_numeric NOT NULL
     CHECK (credit_amount >= 0),
     ledger_entry_id uuid,
-    PRIMARY KEY (refund_id, grant_id)
+    PRIMARY KEY (refund_id, grant_id),
+    FOREIGN KEY (tenant_id, grant_id)
+    REFERENCES bursar.billing_credit_grants (tenant_id, id),
+    FOREIGN KEY (tenant_id, ledger_entry_id)
+    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
+    FOREIGN KEY (tenant_id, refund_id)
+    REFERENCES bursar.billing_refunds (tenant_id, id) ON DELETE CASCADE
 );
 
 -- 4. Subscription changes
@@ -533,7 +592,13 @@ CREATE TABLE bursar.billing_subscription_changes (
     ),
     UNIQUE (subscription_id, idempotency_key),
     CHECK (from_offer_id <> to_offer_id),
-    CHECK (effective_at IS NOT NULL OR state = 'awaiting_payment')
+    CHECK (effective_at IS NOT NULL OR state = 'awaiting_payment'),
+    FOREIGN KEY (tenant_id, from_offer_id, from_catalog_revision_id)
+    REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, subscription_id)
+    REFERENCES bursar.billing_subscriptions (tenant_id, id),
+    FOREIGN KEY (tenant_id, to_offer_id, to_catalog_revision_id)
+    REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id)
 );
 
 -- 5. Auto-recharge policy and execution
@@ -572,7 +637,12 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     CHECK (NOT enabled OR (provider IS NOT NULL AND topup_id IS NOT NULL)),
     CHECK (enabled = (state <> 'disabled')),
     CHECK (enabled OR armed),
-    CHECK (rearm_above > threshold OR NOT enabled)
+    CHECK (rearm_above > threshold OR NOT enabled),
+    CHECK ((topup_id IS NULL) = (catalog_revision_id IS NULL)),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
+    REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
 -- Record each asynchronous recharge attempt with a tenant idempotency key and
@@ -630,7 +700,11 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
     ),
     CHECK (window_end > window_start),
     CHECK ((quoted_amount_minor IS NULL) = (currency IS NULL)),
-    CHECK (currency IS NULL OR currency ~ '^[A-Z]{3}$')
+    CHECK (currency IS NULL OR currency ~ '^[A-Z]{3}$'),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
+    REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
 -- Project revision-pinned recharge guardrails, constraining selectable topups,
@@ -684,7 +758,11 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
             definition,
             'AutoRechargeGuardrails'
         )
-    )
+    ),
+    FOREIGN KEY (tenant_id, catalog_revision_id, default_topup_key)
+    REFERENCES bursar.catalog_topups (tenant_id, catalog_revision_id, topup_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- 6. Checkout, invoices, disputes, and preferences
@@ -739,7 +817,13 @@ CREATE TABLE bursar.billing_checkout_intents (
         provider_environment,
         operation_key
     ),
-    CHECK (expires_at > created_at)
+    CHECK (expires_at > created_at),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, account_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- Mirror provider invoices in exact minor units and bind any subscription to the
@@ -784,7 +868,11 @@ CREATE TABLE bursar.billing_invoices (
         period_end IS NULL
         OR period_start IS NULL
         OR period_end > period_start
-    )
+    ),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id),
+    FOREIGN KEY (tenant_id, subscription_id, subject_id, provider, provider_environment)
+    REFERENCES bursar.billing_subscriptions (tenant_id, id, subject_id, provider, provider_environment)
 );
 
 -- Preserve dispute lifecycle independently of payment status while ensuring a
@@ -793,7 +881,7 @@ CREATE TABLE bursar.billing_disputes (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
-    subject_id uuid,
+    subject_id uuid NOT NULL,
     provider text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(provider, 100)),
     provider_environment text NOT NULL
@@ -801,7 +889,7 @@ CREATE TABLE bursar.billing_disputes (
     CHECK (provider_environment IN ('live', 'test', 'sandbox')),
     provider_dispute_id text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(provider_dispute_id, 255)),
-    payment_id uuid,
+    payment_id uuid NOT NULL,
     status text NOT NULL
     CHECK (status IN (
         'needs_response', 'under_review', 'won', 'lost', 'closed'
@@ -824,7 +912,10 @@ CREATE TABLE bursar.billing_disputes (
         provider_environment,
         provider_dispute_id
     ),
-    CHECK (payment_id IS NULL OR subject_id IS NOT NULL)
+    FOREIGN KEY (tenant_id, payment_id, subject_id, provider, provider_environment)
+    REFERENCES bursar.billing_payments (tenant_id, id, subject_id, provider, provider_environment),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- Keep one tenant-subject notification and protection preference row; billing
@@ -840,7 +931,9 @@ CREATE TABLE bursar.billing_preferences (
     invoice_reminders boolean NOT NULL DEFAULT FALSE,
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(updated_at)),
-    PRIMARY KEY (tenant_id, subject_id)
+    PRIMARY KEY (tenant_id, subject_id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );
 
 -- Permit only one nonterminal/uncertain recharge per subject and environment,

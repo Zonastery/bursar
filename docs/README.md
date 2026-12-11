@@ -38,14 +38,13 @@ Install these runtimes:
 
 - Node.js 22 or newer and npm
 - Bun 1.4.5 (the JavaScript SDK's pinned `packageManager`; TypeDoc runs from this directory's own dependencies)
-- Python 3.12 through 3.15 with the Bursar development group, Sphinx, and `sphinx-markdown-builder`
+- Python 3.12 through 3.15 and uv
 
 Install dependencies from the repository root and package directories:
 
 ```bash
 cd python
-uv sync --group dev
-uv pip install --python .venv sphinx sphinx-markdown-builder
+uv sync --locked --no-dev --group docs --extra postgres --extra stripe
 cd ../javascript
 bun ci
 cd ../docs
@@ -117,4 +116,4 @@ Notebook prose should state learning objectives and prerequisites near the begin
 
 ## Deployment
 
-The `Deploy Docs` GitHub Actions workflow builds the site and publishes `build/` to GitHub Pages after a push to `main`. No manual `docusaurus deploy` step is required.
+CI builds and checks the site on pull requests, merge queue runs, pushes to `main`, and release tags. After the checks pass on `main`, a separate job publishes the checked site to GitHub Pages. To republish manually, run the CI workflow on `main`.

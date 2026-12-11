@@ -132,19 +132,39 @@ BEGIN
   WHERE account.id = v_account
   FOR UPDATE;
 
-  SELECT * INTO v_existing FROM bursar.credit_usage_charges WHERE account_id=v_account AND idempotency_key=p_idempotency_key FOR UPDATE;
+    SELECT * INTO v_existing
+    FROM bursar.credit_usage_charges
+    WHERE account_id = v_account AND idempotency_key = p_idempotency_key
+    FOR UPDATE;
 
-  IF FOUND THEN
-      p_event_at := COALESCE(p_event_at, v_existing.event_at);
-      v_digest:=extensions.digest(convert_to(jsonb_build_object('operation',p_operation,'requested',bursar.digest_numeric_text(p_requested),'feature',p_feature,'model',p_model,'region',p_region,'allowance_requested',bursar.digest_numeric_text(p_allowance_requested),'allowance_covered',bursar.digest_numeric_text(p_allowance),'catalog_revision_id',p_catalog_revision_id,'plan_id',p_plan_id,'rate_card_key',p_rate_card_key,'minimum_balance',bursar.digest_numeric_text(p_minimum_balance),'event_at',p_event_at,'measures',COALESCE(p_measures,'{}'::jsonb),'dimensions',COALESCE(p_dimensions,'{}'::jsonb),'metadata',COALESCE(p_metadata,'{}'::jsonb))::text,'UTF8'),'sha256');
-      IF v_existing.request_digest<>v_digest THEN RETURN QUERY SELECT NULL::uuid,NULL::uuid,0::numeric,0::numeric,false,'idempotency_conflict';
- ELSE RETURN QUERY SELECT v_existing.id,v_existing.ledger_entry_id,v_existing.charged::numeric,v_existing.allowance_covered::numeric,true,NULL::text;
- END IF;
- RETURN;
- END IF;
+    p_event_at := COALESCE(p_event_at, v_existing.event_at, now());
+    v_digest := extensions.digest(convert_to(jsonb_build_object(
+        'operation', p_operation,
+        'requested', bursar.digest_numeric_text(p_requested),
+        'feature', p_feature,
+        'model', p_model,
+        'region', p_region,
+        'allowance_requested', bursar.digest_numeric_text(p_allowance_requested),
+        'allowance_covered', bursar.digest_numeric_text(p_allowance),
+        'catalog_revision_id', p_catalog_revision_id,
+        'plan_id', p_plan_id,
+        'rate_card_key', p_rate_card_key,
+        'minimum_balance', bursar.digest_numeric_text(p_minimum_balance),
+        'event_at', extract(epoch FROM p_event_at),
+        'measures', COALESCE(p_measures, '{}'::jsonb),
+        'dimensions', COALESCE(p_dimensions, '{}'::jsonb),
+        'metadata', COALESCE(p_metadata, '{}'::jsonb)
+    )::text, 'UTF8'), 'sha256');
 
-    p_event_at := COALESCE(p_event_at, now());
-    v_digest:=extensions.digest(convert_to(jsonb_build_object('operation',p_operation,'requested',bursar.digest_numeric_text(p_requested),'feature',p_feature,'model',p_model,'region',p_region,'allowance_requested',bursar.digest_numeric_text(p_allowance_requested),'allowance_covered',bursar.digest_numeric_text(p_allowance),'catalog_revision_id',p_catalog_revision_id,'plan_id',p_plan_id,'rate_card_key',p_rate_card_key,'minimum_balance',bursar.digest_numeric_text(p_minimum_balance),'event_at',p_event_at,'measures',COALESCE(p_measures,'{}'::jsonb),'dimensions',COALESCE(p_dimensions,'{}'::jsonb),'metadata',COALESCE(p_metadata,'{}'::jsonb))::text,'UTF8'),'sha256');
+    IF v_existing.id IS NOT NULL THEN
+        IF v_existing.request_digest <> v_digest THEN
+            RETURN QUERY SELECT NULL::uuid, NULL::uuid, 0::numeric, 0::numeric, false, 'idempotency_conflict';
+        ELSE
+            RETURN QUERY SELECT v_existing.id, v_existing.ledger_entry_id,
+                v_existing.charged::numeric, v_existing.allowance_covered::numeric, true, NULL::text;
+        END IF;
+        RETURN;
+    END IF;
 
     IF p_catalog_revision_id IS NOT NULL
        AND p_plan_id IS NOT NULL

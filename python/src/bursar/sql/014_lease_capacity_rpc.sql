@@ -865,7 +865,7 @@ BEGIN
                     'catalog_quota_id', v_quota.id,
                     'amount', bursar.digest_numeric_text(v_amount),
                     'usage_charge_id', p_usage_charge_id,
-                    'event_at', p_event_at,
+                    'event_at', extract(epoch FROM p_event_at),
                     'metadata', COALESCE(p_metadata, '{}'::jsonb)
                 )::text,
                 'UTF8'

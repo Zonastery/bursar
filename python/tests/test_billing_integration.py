@@ -26,6 +26,7 @@ from bursar.billing.contracts import (
     BillingDisputeUpsert,
     BillingInvoiceUpsert,
     BillingPaymentUpsert,
+    BillingRefundUpsert,
     CheckoutIntentCreate,
 )
 from bursar.billing.postgres.store import PostgresBillingStore
@@ -923,6 +924,44 @@ class TestSubscriptionCrud:
 
 
 class TestFinancialReadModels:
+    def test_payment_tax_is_fixed_after_settlement(self, pg_database_url: str, pg_store: object) -> None:
+        store, _, _ = _make_components(pg_database_url, pg_store)
+        payment = BillingPaymentUpsert(
+            provider=PROVIDER,
+            provider_payment_id="pay_tax_basis",
+            user_id=USER_ID,
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="subscription",
+            status="pending",
+            provider_updated_at="2026-08-19T10:00:00Z",
+        )
+        store.upsert_billing_payment(payment)
+        settled = payment.model_copy(
+            update={"status": "succeeded", "tax_minor": 100, "provider_updated_at": "2026-08-19T10:01:00Z"}
+        )
+        store.upsert_billing_payment(settled)
+        store.upsert_billing_refund(
+            BillingRefundUpsert(
+                provider=PROVIDER,
+                provider_refund_id="refund_gross",
+                provider_payment_id=payment.provider_payment_id,
+                user_id=USER_ID,
+                amount_minor=1100,
+                currency="USD",
+                status="succeeded",
+                provider_updated_at="2026-08-19T10:02:00Z",
+            )
+        )
+        with pytest.raises(StoreError) as failure:
+            store.upsert_billing_payment(
+                settled.model_copy(update={"tax_minor": 0, "provider_updated_at": "2026-08-19T10:03:00Z"})
+            )
+        assert isinstance(failure.value.cause, psycopg2.errors.CheckViolation)
+        persisted = store.get_billing_payment(PROVIDER, payment.provider_payment_id)
+        assert persisted is not None and persisted.tax_minor == 100
+
     def test_invoice_dispute_preferences_and_customer_views_share_one_persisted_account(
         self,
         pg_database_url: str,
@@ -2750,6 +2789,7 @@ class TestEventIdempotency:
             assert retry.status == "claimed"
             assert retry.claim_token is not None
             assert retry.billing_event_id == first.billing_event_id
+            assert bs.claim_billing_event(PROVIDER, event_id, "test.event").status == "busy"
             assert bs.fail_billing_event(PROVIDER, event_id, retry.claim_token, f"attempt {attempt}") is True
 
         exhausted = bs.claim_billing_event(PROVIDER, event_id, "test.event")

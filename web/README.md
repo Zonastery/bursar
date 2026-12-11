@@ -4,7 +4,7 @@
 SDK lives in [`../golang`](../golang)). This module ships the platform
 foundation — configuration, structured logging, OpenTelemetry, health and
 readiness probes, and graceful shutdown — so feature routes can be added
-without re-solving operational concerns. It requires Go 1.26+.
+without re-solving operational concerns. It requires Go 1.27.4 or newer.
 
 ## Quick start
 
@@ -70,7 +70,7 @@ web/
 | `make cover` | Atomic coverage profile plus the coverage gate |
 | `make tidy-check` | Fails if `go.mod`/`go.sum` are not tidy |
 | `make build` | Static binary into `bin/bursar-web` with version metadata |
-| `make ci` | Full gate: tidy-check, lint, test, cover |
+| `make ci` | Module tidiness, lint and race-enabled tests with coverage |
 
 Integration tests run against a real PostgreSQL instance only when
 `TEST_DATABASE_URL` is set; otherwise they skip, mirroring the convention used

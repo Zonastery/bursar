@@ -11,6 +11,7 @@ endif
 
 .ONESHELL:
 SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
 
 .PHONY: help test test-python test-js test-go test-go-coverage test-go-adk-coverage go-format go-vet go-staticcheck test-pg-build test-pg-up test-pg-down test-integration
 .DEFAULT_GOAL := help
@@ -54,13 +55,14 @@ test-pg-up: test-pg-build           ## Start an isolated Postgres database for i
 	  -e POSTGRES_USER=$(TEST_PG_USER) \
 	  -e POSTGRES_PASSWORD=$(TEST_PG_PASSWORD) \
 	  -e POSTGRES_DB=$(TEST_PG_DATABASE) \
-	  -p $(TEST_PG_PORT):5432 \
+	  -p 127.0.0.1:$(TEST_PG_PORT):5432 \
 	  $(TEST_PG_IMAGE) -c max_connections=500
 	for i in $$(seq 1 30); do
-	  if docker exec $(TEST_PG_NAME) pg_isready -U $(TEST_PG_USER) -d $(TEST_PG_DATABASE) >/dev/null 2>&1; then exit 0; fi
+	  if docker exec $(TEST_PG_NAME) pg_isready -h 127.0.0.1 -U $(TEST_PG_USER) -d $(TEST_PG_DATABASE) >/dev/null 2>&1; then exit 0; fi
 	  sleep 1
 	done
 	echo "Postgres did not become ready" >&2
+	docker logs $(TEST_PG_NAME) >&2
 	exit 1
 
 test-pg-down:                       ## Stop and remove the isolated Postgres test database
@@ -125,10 +127,8 @@ test-go-adk-coverage:                ## Google ADK integration race tests and 90
 	go run $(GO_TEST_COVERAGE) --config=.testcoverage.yml
 
 go-format:                           ## Verify Go source is gofmt-formatted
-	files="$$(git ls-files '*.go')"
-	if [ -n "$$files" ]; then
-	  test -z "$$(gofmt -l $$files)"
-	fi
+	files="$$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+	if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
 
 go-vet:                              ## Run Go's standard static analysis
 	cd golang && go vet ./...

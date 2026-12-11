@@ -1,7 +1,7 @@
 # Bursar — Open-source AI credits and usage billing
 
 [![CI](https://github.com/Zonastery/bursar/actions/workflows/ci.yml/badge.svg)](https://github.com/Zonastery/bursar/actions/workflows/ci.yml)
-[![Docs](https://github.com/Zonastery/bursar/actions/workflows/docs.yml/badge.svg)](https://github.com/Zonastery/bursar/actions/workflows/docs.yml)
+[![Docs](https://img.shields.io/github/deployments/Zonastery/bursar/github-pages?label=docs)](https://zonastery.github.io/bursar/)
 [![PyPI](https://img.shields.io/pypi/v/bursar.svg)](https://pypi.org/project/bursar/)
 [![PyPI downloads](https://img.shields.io/pypi/dm/bursar.svg)](https://pypi.org/project/bursar/)
 [![npm](https://img.shields.io/npm/v/@zonastery/bursar.svg)](https://www.npmjs.com/package/@zonastery/bursar)
