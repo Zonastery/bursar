@@ -190,11 +190,13 @@ authoritative gate.** Install them with `lefthook install`.
    in every SDK. Do not introduce a divergence.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
-6. CI runs lint → typecheck → test (Python 3.12–3.15 and Node 22/24/26 against
-   PostgreSQL 16/17 + pg_partman 5 + pg_jsonschema 0.3; Go 1.27.4 unit and
-   race tests, plus the required Go PostgreSQL package-smoke suite) and the
-   cross-SDK parity gate. The package-smoke job also runs `.github/package-smoke/team-parity.py` against a fresh tenant: the installed Python wheel, npm tarball and Go module alternate calls against the same team receipts, with direct PostgreSQL assertions. The runner accepts the npm script and Go executable paths as arguments and uses the invoking Python environment.
-
+6. Wait for `parity-gate` on the PR or merge queue entry. It requires all
+   workflow, documentation, SDK, web service, container and package checks to
+   pass. The SDK matrix covers Python 3.12–3.15 and Node 22/24/26 against
+   PostgreSQL 16/17 with pg_partman and pg_jsonschema. The Go suites also run
+   with the race detector. Package smoke tests exercise the built wheel and npm
+   tarball and alternate calls across all three SDKs against shared PostgreSQL
+   receipts. A successful run on `main` deploys the checked site to GitHub Pages.
 
 ## Adding Storage Backends (Python)
 
@@ -225,13 +227,15 @@ git tag v2.2.0
 git push origin v2.2.0
 ```
 
-On a `v*` tag, CI runs the full matrix, then the ordered publish jobs run under
-a **protected `release` GitHub environment**:
+Tag a commit already merged into `main`. After the full CI gate, preflight
+verifies the tag, SDK versions, package identities, digests and existing registry
+versions. The following jobs use the `release` GitHub environment in order.
 
 - `release-go-tag` — creates or verifies the core and optional Google ADK Go
 module tags at the release commit.
 - `release-pypi` — publishes the source distribution and the wheel built from it, retained and checksum-verified after package smoke, to PyPI via OIDC.
 - `release-npm` — publishes the exact npm tarball built and exercised by package smoke, via npm OIDC with provenance.
+- `release-github` — publishes the GitHub Release after both registries succeed.
 
 The Go SDK lives in `golang/` as the nested module
 `github.com/Zonastery/bursar/golang/v2`. Its `/v2` semantic import suffix is
@@ -243,8 +247,8 @@ resolves to that same commit; a conflicting tag fails the release. Maintainers
 create and push only the shared root tag—the workflow owns both nested tags. No
 separate Go registry or release CLI is needed.
 
-The ordered, idempotent jobs let maintainers recover from a registry outage by
-rerunning the original tag workflow or dispatching
+After a registry outage, use **Re-run failed jobs** on the original tag run to
+reuse the tested artifacts. You can also dispatch
 `gh workflow run ci.yml --ref vX.Y.Z`, replacing `vX.Y.Z` with the release
 tag. A tag dispatch runs the workflow revision stored at that tag, so older
 tags may have different recovery behavior. All checks and publishing use that
@@ -255,6 +259,10 @@ cannot be killed mid-flight.
 
 ### One-time maintainer setup
 
+- **Branch ruleset** — require pull requests and the GitHub Actions
+  `parity-gate` status check on `main` to enforce the gate before merging.
+- **Release tags** — restrict creation of `v*` to release maintainers and
+  protect the root and both nested Go tag patterns against updates and deletion.
 - **PyPI trusted publisher** (<https://pypi.org/manage/account/publishing/>):
 
   | Field              | Value              |

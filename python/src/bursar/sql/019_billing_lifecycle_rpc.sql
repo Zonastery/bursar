@@ -385,7 +385,7 @@ BEGIN
                 THEN 'payment:' || (v_envelope #>> '{payment,providerPaymentId}')
         END,
         v_resolved_topup_id,v_digest,v_received_at,
-        'processing',v_token,now()+make_interval(secs=>p_lease_seconds),v_dodo_identity,
+        'processing',v_token,clock_timestamp()+make_interval(secs=>p_lease_seconds),v_dodo_identity,
         CASE WHEN v_dodo_identity IS NOT NULL THEN (v_dodo_marker #>> '{}')::smallint END
     )
     ON CONFLICT (
@@ -510,21 +510,14 @@ BEGIN
 
     END IF;
 
-    IF v_event.status='completed' THEN
+    IF v_event.status IN ('completed', 'ignored') THEN
         RETURN QUERY SELECT 'duplicate',v_event.id,NULL::uuid;
 
         RETURN;
 
     END IF;
 
-    IF v_event.attempt_count>=p_attempt_limit THEN
-        RETURN QUERY SELECT 'max_retries_exceeded',v_event.id,NULL::uuid;
-
-        RETURN;
-
-    END IF;
-
-    IF v_event.status='processing' AND v_event.claim_expires_at>now() THEN
+    IF v_event.status='processing' AND v_event.claim_expires_at>clock_timestamp() THEN
         -- Do not acknowledge an in-flight delivery as completed. If the active
         -- worker dies after this request returns, a provider that received a
         -- successful duplicate response may never retry the event.
@@ -534,12 +527,17 @@ BEGIN
 
     END IF;
 
+    IF v_event.status = 'dead_letter' OR v_event.attempt_count >= p_attempt_limit THEN
+        RETURN QUERY SELECT 'max_retries_exceeded', v_event.id, NULL::uuid;
+        RETURN;
+    END IF;
+
     UPDATE bursar.billing_events
     SET status='processing',
         resolved_topup_id=COALESCE(resolved_topup_id, v_resolved_topup_id),
         attempt_count=attempt_count+1,
         claim_token=v_token,
-        claim_expires_at=now()+make_interval(secs=>p_lease_seconds)
+        claim_expires_at=clock_timestamp()+make_interval(secs=>p_lease_seconds)
     WHERE id=v_event.id;
 
     RETURN QUERY SELECT 'claimed',v_event.id,v_token;

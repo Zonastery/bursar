@@ -695,7 +695,8 @@ $$;
 CREATE FUNCTION bursar.begin_usage_backend_cutover(
     p_tenant uuid, p_target text, p_cutoff timestamptz
 )
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' SET TimeZone TO 'UTC'
+AS $$
 DECLARE
     v_tenant bursar.tenants;
 BEGIN
@@ -751,6 +752,7 @@ BEGIN
                   OR NOT EXISTS (
                       SELECT 1 FROM bursar.usage_rollup_contributions AS contribution
                       WHERE contribution.tenant_id = p_tenant AND contribution.charge_id = charge.id
+                        AND contribution.event_at = charge.event_at
                   )
               )
         ) THEN
@@ -846,6 +848,8 @@ DECLARE
     v_result jsonb;
     v_expected jsonb;
 BEGIN
+    -- Finish and abort hold the exclusive tenant backend lock.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('bursar.usage.backend:' || p_tenant::text, 0));
     SELECT usage_cutover_cutoff INTO v_cutoff FROM bursar.tenants
     WHERE id = p_tenant AND status = 'active' AND usage_backend = 'clickhouse'
       AND usage_cutover_target = 'postgres';
@@ -926,6 +930,8 @@ DECLARE
     v_cutoff timestamptz;
     v_existing text;
 BEGIN
+    -- Finish and abort hold the exclusive tenant backend lock.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('bursar.usage.backend:' || p_tenant::text, 0));
     SELECT usage_cutover_cutoff INTO v_cutoff FROM bursar.tenants
     WHERE id = p_tenant AND status = 'active' AND usage_cutover_target IS NOT NULL;
     IF v_cutoff IS NULL OR p_charge IS NULL OR p_event_at IS NULL OR p_event_at < v_cutoff
@@ -1587,6 +1593,7 @@ RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
+SET TimeZone TO 'UTC'
 AS $$
 DECLARE
     v_settings bursar.storage_settings;
@@ -1728,7 +1735,8 @@ BEGIN
               OR NOT EXISTS (
                   SELECT 1
                   FROM bursar.quota_usage_events AS correction
-                  WHERE correction.correction_of_event_id = event.id
+                  WHERE correction.tenant_id = event.tenant_id
+                    AND correction.correction_of_event_id = event.id
               )
           )
         ORDER BY
@@ -1814,7 +1822,7 @@ BEGIN
     SELECT count(*)::integer INTO v_rollups FROM deleted;
 
     WITH candidates AS MATERIALIZED (
-        SELECT tenant_id, charge_id
+        SELECT tenant_id, charge_id, event_at
         FROM bursar.usage_rollup_contributions AS marker
         WHERE event_at < (((p_now - make_interval(
             days => v_settings.usage_rollup_retention_days
@@ -1828,6 +1836,7 @@ BEGIN
         DELETE FROM bursar.usage_rollup_contributions AS marker
         USING candidates
         WHERE marker.tenant_id = candidates.tenant_id AND marker.charge_id = candidates.charge_id
+          AND marker.event_at = candidates.event_at
         RETURNING marker.charge_id
     )
     SELECT count(*)::integer INTO v_rollup_contributions FROM deleted;

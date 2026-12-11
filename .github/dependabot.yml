@@ -1,8 +1,12 @@
-# Keep both published SDKs and the workflows that release them current.
+# Keep SDKs, the web service, documentation, and their build tools current.
 version: 2
 updates:
   - package-ecosystem: "bun"
     directory: "/javascript"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/docs"
     schedule:
       interval: "weekly"
   - package-ecosystem: "uv"
@@ -10,21 +14,33 @@ updates:
     schedule:
       interval: "weekly"
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: "weekly"
   - package-ecosystem: "gomod"
     directory: "/golang"
     schedule:
       interval: "weekly"
+    groups:
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "gomod"
     directory: "/golang/integrations/googleadk"
     schedule:
       interval: "weekly"
+    groups:
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "gomod"
     directory: "/web"
     schedule:
       interval: "weekly"
+    groups:
+      opentelemetry:
+        patterns: ["go.opentelemetry.io/*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "docker"
     directory: "/python"
     schedule:

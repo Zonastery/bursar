@@ -321,7 +321,7 @@ DECLARE v_old bursar.credit_ledger_entries;
  v_priority integer;
  v_expiry_policy jsonb;
  v_lot_id uuid;
- v_allocation_id uuid;
+ v_allocation_id bigint;
  v_source record;
  v_source_remaining numeric;
  v_source_take numeric;

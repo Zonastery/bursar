@@ -212,21 +212,7 @@ AS $$
       AND event.measure_key = p_measure_key
       AND event.event_at > p_window_start
       AND event.event_at <= p_window_end
-      AND (
-          (
-              event.correction_of_event_id IS NULL
-              AND event.event_at >= p_assignment_starts_at
-          )
-          OR (
-              event.correction_of_event_id IS NOT NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM bursar.quota_usage_events AS original
-                  WHERE original.id = event.correction_of_event_id
-                    AND original.event_at >= p_assignment_starts_at
-              )
-          )
-      )
+      AND event.event_at >= p_assignment_starts_at
 $$;
 
 -- Sum active, unreleased lease quota holds across the same plan lineage and
@@ -865,7 +851,7 @@ BEGIN
                     'catalog_quota_id', v_quota.id,
                     'amount', bursar.digest_numeric_text(v_amount),
                     'usage_charge_id', p_usage_charge_id,
-                    'event_at', p_event_at,
+                    'event_at', extract(epoch FROM p_event_at),
                     'metadata', COALESCE(p_metadata, '{}'::jsonb)
                 )::text,
                 'UTF8'

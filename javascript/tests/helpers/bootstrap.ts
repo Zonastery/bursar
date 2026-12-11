@@ -33,36 +33,41 @@ export async function applyMigrations(pool: pg.Pool): Promise<void> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query("SET LOCAL search_path TO pg_catalog, pg_temp");
     await client.query("SELECT set_config('lock_timeout', '30000ms', true)");
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       "bursar:migrations",
     ]);
-    await client.query("CREATE SCHEMA IF NOT EXISTS bursar");
-    await client.query(`CREATE TABLE IF NOT EXISTS bursar.schema_migrations (
-      version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
-    )`);
-
     const files = migrationFiles();
-    const knownVersions = new Set(files);
-    const appliedVersions = await client.query<{ version: string }>(
-      "SELECT version FROM bursar.schema_migrations ORDER BY version",
+    const schema = await client.query<{ trusted: boolean }>(
+      readFileSync(join(SQL_DIR, "runner", "inspect_ledger.sql"), "utf8"),
     );
-    const unknownVersions = appliedVersions.rows
-      .map(({ version }) => version)
-      .filter((version) => !knownVersions.has(version));
-    if (unknownVersions.length > 0) {
-      throw new Error(`migration ledger contains unknown versions: ${unknownVersions.join(", ")}`);
+    const applied = new Map<string, string>();
+    if (schema.rows.length > 0) {
+      if (!schema.rows[0]?.trusted) {
+        throw new Error(
+          "existing bursar schema requires a private migration ledger owned by the migrator",
+        );
+      }
+      const ledger = await client.query<{ version: string; checksum: string }>(
+        'SELECT version, checksum FROM ONLY bursar.schema_migrations ORDER BY version COLLATE "C"',
+      );
+      if (
+        ledger.rows.length === 0 ||
+        ledger.rows.some(({ version }, index) => version !== files[index])
+      ) {
+        throw new Error(
+          "migration ledger must contain a nonempty contiguous prefix starting at 001",
+        );
+      }
+      for (const { version, checksum } of ledger.rows) applied.set(version, checksum);
     }
 
     for (const file of files) {
       const sql = readFileSync(join(SQL_DIR, file), "utf8");
       const checksum = createHash("sha256").update(sql).digest("hex");
-      const applied = await client.query(
-        "SELECT checksum FROM bursar.schema_migrations WHERE version = $1",
-        [file],
-      );
-      if (applied.rows[0]) {
-        if (applied.rows[0].checksum !== checksum) {
+      if (applied.has(file)) {
+        if (applied.get(file) !== checksum) {
           throw new Error(`migration checksum mismatch for ${file}`);
         }
         continue;

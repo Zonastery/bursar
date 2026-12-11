@@ -16,7 +16,8 @@ CREATE FUNCTION bursar.targeted_lot_debit(
     p_lot_id uuid,
     p_kind bursar.ledger_entry_kind,
     p_amount numeric,
-    p_idempotency_key text
+    p_idempotency_key text,
+    p_reference_entry_id uuid DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql
@@ -30,7 +31,7 @@ DECLARE
     v_entry uuid;
     v_old bursar.credit_ledger_entries;
     v_digest bytea;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
     v_source record;
     v_source_remaining numeric;
     v_source_take numeric;
@@ -69,6 +70,7 @@ BEGIN
             jsonb_build_object(
                 'lot_id', p_lot_id,
                 'kind', p_kind::text,
+                'reference_entry_id', p_reference_entry_id,
                 'amount', bursar.digest_numeric_text(p_amount)
             )::text,
             'UTF8'
@@ -113,6 +115,7 @@ BEGIN
         kind,
         amount,
         balance_after,
+        reference_entry_id,
         catalog_revision_id,
         idempotency_key,
         request_digest,
@@ -124,6 +127,7 @@ BEGIN
         p_kind,
         -p_amount,
         v_balance - p_amount,
+        p_reference_entry_id,
         v_lot.catalog_revision_id,
         p_idempotency_key,
         v_digest,
@@ -251,7 +255,7 @@ DECLARE
     v_lot_available numeric := 0;
     v_take numeric := 0;
     v_remaining numeric;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
 BEGIN
     p_amount := round(p_amount, 6);
 
@@ -793,12 +797,17 @@ BEGIN
            AND v_existing.request_digest = v_digest
            AND v_existing.reference_entry_id = p_original_entry_id
         THEN
+            -- Re-expiry posted in the original refund transaction is part
+            -- of the returned balance, even after subsequent postings.
             RETURN QUERY
             SELECT
                 v_existing.id,
-                v_existing.balance_after::numeric,
+                v_existing.balance_after + COALESCE(sum(expiry.amount), 0),
                 true,
-                NULL::text;
+                NULL::text
+            FROM bursar.credit_ledger_entries AS expiry
+            WHERE expiry.reference_entry_id = v_existing.id
+              AND expiry.kind = 'expiry';
         ELSE
             RETURN QUERY
             SELECT NULL::uuid, NULL::numeric, false, 'idempotency_conflict';
@@ -870,7 +879,7 @@ BEGIN
         JOIN bursar.credit_lots AS lot
           ON lot.id = allocation.lot_id
         WHERE allocation.debit_entry_id = p_original_entry_id
-        ORDER BY allocation.created_at DESC, allocation.id DESC
+        ORDER BY allocation.id DESC
         FOR UPDATE OF lot
     LOOP
         SELECT COALESCE(sum(amount), 0)
@@ -920,8 +929,7 @@ BEGIN
             FROM bursar.credit_lot_source_allocations
                 AS source_allocation
             WHERE source_allocation.lot_allocation_id = allocation_row.id
-            ORDER BY source_allocation.created_at DESC,
-                     source_allocation.id DESC
+            ORDER BY source_allocation.id DESC
             FOR UPDATE
         LOOP
             SELECT COALESCE(sum(amount), 0)
@@ -1058,7 +1066,8 @@ BEGIN
                 'refund-expiry',
                 v_entry,
                 expired_row.lot_id
-            )
+            ),
+            v_entry
         );
     END LOOP;
 
@@ -1206,19 +1215,9 @@ BEGIN
     -- omitted amount. Reason and metadata are part of the idempotency contract
     -- even though they do not change arithmetic.
     IF FOUND THEN
-        IF v_existing.kind = 'refund'
-           AND v_existing.reference_entry_id = p_original_entry_id
-           AND v_existing.request_digest = v_request_digest
-        THEN
-            RETURN QUERY
-            SELECT
-                v_existing.id,
-                v_subject_id,
-                v_existing.amount::numeric,
-                v_existing.balance_after::numeric,
-                true,
-                NULL::text;
-        ELSE
+        IF v_existing.kind <> 'refund'
+           OR v_existing.reference_entry_id IS DISTINCT FROM p_original_entry_id
+           OR v_existing.request_digest <> v_request_digest THEN
             RETURN QUERY
             SELECT
                 NULL::uuid,
@@ -1227,17 +1226,18 @@ BEGIN
                 NULL::numeric,
                 false,
                 'idempotency_conflict'::text;
+            RETURN;
         END IF;
-        RETURN;
+        v_refund_amount := v_existing.amount;
+    ELSE
+        SELECT COALESCE(sum(refund.amount), 0)
+        INTO v_refunded
+        FROM bursar.credit_ledger_entries AS refund
+        WHERE refund.reference_entry_id = p_original_entry_id
+          AND refund.kind = 'refund';
+
+        v_refund_amount := COALESCE(p_amount, -v_original.amount - v_refunded);
     END IF;
-
-    SELECT COALESCE(sum(refund.amount), 0)
-    INTO v_refunded
-    FROM bursar.credit_ledger_entries AS refund
-    WHERE refund.reference_entry_id = p_original_entry_id
-      AND refund.kind = 'refund';
-
-    v_refund_amount := COALESCE(p_amount, -v_original.amount - v_refunded);
 
     IF v_refund_amount <= 0 THEN
         RETURN QUERY
@@ -1324,7 +1324,7 @@ BEGIN
                     v_quota_event.operation_key,
                     v_quota_event.measure_key,
                     -v_quota_event.remaining_amount,
-                    now(),
+                    v_quota_event.event_at,
                     v_quota_event.usage_charge_id,
                     v_quota_event.id,
                     concat_ws(

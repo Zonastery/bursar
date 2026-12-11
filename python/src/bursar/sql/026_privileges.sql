@@ -31,16 +31,8 @@ BEGIN
     END LOOP;
 END $$;
 
--- Prevent future migration-owner tables, sequences, and functions from silently
--- regaining PostgreSQL's PUBLIC defaults inside the Bursar schema.
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON TABLES FROM PUBLIC;
-
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON SEQUENCES FROM PUBLIC;
-
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON FUNCTIONS FROM PUBLIC;
+-- Later migrations revoke PUBLIC EXECUTE on each new migration-owner routine.
+-- PostgreSQL's global PUBLIC EXECUTE default cannot be revoked per schema.
 
 -- Provision the two private owners before storage and tenant security are
 -- defined so later migrations can create their definer boundaries once under

@@ -13,228 +13,37 @@
 
 -- 1. Schemas and extension prerequisites
 
--- Isolate Bursar-owned objects from host application objects and reserve a
--- separate namespace for dependency calls whose ACLs remain host-controlled.
-CREATE SCHEMA IF NOT EXISTS bursar;
+-- First install owns the whole namespace or fails. The runner executes this DDL
+-- and records its checksum in the same transaction.
+CREATE SCHEMA bursar;
 
--- The migration runner bootstraps this namespace and its ledger immediately
--- before loading 001. Refuse a pre-existing namespace takeover or unexpected
--- object instead of creating SECURITY DEFINER functions beside attacker-owned
--- relations. The ledger's complete column/key shape is asserted below.
+-- A fresh schema can still receive grants from the owner's database-wide
+-- defaults. Reject unexpected recipients without changing host-wide defaults.
+-- PostgreSQL's default PUBLIC EXECUTE is revoked explicitly in the ACL migrations.
 DO $$
-DECLARE
-    v_unexpected_objects text[];
 BEGIN
-    IF (SELECT nspowner FROM pg_namespace WHERE nspname = 'bursar')
-       IS DISTINCT FROM current_user::regrole::oid
-    THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_default_acl AS defaults
+        CROSS JOIN LATERAL aclexplode(defaults.defaclacl) AS privilege
+        WHERE defaults.defaclrole = current_user::regrole
+          AND defaults.defaclnamespace = 0
+          AND defaults.defaclobjtype IN ('n', 'r', 'S', 'f')
+          AND privilege.grantee <> defaults.defaclrole
+          AND NOT (defaults.defaclobjtype = 'f' AND privilege.grantee = 0)
+    ) THEN
         RAISE EXCEPTION
-            'bursar schema must be owned by migration role %', current_user
-            USING ERRCODE = '42501';
-    END IF;
-
-    -- Only the runner-created ledger, its index, and PostgreSQL-generated row
-    -- types may exist before Bursar begins creating trusted objects.
-    SELECT array_agg(unexpected.object_name ORDER BY unexpected.object_name)
-    INTO v_unexpected_objects
-    FROM (
-        SELECT format('relation:%I', relation_info.relname) AS object_name
-        FROM pg_class AS relation_info
-        WHERE relation_info.relnamespace = 'bursar'::regnamespace
-          AND NOT (
-              relation_info.relname = 'schema_migrations'
-              AND relation_info.relkind = 'r'
-              AND relation_info.relowner = current_user::regrole::oid
-          )
-          AND NOT (
-              relation_info.relname = 'schema_migrations_pkey'
-              AND relation_info.relkind = 'i'
-              AND relation_info.relowner = current_user::regrole::oid
-          )
-
-        UNION ALL
-
-        SELECT format('routine:%I', routine_info.proname)
-        FROM pg_proc AS routine_info
-        WHERE routine_info.pronamespace = 'bursar'::regnamespace
-
-        UNION ALL
-
-        SELECT format('type:%I', type_info.typname)
-        FROM pg_type AS type_info
-        WHERE type_info.typnamespace = 'bursar'::regnamespace
-          AND NOT (
-              type_info.typname IN (
-                  'schema_migrations',
-                  '_schema_migrations'
-              )
-              AND type_info.typowner = current_user::regrole::oid
-          )
-
-        UNION ALL
-
-        SELECT format('constraint:%I', constraint_info.conname)
-        FROM pg_constraint AS constraint_info
-        WHERE constraint_info.connamespace = 'bursar'::regnamespace
-          AND NOT (
-              constraint_info.conrelid = 'bursar.schema_migrations'::regclass
-              AND constraint_info.conname = 'schema_migrations_pkey'
-          )
-
-        UNION ALL
-
-        -- A schema-scoped default ACL can grant access to every trusted object
-        -- created below even when the schema and bootstrap ledger start closed.
-        SELECT format('default_acl:%s', owner_role.rolname)
-        FROM pg_default_acl AS default_acl
-        JOIN pg_roles AS owner_role
-          ON owner_role.oid = default_acl.defaclrole
-        WHERE default_acl.defaclnamespace = 'bursar'::regnamespace
-    ) AS unexpected;
-
-    IF v_unexpected_objects IS NOT NULL THEN
-        RAISE EXCEPTION
-            'unexpected pre-bootstrap objects in bursar schema: %',
-            array_to_string(v_unexpected_objects, ', ')
-            USING ERRCODE = '55000';
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1
-        FROM pg_class AS table_info
-        WHERE table_info.oid = 'bursar.schema_migrations'::regclass
-          AND table_info.relkind = 'r'
-          AND table_info.relpersistence = 'p'
-          AND NOT table_info.relispartition
-          AND NOT table_info.relrowsecurity
-          AND NOT table_info.relforcerowsecurity
-          AND table_info.relowner = current_user::regrole::oid
-    )
-    OR (
-        SELECT array_agg(
-            format(
-                '%s:%s:%s:%s',
-                column_info.attname,
-                column_info.atttypid::regtype,
-                CASE
-                    WHEN column_info.attnotnull THEN 'true'
-                    ELSE 'false'
-                END,
-                COALESCE(
-                    pg_get_expr(default_info.adbin, default_info.adrelid),
-                    ''
-                )
-            )
-            ORDER BY column_info.attnum
-        )
-        FROM pg_attribute AS column_info
-        LEFT JOIN pg_attrdef AS default_info
-          ON default_info.adrelid = column_info.attrelid
-         AND default_info.adnum = column_info.attnum
-        WHERE column_info.attrelid = 'bursar.schema_migrations'::regclass
-          AND column_info.attnum > 0
-          AND NOT column_info.attisdropped
-    ) IS DISTINCT FROM ARRAY[
-        'version:text:true:',
-        'checksum:text:true:',
-        'applied_at:timestamp with time zone:true:now()'
-    ]
-    OR EXISTS (
-        SELECT 1
-        FROM pg_attribute AS column_info
-        WHERE column_info.attrelid = 'bursar.schema_migrations'::regclass
-          AND column_info.attnum > 0
-          AND (
-              column_info.attisdropped
-              OR column_info.attidentity <> ''
-              OR column_info.attgenerated <> ''
-              OR column_info.attacl IS NOT NULL
-          )
-    )
-    OR NOT EXISTS (
-        SELECT 1
-        FROM pg_constraint AS constraint_info
-        JOIN pg_index AS index_info
-          ON index_info.indexrelid = constraint_info.conindid
-        WHERE constraint_info.conrelid = 'bursar.schema_migrations'::regclass
-          AND constraint_info.conname = 'schema_migrations_pkey'
-          AND pg_get_constraintdef(constraint_info.oid) =
-              'PRIMARY KEY (version)'
-          AND index_info.indisvalid
-          AND index_info.indisready
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_trigger AS trigger_info
-        WHERE trigger_info.tgrelid = 'bursar.schema_migrations'::regclass
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_rewrite AS rule_info
-        WHERE rule_info.ev_class = 'bursar.schema_migrations'::regclass
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_policy AS policy_info
-        WHERE policy_info.polrelid = 'bursar.schema_migrations'::regclass
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_inherits AS inheritance_info
-        WHERE inheritance_info.inhrelid =
-                  'bursar.schema_migrations'::regclass
-           OR inheritance_info.inhparent =
-                  'bursar.schema_migrations'::regclass
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_class AS table_info
-        CROSS JOIN LATERAL aclexplode(
-            COALESCE(
-                table_info.relacl,
-                acldefault('r', table_info.relowner)
-            )
-        ) AS privilege_info
-        WHERE table_info.oid = 'bursar.schema_migrations'::regclass
-          AND privilege_info.grantee <> table_info.relowner
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM pg_namespace AS namespace_info
-        CROSS JOIN LATERAL aclexplode(
-            COALESCE(
-                namespace_info.nspacl,
-                acldefault('n', namespace_info.nspowner)
-            )
-        ) AS privilege_info
-        WHERE namespace_info.oid = 'bursar'::regnamespace
-          AND privilege_info.grantee <> namespace_info.nspowner
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM bursar.schema_migrations
-    )
-    THEN
-        RAISE EXCEPTION 'invalid bursar.schema_migrations bootstrap table'
+            'migration owner default privileges grant access to other roles'
             USING ERRCODE = '55000';
     END IF;
 END
 $$;
 
--- The supported Python runner applies the complete migration set in one
--- transaction. Fail closed here as defense for direct/manual execution,
--- interrupted alternative runners, or future orchestration changes so they
--- cannot expose the schema through PostgreSQL's default function ACL.
-REVOKE ALL ON SCHEMA bursar FROM PUBLIC;
-
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON TABLES FROM PUBLIC;
-
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON SEQUENCES FROM PUBLIC;
-
-ALTER DEFAULT PRIVILEGES IN SCHEMA bursar
-REVOKE ALL ON FUNCTIONS FROM PUBLIC;
+CREATE TABLE bursar.schema_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE SCHEMA IF NOT EXISTS extensions;
 

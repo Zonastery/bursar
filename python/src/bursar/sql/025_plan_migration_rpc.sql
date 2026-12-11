@@ -1791,12 +1791,13 @@ BEGIN
         RETURN;
     END IF;
 
+    -- The subscription lock serializes creators. Replays only read their
+    -- existing change; applying it may already hold that change's row lock.
     SELECT *
     INTO change_row
     FROM bursar.billing_subscription_changes
     WHERE subscription_id = p_subscription_id
-      AND idempotency_key = p_idempotency_key
-    FOR UPDATE;
+      AND idempotency_key = p_idempotency_key;
 
     IF FOUND THEN
         IF change_row.to_offer_id <> p_to_offer_id

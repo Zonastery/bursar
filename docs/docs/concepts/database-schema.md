@@ -358,17 +358,16 @@ erDiagram
         text label
     }
     catalog_admission_operation_policies {
-        uuid tenant_id FK
+        uuid tenant_id PK,FK
         uuid catalog_revision_id PK,FK
         text admission_policy_key PK,FK
         text operation_key PK,FK
         integer max_in_flight
     }
     catalog_admission_policies {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text policy_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text policy_key PK
         integer max_in_flight
         jsonb definition
     }
@@ -396,10 +395,9 @@ erDiagram
         jsonb definition
     }
     catalog_buckets {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text bucket_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text bucket_key PK
         text label
         integer priority
         jsonb definition
@@ -415,19 +413,17 @@ erDiagram
         boolean is_default
     }
     catalog_credit_policies {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text policy_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text policy_key PK
         text policy_type
         bursar_credit_numeric credit_limit
         jsonb definition
     }
     catalog_entitlement_features {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text feature_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text feature_key PK
         text value_type
         jsonb default_value
         jsonb definition
@@ -479,16 +475,15 @@ erDiagram
         jsonb definition
     }
     catalog_operations {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text operation_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text operation_key PK
         jsonb measures
         jsonb dimensions
         jsonb definition
     }
     catalog_plan_features {
-        uuid tenant_id FK
+        uuid tenant_id PK,FK
         uuid catalog_revision_id PK,FK
         text plan_key PK,FK
         text feature_key PK,FK
@@ -530,21 +525,19 @@ erDiagram
         jsonb definition
     }
     catalog_provider_refs {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text provider
-        text provider_environment
-        text lookup_type
-        text lookup_value
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text provider PK
+        text provider_environment PK
+        text lookup_type PK
+        text lookup_value PK
         text object_type
         text object_key
     }
     catalog_rate_cards {
-        uuid tenant_id FK
-        uuid id PK
-        uuid catalog_revision_id FK
-        text rate_card_key
+        uuid tenant_id PK,FK
+        uuid catalog_revision_id PK,FK
+        text rate_card_key PK
         text extends_key FK
         jsonb definition
     }
@@ -661,7 +654,7 @@ erDiagram
     }
     credit_lot_allocations {
         uuid tenant_id FK
-        uuid id PK
+        bigint id PK
         uuid debit_entry_id FK
         uuid lot_id FK
         bursar_credit_numeric amount
@@ -672,15 +665,15 @@ erDiagram
         uuid tenant_id FK
         uuid id PK
         uuid refund_entry_id FK
-        uuid original_allocation_id FK
+        bigint original_allocation_id FK
         uuid lot_id FK
         bursar_credit_numeric amount
         timestamp_with_time_zone created_at
     }
     credit_lot_source_allocations {
         uuid tenant_id FK
-        uuid id PK
-        uuid lot_allocation_id FK
+        bigint id PK
+        bigint lot_allocation_id FK
         uuid lot_source_id FK
         bursar_credit_numeric amount
         timestamp_with_time_zone created_at
@@ -689,7 +682,7 @@ erDiagram
         uuid tenant_id FK
         uuid id PK
         uuid lot_restoration_id FK
-        uuid source_allocation_id FK
+        bigint source_allocation_id FK
         bursar_credit_numeric amount
         timestamp_with_time_zone created_at
     }
@@ -956,8 +949,8 @@ erDiagram
     }
     usage_backend_cutover_items {
         uuid tenant_id PK,FK
-        uuid charge_id PK
-        timestamp_with_time_zone event_at PK
+        uuid charge_id PK,FK
+        timestamp_with_time_zone event_at PK,FK
         text digest
     }
     usage_charge_payloads {
@@ -989,24 +982,23 @@ erDiagram
     usage_rollup_contributions {
         uuid tenant_id PK,FK
         uuid charge_id PK,FK
-        timestamp_with_time_zone event_at
+        timestamp_with_time_zone event_at PK,FK
     }
+    catalog_plans ||--o{ account_plan_assignment_history : "tenant_id, plan_id, catalog_revision_id, plan_key to tenant_id, id, catalog_revision_id, plan_key"
     credit_accounts ||--o{ account_plan_assignment_history : "tenant_id, account_id to tenant_id, id"
     tenants ||--o{ account_plan_assignment_history : "tenant_id to id"
-    catalog_plans ||--o{ account_plan_assignment_history : "tenant_id, plan_id, catalog_revision_id, plan_key to tenant_id, id, catalog_revision_id, plan_key"
     credit_accounts ||--o| account_plan_assignments : "tenant_id, account_id to tenant_id, id"
     tenants ||--o{ account_plan_assignments : "tenant_id to id"
     catalog_plans ||--o{ account_plan_assignments : "tenant_id, plan_id, catalog_revision_id, plan_key to tenant_id, id, catalog_revision_id, plan_key"
     credit_accounts ||--o{ allowance_windows : "tenant_id, account_id to tenant_id, id"
     tenants ||--o{ allowance_windows : "tenant_id to id"
     catalog_plans ||--o{ allowance_windows : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
+    catalog_topups ||--o{ billing_auto_recharge_attempts : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     tenants ||--o{ billing_auto_recharge_attempts : "tenant_id to id"
     subjects ||--o{ billing_auto_recharge_attempts : "tenant_id, subject_id to tenant_id, id"
-    catalog_topups ||--o{ billing_auto_recharge_attempts : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
-    catalog_revisions |o--o{ billing_auto_recharge_profiles : "tenant_id, catalog_revision_id to tenant_id, id"
+    catalog_topups |o--o{ billing_auto_recharge_profiles : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     tenants ||--o{ billing_auto_recharge_profiles : "tenant_id to id"
     subjects ||--o{ billing_auto_recharge_profiles : "tenant_id, subject_id to tenant_id, id"
-    catalog_topups |o--o{ billing_auto_recharge_profiles : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     subjects ||--o{ billing_checkout_intents : "tenant_id, account_id to tenant_id, id"
     catalog_revisions ||--o{ billing_checkout_intents : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ billing_checkout_intents : "tenant_id to id"
@@ -1021,15 +1013,15 @@ erDiagram
     tenants ||--o{ billing_customers : "tenant_id to id"
     subjects ||--o{ billing_customers : "tenant_id, subject_id to tenant_id, id"
     tenants ||--o{ billing_disputes : "tenant_id to id"
-    billing_payments |o--o{ billing_disputes : "tenant_id, payment_id, subject_id, provider, provider_environment to tenant_id, id, subject_id, provider, provider_environment"
-    subjects |o--o{ billing_disputes : "tenant_id, subject_id to tenant_id, id"
+    billing_payments ||--o{ billing_disputes : "tenant_id, payment_id, subject_id, provider, provider_environment to tenant_id, id, subject_id, provider, provider_environment"
+    subjects ||--o{ billing_disputes : "tenant_id, subject_id to tenant_id, id"
     tenants ||--o{ billing_entitlement_sources : "tenant_id to id"
     subjects ||--o{ billing_entitlement_sources : "tenant_id, subject_id to tenant_id, id"
     billing_subscriptions ||--o| billing_entitlement_sources : "tenant_id, subscription_id, subject_id, provider_environment to tenant_id, id, subject_id, provider_environment"
     billing_events ||--o| billing_event_payloads : "tenant_id, event_id, received_at to tenant_id, id, payload_received_at"
     tenants ||--o{ billing_event_payloads : "tenant_id to id"
-    catalog_topups |o--o{ billing_events : "tenant_id, resolved_topup_id to tenant_id, id"
     tenants ||--o{ billing_events : "tenant_id to id"
+    catalog_topups |o--o{ billing_events : "tenant_id, resolved_topup_id to tenant_id, id"
     subjects |o--o{ billing_events : "tenant_id, subject_id to tenant_id, id"
     tenants ||--o{ billing_invoices : "tenant_id to id"
     subjects ||--o{ billing_invoices : "tenant_id, subject_id to tenant_id, id"
@@ -1049,8 +1041,8 @@ erDiagram
     catalog_offers ||--o{ billing_subscription_changes : "tenant_id, from_offer_id, from_catalog_revision_id to tenant_id, id, catalog_revision_id"
     billing_subscriptions ||--o{ billing_subscription_changes : "tenant_id, subscription_id to tenant_id, id"
     catalog_offers ||--o{ billing_subscription_changes : "tenant_id, to_offer_id, to_catalog_revision_id to tenant_id, id, catalog_revision_id"
-    billing_events |o--o{ billing_subscription_conflicts : "tenant_id, billing_event_id to tenant_id, id"
     billing_subscriptions |o--o{ billing_subscription_conflicts : "tenant_id, existing_subscription_id to tenant_id, id"
+    billing_events |o--o{ billing_subscription_conflicts : "tenant_id, billing_event_id to tenant_id, id"
     tenants ||--o{ billing_subscription_conflicts : "tenant_id to id"
     subjects |o--o{ billing_subscription_conflicts : "tenant_id, subject_id to tenant_id, id"
     billing_events |o--o{ billing_subscriptions : "tenant_id, entitlement_billing_event_id to tenant_id, id"
@@ -1059,13 +1051,13 @@ erDiagram
     subjects ||--o{ billing_subscriptions : "tenant_id, subject_id to tenant_id, id"
     catalog_revisions ||--o{ catalog_activation_history : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_activation_history : "tenant_id to id"
-    catalog_admission_policies ||--o{ catalog_admission_operation_policies : "tenant_id, catalog_revision_id, admission_policy_key to tenant_id, catalog_revision_id, policy_key"
     catalog_operations ||--o{ catalog_admission_operation_policies : "tenant_id, catalog_revision_id, operation_key to tenant_id, catalog_revision_id, operation_key"
+    catalog_admission_policies ||--o{ catalog_admission_operation_policies : "tenant_id, catalog_revision_id, admission_policy_key to tenant_id, catalog_revision_id, policy_key"
     tenants ||--o{ catalog_admission_operation_policies : "tenant_id to id"
     catalog_revisions ||--o{ catalog_admission_policies : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_admission_policies : "tenant_id to id"
-    catalog_topups ||--o| catalog_auto_recharge_policies : "tenant_id, catalog_revision_id, default_topup_key to tenant_id, catalog_revision_id, topup_key"
     catalog_revisions ||--o| catalog_auto_recharge_policies : "tenant_id, catalog_revision_id to tenant_id, id"
+    catalog_topups ||--o| catalog_auto_recharge_policies : "tenant_id, catalog_revision_id, default_topup_key to tenant_id, catalog_revision_id, topup_key"
     tenants ||--o{ catalog_auto_recharge_policies : "tenant_id to id"
     catalog_revisions ||--o{ catalog_buckets : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_buckets : "tenant_id to id"
@@ -1078,8 +1070,8 @@ erDiagram
     catalog_grant_programs ||--o{ catalog_grant_awards : "tenant_id, grant_program_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     catalog_revisions ||--o{ catalog_grant_programs : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_grant_programs : "tenant_id to id"
-    catalog_revisions ||--o{ catalog_offers : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_buckets |o--o{ catalog_offers : "tenant_id, catalog_revision_id, cycle_grant_bucket_key to tenant_id, catalog_revision_id, bucket_key"
+    catalog_revisions ||--o{ catalog_offers : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_plans ||--o{ catalog_offers : "tenant_id, catalog_revision_id, plan_key to tenant_id, catalog_revision_id, plan_key"
     tenants ||--o{ catalog_offers : "tenant_id to id"
     catalog_revisions ||--o{ catalog_operations : "tenant_id, catalog_revision_id to tenant_id, id"
@@ -1091,15 +1083,15 @@ erDiagram
     catalog_plans ||--o{ catalog_plan_quotas : "tenant_id, catalog_revision_id, plan_key to tenant_id, catalog_revision_id, plan_key"
     tenants ||--o{ catalog_plan_quotas : "tenant_id to id"
     catalog_admission_policies |o--o{ catalog_plans : "tenant_id, catalog_revision_id, admission_policy_key to tenant_id, catalog_revision_id, policy_key"
-    catalog_revisions ||--o{ catalog_plans : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_buckets |o--o{ catalog_plans : "tenant_id, catalog_revision_id, credit_allowance_bucket to tenant_id, catalog_revision_id, bucket_key"
     catalog_credit_policies |o--o{ catalog_plans : "tenant_id, catalog_revision_id, credit_policy_key to tenant_id, catalog_revision_id, policy_key"
+    catalog_revisions ||--o{ catalog_plans : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_rate_cards |o--o{ catalog_plans : "tenant_id, catalog_revision_id, rate_card to tenant_id, catalog_revision_id, rate_card_key"
     tenants ||--o{ catalog_plans : "tenant_id to id"
     catalog_revisions ||--o{ catalog_provider_refs : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_provider_refs : "tenant_id to id"
-    catalog_revisions ||--o{ catalog_rate_cards : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_rate_cards |o--o{ catalog_rate_cards : "tenant_id, catalog_revision_id, extends_key to tenant_id, catalog_revision_id, rate_card_key"
+    catalog_revisions ||--o{ catalog_rate_cards : "tenant_id, catalog_revision_id to tenant_id, id"
     tenants ||--o{ catalog_rate_cards : "tenant_id to id"
     tenants ||--o{ catalog_revisions : "tenant_id to id"
     catalog_buckets ||--o{ catalog_topups : "tenant_id, catalog_revision_id, bucket_key to tenant_id, catalog_revision_id, bucket_key"
@@ -1135,9 +1127,9 @@ erDiagram
     tenants ||--o{ credit_lot_source_allocations : "tenant_id to id"
     credit_lot_allocations ||--o{ credit_lot_source_allocations : "tenant_id, lot_allocation_id to tenant_id, id"
     credit_lot_sources ||--o{ credit_lot_source_allocations : "tenant_id, lot_source_id to tenant_id, id"
-    tenants ||--o{ credit_lot_source_restorations : "tenant_id to id"
     credit_lot_restorations ||--o{ credit_lot_source_restorations : "tenant_id, lot_restoration_id to tenant_id, id"
     credit_lot_source_allocations ||--o{ credit_lot_source_restorations : "tenant_id, source_allocation_id to tenant_id, id"
+    tenants ||--o{ credit_lot_source_restorations : "tenant_id to id"
     tenants ||--o{ credit_lot_sources : "tenant_id to id"
     credit_ledger_entries ||--o| credit_lot_sources : "tenant_id, ledger_entry_id to tenant_id, id"
     credit_lots ||--o{ credit_lot_sources : "tenant_id, lot_id to tenant_id, id"
@@ -1196,11 +1188,12 @@ erDiagram
     catalog_plans ||--o{ quota_windows : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     tenants ||--o{ subjects : "tenant_id to id"
     tenants ||--o| tenant_catalog_counters : "tenant_id to id"
+    credit_usage_charges ||--o| usage_backend_cutover_items : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
     tenants ||--o{ usage_backend_cutover_items : "tenant_id to id"
     credit_usage_charges ||--o| usage_charge_payloads : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
     tenants ||--o{ usage_charge_payloads : "tenant_id to id"
     credit_accounts ||--o{ usage_daily_rollups : "tenant_id, account_id to tenant_id, id"
     tenants ||--o{ usage_daily_rollups : "tenant_id to id"
-    credit_usage_charges ||--o| usage_rollup_contributions : "tenant_id, charge_id to tenant_id, id"
+    credit_usage_charges ||--o| usage_rollup_contributions : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
     tenants ||--o{ usage_rollup_contributions : "tenant_id to id"
 ```

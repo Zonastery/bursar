@@ -9,9 +9,18 @@
   />
 </p>
 
-These files are the canonical database contract shared by the Python and
-JavaScript SDKs. The migration runner applies every `NNN_*.sql` file in numeric
-order and records its SHA-256 checksum in `bursar.schema_migrations`. The runner discovers files automatically; there is no separate migration manifest.
+The Python, JavaScript, and Go SDKs share these SQL migrations. On first
+install, migration 001 creates the private `bursar` schema and its migration
+ledger. Use a dedicated migration owner with the usual private defaults for new
+schemas, tables, and sequences. Its default function grants can include PUBLIC
+EXECUTE, which the migrations revoke.
+
+The runner discovers `NNN_*.sql` files in numeric order and applies them under
+one transaction and advisory lock. On rerun it verifies that the migration
+owner still owns the schema and ledger, then checks that the recorded files
+form a contiguous prefix with matching SHA-256 checksums before applying any
+remaining migrations. An existing `bursar` schema without this ledger is a
+name collision, so installation fails before modifying it.
 
 The baseline requires PostgreSQL 16+, pg_partman 5.x, and pg_jsonschema 0.3+.
 Both server extension packages must be available before migration; the
@@ -122,11 +131,12 @@ provider and environment as part of the foreign key, not only in application
 validation. Subject-scoped billing state uses `(subject_id,
 provider_environment)`.
 
-Every foreign key must have an index whose leading columns match the child key.
-Do not add an index already covered by the leading columns and predicate of
-another index. Tenant-rewritten foreign keys use stable, descriptive names and
-partial child indexes when optional relationship columns are null. Catalog
-regression tests enforce both rules.
+Define foreign keys and their target keys beside the table columns. Catalog
+projections that callers address by business key use the tenant, revision, and
+business key as their primary key. Tenant-leading query indexes also cover
+foreign keys when the child columns form the index prefix. Optional references
+can use a partial index that excludes rows with a null reference. Global
+retention and queue scans have their own time-leading indexes.
 
 ## Change policy
 

@@ -1812,7 +1812,8 @@ BEGIN
     );
 
     UPDATE bursar.billing_events
-    SET claim_expires_at = now() - interval '1 second'
+    -- Expiry inside this same transaction must release the worker lease.
+    SET claim_expires_at = clock_timestamp()
     WHERE id = v_billing_first.event_id;
 
     v_stale_failed := bursar.fail_billing_event(

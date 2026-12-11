@@ -387,6 +387,22 @@ def test_migrations_are_idempotent_and_detect_checksum_mismatch(
             )
 
 
+def test_migrations_reject_a_gap_before_replaying_sql(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "DELETE FROM bursar.schema_migrations WHERE left(version, 3) = '002' "
+            "RETURNING version, checksum, applied_at"
+        )
+        missing = cursor.fetchone()
+        assert missing is not None
+    try:
+        with pytest.raises(StoreError, match="contiguous prefix"):
+            run_migrations(pg_database_url)
+    finally:
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute("INSERT INTO bursar.schema_migrations VALUES (%s, %s, %s)", missing)
+
+
 @pytest.mark.concurrency
 def test_migration_lock_timeout_fails_promptly_and_recovers(pg_database_url: str) -> None:
     holder = psycopg2.connect(pg_database_url)
@@ -880,8 +896,10 @@ def test_expired_lease_releases_reservation_and_cannot_settle(
     service.release(user_id, replacement.lease_id)
 
 
-def test_lease_settles_actual_overdraft_above_estimate_within_credit_line(
+@pytest.mark.parametrize("change_to_prepaid", [False, True])
+def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_line(
     store: PostgresStore,
+    change_to_prepaid: bool,
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000927"
     config = deepcopy(CONFIG)
@@ -904,6 +922,24 @@ def test_lease_settles_actual_overdraft_above_estimate_within_credit_line(
     assert lease.lease_id is not None
     assert lease.billing_mode == "overdraft"
     assert lease.minimum_balance == Decimal("-5")
+
+    if change_to_prepaid:
+        del config["plans"]["pro"]["credit_policy"]
+        service.publish_and_activate_catalog(config)
+        service.set_user_plan(user_id, "pro")
+        with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+            cursor.execute("SET LOCAL bursar.provider_environment TO 'test'")
+            cursor.execute(
+                """
+                SELECT error_code FROM bursar.post_credit(
+                    %s, 'usage', -1, 'completion', 'outside-settlement',
+                    jsonb_build_object('lease_id', %s::uuid), p_minimum_balance => -5
+                )
+                """,
+                (user_id, lease.lease_id),
+            )
+            assert cursor.fetchone() == ("policy_mismatch",)
 
     settled = service.settle(
         user_id,
@@ -930,6 +966,79 @@ def test_lease_settles_actual_overdraft_above_estimate_within_credit_line(
             [lease.lease_id],
         )
         assert cursor.fetchone() == ("settled", Decimal("2.000000"), Decimal("4.000000"))
+
+
+def test_refund_replays_original_balance_after_restored_credits_expire(store: PostgresStore) -> None:
+    service = CreditsService(store=store)
+    config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
+    service.publish_and_activate_catalog(config)
+    service.set_user_plan(USER_ID, "pro")
+    expiring = service.add_credits(USER_ID, Decimal("2"), bucket="grant", idempotency_key="expiring")
+    service.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="permanent")
+    debit = service.deduct(
+        USER_ID,
+        UsageMetrics(
+            operation="completion", measures={"input_tokens": 5, "output_tokens": 0}, dimensions={"model": "standard"}
+        ),
+        idempotency_key="debit",
+    )
+    assert debit.entry_id is not None
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute(
+            "UPDATE bursar.credit_lots SET expires_at = now() WHERE source_entry_id = %s",
+            (expiring.entry_id,),
+        )
+
+    # A partial refund restores the last-spent purchased lot first. Only the
+    # remaining refund crosses back into the earlier, now expired grant.
+    partial = service.refund_credits(debit.entry_id, amount=Decimal("2"), idempotency_key="partial")
+    assert partial.new_balance == Decimal("2")
+    first = service.refund_credits(debit.entry_id, idempotency_key="refund")
+    assert first.amount == Decimal("3")
+    assert first.new_balance == Decimal("3")
+    service.add_credits(USER_ID, Decimal("7"), idempotency_key="later")
+    replay = service.refund_credits(debit.entry_id, idempotency_key="refund")
+    assert replay.refund_entry_id == first.refund_entry_id
+    assert replay.new_balance == first.new_balance
+    assert service.get_balance(USER_ID).balance == Decimal("10")
+
+
+def test_timestamped_credit_requests_replay_across_session_timezones(store: PostgresStore) -> None:
+    CreditsService(store=store).publish_and_activate_catalog(CONFIG)
+    expiry = datetime.now(UTC) + timedelta(days=7)
+    event_at = datetime.now(UTC)
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+        cursor.execute("SET LOCAL bursar.provider_environment TO 'test'")
+        for timezone, replayed in (("UTC", False), ("Asia/Kolkata", True)):
+            cursor.execute("SELECT set_config('TimeZone', %s, true)", (timezone,))
+            cursor.execute(
+                """
+                SELECT replayed, error_code FROM bursar.post_credit(
+                    %s, 'grant', 2, 'grant', 'timed-grant', p_expires_at => %s
+                )
+                """,
+                (USER_ID, expiry),
+            )
+            assert cursor.fetchone() == (replayed, None)
+            cursor.execute(
+                """
+                SELECT replayed, error_code FROM bursar.charge_usage(
+                    %s, 'completion', 1, 'timed-charge', p_event_at => %s
+                )
+                """,
+                (USER_ID, event_at),
+            )
+            assert cursor.fetchone() == (replayed, None)
+        cursor.execute(
+            """
+            SELECT error_code FROM bursar.charge_usage(%s, 'completion', 1, 'timed-charge', p_event_at => %s)
+            """,
+            (USER_ID, event_at + timedelta(microseconds=1)),
+        )
+        assert cursor.fetchone() == ("idempotency_conflict",)
 
 
 def test_settlement_reports_net_debit_and_full_allowance_replay(store: PostgresStore) -> None:
@@ -1150,86 +1259,8 @@ def test_record_usage_appends_external_usage_without_debiting(store: PostgresSto
         metrics,
         idempotency_key="roadmap-1:billable-retention-control",
     )
-    maintenance_now = datetime.now(UTC)
-    old_event_at = maintenance_now - timedelta(days=100)
+    maintenance_now = datetime.now(UTC) + timedelta(days=100)
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
-        # The payload's partition key is deliberately tied to the permanent
-        # usage fact. Move the child rows out while this retention fixture
-        # backdates both sides of that composite relationship.
-        cursor.execute(
-            """
-            CREATE TEMP TABLE moved_usage_payloads ON COMMIT DROP AS
-            SELECT payload.*
-            FROM bursar.usage_charge_payloads AS payload
-            JOIN bursar.credit_usage_charges AS charge
-              ON charge.id = payload.charge_id
-             AND charge.event_at = payload.event_at
-            WHERE charge.idempotency_key IN (%s, %s)
-            """,
-            [
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        cursor.execute(
-            """
-            DELETE FROM bursar.usage_charge_payloads AS payload
-            USING bursar.credit_usage_charges AS charge
-            WHERE charge.id = payload.charge_id
-              AND charge.event_at = payload.event_at
-              AND charge.idempotency_key IN (%s, %s)
-            """,
-            [
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        cursor.execute(
-            """
-            UPDATE bursar.credit_usage_charges
-            SET event_at = %s
-            WHERE idempotency_key IN (%s, %s)
-            """,
-            [
-                old_event_at,
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        assert cursor.rowcount == 2
-        cursor.execute(
-            """
-            INSERT INTO bursar.usage_charge_payloads (
-                tenant_id,
-                charge_id,
-                event_at,
-                measures,
-                feature,
-                model,
-                region,
-                dimensions,
-                metadata,
-                pricing_snapshot,
-                created_at
-            )
-            SELECT
-                tenant_id,
-                charge_id,
-                %s,
-                measures,
-                feature,
-                model,
-                region,
-                dimensions,
-                metadata,
-                pricing_snapshot,
-                created_at
-            FROM moved_usage_payloads
-            """,
-            [old_event_at],
-        )
-        assert cursor.rowcount == 2
         cursor.execute(
             "SELECT bursar.run_storage_maintenance(%s)",
             [maintenance_now],
@@ -1388,7 +1419,8 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
             """
             SELECT
                 COALESCE(sum(event.amount), 0),
-                COALESCE(max(quota_window.consumed), 0)
+                COALESCE(max(quota_window.consumed), 0),
+                count(DISTINCT event.event_at)
             FROM bursar.credit_accounts AS account
             LEFT JOIN bursar.quota_usage_events AS event
               ON event.account_id = account.id
@@ -1400,10 +1432,11 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
             """,
             [USER_ID],
         )
-        usage_total, cached_consumed = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
+        usage_total, cached_consumed, event_instants = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
 
     assert usage_total == Decimal("0")
     assert cached_consumed == Decimal("0")
+    assert event_instants == 1
     assert provider_extension_length == 32768
     assert ledger_has_raw is False
     assert quota_has_raw is False

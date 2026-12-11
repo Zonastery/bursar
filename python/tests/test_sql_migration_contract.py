@@ -480,6 +480,16 @@ def test_relational_keys_have_supporting_indexes(pg_database_url: str) -> None:
                   FROM pg_index AS index_info
                   WHERE index_info.indrelid = constraint_info.conrelid
                     AND index_info.indisvalid
+                    AND index_info.indnkeyatts >= cardinality(constraint_info.conkey)
+                    AND (
+                        index_info.indpred IS NULL OR EXISTS (
+                            SELECT 1 FROM pg_attribute AS attribute
+                            WHERE attribute.attrelid = constraint_info.conrelid
+                              AND attribute.attnum = ANY(constraint_info.conkey)
+                              AND pg_get_expr(index_info.indpred, index_info.indrelid)
+                                  = format('(%I IS NOT NULL)', attribute.attname)
+                        )
+                    )
                     AND (
                         regexp_split_to_array(
                             trim(index_info.indkey::text),
@@ -534,6 +544,37 @@ def test_nonunique_indexes_are_not_covered_by_another_index(pg_database_url: str
             """
         )
         assert cursor.fetchall() == []
+
+
+def test_optional_catalog_references_require_a_revision(pg_database_url: str) -> None:
+    from tests.conftest import TEST_TENANT_ID
+
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SELECT id, bursar.account_for_subject(id) FROM (SELECT gen_random_uuid() AS id) AS subject")
+        owner_ids = cursor.fetchone()
+        assert owner_ids is not None
+        subject_id, account_id = owner_ids
+        for table, insert, owner in (
+            (
+                "credit_usage_charges",
+                "INSERT INTO bursar.credit_usage_charges "
+                "(account_id, operation, requested, charged, plan_id, idempotency_key, request_digest) "
+                "VALUES (%s, 'test', 0, 0, gen_random_uuid(), 'incomplete-plan', decode(repeat('00', 32), 'hex'))",
+                account_id,
+            ),
+            (
+                "billing_auto_recharge_profiles",
+                "INSERT INTO bursar.billing_auto_recharge_profiles (subject_id, topup_id) "
+                "VALUES (%s, gen_random_uuid())",
+                subject_id,
+            ),
+        ):
+            cursor.execute("SAVEPOINT incomplete_reference")
+            with pytest.raises(psycopg2.errors.CheckViolation) as error:
+                cursor.execute(insert, (owner,))
+            assert error.value.diag.table_name == table
+            cursor.execute("ROLLBACK TO SAVEPOINT incomplete_reference")
 
 
 def test_database_generated_ids_are_uuid_v7(pg_database_url: str) -> None:
@@ -761,6 +802,8 @@ def test_internal_history_ids_use_bigint_identity(pg_database_url: str) -> None:
         "account_plan_assignment_history",
         "billing_subscription_changes",
         "billing_subscription_conflicts",
+        "credit_lot_allocations",
+        "credit_lot_source_allocations",
         "plan_assignment_changes",
     ]
 

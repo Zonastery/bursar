@@ -11,18 +11,18 @@ VERSION ?= dev
 COMMIT ?= unknown
 DATE ?= unknown
 
-GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.19.0
+GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.23.1
 
 help:                                ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
 
 tidy-check:                          ## Verify go.mod/go.sum are committed and tidy
-	go mod tidy
-	git diff --exit-code -- go.mod go.sum
+	go mod tidy -diff
 
 lint:                                ## Verify gofmt, run go vet and pinned Staticcheck
-	files="$$(git ls-files '*.go')"; if [ -n "$$files" ]; then test -z "$$(gofmt -l $$files)"; fi
+	@files="$$(gofmt -l .)" || exit 1; \
+	if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
 	go vet ./...
 	go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
@@ -40,4 +40,4 @@ build:                               ## Build the bursar-web binary into bin/
 docker-build:                        ## Build the bursar-web container image
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) -t bursar-web:$(VERSION) .
 
-ci: tidy-check lint test cover       ## Full CI gate: module tidiness, lint, tests, coverage
+ci: tidy-check lint cover            ## Full CI gate: module tidiness, lint, race tests, coverage

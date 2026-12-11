@@ -93,7 +93,7 @@ from bursar.errors import BursarError
 from bursar.providers.types import ProviderEnvironment
 from bursar.shared.idempotency import require_stable_key
 from bursar.shared.postgres_client import PostgresClient, PostgresConnectionOptions, PostgresPool
-from bursar.sql import _get_sql_files
+from bursar.sql import _SQL_DIR, _get_sql_files
 
 
 def _credit_metadata_dict(metadata: CreditMetadata | None) -> dict[str, Any]:
@@ -343,6 +343,7 @@ class PostgresStore(CreditStore):
         advisory transaction lock serializes concurrent deploys, and any
         failed migration aborts the setup transaction.
         """
+        sql_files = _get_sql_files()
         try:
             conn = psycopg2.connect(
                 database_url,
@@ -354,37 +355,44 @@ class PostgresStore(CreditStore):
         try:
             conn.autocommit = False
             with conn.cursor() as cur:
+                cur.execute("SET LOCAL search_path TO pg_catalog, pg_temp")
                 cur.execute(
                     "SELECT set_config('lock_timeout', %s, true)",
                     (f"{lock_timeout_ms}ms",),
                 )
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("bursar:migrations",))
-                cur.execute("CREATE SCHEMA IF NOT EXISTS bursar")
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS bursar.schema_migrations (
-                        version text PRIMARY KEY,
-                        checksum text NOT NULL,
-                        applied_at timestamptz NOT NULL DEFAULT now()
+                cur.execute((_SQL_DIR / "runner" / "inspect_ledger.sql").read_text(encoding="utf-8"))
+                schema = cur.fetchone()
+                applied: dict[str, str] = {}
+                if schema is not None:
+                    if not schema[0]:
+                        raise StoreError(
+                            "existing bursar schema requires a private migration ledger owned by the migrator"
+                        )
+                    cur.execute(
+                        'SELECT version, checksum FROM ONLY bursar.schema_migrations ORDER BY version COLLATE "C"'
                     )
-                """)
-                sql_files = _get_sql_files()
-                known_versions = {sql_file.name for sql_file in sql_files}
-                cur.execute("SELECT version FROM bursar.schema_migrations ORDER BY version")
-                unknown_versions = [row[0] for row in cur.fetchall() if row[0] not in known_versions]
-                if unknown_versions:
-                    raise StoreError(
-                        "migration ledger contains versions absent from this release: " + ", ".join(unknown_versions)
-                    )
+                    ledger = cur.fetchall()
+                    applied_versions = [version for version, _ in ledger]
+                    versions = [path.name for path in sql_files]
+                    unknown_versions = set(applied_versions).difference(versions)
+                    if unknown_versions:
+                        raise StoreError(
+                            "migration ledger contains versions absent from this release: "
+                            + ", ".join(sorted(unknown_versions))
+                        )
+                    if not ledger or applied_versions != versions[: len(ledger)]:
+                        raise StoreError("migration ledger must contain a nonempty contiguous prefix starting at 001")
+                    applied = dict(ledger)
 
                 for sql_file in sql_files:
-                    sql = sql_file.read_text(encoding="utf-8")
-                    checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
-                    cur.execute("SELECT checksum FROM bursar.schema_migrations WHERE version = %s", (sql_file.name,))
-                    row = cur.fetchone()
-                    if row:
-                        if row[0] != checksum:
+                    source = sql_file.read_bytes()
+                    checksum = hashlib.sha256(source).hexdigest()
+                    if sql_file.name in applied:
+                        if applied[sql_file.name] != checksum:
                             raise StoreError(f"migration checksum mismatch for {sql_file.name}")
                         continue
+                    sql = source.decode("utf-8")
                     cur.execute(sql)
                     cur.execute(
                         "INSERT INTO bursar.schema_migrations(version, checksum) VALUES (%s, %s)",

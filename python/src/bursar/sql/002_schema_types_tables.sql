@@ -4,9 +4,6 @@
 -- Depends on: 001_schema_and_types.sql.
 -- Security: Defaults ownership to required tenant context and namespaces provider IDs.
 
--- Tenant-qualified foreign keys are declared explicitly in 005 after all
--- participating tables exist, including cyclic and forward references.
-
 -- Contents
 --   1. Lifecycle and accounting types
 --   2. Storage retention configuration
@@ -189,7 +186,9 @@ CREATE TABLE bursar.external_identities (
         provider,
         provider_environment,
         external_subject
-    )
+    ),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id) ON DELETE CASCADE
 );
 
 -- 4. Catalog revision ledger
@@ -266,7 +265,8 @@ CREATE TABLE bursar.catalog_revisions (
     UNIQUE (tenant_id, yaml_schema_version, digest),
     CHECK (published_at IS null OR published_at >= created_at),
     CHECK (activated_at IS null OR published_at IS NOT null),
-    CHECK (retired_at IS null OR activated_at IS NOT null)
+    CHECK (retired_at IS null OR activated_at IS NOT null),
+    UNIQUE (tenant_id, id)
 );
 
 -- Record activation intervals separately from revision state so historical
@@ -282,7 +282,9 @@ CREATE TABLE bursar.catalog_activation_history (
     label text CHECK (
         label IS null OR bursar.is_nonempty_bounded_text(label, 255)
     ),
-    CHECK (deactivated_at IS null OR deactivated_at >= activated_at)
+    CHECK (deactivated_at IS null OR deactivated_at >= activated_at),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id)
 );
 
 -- 5. Catalog pricing and policy projections
@@ -292,7 +294,6 @@ CREATE TABLE bursar.catalog_activation_history (
 CREATE TABLE bursar.catalog_buckets (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     bucket_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(bucket_key, 255)),
@@ -332,7 +333,7 @@ CREATE TABLE bursar.catalog_buckets (
     fixed_expires_at timestamptz CHECK (fixed_expires_at IS null OR bursar.is_finite_timestamptz(fixed_expires_at)),
     allow_overdraft boolean NOT NULL DEFAULT false,
     is_default boolean NOT NULL DEFAULT false,
-    UNIQUE (catalog_revision_id, bucket_key),
+    PRIMARY KEY (tenant_id, catalog_revision_id, bucket_key),
     UNIQUE (catalog_revision_id, priority),
     CHECK (
         (
@@ -361,7 +362,9 @@ CREATE TABLE bursar.catalog_buckets (
             AND expires_after_timezone IS null
             AND fixed_expires_at IS NOT null
         )
-    )
+    ),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Materialize operation measure/dimension contracts beside their source JSON
@@ -369,7 +372,6 @@ CREATE TABLE bursar.catalog_buckets (
 CREATE TABLE bursar.catalog_operations (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     operation_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(operation_key, 255)),
@@ -399,7 +401,9 @@ CREATE TABLE bursar.catalog_operations (
             'OperationDefinition'
         )
     ),
-    UNIQUE (catalog_revision_id, operation_key)
+    PRIMARY KEY (tenant_id, catalog_revision_id, operation_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Rate cards remain revision-scoped; the deferred self-reference permits a
@@ -407,7 +411,6 @@ CREATE TABLE bursar.catalog_operations (
 CREATE TABLE bursar.catalog_rate_cards (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     rate_card_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(rate_card_key, 255)),
@@ -420,7 +423,11 @@ CREATE TABLE bursar.catalog_rate_cards (
         bursar.is_bounded_json_object(definition, 262144)
         AND bursar.matches_catalog_definitions(definition, 'RateCard')
     ),
-    UNIQUE (catalog_revision_id, rate_card_key)
+    PRIMARY KEY (tenant_id, catalog_revision_id, rate_card_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, extends_key)
+    REFERENCES bursar.catalog_rate_cards (tenant_id, catalog_revision_id, rate_card_key) DEFERRABLE INITIALLY DEFERRED
 );
 
 -- Keep prepaid and bounded credit-line behavior revision-pinned, with exact
@@ -428,7 +435,6 @@ CREATE TABLE bursar.catalog_rate_cards (
 CREATE TABLE bursar.catalog_credit_policies (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     policy_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(policy_key, 255)),
@@ -443,15 +449,18 @@ CREATE TABLE bursar.catalog_credit_policies (
             'CreditLinePolicy'
         )
     ),
-    UNIQUE (catalog_revision_id, policy_key),
+    PRIMARY KEY (tenant_id, catalog_revision_id, policy_key),
     CHECK (
         (policy_type = 'prepaid' AND credit_limit IS null)
         OR
         (
             policy_type = 'credit_line'
+            AND credit_limit IS NOT null
             AND credit_limit > 0
         )
-    )
+    ),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Store catalog-wide concurrency ceilings independently of runtime counters so
@@ -459,7 +468,6 @@ CREATE TABLE bursar.catalog_credit_policies (
 CREATE TABLE bursar.catalog_admission_policies (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     policy_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(policy_key, 255)),
@@ -472,7 +480,9 @@ CREATE TABLE bursar.catalog_admission_policies (
             'AdmissionPolicy'
         )
     ),
-    UNIQUE (catalog_revision_id, policy_key)
+    PRIMARY KEY (tenant_id, catalog_revision_id, policy_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Normalize per-operation concurrency overrides and bind both sides to the
@@ -485,10 +495,15 @@ CREATE TABLE bursar.catalog_admission_operation_policies (
     operation_key text NOT NULL,
     max_in_flight integer NOT NULL CHECK (max_in_flight > 0),
     PRIMARY KEY (
+        tenant_id,
         catalog_revision_id,
         admission_policy_key,
         operation_key
-    )
+    ),
+    FOREIGN KEY (tenant_id, catalog_revision_id, admission_policy_key)
+    REFERENCES bursar.catalog_admission_policies (tenant_id, catalog_revision_id, policy_key) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, operation_key)
+    REFERENCES bursar.catalog_operations (tenant_id, catalog_revision_id, operation_key) ON DELETE CASCADE
 );
 
 -- Project feature type/default metadata for revision-aware entitlement reads;
@@ -496,7 +511,6 @@ CREATE TABLE bursar.catalog_admission_operation_policies (
 CREATE TABLE bursar.catalog_entitlement_features (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     feature_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(feature_key, 255)),
@@ -514,7 +528,9 @@ CREATE TABLE bursar.catalog_entitlement_features (
             'EnumFeature'
         )
     ),
-    UNIQUE (catalog_revision_id, feature_key)
+    PRIMARY KEY (tenant_id, catalog_revision_id, feature_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- 6. Plan and commerce projections
@@ -592,7 +608,7 @@ CREATE TABLE bursar.catalog_plans (
             'PlanDefinition'
         )
     ),
-    UNIQUE (catalog_revision_id, plan_key),
+    UNIQUE (tenant_id, catalog_revision_id, plan_key),
     CHECK (
         (
             credit_allowance_amount IS null
@@ -613,7 +629,20 @@ CREATE TABLE bursar.catalog_plans (
             AND credit_allowance_reset_anchor IS NOT null
             AND credit_allowance_reset_timezone IS NOT null
         )
-    )
+    ),
+    UNIQUE (tenant_id, id, catalog_revision_id),
+    UNIQUE (tenant_id, id, catalog_revision_id, plan_key),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, catalog_revision_id, admission_policy_key)
+    REFERENCES bursar.catalog_admission_policies (tenant_id, catalog_revision_id, policy_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, credit_allowance_bucket)
+    REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id, credit_policy_key)
+    REFERENCES bursar.catalog_credit_policies (tenant_id, catalog_revision_id, policy_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id, rate_card)
+    REFERENCES bursar.catalog_rate_cards (tenant_id, catalog_revision_id, rate_card_key)
 );
 
 -- Store typed plan feature values as a revision-local join so plan resolution
@@ -626,7 +655,11 @@ CREATE TABLE bursar.catalog_plan_features (
     feature_key text NOT NULL,
     feature_value jsonb NOT NULL
     CHECK (octet_length(feature_value::text) <= 65536),
-    PRIMARY KEY (catalog_revision_id, plan_key, feature_key)
+    PRIMARY KEY (tenant_id, catalog_revision_id, plan_key, feature_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id, feature_key)
+    REFERENCES bursar.catalog_entitlement_features (tenant_id, catalog_revision_id, feature_key) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, plan_key)
+    REFERENCES bursar.catalog_plans (tenant_id, catalog_revision_id, plan_key) ON DELETE CASCADE
 );
 
 -- Materialize exact quota limits and window policies per plan/operation while
@@ -664,7 +697,12 @@ CREATE TABLE bursar.catalog_plan_quotas (
             'QuotaDefinition'
         )
     ),
-    UNIQUE (catalog_revision_id, plan_key, quota_key)
+    UNIQUE (tenant_id, catalog_revision_id, plan_key, quota_key),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, catalog_revision_id, operation_key)
+    REFERENCES bursar.catalog_operations (tenant_id, catalog_revision_id, operation_key) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, plan_key)
+    REFERENCES bursar.catalog_plans (tenant_id, catalog_revision_id, plan_key) ON DELETE CASCADE
 );
 
 -- Define revision-pinned award programs with explicit eligibility and
@@ -717,7 +755,10 @@ CREATE TABLE bursar.catalog_grant_programs (
             'GrantProgram'
         )
     ),
-    UNIQUE (catalog_revision_id, program_key)
+    UNIQUE (catalog_revision_id, program_key),
+    UNIQUE (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Expand ordered awards into exact, bucket-bound rows; subscription-end expiry
@@ -753,7 +794,12 @@ CREATE TABLE bursar.catalog_grant_awards (
     CHECK (
         expiry_policy IS null
         OR expiry_policy ->> 'type' <> 'subscription_end'
-    )
+    ),
+    UNIQUE (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, catalog_revision_id, bucket_key)
+    REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
+    FOREIGN KEY (tenant_id, grant_program_id, catalog_revision_id)
+    REFERENCES bursar.catalog_grant_programs (tenant_id, id, catalog_revision_id) ON DELETE CASCADE
 );
 
 -- Project subscription offers with exact minor-unit prices and an all-or-none
@@ -847,7 +893,14 @@ CREATE TABLE bursar.catalog_offers (
             AND cycle_grant_renewal IS NOT null
             AND cycle_grant_expiry_policy IS NOT null
         )
-    )
+    ),
+    UNIQUE (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, catalog_revision_id, cycle_grant_bucket_key)
+    REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id, plan_key)
+    REFERENCES bursar.catalog_plans (tenant_id, catalog_revision_id, plan_key)
 );
 
 -- Project one-time purchases as exact credits-per-unit with bounded quantity
@@ -910,11 +963,17 @@ CREATE TABLE bursar.catalog_topups (
         bursar.is_bounded_json_object(definition, 262144)
         AND bursar.matches_catalog_definitions(definition, 'TopupOffer')
     ),
-    UNIQUE (catalog_revision_id, topup_key),
+    UNIQUE (tenant_id, catalog_revision_id, topup_key),
     CHECK (
         expiry_policy IS null
         OR expiry_policy ->> 'type' <> 'subscription_end'
-    )
+    ),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, catalog_revision_id, bucket_key)
+    REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Resolve external provider objects to catalog offers/topups using both
@@ -922,7 +981,6 @@ CREATE TABLE bursar.catalog_topups (
 CREATE TABLE bursar.catalog_provider_refs (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     provider text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(provider, 100)),
@@ -936,13 +994,16 @@ CREATE TABLE bursar.catalog_provider_refs (
     object_type text NOT NULL CHECK (object_type IN ('offer', 'topup')),
     object_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(object_key, 255)),
-    UNIQUE (
+    PRIMARY KEY (
+        tenant_id,
         catalog_revision_id,
         provider,
         provider_environment,
         lookup_type,
         lookup_value
-    )
+    ),
+    FOREIGN KEY (tenant_id, catalog_revision_id)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- 7. Credit accounts
@@ -963,5 +1024,8 @@ CREATE TABLE bursar.credit_accounts (
     CHECK (bursar.is_finite_timestamptz(updated_at)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (bursar.is_finite_timestamptz(created_at)),
-    UNIQUE (tenant_id, subject_id, account_kind)
+    UNIQUE (tenant_id, subject_id, account_kind),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, subject_id)
+    REFERENCES bursar.subjects (tenant_id, id)
 );

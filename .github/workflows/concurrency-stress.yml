@@ -10,47 +10,53 @@ permissions:
 
 jobs:
   races:
+    name: ${{ matrix.sdk }} concurrency stress
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [Python, JavaScript, Go]
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bursar
       BURSAR_ALLOW_DATABASE_RESET: "1"
+      BURSAR_REQUIRE_POSTGRES_TESTS: "1"
       BURSAR_RACE_ITERATIONS: "20"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Start provider-neutral PostgreSQL
-        run: |
-          docker build -t bursar/postgres-test:ci tests/postgres
-          docker run --detach --name bursar-postgres \
-            --env POSTGRES_PASSWORD=postgres \
-            --env POSTGRES_DB=bursar \
-            --publish 5432:5432 \
-            bursar/postgres-test:ci -c max_connections=500
-          for attempt in $(seq 1 30); do
-            if docker exec bursar-postgres pg_isready -U postgres -d bursar; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: "3.15"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+          persist-credentials: false
+      - name: Start disposable PostgreSQL
+        run: make test-pg-up TEST_PG_PORT=5432 TEST_PG_PASSWORD=postgres
+      - uses: ./.github/actions/setup-python
+        if: matrix.sdk != 'JavaScript'
+      - uses: ./.github/actions/setup-javascript
+        if: matrix.sdk == 'JavaScript'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.sdk == 'Go'
         with:
-          node-version: "26.14.0"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.4.5"
-      - run: pip install -e "python/[test,postgres]"
-      - working-directory: javascript
-        run: bun ci --ignore-scripts
+          go-version-file: golang/go.mod
+          cache-dependency-path: golang/go.sum
       - name: Python race subset
+        if: matrix.sdk == 'Python'
         working-directory: python
-        run: pytest -m concurrency -q --count "$BURSAR_RACE_ITERATIONS"
+        run: uv run --locked --no-dev --extra test --extra postgres pytest -m concurrency -q --count "$BURSAR_RACE_ITERATIONS"
       - name: JavaScript race subset
+        if: matrix.sdk == 'JavaScript'
         working-directory: javascript
         run: |
-          for iteration in $(seq 1 "$BURSAR_RACE_ITERATIONS"); do
+          for ((iteration=1; iteration<=BURSAR_RACE_ITERATIONS; iteration++)); do
             bun run test:concurrency
           done
+      - name: Go race subset
+        if: matrix.sdk == 'Go'
+        env:
+          BURSAR_TENANT_ID: 00000000-0000-4000-8000-000000000201
+          BURSAR_PROVIDER_ENVIRONMENT: test
+        run: |
+          make test-go-bootstrap
+          cd golang
+          go test -race -count="$BURSAR_RACE_ITERATIONS" -run '^TestPostgresConcurrentPaidAndFailedPaymentRemainEntitled$' .
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: make test-pg-down

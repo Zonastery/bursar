@@ -779,11 +779,10 @@ DECLARE
     v_lot_id uuid;
     v_source_type text;
     v_debit_bucket_key text;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
     v_source record;
     v_source_remaining numeric;
     v_source_take numeric;
-    v_settling_minimum numeric;
     v_requested_minimum_balance numeric;
 BEGIN
     -- PostgreSQL numeric column assignment rounds implicitly. Normalize before
@@ -868,7 +867,7 @@ BEGIN
                 'operation', p_operation,
                 'bucket', p_bucket_key,
                 'catalog_revision_id', p_catalog_revision_id,
-                'expires_at', p_expires_at,
+                'expires_at', extract(epoch FROM p_expires_at),
                 'minimum_balance',
                     bursar.digest_numeric_text(v_requested_minimum_balance),
                 'request', COALESCE(p_request, '{}'::jsonb)
@@ -925,51 +924,25 @@ BEGIN
     FROM bursar.credit_accounts
     WHERE id = v_account;
 
-    -- An in-flight lease is a durable admission decision. Settlement uses the
-    -- minimum-balance policy captured at reservation time even if the subject
-    -- changed plans while the operation was running. Only settle_lease can
-    -- create the transaction-local `settling` state.
-    IF p_kind = 'usage'
-       AND p_request->>'lease_id'
-            ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
-    THEN
-        SELECT lease.minimum_balance
-        INTO v_settling_minimum
-        FROM bursar.credit_leases AS lease
-        WHERE lease.id = (p_request->>'lease_id')::uuid
-          AND lease.account_id = v_account
-          AND lease.status = 'settling'
-        FOR UPDATE;
-    END IF;
-
-    IF v_settling_minimum IS NOT NULL THEN
-        v_policy_minimum := v_settling_minimum;
-    ELSE
-        BEGIN
-            SELECT minimum_balance
-            INTO v_policy_minimum
-            FROM bursar.effective_subject_policy(
-                p_subject_id,
-                p_operation
-            );
-
-            v_policy_minimum := COALESCE(v_policy_minimum, 0);
-        EXCEPTION
-            WHEN undefined_function THEN
-                v_policy_minimum := 0;
-        END;
-    END IF;
+    SELECT COALESCE((
+        SELECT minimum_balance
+        FROM bursar.effective_subject_policy(p_subject_id, p_operation)
+    ), 0) INTO v_policy_minimum;
 
     IF p_minimum_balance IS NULL THEN
         p_minimum_balance := v_policy_minimum;
-    ELSIF NOT bursar.is_credit_numeric(p_minimum_balance)
-          OR (
-              v_settling_minimum IS NULL
-              AND p_minimum_balance < v_policy_minimum
-          )
-          OR (
-              v_settling_minimum IS NOT NULL
-              AND p_minimum_balance <> v_settling_minimum
+    -- Only settle_lease can enter 'settling', and it holds this account's
+    -- row lock until the status becomes terminal or reverts to 'active'.
+    -- Honor the admitted floor even if the current plan became stricter.
+    ELSIF p_minimum_balance < v_policy_minimum
+          AND NOT (
+              p_kind = 'usage' AND EXISTS (
+                  SELECT 1 FROM bursar.credit_leases AS lease
+                  WHERE lease.account_id = v_account
+                    AND lease.status = 'settling'
+                    AND lease.operation = p_operation
+                    AND lease.minimum_balance = p_minimum_balance
+              )
           )
     THEN
         RETURN QUERY

@@ -11,8 +11,9 @@ endif
 
 .ONESHELL:
 SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
 
-.PHONY: help test test-python test-js test-go test-go-coverage test-go-adk-coverage go-format go-vet go-staticcheck test-pg-build test-pg-up test-pg-down test-integration
+.PHONY: help test test-python test-js test-go test-go-bootstrap test-go-coverage test-go-adk-coverage go-format go-vet go-staticcheck test-pg-build test-pg-up test-pg-down test-integration
 .DEFAULT_GOAL := help
 
 GO_TEST_COVERAGE := github.com/vladopajic/go-test-coverage/v2@v2.23.1
@@ -28,6 +29,7 @@ TEST_PG_URL ?= postgresql://$(TEST_PG_USER):$(TEST_PG_PASSWORD)@localhost:$(TEST
 TEST_PRIMARY_TENANT_ID ?= 00000000-0000-4000-8000-000000000201
 TEST_SECONDARY_TENANT_ID ?= 00000000-0000-4000-8000-000000000202
 TEST_TENANT_CONFIG ?= .github/package-smoke/pricing.json
+BURSAR_TEST_CLI ?= uv run --project python --locked --no-dev --extra postgres bursar
 
 help:                                ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -46,7 +48,7 @@ install-hooks:                       ## Install lefthook git hooks (requires Bun
 test: test-integration               ## All tests (Python + JS + Go, incl. real-Postgres integration)
 
 test-pg-build:                      ## Build PostgreSQL with Bursar's required extensions
-	docker build -t $(TEST_PG_IMAGE) $(TEST_PG_BUILD_CONTEXT)
+	docker build --build-arg POSTGRES_IMAGE -t $(TEST_PG_IMAGE) $(TEST_PG_BUILD_CONTEXT)
 
 test-pg-up: test-pg-build           ## Start an isolated Postgres database for integration tests
 	docker rm -f $(TEST_PG_NAME) >/dev/null 2>&1 || true
@@ -54,13 +56,14 @@ test-pg-up: test-pg-build           ## Start an isolated Postgres database for i
 	  -e POSTGRES_USER=$(TEST_PG_USER) \
 	  -e POSTGRES_PASSWORD=$(TEST_PG_PASSWORD) \
 	  -e POSTGRES_DB=$(TEST_PG_DATABASE) \
-	  -p $(TEST_PG_PORT):5432 \
+	  -p 127.0.0.1:$(TEST_PG_PORT):5432 \
 	  $(TEST_PG_IMAGE) -c max_connections=500
 	for i in $$(seq 1 30); do
-	  if docker exec $(TEST_PG_NAME) pg_isready -U $(TEST_PG_USER) -d $(TEST_PG_DATABASE) >/dev/null 2>&1; then exit 0; fi
+	  if docker exec $(TEST_PG_NAME) pg_isready -h 127.0.0.1 -U $(TEST_PG_USER) -d $(TEST_PG_DATABASE) >/dev/null 2>&1; then exit 0; fi
 	  sleep 1
 	done
 	echo "Postgres did not become ready" >&2
+	docker logs $(TEST_PG_NAME) >&2
 	exit 1
 
 test-pg-down:                       ## Stop and remove the isolated Postgres test database
@@ -74,14 +77,7 @@ test-integration:                  ## Run Python, JS, and Go tests against an is
 	BURSAR_ALLOW_DATABASE_RESET=1 DATABASE_URL=$(TEST_PG_URL) $(MAKE) test-js
 	# Python and JavaScript reset fixtures leave no tenant behind. Bootstrap the
 	# fixed pair used by the Go suite after those resets, including its catalog.
-	cd python
-	DATABASE_URL=$(TEST_PG_URL) BURSAR_OPERATOR_DATABASE_URL=$(TEST_PG_URL) BURSAR_PROVIDER_ENVIRONMENT=test \
-	  uv run bursar tenant bootstrap package-smoke "../$(TEST_TENANT_CONFIG)" \
-	  --id "$(TEST_PRIMARY_TENANT_ID)" --display-name "Package smoke" --label initial
-	DATABASE_URL=$(TEST_PG_URL) BURSAR_OPERATOR_DATABASE_URL=$(TEST_PG_URL) BURSAR_PROVIDER_ENVIRONMENT=test \
-	  uv run bursar tenant bootstrap package-smoke-secondary "../$(TEST_TENANT_CONFIG)" \
-	  --id "$(TEST_SECONDARY_TENANT_ID)" --display-name "Package smoke secondary" --label initial
-	cd ..
+	DATABASE_URL=$(TEST_PG_URL) $(MAKE) test-go-bootstrap
 	BURSAR_ALLOW_DATABASE_RESET=1 DATABASE_URL=$(TEST_PG_URL) \
 	BURSAR_TENANT_ID=$(TEST_PRIMARY_TENANT_ID) \
 	BURSAR_SECONDARY_TENANT_ID=$(TEST_SECONDARY_TENANT_ID) \
@@ -104,6 +100,15 @@ test-js:                             ## JS tests (mock + postgres via DATABASE_U
 test-go:                             ## Go tests (mock; Postgres only when DATABASE_URL is supplied)
 	cd golang && go test -race ./...
 
+test-go-bootstrap:                   ## Migrate DATABASE_URL and create the two Go integration tenants
+	: "$${DATABASE_URL:?Set DATABASE_URL to the disposable test database}"
+	export BURSAR_MIGRATION_DATABASE_URL="$$DATABASE_URL" BURSAR_OPERATOR_DATABASE_URL="$$DATABASE_URL" BURSAR_PROVIDER_ENVIRONMENT=test
+	$(BURSAR_TEST_CLI) migrate
+	$(BURSAR_TEST_CLI) tenant bootstrap package-smoke "$(TEST_TENANT_CONFIG)" \
+	  --id "$(TEST_PRIMARY_TENANT_ID)" --display-name "Package smoke" --label initial
+	$(BURSAR_TEST_CLI) tenant bootstrap package-smoke-secondary "$(TEST_TENANT_CONFIG)" \
+	  --id "$(TEST_SECONDARY_TENANT_ID)" --display-name "Package smoke secondary" --label initial
+
 test-go-coverage:                    ## Go SDK race tests and 90% package/total coverage gate (supply DATABASE_URL)
 	if [ -z "$${DATABASE_URL:-}" ]; then
 	  echo "DATABASE_URL is required for the Go PostgreSQL coverage gate" >&2
@@ -125,10 +130,8 @@ test-go-adk-coverage:                ## Google ADK integration race tests and 90
 	go run $(GO_TEST_COVERAGE) --config=.testcoverage.yml
 
 go-format:                           ## Verify Go source is gofmt-formatted
-	files="$$(git ls-files '*.go')"
-	if [ -n "$$files" ]; then
-	  test -z "$$(gofmt -l $$files)"
-	fi
+	files="$$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+	if [ -n "$$files" ]; then echo "$$files"; exit 1; fi
 
 go-vet:                              ## Run Go's standard static analysis
 	cd golang && go vet ./...
