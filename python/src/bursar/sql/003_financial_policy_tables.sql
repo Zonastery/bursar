@@ -136,7 +136,8 @@ CREATE TABLE bursar.credit_lot_sources (
 CREATE TABLE bursar.credit_lot_allocations (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    -- One debit writes its allocations serially, in spend order.
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     debit_entry_id uuid NOT NULL,
     lot_id uuid NOT NULL,
     amount bursar.credit_numeric NOT NULL
@@ -158,8 +159,8 @@ CREATE TABLE bursar.credit_lot_allocations (
 CREATE TABLE bursar.credit_lot_source_allocations (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
-    lot_allocation_id uuid NOT NULL,
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    lot_allocation_id bigint NOT NULL,
     lot_source_id uuid NOT NULL,
     amount bursar.credit_numeric NOT NULL
     CHECK (amount > 0),
@@ -180,7 +181,7 @@ CREATE TABLE bursar.credit_lot_restorations (
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     refund_entry_id uuid NOT NULL,
-    original_allocation_id uuid NOT NULL,
+    original_allocation_id bigint NOT NULL,
     lot_id uuid NOT NULL,
     amount bursar.credit_numeric NOT NULL
     CHECK (amount > 0),
@@ -203,7 +204,7 @@ CREATE TABLE bursar.credit_lot_source_restorations (
     REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     lot_restoration_id uuid NOT NULL,
-    source_allocation_id uuid NOT NULL,
+    source_allocation_id bigint NOT NULL,
     amount bursar.credit_numeric NOT NULL
     CHECK (amount > 0),
     created_at timestamptz NOT NULL DEFAULT now()

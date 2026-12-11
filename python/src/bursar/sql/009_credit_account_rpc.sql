@@ -779,7 +779,7 @@ DECLARE
     v_lot_id uuid;
     v_source_type text;
     v_debit_bucket_key text;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
     v_source record;
     v_source_remaining numeric;
     v_source_take numeric;

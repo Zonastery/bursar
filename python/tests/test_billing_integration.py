@@ -866,6 +866,57 @@ class TestCustomerCrud:
 
 
 class TestSubscriptionCrud:
+    @pytest.mark.concurrency
+    def test_change_replay_does_not_wait_for_the_change_worker(self, pg_database_url: str, pg_store: object) -> None:
+        store, _, service = _make_components(pg_database_url, pg_store)
+        store.upsert_billing_subscription(
+            BillingSubscriptionState(
+                user_id=USER_ID,
+                provider=PROVIDER,
+                provider_subscription_id=SUB_ID,
+                offer_key="pro_monthly",
+                status=BillingSubscriptionStatus.active,
+                provider_updated_at="2026-08-01T00:00:00Z",
+                cancel_at_period_end=False,
+            )
+        )
+        target = service.resolve_offer(PROVIDER, price_id="price_yearly_10000")
+        assert target is not None
+        change = service.create_billing_subscription_change(
+            BillingSubscriptionChangeInput(
+                provider=PROVIDER,
+                provider_subscription_id=SUB_ID,
+                to_offer_id=target.offer_id,
+                effective_at="2026-09-01T00:00:00Z",
+                effective="renewal",
+                idempotency_key="change-replay",
+            )
+        )
+        with (
+            psycopg2.connect(pg_database_url) as worker_connection,
+            worker_connection.cursor() as worker,
+            psycopg2.connect(pg_database_url) as replay_connection,
+            replay_connection.cursor() as replay,
+        ):
+            _bind_tenant(worker)
+            _bind_tenant(replay)
+            worker.execute("SELECT id FROM bursar.billing_subscription_changes WHERE id = %s FOR UPDATE", (change.id,))
+            assert worker.fetchone() == (int(change.id),)
+            replay.execute("SET LOCAL lock_timeout = '500ms'")
+            replay.execute(
+                """SELECT change_id, created FROM bursar.open_subscription_change(
+                       %s, %s, %s, %s, %s, %s, NULL, NULL)""",
+                (
+                    change.subscription_id,
+                    change.to_offer_id,
+                    change.effective_at,
+                    change.effective,
+                    change.idempotency_key,
+                    change.proration_behavior,
+                ),
+            )
+            assert replay.fetchone() == (int(change.id), False)
+
     def test_subscription_upsert_and_read(self, pg_database_url: str, pg_store: object) -> None:
         bs, _cm, _sink = _make_components(pg_database_url, pg_store)
         state = BillingSubscriptionState(
@@ -3403,6 +3454,58 @@ class TestBillingServiceLifecycle:
 
         balance = cm.get_balance(USER_ID2)
         assert balance.balance == Decimal("2000")
+
+    def test_partial_usage_refund_restores_last_spent_source_of_merged_lot(
+        self, pg_database_url: str, pg_store: object
+    ) -> None:
+        _store, credits, billing = _make_components(pg_database_url, pg_store)
+        config = deepcopy(PRICING_DICT)
+        config["commerce"]["offers"]["standard_topup"]["lot_behavior"] = "merge_and_refresh"
+        credits.publish_and_activate_catalog(config)
+        credits.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="first-source")
+        billing.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id="merged-topup",
+                event_type=BillingEventType.payment_succeeded,
+                occurred_at=_now(),
+                account_id=USER_ID,
+                customer=BillingCustomerInfo(provider_customer_id="merged-customer"),
+                payment=BillingPaymentInfo(
+                    provider_payment_id="merged-payment",
+                    amount_minor=1000,
+                    tax_minor=0,
+                    currency="USD",
+                    refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+                    purpose="credit_topup",
+                    status="succeeded",
+                ),
+            )
+        )
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                "SELECT entry_id, error_code FROM bursar.post_credit(%s, 'usage', -5, 'inference', 'spend')",
+                (USER_ID,),
+            )
+            debit_id, error = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
+            assert error is None
+            cursor.execute("SELECT count(*) FROM bursar.credit_lot_allocations WHERE debit_entry_id = %s", (debit_id,))
+            assert cursor.fetchone() == (1,)
+        refund = credits.refund_credits(debit_id, amount=Decimal("2"), idempotency_key="partial-refund")
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT source.source_type, restored.amount
+                FROM bursar.credit_lot_restorations AS lot
+                JOIN bursar.credit_lot_source_restorations AS restored ON restored.lot_restoration_id = lot.id
+                JOIN bursar.credit_lot_source_allocations AS allocation ON allocation.id = restored.source_allocation_id
+                JOIN bursar.credit_lot_sources AS source ON source.id = allocation.lot_source_id
+                WHERE lot.refund_entry_id = %s
+                """,
+                (refund.refund_entry_id,),
+            )
+            assert cursor.fetchall() == [("topup", Decimal("2"))]
 
     def test_refund_clawback_deducts_credits(self, pg_database_url: str, pg_store: object) -> None:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)

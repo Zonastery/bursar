@@ -131,11 +131,12 @@ provider and environment as part of the foreign key, not only in application
 validation. Subject-scoped billing state uses `(subject_id,
 provider_environment)`.
 
-Every foreign key must have an index whose leading columns match the child key.
-Do not add an index already covered by the leading columns and predicate of
-another index. Tenant-rewritten foreign keys use stable, descriptive names and
-partial child indexes when optional relationship columns are null. Catalog
-regression tests enforce both rules.
+Define foreign keys and their target keys beside the table columns. Catalog
+projections that callers address by business key use the tenant, revision, and
+business key as their primary key. Tenant-leading query indexes also cover
+foreign keys when the child columns form the index prefix. Optional references
+can use a partial index that excludes rows with a null reference. Global
+retention and queue scans have their own time-leading indexes.
 
 ## Change policy
 

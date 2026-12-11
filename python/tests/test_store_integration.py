@@ -970,7 +970,9 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
 
 def test_refund_replays_original_balance_after_restored_credits_expire(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(CONFIG)
+    config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
+    service.publish_and_activate_catalog(config)
     service.set_user_plan(USER_ID, "pro")
     expiring = service.add_credits(USER_ID, Decimal("2"), bucket="grant", idempotency_key="expiring")
     service.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="permanent")
@@ -989,7 +991,12 @@ def test_refund_replays_original_balance_after_restored_credits_expire(store: Po
             (expiring.entry_id,),
         )
 
+    # A partial refund restores the last-spent purchased lot first. Only the
+    # remaining refund crosses back into the earlier, now expired grant.
+    partial = service.refund_credits(debit.entry_id, amount=Decimal("2"), idempotency_key="partial")
+    assert partial.new_balance == Decimal("2")
     first = service.refund_credits(debit.entry_id, idempotency_key="refund")
+    assert first.amount == Decimal("3")
     assert first.new_balance == Decimal("3")
     service.add_credits(USER_ID, Decimal("7"), idempotency_key="later")
     replay = service.refund_credits(debit.entry_id, idempotency_key="refund")
@@ -1252,86 +1259,8 @@ def test_record_usage_appends_external_usage_without_debiting(store: PostgresSto
         metrics,
         idempotency_key="roadmap-1:billable-retention-control",
     )
-    maintenance_now = datetime.now(UTC)
-    old_event_at = maintenance_now - timedelta(days=100)
+    maintenance_now = datetime.now(UTC) + timedelta(days=100)
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
-        # The payload's partition key is deliberately tied to the permanent
-        # usage fact. Move the child rows out while this retention fixture
-        # backdates both sides of that composite relationship.
-        cursor.execute(
-            """
-            CREATE TEMP TABLE moved_usage_payloads ON COMMIT DROP AS
-            SELECT payload.*
-            FROM bursar.usage_charge_payloads AS payload
-            JOIN bursar.credit_usage_charges AS charge
-              ON charge.id = payload.charge_id
-             AND charge.event_at = payload.event_at
-            WHERE charge.idempotency_key IN (%s, %s)
-            """,
-            [
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        cursor.execute(
-            """
-            DELETE FROM bursar.usage_charge_payloads AS payload
-            USING bursar.credit_usage_charges AS charge
-            WHERE charge.id = payload.charge_id
-              AND charge.event_at = payload.event_at
-              AND charge.idempotency_key IN (%s, %s)
-            """,
-            [
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        cursor.execute(
-            """
-            UPDATE bursar.credit_usage_charges
-            SET event_at = %s
-            WHERE idempotency_key IN (%s, %s)
-            """,
-            [
-                old_event_at,
-                "roadmap-1:usage:outline",
-                "roadmap-1:billable-retention-control",
-            ],
-        )
-        assert cursor.rowcount == 2
-        cursor.execute(
-            """
-            INSERT INTO bursar.usage_charge_payloads (
-                tenant_id,
-                charge_id,
-                event_at,
-                measures,
-                feature,
-                model,
-                region,
-                dimensions,
-                metadata,
-                pricing_snapshot,
-                created_at
-            )
-            SELECT
-                tenant_id,
-                charge_id,
-                %s,
-                measures,
-                feature,
-                model,
-                region,
-                dimensions,
-                metadata,
-                pricing_snapshot,
-                created_at
-            FROM moved_usage_payloads
-            """,
-            [old_event_at],
-        )
-        assert cursor.rowcount == 2
         cursor.execute(
             "SELECT bursar.run_storage_maintenance(%s)",
             [maintenance_now],
@@ -1490,7 +1419,8 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
             """
             SELECT
                 COALESCE(sum(event.amount), 0),
-                COALESCE(max(quota_window.consumed), 0)
+                COALESCE(max(quota_window.consumed), 0),
+                count(DISTINCT event.event_at)
             FROM bursar.credit_accounts AS account
             LEFT JOIN bursar.quota_usage_events AS event
               ON event.account_id = account.id
@@ -1502,10 +1432,11 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
             """,
             [USER_ID],
         )
-        usage_total, cached_consumed = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
+        usage_total, cached_consumed, event_instants = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
 
     assert usage_total == Decimal("0")
     assert cached_consumed == Decimal("0")
+    assert event_instants == 1
     assert provider_extension_length == 32768
     assert ledger_has_raw is False
     assert quota_has_raw is False

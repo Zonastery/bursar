@@ -136,8 +136,8 @@ jobs:
         python-version: ["3.12", "3.13", "3.14", "3.15"]
         postgres: &postgres-versions
           - major: "16"
-            base_image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
-            test_image: bursar/postgres-test:16.16-pg-jsonschema-0.3.4
+            base_image: &postgres16-base postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+            test_image: &postgres16-test-image bursar/postgres-test:16.16-pg-jsonschema-0.3.4
           - major: "17"
             base_image: postgres:17.12-bookworm@sha256:40865bc877a289da75963d97d72b59633f639fc5af7a4e856bfa3714cae5b536
             test_image: bursar/postgres-test:17.12-pg-jsonschema-0.3.4
@@ -262,25 +262,23 @@ jobs:
         with:
           go-version-file: golang/go.mod
           cache-dependency-path: golang/go.sum
-      - name: Verify module metadata and formatting
+      - name: Verify module metadata
         working-directory: golang
-        run: |
-          go mod tidy -diff
-          unformatted=$(gofmt -l .)
-          if [[ -n "$unformatted" ]]; then
-            echo "$unformatted"
-            exit 1
-          fi
-      - run: go vet ./...
-        working-directory: golang
-      - name: Run pinned Staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-        working-directory: golang
+        run: go mod tidy -diff
+      - run: make go-format go-vet go-staticcheck
 
   go-test:
     name: Go ${{ matrix.go-version }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      POSTGRES_IMAGE: *postgres16-base
+      TEST_PG_IMAGE: *postgres16-test-image
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bursar
+      BURSAR_TENANT_ID: 00000000-0000-4000-8000-000000000201
+      BURSAR_SECONDARY_TENANT_ID: 00000000-0000-4000-8000-000000000202
+      BURSAR_PROVIDER_ENVIRONMENT: test
+      BURSAR_REQUIRE_POSTGRES_TESTS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -293,8 +291,18 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: golang/go.sum
+      - uses: ./.github/actions/setup-python
+      - name: Prepare PostgreSQL 16 for the core SDK
+        run: |
+          make test-pg-up TEST_PG_PORT=5432 TEST_PG_PASSWORD=postgres
+          major=$(psql "$DATABASE_URL" -Atc "SELECT current_setting('server_version_num')::int / 10000")
+          test "$major" = 16
+          make test-go-bootstrap
       - run: go test -race -count=1 ./...
         working-directory: golang
+      - name: Stop PostgreSQL
+        if: always()
+        run: make test-pg-down
 
   go-adk-quality:
     name: Go Google ADK integration
@@ -313,25 +321,13 @@ jobs:
       - name: Verify the adapter module metadata
         working-directory: golang/integrations/googleadk
         run: go mod tidy -diff
-      - name: Verify optional module formatting
-        working-directory: golang/integrations/googleadk
-        run: |
-          unformatted=$(gofmt -l .)
-          if [[ -n "$unformatted" ]]; then
-            echo "$unformatted"
-            exit 1
-          fi
       - run: go vet ./...
         working-directory: golang/integrations/googleadk
       - name: Run pinned Staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
         working-directory: golang/integrations/googleadk
       - name: Run race tests and enforce Google ADK coverage
-        run: |
-          mkdir -p coverage
-          go test -race -count=1 -covermode=atomic -coverpkg=./... -coverprofile=coverage/adk.out ./...
-          go run github.com/vladopajic/go-test-coverage/v2@v2.23.1 --config=.testcoverage.yml
-        working-directory: golang/integrations/googleadk
+        run: make test-go-adk-coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-adk-coverage-report
@@ -427,24 +423,20 @@ jobs:
           /tmp/bursar-python-consumer/bin/python -c 'import bursar; assert bursar.Bursar and bursar.PricingEngine'
           wheel=$(find /tmp/bursar-wheel -name '*.whl' -print -quit)
           /tmp/bursar-python-consumer/bin/pip install "${wheel}[postgres,s3,opentelemetry]"
-          /tmp/bursar-python-consumer/bin/python -c 'from importlib.resources import files; from pathlib import Path; import bursar.storage; import bursar.telemetry.opentelemetry; source = Path("python/src/bursar/sql"); installed = files("bursar").joinpath("sql"); expected = {p.name: p.read_bytes() for p in source.glob("*.sql")}; actual = {p.name: p.read_bytes() for p in installed.iterdir() if p.name.endswith(".sql")}; assert actual == expected, f"Wheel SQL differs: missing={expected.keys() - actual.keys()}, extra={actual.keys() - expected.keys()}"; assert files("bursar").joinpath("starter.yaml").read_bytes() == Path("python/src/bursar/starter.yaml").read_bytes()'
-          /tmp/bursar-python-consumer/bin/bursar migrate
-          /tmp/bursar-python-consumer/bin/bursar tenant bootstrap package-smoke \
-            .github/package-smoke/pricing.json \
-            --id "$BURSAR_TENANT_ID" \
-            --display-name "Package smoke" \
-            --label initial
-          /tmp/bursar-python-consumer/bin/bursar tenant bootstrap package-smoke-secondary \
-            .github/package-smoke/pricing.json \
-            --id "$BURSAR_SECONDARY_TENANT_ID" \
-            --display-name "Package smoke secondary" \
-            --label initial
+          /tmp/bursar-python-consumer/bin/python .github/package-smoke/python-resources.py
+          make test-go-bootstrap BURSAR_TEST_CLI=/tmp/bursar-python-consumer/bin/bursar
           cd /tmp/bursar-wheel
           sha512sum -- *.whl *.tar.gz > SHA512SUMS
           cd "$GITHUB_WORKSPACE"
           /tmp/bursar-python-consumer/bin/python .github/package-smoke/python-postgres-smoke.py
           cd /tmp/bursar-wheel
           sha512sum --check SHA512SUMS
+      - name: Check the documented schema against the migrated database
+        env:
+          BURSAR_ERD_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: |
+          /tmp/bursar-python-consumer/bin/python docs/scripts/generate_erd.py
+          git diff --exit-code -- docs/docs/concepts/database-schema.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-package
@@ -554,13 +546,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Check that this build is still the tip of main
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$main" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping superseded Pages build for $GITHUB_SHA"
+          fi
       - id: deployment
+        if: steps.head.outputs.current == 'true'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
           artifact_name: ${{ needs.docs.outputs.artifact_name }}

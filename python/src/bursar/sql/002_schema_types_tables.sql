@@ -455,7 +455,7 @@ CREATE TABLE bursar.catalog_credit_policies (
         OR
         (
             policy_type = 'credit_line'
-            AND credit_limit IS NOT NULL
+            AND credit_limit IS NOT null
             AND credit_limit > 0
         )
     ),

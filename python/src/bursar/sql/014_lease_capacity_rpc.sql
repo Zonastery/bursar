@@ -212,21 +212,7 @@ AS $$
       AND event.measure_key = p_measure_key
       AND event.event_at > p_window_start
       AND event.event_at <= p_window_end
-      AND (
-          (
-              event.correction_of_event_id IS NULL
-              AND event.event_at >= p_assignment_starts_at
-          )
-          OR (
-              event.correction_of_event_id IS NOT NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM bursar.quota_usage_events AS original
-                  WHERE original.id = event.correction_of_event_id
-                    AND original.event_at >= p_assignment_starts_at
-              )
-          )
-      )
+      AND event.event_at >= p_assignment_starts_at
 $$;
 
 -- Sum active, unreleased lease quota holds across the same plan lineage and

@@ -695,9 +695,9 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_original_allocation uuid;
+    v_original_allocation bigint;
     v_restoration_amount numeric;
-    v_source_allocation_id uuid;
+    v_source_allocation_id bigint;
     v_source_allocation_amount numeric;
     v_restoration_total numeric;
     v_source_restored numeric;
@@ -827,6 +827,7 @@ BEGIN
            OR v_original.correction_of_event_id IS NOT NULL
            OR v_original.account_id <> NEW.account_id
            OR v_original.catalog_quota_id <> NEW.catalog_quota_id
+           OR v_original.event_at <> NEW.event_at
         THEN
             RAISE EXCEPTION 'quota correction source mismatch'
                 USING ERRCODE = '23514';

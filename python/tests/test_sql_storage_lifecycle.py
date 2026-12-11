@@ -124,6 +124,25 @@ def committed_partition_factory(
             assert cursor.fetchone() == (None,)
 
 
+def test_rollup_retention_uses_the_same_utc_day_as_the_projection(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        subject_id, _ = _create_account(cursor)
+        cursor.execute("SET LOCAL TIME ZONE 'America/Los_Angeles'")
+        cursor.execute("SELECT bursar.configure_storage(p_usage_rollup_retention_days => 1)")
+        for day in (13, 14):
+            event_at = datetime(2026, 7, day, 23, tzinfo=UTC)
+            cursor.execute(
+                "SELECT error_code FROM bursar.charge_usage(%s, 'report', 0, %s, p_event_at => %s)",
+                (subject_id, f"rollup-{day}", event_at),
+            )
+            assert cursor.fetchone() == (None,)
+        cursor.execute("SELECT bursar.run_storage_maintenance('2026-07-15T00:30:00Z')")
+        cursor.execute("SELECT usage_day::text FROM bursar.usage_daily_rollups")
+        assert cursor.fetchall() == [("2026-07-14",)]
+        cursor.execute("SELECT (event_at AT TIME ZONE 'UTC')::date::text FROM bursar.usage_rollup_contributions")
+        assert cursor.fetchall() == [("2026-07-14",)]
+
+
 def test_usage_payload_cleanup_is_batched_and_keeps_recent_data(
     pg_database_url: str,
 ) -> None:

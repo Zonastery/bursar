@@ -54,11 +54,7 @@ jobs:
           BURSAR_TENANT_ID: 00000000-0000-4000-8000-000000000201
           BURSAR_PROVIDER_ENVIRONMENT: test
         run: |
-          export BURSAR_MIGRATION_DATABASE_URL="$DATABASE_URL"
-          export BURSAR_OPERATOR_DATABASE_URL="$DATABASE_URL"
-          uv run --project python --locked --no-dev --extra postgres bursar migrate
-          uv run --project python --locked --no-dev --extra postgres bursar tenant bootstrap stress \
-            .github/package-smoke/pricing.json --id "$BURSAR_TENANT_ID" --display-name "Concurrency stress" --label initial
+          make test-go-bootstrap
           cd golang
           go test -race -count="$BURSAR_RACE_ITERATIONS" -run '^TestPostgresConcurrentPaidAndFailedPaymentRemainEntitled$' .
       - name: Stop disposable PostgreSQL

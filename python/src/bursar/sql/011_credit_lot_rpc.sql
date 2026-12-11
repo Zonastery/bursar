@@ -31,7 +31,7 @@ DECLARE
     v_entry uuid;
     v_old bursar.credit_ledger_entries;
     v_digest bytea;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
     v_source record;
     v_source_remaining numeric;
     v_source_take numeric;
@@ -255,7 +255,7 @@ DECLARE
     v_lot_available numeric := 0;
     v_take numeric := 0;
     v_remaining numeric;
-    v_allocation_id uuid;
+    v_allocation_id bigint;
 BEGIN
     p_amount := round(p_amount, 6);
 
@@ -879,7 +879,7 @@ BEGIN
         JOIN bursar.credit_lots AS lot
           ON lot.id = allocation.lot_id
         WHERE allocation.debit_entry_id = p_original_entry_id
-        ORDER BY allocation.created_at DESC, allocation.id DESC
+        ORDER BY allocation.id DESC
         FOR UPDATE OF lot
     LOOP
         SELECT COALESCE(sum(amount), 0)
@@ -929,8 +929,7 @@ BEGIN
             FROM bursar.credit_lot_source_allocations
                 AS source_allocation
             WHERE source_allocation.lot_allocation_id = allocation_row.id
-            ORDER BY source_allocation.created_at DESC,
-                     source_allocation.id DESC
+            ORDER BY source_allocation.id DESC
             FOR UPDATE
         LOOP
             SELECT COALESCE(sum(amount), 0)
@@ -1325,7 +1324,7 @@ BEGIN
                     v_quota_event.operation_key,
                     v_quota_event.measure_key,
                     -v_quota_event.remaining_amount,
-                    now(),
+                    v_quota_event.event_at,
                     v_quota_event.usage_charge_id,
                     v_quota_event.id,
                     concat_ws(
