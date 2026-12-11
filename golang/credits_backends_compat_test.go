@@ -4,8 +4,8 @@
 package bursar_test
 
 import (
-	bursar "github.com/Zonastery/bursar/golang/v2"
-	clickhousestore "github.com/Zonastery/bursar/golang/v2/storage/clickhouse"
+	bursar "github.com/Zonastery/bursar/golang/v3"
+	clickhousestore "github.com/Zonastery/bursar/golang/v3/storage/clickhouse"
 )
 
 // Keep the optional production adapter structurally compatible with both

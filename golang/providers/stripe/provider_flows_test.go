@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 	stripego "github.com/stripe/stripe-go/v87"
 )
 

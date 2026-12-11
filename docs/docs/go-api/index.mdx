@@ -9,7 +9,7 @@ description: Use Bursar from Go for exact pricing, credits, billing, providers, 
 Install the versioned module:
 
 ```bash
-go get github.com/Zonastery/bursar/golang/v2
+go get github.com/Zonastery/bursar/golang/v3
 ```
 
 The Go SDK mirrors Bursar's Python and TypeScript contracts with
@@ -31,15 +31,15 @@ See the [quickstart](../quickstart.mdx).
 | Credits and accounting   | `CreditsService`, exact `Amount`, priced usage, leases, plans, quotas, teams, ledger, and analytics                                        |
 | Billing and commerce     | `BillingService`, normalized lifecycle events, customer/subscription/invoice/payment state, checkout, auto-recharge, and `CommerceService` |
 | Payment providers        | `providers/stripe`, `providers/dodo`, `providers/mock`, and `ProviderRegistry`                                                             |
-| Google ADK (optional)    | Separate `golang/integrations/googleadk/v2` module with replay-safe model-call admission, settlement, and durable session recovery         |
+| Google ADK (optional)    | Separate `golang/integrations/googleadk/v3` module with replay-safe model-call admission, settlement, and durable session recovery         |
 | Storage and outbox       | `PostgresStorageRepository`, `OutboxWorker`, projection handlers, maintenance, `storage/clickhouse`, and `storage/s3`                      |
 | Telemetry and resilience | `Instrumentation`, `telemetry/opentelemetry`, and `RetryBursarOperation`                                                                   |
 
 The complete exported signatures are available on
-[pkg.go.dev](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2).
+[pkg.go.dev](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3).
 
 Google ADK users install
-`github.com/Zonastery/bursar/golang/integrations/googleadk/v2` separately and
+`github.com/Zonastery/bursar/golang/integrations/googleadk/v3` separately and
 register its plugin through ADK's `runner.PluginConfig`. Both modules require
 Go 1.27.4 or later. See
 [Meter Google ADK model calls](../guides/google-adk.mdx) for the complete
@@ -59,8 +59,8 @@ import (
 	"log"
 	"os"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
-	storageRuntime "github.com/Zonastery/bursar/golang/v2/storage/runtime"
+	bursar "github.com/Zonastery/bursar/golang/v3"
+	storageRuntime "github.com/Zonastery/bursar/golang/v3/storage/runtime"
 )
 
 func main() {
@@ -240,11 +240,11 @@ return err
 
 The maintained adapters are:
 
-- [`providers/stripe.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/providers/stripe#New),
+- [`providers/stripe.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/stripe#New),
   backed by the official `stripe-go` client.
-- [`providers/dodo.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/providers/dodo#New),
+- [`providers/dodo.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/dodo#New),
   backed by Dodo's official Go client and Standard Webhooks verification.
-- [`providers/mock.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/providers/mock#New),
+- [`providers/mock.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/mock#New),
   a deterministic in-memory implementation for tests and local examples only.
 
 Stripe and Dodo implement the portable checkout and webhook contract plus
@@ -302,11 +302,11 @@ underlying context.
 
 Optional projection packages keep PostgreSQL as the financial authority:
 
-- [`storage/clickhouse.NewUsageStore`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/storage/clickhouse#NewUsageStore)
+- [`storage/clickhouse.NewUsageStore`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/storage/clickhouse#NewUsageStore)
   uses the official `clickhouse-go/v2` connection for idempotent usage
   projection, schema compatibility checks, receipt history, and spend
   analytics.
-- [`storage/s3.NewBillingArchive`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/storage/s3#NewBillingArchive)
+- [`storage/s3.NewBillingArchive`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/storage/s3#NewBillingArchive)
   uses the official AWS SDK for Go v2 to archive canonical billing envelopes
   under deterministic tenant-scoped keys. It supports the AWS credential
   chain, S3-compatible endpoints, server-side encryption, and checksums.
@@ -321,12 +321,12 @@ Neither helper schedules itself.
 
 Core instrumentation is vendor-neutral and no-op by default. To use the
 official
-[`telemetry/opentelemetry`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2/telemetry/opentelemetry)
+[`telemetry/opentelemetry`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/telemetry/opentelemetry)
 Go API adapter, configure the host's SDK/exporters and enable it **before**
 constructing stores and services:
 
 ```go
-import bursarotel "github.com/Zonastery/bursar/golang/v2/telemetry/opentelemetry"
+import bursarotel "github.com/Zonastery/bursar/golang/v3/telemetry/opentelemetry"
 
 restore, err := bursarotel.Enable(bursarotel.Options{})
 if err != nil {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 	dodopayments "github.com/dodopayments/dodopayments-go"
 )
 
