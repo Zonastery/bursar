@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 const subjectID = "00000000-0000-4000-8000-000000000212"

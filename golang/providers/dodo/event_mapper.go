@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 var dodoCurrencyPattern = regexp.MustCompile(`^[A-Za-z]{3}$`)

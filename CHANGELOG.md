@@ -6,7 +6,24 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 2.2.0](https://github.com/Zonastery/bursar/compare/v2.2.0...HEAD).
+See the [comparison with 3.0.0](https://github.com/Zonastery/bursar/compare/v3.0.0...HEAD).
+
+## [3.0.0] - 2026-12-11
+
+### Changed
+
+- The Go SDK and Google ADK adapter use the `/v3` import paths. Update both
+  imports and module requirements when upgrading.
+- Consolidated the PostgreSQL ledger and billing migrations and added a
+  migration runner that verifies the applied sequence and checksums before
+  applying remaining files in a transaction.
+- CI now verifies the documentation, web service, CLI image, and packaged SDKs
+  before publishing the release.
+
+### Database rollout
+
+- This release installs a revised PostgreSQL baseline. Existing Bursar
+  installations need a separate migration plan before deploying 3.0.0.
 
 ## [2.2.0] - 2026-12-04
 
@@ -232,7 +249,8 @@ See the [comparison with 2.2.0](https://github.com/Zonastery/bursar/compare/v2.2
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
-[Unreleased]: https://github.com/Zonastery/bursar/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/Zonastery/bursar/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Zonastery/bursar/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/Zonastery/bursar/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/Zonastery/bursar/compare/v2.0.6...v2.1.0

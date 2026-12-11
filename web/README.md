@@ -91,7 +91,7 @@ docker run --rm -p 8080:8080 bursar-web:v2.0.0
 
 ## Roadmap
 
-Wire the Bursar Go SDK (`github.com/Zonastery/bursar/golang/v2`) into this
+Wire the Bursar Go SDK (`github.com/Zonastery/bursar/golang/v3`) into this
 façade to expose credits, catalog, and billing routes over authenticated HTTP.
 
 ## License

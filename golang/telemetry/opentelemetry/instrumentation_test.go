@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Zonastery/bursar/golang/v2"
+	"github.com/Zonastery/bursar/golang/v3"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"

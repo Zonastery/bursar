@@ -1,9 +1,9 @@
-module github.com/Zonastery/bursar/golang/integrations/googleadk/v2
+module github.com/Zonastery/bursar/golang/integrations/googleadk/v3
 
 go 1.27.4
 
 require (
-	github.com/Zonastery/bursar/golang/v2 v2.2.0
+	github.com/Zonastery/bursar/golang/v3 v3.0.0
 	google.golang.org/adk/v2 v2.9.0
 	google.golang.org/genai v1.80.0
 )
@@ -53,4 +53,4 @@ require (
 	rsc.io/ordered v1.1.1 // indirect
 )
 
-replace github.com/Zonastery/bursar/golang/v2 => ../..
+replace github.com/Zonastery/bursar/golang/v3 => ../..

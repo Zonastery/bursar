@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
-	"github.com/Zonastery/bursar/golang/v2/storage/s3"
+	bursar "github.com/Zonastery/bursar/golang/v3"
+	"github.com/Zonastery/bursar/golang/v3/storage/s3"
 )
 
 type componentStub struct {

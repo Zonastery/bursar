@@ -6,7 +6,7 @@
 [![PyPI downloads](https://img.shields.io/pypi/dm/bursar.svg)](https://pypi.org/project/bursar/)
 [![npm](https://img.shields.io/npm/v/@zonastery/bursar.svg)](https://www.npmjs.com/package/@zonastery/bursar)
 [![npm downloads](https://img.shields.io/npm/dm/@zonastery/bursar.svg)](https://www.npmjs.com/package/@zonastery/bursar)
-[![Go Reference](https://pkg.go.dev/badge/github.com/Zonastery/bursar/golang/v2.svg)](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v2)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Zonastery/bursar/golang/v3.svg)](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3)
 [![License](https://img.shields.io/github/license/Zonastery/bursar.svg)](https://github.com/Zonastery/bursar/blob/main/LICENSE)
 
 <p align="center">
@@ -59,23 +59,23 @@ Go applications use the same Python-owned migration CLI and install the
 versioned SDK module separately:
 
 ```bash
-go get github.com/Zonastery/bursar/golang/v2
+go get github.com/Zonastery/bursar/golang/v3
 ```
 
-Go consumers select ordinary module versions such as `@v2.2.0`. Because the
+Go consumers select ordinary module versions such as `@v3.0.0`. Because the
 module is rooted in `golang/`, maintainers publish the corresponding repository
-tag as `golang/v2.2.0`; the release workflow creates and verifies that nested
-tag from the same commit as the shared `v2.2.0` release tag.
+tag as `golang/v3.0.0`; the release workflow creates and verifies that nested
+tag from the same commit as the shared `v3.0.0` release tag.
 
 Google ADK applications install the optional adapter separately:
 
 ```bash
-go get github.com/Zonastery/bursar/golang/integrations/googleadk/v2
+go get github.com/Zonastery/bursar/golang/integrations/googleadk/v3
 ```
 
 The core SDK, web service, and optional ADK adapter require Go 1.27.4 or newer.
 Releases publish the matching
-`golang/integrations/googleadk/v2.2.0` tag from the same commit.
+`golang/integrations/googleadk/v3.0.0` tag from the same commit.
 
 Create a tenant, then build the facade:
 
@@ -148,7 +148,7 @@ import (
 	"log"
 	"os"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 func main() {
