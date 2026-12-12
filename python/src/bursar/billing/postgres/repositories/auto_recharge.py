@@ -161,12 +161,7 @@ class BillingAutoRechargeRepository:
         )
         return require_boolean_result(rows, "updated", "BillingAutoRechargeRepository.resume_profile")
 
-    def upsert_profile(self, profile: BillingAutoRechargeProfile, *, reset_cooldown: bool = False) -> None:
-        # The public compatibility option forwards to the same resume operation.
-        if reset_cooldown:
-            if not self.resume_profile(profile):
-                raise StoreError(f"auto-recharge profile update rejected: {profile.user_id}")
-            return
+    def upsert_profile(self, profile: BillingAutoRechargeProfile) -> None:
         rows = self._execute(
             """SELECT bursar.upsert_auto_recharge_profile(
                    %s::uuid,%s,%s,%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s,%s

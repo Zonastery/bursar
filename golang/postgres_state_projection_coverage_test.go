@@ -321,16 +321,16 @@ func TestPostgresCommerceStateRemainingValidationPaths(t *testing.T) {
 			return err
 		}},
 		{"profile provider", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, Enabled: true, State: AutoRechargeStateActive}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, Enabled: true, State: AutoRechargeStateActive})
 		}},
 		{"profile top-up", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, Enabled: true, State: AutoRechargeStateActive, Provider: "alpha"}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, Enabled: true, State: AutoRechargeStateActive, Provider: "alpha"})
 		}},
 		{"profile disabled state", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, State: AutoRechargeStatePaused}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: validID, State: AutoRechargeStatePaused})
 		}},
 		{"profile UUID", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: "bad", State: AutoRechargeStateDisabled}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: "bad", State: AutoRechargeStateDisabled})
 		}},
 		{"attempt UUID", func() error {
 			_, err := store.ClaimAutoRechargeAttempt(ctx, AutoRechargeAttemptClaim{UserID: "bad", IdempotencyKey: "key"})

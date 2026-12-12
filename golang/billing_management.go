@@ -480,12 +480,12 @@ func (s *BillingService) GetAutoRechargeProfile(ctx context.Context, accountID s
 	return store.GetAutoRechargeProfile(ctx, accountID)
 }
 
-func (s *BillingService) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile, options AutoRechargeProfileUpsertOptions) error {
+func (s *BillingService) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile) error {
 	store, err := s.autoRechargeStore()
 	if err != nil {
 		return err
 	}
-	return store.UpsertAutoRechargeProfile(ctx, profile, options)
+	return store.UpsertAutoRechargeProfile(ctx, profile)
 }
 
 func (s *BillingService) ClaimAutoRechargeAttempt(ctx context.Context, claim AutoRechargeAttemptClaim) (*AutoRechargeAttempt, error) {

@@ -1275,7 +1275,7 @@ func commerceStateOptionalRowInt(row map[string]any, key, operation string) (int
 	return rowInt(row, key, operation)
 }
 
-func (s *PostgresStore) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile, options AutoRechargeProfileUpsertOptions) (err error) {
+func (s *PostgresStore) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile) (err error) {
 	if profile.UserID, err = requireText(profile.UserID, "auto-recharge user ID"); err != nil {
 		return err
 	}
@@ -1305,17 +1305,6 @@ func (s *PostgresStore) UpsertAutoRechargeProfile(ctx context.Context, profile A
 	typedTopupID, err := nullablePostgresUUID(profile.TopupID, "auto-recharge top-up ID")
 	if err != nil {
 		return err
-	}
-	// Preserve the public compatibility option via the same resume operation.
-	if options.ResetCooldown {
-		resumed, resumeErr := s.ResumeAutoRechargeProfile(ctx, profile)
-		if resumeErr != nil {
-			return resumeErr
-		}
-		if !resumed {
-			return NewStoreError("auto-recharge profile update was rejected", ErrorOptions{Details: map[string]any{"user_id": profile.UserID}})
-		}
-		return nil
 	}
 	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
 		var provider, quantity, threshold, maxCharges, windowUnit, windowCount, windowAnchor, windowTimezone, armed, state any

@@ -199,16 +199,7 @@ export class BillingAutoRechargeRepository {
     );
   }
 
-  async upsertProfile(
-    profile: BillingAutoRechargeProfile,
-    options: { resetCooldown?: boolean } = {},
-  ): Promise<void> {
-    // Keep the exported compatibility option on the same resume transition.
-    if (options.resetCooldown) {
-      if (!(await this.resumeProfile(profile)))
-        throw new StoreError(`auto-recharge profile update rejected: ${profile.userId}`);
-      return;
-    }
+  async upsertProfile(profile: BillingAutoRechargeProfile): Promise<void> {
     const rows = await this.query(
       `SELECT bursar.upsert_auto_recharge_profile(
          $1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, $11, $12, $13

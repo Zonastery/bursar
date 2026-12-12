@@ -59,7 +59,7 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 		Provider: "alpha", TopupID: topup.TopupID, Quantity: 1, Threshold: MustAmount("100"),
 		MaxChargesPerWindow: 3, WindowUnit: "day", WindowCount: 30, WindowAnchor: "rolling", WindowTimezone: "UTC",
 	}
-	if err := store.UpsertAutoRechargeProfile(ctx, profile, AutoRechargeProfileUpsertOptions{}); err != nil {
+	if err := store.UpsertAutoRechargeProfile(ctx, profile); err != nil {
 		t.Fatalf("persist enabled auto-recharge profile: %v", err)
 	}
 	gotProfile, err := store.GetAutoRechargeProfile(ctx, accountID)
@@ -67,19 +67,15 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 		t.Fatalf("enabled auto-recharge profile = %+v, error = %v", gotProfile, err)
 	}
 
-	// The exported compatibility option must use the same guarded resume path.
-	if err := store.UpsertAutoRechargeProfile(ctx, profile, AutoRechargeProfileUpsertOptions{ResetCooldown: true}); err != nil {
-		t.Fatalf("compatibility resume failed: %v", err)
-	}
 	invalidTopup := profile
 	invalidTopup.TopupID = "not-a-uuid"
-	if err := store.UpsertAutoRechargeProfile(ctx, invalidTopup, AutoRechargeProfileUpsertOptions{}); err == nil {
+	if err := store.UpsertAutoRechargeProfile(ctx, invalidTopup); err == nil {
 		t.Fatal("invalid enrollment top-up was accepted")
 	}
 	canceled, stop := context.WithCancel(ctx)
 	stop()
-	if err := store.UpsertAutoRechargeProfile(canceled, profile, AutoRechargeProfileUpsertOptions{ResetCooldown: true}); err == nil {
-		t.Fatal("compatibility resume ignored cancellation")
+	if _, err := store.ResumeAutoRechargeProfile(canceled, profile); err == nil {
+		t.Fatal("resume ignored cancellation")
 	}
 	if _, err := store.GetAutoRechargeOperationalWindow(canceled, accountID); err == nil {
 		t.Fatal("operational window ignored cancellation")
@@ -151,7 +147,7 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 		t.Fatalf("missing provider payment reconciliation: %v", err)
 	}
 
-	if err := store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: accountID, State: AutoRechargeStateDisabled}, AutoRechargeProfileUpsertOptions{}); err != nil {
+	if err := store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: accountID, State: AutoRechargeStateDisabled}); err != nil {
 		t.Fatalf("disable auto-recharge profile: %v", err)
 	}
 	disabled, err := store.GetAutoRechargeProfile(ctx, accountID)
@@ -161,9 +157,6 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 
 	if resumed, err := store.ResumeAutoRechargeProfile(ctx, profile); err != nil || resumed {
 		t.Fatalf("resume disabled profile = %v, error = %v", resumed, err)
-	}
-	if err := store.UpsertAutoRechargeProfile(ctx, profile, AutoRechargeProfileUpsertOptions{ResetCooldown: true}); err == nil {
-		t.Fatal("compatibility resume accepted a disabled profile")
 	}
 
 	if missingOffer, err := store.ResolveBillingOffer(ctx, "alpha", "", "missing-price-"+uuid.NewString(), ""); err != nil || missingOffer != nil {

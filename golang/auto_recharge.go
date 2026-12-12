@@ -158,13 +158,6 @@ type AutoRechargeAttemptUpdate struct {
 	Metadata          map[string]any
 }
 
-// AutoRechargeProfileUpsertOptions controls a durable profile write.
-// ResetCooldown is used only by an explicit retry; normal enable/update flows
-// must preserve a currently active cooldown.
-type AutoRechargeProfileUpsertOptions struct {
-	ResetCooldown bool
-}
-
 // AutoRechargeCustomer is the saved-payment customer belonging to one Bursar
 // user at a particular provider.
 type AutoRechargeCustomer struct {
@@ -197,7 +190,7 @@ type AutoRechargeStore interface {
 	ResolveAutoRechargeTopup(context.Context, AutoRechargeTopupLookup) (*AutoRechargeTopup, error)
 	GetAutoRechargeCustomer(context.Context, string, string) (*AutoRechargeCustomer, error)
 	GetAutoRechargeProfile(context.Context, string) (*AutoRechargeProfile, error)
-	UpsertAutoRechargeProfile(context.Context, AutoRechargeProfile, AutoRechargeProfileUpsertOptions) error
+	UpsertAutoRechargeProfile(context.Context, AutoRechargeProfile) error
 	ResumeAutoRechargeProfile(context.Context, AutoRechargeProfile) (bool, error)
 	ClaimAutoRechargeAttempt(context.Context, AutoRechargeAttemptClaim) (*AutoRechargeAttempt, error)
 	UpdateAutoRechargeAttempt(context.Context, AutoRechargeAttemptUpdate) error
@@ -566,7 +559,7 @@ func (s *AutoRechargeService) Enable(ctx context.Context, provider PaymentProvid
 		WindowAnchor:        policy.Window.Anchor,
 		WindowTimezone:      policy.Window.Timezone,
 	}
-	if err := s.store.UpsertAutoRechargeProfile(ctx, profile, AutoRechargeProfileUpsertOptions{}); err != nil {
+	if err := s.store.UpsertAutoRechargeProfile(ctx, profile); err != nil {
 		return nil, err
 	}
 	if _, err := s.ProcessIfNeeded(ctx, provider, AutoRechargeProcessInput{UserID: userID, Balance: input.Balance, ReturnURL: input.ReturnURL}); err != nil {
@@ -590,7 +583,7 @@ func (s *AutoRechargeService) Disable(ctx context.Context, userID string) error 
 	profile.Enabled = false
 	profile.State = AutoRechargeStateDisabled
 	profile.Armed = true
-	return s.store.UpsertAutoRechargeProfile(ctx, *profile, AutoRechargeProfileUpsertOptions{})
+	return s.store.UpsertAutoRechargeProfile(ctx, *profile)
 }
 
 // Retry re-arms an enabled profile and resets only its persisted cooldown. It

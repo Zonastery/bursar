@@ -430,13 +430,8 @@ class BillingService:
         """Return the source document for the active catalog revision."""
         return self._store.get_active_catalog_document()
 
-    def upsert_auto_recharge_profile(
-        self,
-        profile: BillingAutoRechargeProfile,
-        *,
-        reset_cooldown: bool = False,
-    ) -> None:
-        self._store.upsert_auto_recharge_profile(profile, reset_cooldown=reset_cooldown)
+    def upsert_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> None:
+        self._store.upsert_auto_recharge_profile(profile)
 
     def claim_auto_recharge_attempt(
         self,
