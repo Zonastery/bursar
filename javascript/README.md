@@ -101,6 +101,12 @@ document:
 await bursar.catalog.publishAndActivate(config);
 ```
 
+Both `publishAndActivate` and `activate` return the committed revision ID and
+invalidate local pricing. The next active quote loads the new revision, even
+with `catalogCacheTtlMs: 0`. Call `await bursar.catalog.load()` to warm the
+cache explicitly. Use `getHistory()` for revision summaries and
+`getRevision(version)` to inspect a particular configuration.
+
 Low-balance notifications are emitted when a committed debit crosses a configured
 threshold from above. They use the balance change for that operation, including
 the net debit after allowance, and need no process-local rearming after grants or
@@ -226,6 +232,19 @@ try {
 When supplying `operationType` for a reservation or affordability check, it
 must match the operation in the usage metrics. When settling a reservation, the metrics
 operation must also match the reserved operation.
+
+For jobs that finish in a separate callback, save the operation key, user ID
+and lease ID from `beginBilledOperation` in durable job state. Resume the
+operation with the same feature and metadata to settle without reserving again.
+
+```ts
+const operation = bursar.credits.resumeBilledOperation(job.userId, job.leaseId, {
+  operationKey: job.operationKey,
+  feature: job.feature,
+  metadata: job.metadata,
+});
+const charge = await operation.settle(actualUsage);
+```
 
 `StoreError.indeterminate` means a transport failure occurred when a mutation
 may have reached PostgreSQL. Retry only with the same idempotency key. A plain

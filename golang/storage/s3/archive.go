@@ -103,7 +103,6 @@ type S3BillingArchive struct {
 
 var (
 	_ bursar.BillingPayloadArchive = (*S3BillingArchive)(nil)
-	_ bursar.RuntimeComponent      = (*S3BillingArchive)(nil)
 )
 
 // NewBillingArchive validates configuration without contacting S3. The AWS

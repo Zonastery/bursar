@@ -1,6 +1,7 @@
-from dataclasses import dataclass
 from importlib.metadata import version
+from types import SimpleNamespace
 from typing import Any, cast, get_type_hints
+from unittest.mock import Mock
 
 import pytest
 
@@ -65,6 +66,7 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "reserve",
         "revoke_credits_by_entry_type",
         "run_billed",
+        "run_billed_async",
         "resume_billed_operation",
         "set_user_plan",
         "settle",
@@ -82,55 +84,40 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
     } == (expected_operations)
 
 
-@dataclass
-class FakeCredits:
-    def load_catalog_from_store(self):
-        return None
+def test_catalog_owns_history_and_shares_the_credits_cache():
+    revision = Mock(version=1, config={"version": 1})
+    store = Mock(spec=CreditStore)
+    store.get_active_catalog.return_value = revision
+    store.get_catalog_revision.return_value = revision
+    store.get_catalog_history.return_value = [revision]
+    store.apply_due_plan_changes.return_value = 7
+    sdk = Bursar(credit_store=store)
 
-    def get_active_catalog(self):
-        return {"version": 1}
-
-    def publish_catalog_draft(self, config, label=None):
-        return "draft-1"
-
-    def activate_catalog_revision(self, version):
-        return str(version)
-
-    def publish_and_activate_catalog(self, config, label=None):
-        return "revision-1"
-
-    def apply_due_plan_changes(self, limit=100):
-        return limit
+    assert sdk.catalog is sdk.credits.catalog
+    assert sdk.catalog.get_active() is revision
+    assert sdk.catalog.get_revision(1) is revision
+    assert sdk.catalog.get_history() == [revision]
+    assert sdk.catalog.apply_due_changes(7) == 7
+    store.apply_due_plan_changes.assert_called_once_with(7)
+    store.get_catalog_revision.assert_called_once_with(1)
 
 
-def test_bursar_create_owns_catalog_and_delegates():
-    credits = FakeCredits()
-    catalog = CatalogService(cast(CreditsService, credits))
-
-    assert catalog.get_active() == {"version": 1}
-    assert catalog.publish_and_activate({"version": 1}) == "revision-1"
-    assert catalog.apply_due_changes(7) == 7
-
-
-def test_bursar_always_owns_billing_provisioning(monkeypatch):
-    captured = {}
-
-    class FakeBilling:
-        def __init__(self, store, options, *, provisioning):
-            captured["provisioning"] = provisioning
-            captured["auto_select_entitlement_source"] = options.auto_select_entitlement_source
-
-    monkeypatch.setattr("bursar.bursar.BillingEventService", FakeBilling)
-    credits = FakeCredits()
-    monkeypatch.setattr("bursar.bursar.CreditsServiceImpl", lambda **_kwargs: credits)
-    Bursar(
+def test_bursar_always_owns_billing_provisioning():
+    sdk = Bursar(
         credit_store=cast(CreditStore, object()),
         billing_store=cast(BillingStore, object()),
         billing_options=BillingServiceOptions(auto_select_entitlement_source=False),
     )
+    billing = sdk.require_billing()
+    assert billing._provisioning is sdk.credits
+    assert billing._auto_select_entitlement_source is False
 
-    assert captured["provisioning"] is credits
-    assert captured["auto_select_entitlement_source"] is False
+
+def test_bursar_rejects_missing_store_and_invalid_tenant():
+    with pytest.raises(ConfigError, match="credit_store"):
+        Bursar(credit_store=cast(Any, None))
+    with pytest.raises(ConfigError, match="UUID"):
+        Bursar(credit_store=cast(CreditStore, SimpleNamespace(tenant_id="invalid")))
 
 
 @pytest.mark.parametrize(
@@ -178,36 +165,20 @@ def test_bursar_rejects_different_store_tenants() -> None:
 
 
 def test_bursar_routes_provider_events_through_billing_service(monkeypatch):
-    class FakeBilling:
-        def ingest_billing_event(self, event):
-            return {"handled": True, "action": event["event_type"]}
-
-    monkeypatch.setattr("bursar.bursar.CreditsServiceImpl", lambda **_kwargs: FakeCredits())
-    monkeypatch.setattr("bursar.bursar.BillingEventService", lambda *_args, **_kwargs: FakeBilling())
     bursar = Bursar(
         credit_store=cast(CreditStore, object()),
         billing_store=cast(BillingStore, object()),
     )
-    event = {"event_type": "subscription.created"}
+    event = cast(BillingEvent, object())
+    ingest = Mock()
+    monkeypatch.setattr(bursar.require_billing(), "ingest_billing_event", ingest)
+    assert bursar.ingest_billing_event(event) is ingest.return_value
+    ingest.assert_called_once_with(event)
 
-    assert bursar.ingest_billing_event(cast(BillingEvent, event)) == {"handled": True, "action": "subscription.created"}
 
-
-def test_bursar_public_facade_emits_typed_errors(monkeypatch):
-    class EmptyCredits:
-        def load_catalog_from_store(self):
-            return None
-
-        def get_active_catalog(self):
-            return None
-
-        def get_user_plan(self, _account_id):
-            raise AssertionError("must not be called without a valid catalog")
-
-    empty_credits = cast(Any, EmptyCredits())
-    monkeypatch.setattr("bursar.bursar.CreditsServiceImpl", lambda **_kwargs: empty_credits)
-    bursar = Bursar(credit_store=cast(CreditStore, object()))
-
+def test_bursar_public_facade_emits_typed_errors():
+    store = SimpleNamespace(get_active_catalog=lambda: None)
+    bursar = Bursar(credit_store=cast(CreditStore, store))
     with pytest.raises(CatalogNotLoadedError):
         bursar.catalog.get_config()
     with pytest.raises(CapabilityNotConfiguredError):
@@ -253,7 +224,7 @@ def test_public_view_applies_availability(monkeypatch):
         },
     }
     config = load_config_from_dict(raw)
-    catalog = CatalogService(cast(CreditsService, FakeCredits()))
+    catalog = CatalogService(cast(CreditStore, object()))
     monkeypatch.setattr(catalog, "get_config", lambda: config)
     start = datetime(2025, 1, 1, tzinfo=UTC)
     assert len(catalog.public_view(region="IN", at=start)["topups"]) == 1
@@ -264,12 +235,52 @@ def test_public_view_applies_availability(monkeypatch):
     assert len(config.commerce.offers) == 1
     with pytest.raises(ValueError, match="timezone-aware"):
         catalog.public_view(at=datetime(2025, 1, 1))  # noqa: DTZ001 -- exercises rejection of naive timestamps
-    scoped = CatalogService(cast(CreditsService, FakeCredits()), "live", {"dodo"})
+    scoped = CatalogService(cast(CreditStore, object()))
+    scoped._configure_storefront("live", {"dodo"})
     monkeypatch.setattr(scoped, "get_config", lambda: config)
     assert not scoped.public_view(region="IN", at=start)["topups"]
-    scoped = CatalogService(cast(CreditsService, FakeCredits()), "test", {"stripe"})
+    scoped = CatalogService(cast(CreditStore, object()))
+    scoped._configure_storefront("test", {"stripe"})
     monkeypatch.setattr(scoped, "get_config", lambda: config)
     assert not scoped.public_view(region="IN", at=start)["topups"]
-    scoped = CatalogService(cast(CreditsService, FakeCredits()), "live", {"stripe"})
+    scoped = CatalogService(cast(CreditStore, object()))
+    scoped._configure_storefront("live", {"stripe"})
     monkeypatch.setattr(scoped, "get_config", lambda: config)
     assert len(scoped.public_view(region="IN", at=start)["topups"]) == 1
+
+
+@pytest.mark.parametrize("source", ["analytics", "usage_store"])
+@pytest.mark.parametrize("mismatch", ["tenant_id", "provider_environment"])
+def test_rejects_usage_reads_from_a_different_scope(source: str, mismatch: str) -> None:
+    from bursar import CreditsServiceOptions
+
+    store = Mock(spec=CreditStore, tenant_id="00000000-0000-0000-0000-000000000001", provider_environment="test")
+    reads = Mock(spec=CreditStore, tenant_id=store.tenant_id, provider_environment=store.provider_environment)
+    reads.tenant_id = "00000000-0000-0000-0000-000000000002" if mismatch == "tenant_id" else store.tenant_id
+    reads.provider_environment = "live" if mismatch == "provider_environment" else store.provider_environment
+    options = CreditsServiceOptions.model_validate({source: reads})
+    error = "tenant IDs" if mismatch == "tenant_id" else "provider environments"
+    with pytest.raises(ConfigError, match=error):
+        Bursar(credit_store=store, credits_options=options)
+    with pytest.raises(ConfigError, match=error):
+        CreditsService(store, options=options)
+
+
+def test_custom_store_scope_is_checked_against_billing_when_credit_store_is_unscoped() -> None:
+    from bursar import CreditsServiceOptions
+
+    reads = Mock(spec=CreditStore, tenant_id="00000000-0000-0000-0000-000000000001")
+    billing = Mock(spec=BillingStore, tenant_id="00000000-0000-0000-0000-000000000002")
+    with pytest.raises(ConfigError, match="tenant IDs"):
+        Bursar(
+            credit_store=Mock(spec=CreditStore),
+            billing_store=billing,
+            credits_options=CreditsServiceOptions(analytics=reads),
+        )
+
+
+def test_billing_options_cannot_override_owned_provisioning_or_use_infinite_grace() -> None:
+    with pytest.raises(ValueError, match="provisioning"):
+        BillingServiceOptions.model_validate({"provisioning": object()})
+    with pytest.raises(ValueError, match="past_due_grace_period_ms"):
+        BillingServiceOptions(past_due_grace_period_ms=float("inf"))

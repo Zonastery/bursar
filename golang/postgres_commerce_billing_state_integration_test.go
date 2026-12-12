@@ -321,7 +321,7 @@ func TestPostgresCommerceAndBillingStateSurface(t *testing.T) {
 		t.Fatalf("billing invoices = %+v, error = %v", invoices, err)
 	}
 	upperInvoices, err := store.ListBillingInvoices(ctx, strings.ToUpper(accountID), ListBillingInvoicesOptions{})
-	if err != nil || len(upperInvoices.Items) != 1 || upperInvoices.Items[0].ID != invoices.Items[0].ID {
+	if err != nil || len(upperInvoices.Items) != 1 || upperInvoices.Items[0].ProviderInvoiceID != invoices.Items[0].ProviderInvoiceID {
 		t.Fatalf("uppercase account invoice lookup = %+v, error = %v", upperInvoices, err)
 	}
 	for i := 0; i < 101; i++ {
@@ -339,10 +339,10 @@ func TestPostgresCommerceAndBillingStateSurface(t *testing.T) {
 	}
 	seen := make(map[string]bool)
 	for _, invoice := range append(firstPage.Items, secondPage.Items...) {
-		if seen[invoice.ID] {
-			t.Fatalf("duplicate invoice %s", invoice.ID)
+		if seen[invoice.ProviderInvoiceID] {
+			t.Fatalf("duplicate invoice %s", invoice.ProviderInvoiceID)
 		}
-		seen[invoice.ID] = true
+		seen[invoice.ProviderInvoiceID] = true
 	}
 	owned, err := store.HasBillingInvoice(ctx, accountID, "alpha", "paged-000")
 	if err != nil || !owned {

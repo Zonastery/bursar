@@ -32,6 +32,7 @@ from bursar.billing.contracts import (
     CheckoutIntentCreate,
 )
 from bursar.billing.postgres.store import PostgresBillingStore
+from bursar.billing.service_types import BillingServiceOptions
 from bursar.billing.types import (
     BillingCustomerInfo,
     BillingDisputeInfo,
@@ -321,7 +322,7 @@ def _make_components(
     )
     _COMPONENT_STORES.append(bs)
     cm = CreditsService(store=pg_store)  # type: ignore[arg-type]
-    cm.publish_and_activate_catalog(PRICING_DICT)
+    cm.catalog.publish_and_activate(PRICING_DICT)
     sink = BillingService(bs, provisioning=cm)
     return bs, cm, sink
 
@@ -596,7 +597,7 @@ class TestAutoRechargeProfile:
                 "cooldown": {"unit": "hour", "count": 1},
             },
         }
-        CreditsService(store=pg_store).publish_and_activate_catalog(config)  # type: ignore[arg-type]
+        CreditsService(store=pg_store).catalog.publish_and_activate(config)  # type: ignore[arg-type]
 
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             _bind_tenant(cursor)
@@ -1265,7 +1266,7 @@ class TestFinancialReadModels:
         pg_store: object,
     ) -> None:
         bs, credits, _service = _make_components(pg_database_url, pg_store)
-        service = BillingService(bs, provisioning=credits, past_due_grace_period_ms=1000)
+        service = BillingService(bs, provisioning=credits, options=BillingServiceOptions(past_due_grace_period_ms=1000))
         customer = BillingCustomerInfo(provider_customer_id="cus_recovery")
         subscription_id = "sub_recovery"
         refs = ProviderRef(product_id=PRODUCT_ID, price_id=PRICE_ID)
@@ -1431,7 +1432,7 @@ class TestFinancialReadModels:
         service = BillingService(
             bs,
             provisioning=credits,
-            event_handlers={BillingEventType.payment_succeeded: on_payment_succeeded},
+            options=BillingServiceOptions(event_handlers={BillingEventType.payment_succeeded: on_payment_succeeded}),
         )
         subscription_id = "sub_payment_reconciliation"
         refs = ProviderRef(product_id=PRODUCT_ID, price_id=PRICE_ID)
@@ -1613,7 +1614,7 @@ class TestFinancialReadModels:
         bs, credits, _sink = _make_components(pg_database_url, pg_store)
         config = deepcopy(PRICING_DICT)
         config["catalog"]["subscription_end_plan"] = "free"
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         service = BillingService(bs, provisioning=credits)
         subscription_id = "sub_terminal_plan_reconciliation"
         created = service.ingest_billing_event(
@@ -1790,7 +1791,9 @@ class TestFinancialReadModels:
         service = BillingService(
             store,
             provisioning=credits,
-            event_handlers={BillingEventType.refund_created: lambda event, _: callbacks.append(event.event_id)},
+            options=BillingServiceOptions(
+                event_handlers={BillingEventType.refund_created: lambda event, _: callbacks.append(event.event_id)}
+            ),
         )
         payment = BillingEvent(
             provider=PROVIDER,
@@ -1901,7 +1904,7 @@ class TestFinancialReadModels:
             "type": "dodo_product",
             "product_id": "dodo_legacy_pack",
         }
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         event = BillingEvent(
             provider="dodo",
             event_id="dodo_legacy_first",
@@ -1954,7 +1957,7 @@ class TestFinancialReadModels:
             "object_kind": "subscription",
             "external_id": {"test": "plan_external"},
         }
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         assert store.resolve_billing_offer_by_lookup("vendor", "plan_external") is not None
         result = service.ingest_billing_event(
             BillingEvent(
@@ -1985,7 +1988,7 @@ class TestFinancialReadModels:
             "object_kind": "one_time",
             "external_id": {"test": "pack_external"},
         }
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         assert store.resolve_credit_topup_by_lookup("vendor", "pack_external") is not None
         event = BillingEvent(
             provider="vendor",
@@ -2020,7 +2023,7 @@ class TestFinancialReadModels:
             row = cursor.fetchone()
             assert row is not None and row[0] is not None
         config["commerce"]["offers"]["standard_topup"]["credits_per_unit"] = "2000"
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         monkeypatch.setattr(store, "grant_billing_credit", grant)
         assert service.ingest_billing_event(event).handled
         assert credits.get_balance(USER_ID3).balance == Decimal("1000")
@@ -3058,9 +3061,11 @@ class TestEventIdempotency:
         sink = BillingService(
             bs,
             provisioning=_cm,
-            event_handlers={
-                BillingEventType.subscription_trial_will_end: handler,
-            },
+            options=BillingServiceOptions(
+                event_handlers={
+                    BillingEventType.subscription_trial_will_end: handler,
+                }
+            ),
         )
         result = sink.ingest_billing_event(
             BillingEvent(
@@ -3153,7 +3158,7 @@ class TestBillingServiceLifecycle:
         sink = BillingService(
             bs,
             provisioning=cm,
-            event_handlers={BillingEventType.customer_deleted: failing_callback},
+            options=BillingServiceOptions(event_handlers={BillingEventType.customer_deleted: failing_callback}),
         )
         sink.ingest_billing_event(
             BillingEvent(
@@ -3474,9 +3479,11 @@ class TestBillingServiceLifecycle:
         sink = BillingService(
             bs,
             provisioning=object(),  # type: ignore[arg-type]
-            event_handlers={
-                BillingEventType.subscription_renewed: (lambda event, _user_id: callbacks.append(event.event_id))
-            },
+            options=BillingServiceOptions(
+                event_handlers={
+                    BillingEventType.subscription_renewed: (lambda event, _user_id: callbacks.append(event.event_id))
+                }
+            ),
         )
 
         def renewal(event_id: str) -> BillingEvent:
@@ -3652,7 +3659,7 @@ class TestBillingServiceLifecycle:
         _store, credits, billing = _make_components(pg_database_url, pg_store)
         config = deepcopy(PRICING_DICT)
         config["commerce"]["offers"]["standard_topup"]["lot_behavior"] = "merge_and_refresh"
-        credits.publish_and_activate_catalog(config)
+        credits.catalog.publish_and_activate(config)
         credits.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="first-source")
         billing.ingest_billing_event(
             BillingEvent(
@@ -3760,7 +3767,7 @@ class TestBillingServiceLifecycle:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
         precise_config = deepcopy(PRICING_DICT)
         precise_config["commerce"]["offers"]["standard_topup"]["credits_per_unit"] = "1234.567891"
-        cm.publish_and_activate_catalog(precise_config)
+        cm.catalog.publish_and_activate(precise_config)
 
         uid = USER_ID5
         payment_id = "py_refund_partial_precision"
@@ -3980,7 +3987,7 @@ class TestBillingServiceLifecycle:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
         precise_config = deepcopy(PRICING_DICT)
         precise_config["commerce"]["offers"]["standard_topup"]["credits_per_unit"] = "1234.567891"
-        cm.publish_and_activate_catalog(precise_config)
+        cm.catalog.publish_and_activate(precise_config)
 
         uid = USER_ID2
         payment_id = "py_refund_cumulative_precision"
@@ -4364,7 +4371,7 @@ class TestBillingServiceLifecycle:
                 },
             },
         }
-        cm.publish_and_activate_catalog(config)
+        cm.catalog.publish_and_activate(config)
         new_offer = bs.resolve_billing_offer("stripe", product_id=None, price_id="price_new_offer")
         assert new_offer is not None
         assert new_offer.offer_key == "new_offer"
@@ -4378,7 +4385,7 @@ class TestBillingServiceLifecycle:
             "type": "dodo_product",
             "product_id": "dodo_cycle",
         }
-        cm.publish_and_activate_catalog(config)
+        cm.catalog.publish_and_activate(config)
         created = sink.ingest_billing_event(
             BillingEvent(
                 provider="dodo",
@@ -4507,7 +4514,7 @@ class TestBillingServiceLifecycle:
         if with_topup:
             config = deepcopy(PRICING_DICT)
             config["commerce"]["offers"]["standard_topup"]["lot_behavior"] = "merge_and_refresh"
-            cm.publish_and_activate_catalog(config)
+            cm.catalog.publish_and_activate(config)
 
         sink.ingest_billing_event(
             BillingEvent(
@@ -4837,7 +4844,6 @@ def test_signed_dodo_failed_renewal_persists_past_due(pg_database_url: str, pg_s
         commerce = CommerceService(
             sink,
             credits,
-            sink,
             CommerceOptions(provider_environment="test", providers={"dodo": lambda _context: provider}),
         )
         document = BillingDocumentInvoiceRef(

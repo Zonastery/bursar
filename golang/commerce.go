@@ -90,16 +90,13 @@ type CommerceStore interface {
 // CommerceOptions configures provider-backed hosted checkout. It is optional
 // on Bursar; passing it requires a billing store and a durable CommerceStore.
 type CommerceOptions struct {
+	// Store defaults to the billing store. Other capabilities use the
+	// first implementation available among the explicit override, Store
+	// and the billing store, in that order.
 	Store CommerceStore
-	// StateStore is required for subscription management, invoices,
-	// preferences, and plan changes. It is optional for credit-pack checkout
-	// only deployments. When omitted, NewCommerceService reuses Store if it
-	// also implements CommerceStateStore.
+	// StateStore enables subscription management, invoices and preferences.
 	StateStore CommerceStateStore
-	// AutoRechargeStore enables the guarded saved-payment workflow. When
-	// omitted, NewCommerceService reuses Store when it implements
-	// AutoRechargeStore. A nil store leaves AutoRecharge unavailable rather
-	// than silently performing in-memory financial decisions.
+	// AutoRechargeStore enables saved-payment recharges.
 	AutoRechargeStore     AutoRechargeStore
 	AutoRechargeOptions   AutoRechargeServiceOptions
 	AutoRechargeReturnURL string
@@ -163,7 +160,6 @@ type CommerceService struct {
 	// configured. Its methods remain account-scoped and provider selection is
 	// derived from persisted state or the active catalog.
 	AutoRecharge             *CommerceAutoRecharge
-	autoRechargeCore         *AutoRechargeService
 	postDeductionUnsubscribe func()
 	providers                *ProviderRegistry
 	defaultProvider          string
@@ -183,14 +179,43 @@ func NewCommerceService(billing *BillingService, catalog *CatalogService, credit
 		return nil, NewError("commerce requires credits", ErrorOptions{Code: ErrorCodeCommerceNotConfigured, Category: ErrorCategoryInvalidRequest})
 	}
 	if options.Store == nil {
+		options.Store, _ = billing.store.(CommerceStore)
+	}
+	if options.Store == nil {
 		return nil, NewError("commerce requires a durable checkout-intent store", ErrorOptions{Code: ErrorCodeCommerceNotConfigured, Category: ErrorCategoryInvalidRequest})
 	}
 	if options.Providers == nil {
 		return nil, NewError("commerce requires a provider registry", ErrorOptions{Code: ErrorCodeCommerceNotConfigured, Category: ErrorCategoryInvalidRequest})
 	}
-	for _, store := range []any{options.Store, options.StateStore, catalog.store} {
-		if bound, ok := store.(interface{ ProviderEnvironment() ProviderEnvironment }); ok && bound.ProviderEnvironment() != options.Providers.context.ProviderEnvironment {
-			return nil, NewError("provider registry and store environments differ", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+	if options.StateStore == nil {
+		options.StateStore, _ = options.Store.(CommerceStateStore)
+		if options.StateStore == nil {
+			options.StateStore, _ = billing.store.(CommerceStateStore)
+		}
+	}
+	if billing.AutoRecharge != nil {
+		if options.AutoRechargeStore != nil || options.AutoRechargeOptions.Now != nil || options.AutoRechargeOptions.NewIdempotencyKey != nil {
+			return nil, newConfigError("auto-recharge is already configured on billing", nil)
+		}
+		options.AutoRechargeStore = billing.AutoRecharge.store
+	} else if options.AutoRechargeStore == nil {
+		options.AutoRechargeStore, _ = options.Store.(AutoRechargeStore)
+		if options.AutoRechargeStore == nil {
+			options.AutoRechargeStore, _ = billing.store.(AutoRechargeStore)
+		}
+	}
+
+	scope, err := resolveScope(options.Providers.context, billing.store, catalog.store,
+		credits.store, credits.analytics, credits.usageStore, options.Store, options.StateStore, options.AutoRechargeStore)
+	if err != nil {
+		return nil, err
+	}
+	if scope.TenantID != options.Providers.context.TenantID {
+		// Never share cached provider instances between tenants when callers
+		// reuse an unbound registry.
+		options.Providers, err = NewProviderRegistry(scope, options.Providers.factories)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if fallback := strings.TrimSpace(options.DefaultProvider); fallback != "" {
@@ -210,38 +235,25 @@ func NewCommerceService(billing *BillingService, catalog *CatalogService, credit
 	if checkoutIntentTTL < 0 {
 		return nil, NewError("commerce checkout intent TTL must not be negative", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
-	state := options.StateStore
-	if state == nil {
-		state, _ = options.Store.(CommerceStateStore)
-	}
 	service := &CommerceService{
 		billing:            billing,
 		catalog:            catalog,
 		credits:            credits,
 		store:              options.Store,
-		state:              state,
+		state:              options.StateStore,
 		providers:          options.Providers,
 		defaultProvider:    strings.TrimSpace(options.DefaultProvider),
 		checkoutIntentTTL:  checkoutIntentTTL,
 		preferenceDefaults: options.PreferenceDefaults,
 	}
-	autoRecharge := billing.AutoRecharge
-	if autoRecharge == nil {
-		autoRechargeStore := options.AutoRechargeStore
-		if autoRechargeStore == nil {
-			autoRechargeStore, _ = options.Store.(AutoRechargeStore)
+	if billing.AutoRecharge == nil && options.AutoRechargeStore != nil {
+		autoRecharge, err := NewAutoRechargeService(catalog, options.AutoRechargeStore, options.AutoRechargeOptions)
+		if err != nil {
+			return nil, err
 		}
-		if autoRechargeStore != nil {
-			created, createErr := NewAutoRechargeService(catalog, autoRechargeStore, options.AutoRechargeOptions)
-			if createErr != nil {
-				return nil, createErr
-			}
-			autoRecharge = created
-			billing.AutoRecharge = autoRecharge
-		}
+		billing.AutoRecharge = autoRecharge
 	}
-	if autoRecharge != nil {
-		service.autoRechargeCore = autoRecharge
+	if autoRecharge := billing.AutoRecharge; autoRecharge != nil {
 		service.AutoRecharge = &CommerceAutoRecharge{commerce: service, service: autoRecharge}
 		service.postDeductionUnsubscribe = credits.AddPostDeductionHook(autoRecharge.PostDeductionHook(options.Providers, options.AutoRechargeReturnURL))
 	}
@@ -324,7 +336,6 @@ func (s *CommerceService) Close() {
 		return
 	}
 	s.postDeductionUnsubscribe()
-	s.postDeductionUnsubscribe = nil
 }
 
 // CreateCheckout resolves an active offer and creates or replays its hosted

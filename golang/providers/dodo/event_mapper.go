@@ -148,8 +148,7 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 	if len(base.EventID) > 255 {
 		return nil, dodoWebhookMappingError("Dodo webhook event ID exceeds 255 bytes")
 	}
-	base.ID = base.EventID
-	base.BillingEventID = base.EventID
+
 	if err := base.Validate(); err != nil {
 		return nil, dodoWebhookMappingCause("invalid normalized Dodo webhook", err)
 	}
@@ -232,10 +231,10 @@ func dodoCustomer(data map[string]any, accountID string, metadata map[string]str
 	}
 	return &bursar.BillingCustomer{
 		ProviderCustomerID: customerID,
-		ID:                 customerID,
-		AccountID:          accountID,
-		Email:              email,
-		Metadata:           metadataAny(metadata),
+
+		AccountID: accountID,
+		Email:     email,
+		Metadata:  metadataAny(metadata),
 	}, nil
 }
 
@@ -265,21 +264,20 @@ func dodoSubscription(data map[string]any, metadata map[string]string, accountID
 		return nil, err
 	}
 	return &bursar.BillingSubscription{
-		ProviderSubscriptionID:   subscriptionID,
-		ID:                       subscriptionID,
-		Provider:                 ProviderName,
-		AccountID:                accountID,
-		Status:                   status,
-		Interval:                 interval,
-		IntervalCount:            intervalCount,
-		CurrentPeriodStart:       periodStart,
-		CurrentPeriodEnd:         periodEnd,
-		PeriodStart:              periodStart,
-		PeriodEnd:                periodEnd,
-		CancelAtPeriodEnd:        cancelAtPeriodEnd != nil && *cancelAtPeriodEnd,
-		CancelAtPeriodEndPresent: cancelAtPeriodEnd != nil,
-		Refs:                     refs,
-		Metadata:                 metadataAny(metadata),
+		ProviderSubscriptionID: subscriptionID,
+
+		Provider:      ProviderName,
+		AccountID:     accountID,
+		Status:        status,
+		Interval:      interval,
+		IntervalCount: intervalCount,
+
+		PeriodStart:       periodStart,
+		PeriodEnd:         periodEnd,
+		CancelAtPeriodEnd: cancelAtPeriodEnd,
+
+		Refs:     refs,
+		Metadata: metadataAny(metadata),
 	}, nil
 }
 
@@ -359,16 +357,16 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	}
 	payment := &bursar.BillingPayment{
 		ProviderPaymentID: paymentID,
-		ID:                paymentID,
-		Provider:          ProviderName,
-		AccountID:         accountID,
-		SubscriptionID:    subscriptionID,
-		Status:            status,
-		Currency:          currency,
-		AmountMinor:       amount,
-		TaxMinor:          tax,
-		Purpose:           purpose,
-		Metadata:          metadataAny(metadata),
+
+		Provider:       ProviderName,
+		AccountID:      accountID,
+		SubscriptionID: subscriptionID,
+		Status:         status,
+		Currency:       currency,
+		AmountMinor:    amount,
+		TaxMinor:       tax,
+		Purpose:        purpose,
+		Metadata:       metadataAny(metadata),
 	}
 	if productID != "" {
 		payment.Refs = &bursar.ProviderRef{ProductID: productID}
@@ -377,10 +375,10 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 	if subscriptionID != "" {
 		subscription = &bursar.BillingSubscription{
 			ProviderSubscriptionID: subscriptionID,
-			ID:                     subscriptionID,
-			Provider:               ProviderName,
-			AccountID:              accountID,
-			Metadata:               metadataAny(metadata),
+
+			Provider:  ProviderName,
+			AccountID: accountID,
+			Metadata:  metadataAny(metadata),
 		}
 		subscription.CyclePayment = dodoCyclePayment(data, subscriptionID, succeeded)
 		if succeeded {
@@ -400,8 +398,7 @@ func dodoPayment(data map[string]any, metadata map[string]string, accountID stri
 			if err != nil {
 				return "", nil, nil, err
 			}
-			subscription.CurrentPeriodStart = subscription.PeriodStart
-			subscription.CurrentPeriodEnd = subscription.PeriodEnd
+
 		}
 	}
 	return paymentID, payment, subscription, nil
@@ -465,14 +462,14 @@ func dodoRefund(data map[string]any, metadata map[string]string, succeeded bool)
 	return refundID, &bursar.BillingRefund{
 		ProviderRefundID:  refundID,
 		ProviderPaymentID: paymentID,
-		ID:                refundID,
-		Provider:          ProviderName,
-		PaymentID:         paymentID,
-		Status:            status,
-		Currency:          currency,
-		AmountMinor:       amount,
-		Reason:            reason,
-		Metadata:          metadataAny(metadata),
+
+		Provider: ProviderName,
+
+		Status:      status,
+		Currency:    currency,
+		AmountMinor: amount,
+		Reason:      reason,
+		Metadata:    metadataAny(metadata),
 	}, nil
 }
 
@@ -503,12 +500,12 @@ func dodoDispute(data map[string]any, metadata map[string]string, providerType s
 	return disputeID, &bursar.BillingDispute{
 		ProviderDisputeID: disputeID,
 		ProviderPaymentID: paymentID,
-		ID:                disputeID,
-		Provider:          ProviderName,
-		PaymentID:         paymentID,
-		Status:            status,
-		Reason:            reason,
-		Metadata:          metadataAny(metadata),
+
+		Provider: ProviderName,
+
+		Status:   status,
+		Reason:   reason,
+		Metadata: metadataAny(metadata),
 	}, nil
 }
 

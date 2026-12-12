@@ -22,6 +22,10 @@ type creditStoreStub struct {
 	deduct       func(context.Context, string, Amount, DeductWithAllowanceOptions) (DeductionResult, error)
 }
 
+func (*creditStoreStub) GetUserPlan(context.Context, string) (GetUserPlanResult, error) {
+	return GetUserPlanResult{}, nil
+}
+
 func (s *creditStoreStub) CreateLease(ctx context.Context, userID string, amount Amount, operationType string, options CreateLeaseOptions) (LeaseResult, error) {
 	return s.createLease(ctx, userID, amount, operationType, options)
 }

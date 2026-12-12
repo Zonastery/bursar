@@ -325,13 +325,13 @@ describe.runIf(DATABASE_URL)("configuration catalog RLS", () => {
 
     try {
       if ((await firstCreditStore.getActiveCatalog()) === null) {
-        await firstCredits.publishAndActivateCatalog(
+        await firstCredits.catalog.publishAndActivate(
           catalogConfig("First tenant Pro"),
           "refund-isolation-first",
         );
       }
       if ((await secondCreditStore.getActiveCatalog()) === null) {
-        await secondCredits.publishAndActivateCatalog(
+        await secondCredits.catalog.publishAndActivate(
           catalogConfig("Second tenant Pro"),
           "refund-isolation-second",
         );

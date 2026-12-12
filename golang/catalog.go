@@ -11,6 +11,21 @@ import (
 
 const defaultCatalogCacheTTL = 5 * time.Minute
 
+// CatalogStore supplies the revisions and assignments needed to price usage,
+// including historical prices for in-flight leases and pinned plans.
+type CatalogStore interface {
+	GetLeasePricingContext(ctx context.Context, userID, leaseID string) (*LeasePricingContext, error)
+	GetActiveCatalog(ctx context.Context) (*CatalogRevision, error)
+	PublishAndActivateCatalog(ctx context.Context, config map[string]any, label string, rollout CatalogRollout) (string, error)
+	GetCatalogHistory(ctx context.Context) ([]CatalogRevisionSummary, error)
+	GetCatalogRevision(ctx context.Context, version int) (*CatalogRevision, error)
+	ActivateCatalogRevision(ctx context.Context, version int, rollout CatalogRollout) (string, error)
+	PublishCatalogDraft(ctx context.Context, config map[string]any, label string) (string, error)
+	GetUserPlan(ctx context.Context, userID string) (GetUserPlanResult, error)
+	SetPlanRevisionPin(ctx context.Context, userID string, pinned bool) (bool, error)
+	ApplyDuePlanChanges(ctx context.Context, limit int) (int, error)
+}
+
 // CatalogServiceOptions controls automatic active-catalog refresh. A zero TTL
 // disables automatic refresh; callers can still force a reload with Load.
 type CatalogServiceOptions struct {
@@ -19,35 +34,34 @@ type CatalogServiceOptions struct {
 
 // CatalogService owns process-local parsing and pricing-engine caching around
 // the database-authoritative catalog revision. Catalog writes remain atomic
-// database RPCs exposed through CreditStore.
+// database RPCs exposed through CatalogStore.
 type CatalogService struct {
-	store                         CreditStore
+	store                         CatalogStore
 	storefrontProviders           []string
 	storefrontProvidersConfigured bool
 	storefrontEnvironment         ProviderEnvironment
 
 	mu             sync.RWMutex
 	refreshMu      sync.Mutex
-	revision       *CatalogRevision
-	config         *BursarConfig
+	activeID       string
+	activeVersion  int
 	engine         *PricingEngine
 	versionEngines map[int]*PricingEngine
 	cacheTTL       time.Duration
 	loadedAt       time.Time
-	invalidated    bool
 	now            func() time.Time
 }
 
 // NewCatalogService constructs the catalog capability for a durable store.
-func NewCatalogService(store CreditStore) (*CatalogService, error) {
+func NewCatalogService(store CatalogStore) (*CatalogService, error) {
 	return NewCatalogServiceWithOptions(store, CatalogServiceOptions{CacheTTL: defaultCatalogCacheTTL})
 }
 
 // NewCatalogServiceWithOptions constructs a catalog capability with an
 // explicit refresh TTL.
-func NewCatalogServiceWithOptions(store CreditStore, options CatalogServiceOptions) (*CatalogService, error) {
-	if store == nil {
-		return nil, NewError("catalog requires a credit store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+func NewCatalogServiceWithOptions(store CatalogStore, options CatalogServiceOptions) (*CatalogService, error) {
+	if isNilDependency(store) {
+		return nil, NewError("catalog store is required", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
 	if options.CacheTTL < 0 {
 		return nil, NewError("catalog cache TTL must not be negative", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
@@ -68,6 +82,22 @@ func (s *CatalogService) GetActive(ctx context.Context) (*CatalogRevision, error
 	return s.store.GetActiveCatalog(ctx)
 }
 
+// GetHistory lists historical catalog revisions.
+func (s *CatalogService) GetHistory(ctx context.Context) ([]CatalogRevisionSummary, error) {
+	if s == nil || s.store == nil {
+		return nil, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	return s.store.GetCatalogHistory(ctx)
+}
+
+// GetRevision reads a historical catalog revision.
+func (s *CatalogService) GetRevision(ctx context.Context, version int) (*CatalogRevision, error) {
+	if s == nil || s.store == nil {
+		return nil, NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	return s.store.GetCatalogRevision(ctx, version)
+}
+
 // IsLoaded reports whether this process currently has a parsed active catalog
 // and pricing engine. It does not query PostgreSQL.
 func (s *CatalogService) IsLoaded() bool {
@@ -76,7 +106,7 @@ func (s *CatalogService) IsLoaded() bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.engine != nil && s.config != nil && s.revision != nil
+	return s.engine != nil
 }
 
 // Load reads the current active persisted revision, validates it using the
@@ -91,10 +121,7 @@ func (s *CatalogService) Load(ctx context.Context) error {
 }
 
 func (s *CatalogService) refreshNow(ctx context.Context) error {
-	if s == nil || s.store == nil {
-		return NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	revision, err := s.store.GetActiveCatalog(ctx)
+	revision, err := s.GetActive(ctx)
 	if err != nil {
 		return err
 	}
@@ -102,73 +129,62 @@ func (s *CatalogService) refreshNow(ctx context.Context) error {
 		return NewError("no active Bursar catalog is available", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
 	}
 	s.mu.RLock()
-	loaded := s.revision != nil && s.revision.ID == revision.ID && s.revision.Version == revision.Version && s.engine != nil
+	loaded := s.activeID == revision.ID && s.activeVersion == revision.Version && s.engine != nil
 	s.mu.RUnlock()
 	if loaded {
 		s.mu.Lock()
 		s.loadedAt = s.now().UTC()
-		s.invalidated = false
 		s.mu.Unlock()
 		return nil
 	}
 	return s.install(revision)
 }
 
-// Refresh reloads after the configured cache TTL. A zero TTL disables
-// automatic refresh, matching the Python and TypeScript SDKs. Concurrent
+// Refresh loads a cold or invalidated catalog and reloads once the TTL
+// expires. A zero TTL disables time-based expiration only. Concurrent
 // stale readers coalesce into one PostgreSQL read.
 func (s *CatalogService) Refresh(ctx context.Context) error {
-	return s.RefreshIfStale(ctx)
-}
-
-// RefreshIfStale is the explicit name for Refresh's TTL-aware behavior.
-func (s *CatalogService) RefreshIfStale(ctx context.Context) error {
 	if s == nil || s.store == nil {
 		return NewError("catalog service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
-	s.mu.RLock()
-	disabled := s.cacheTTL == 0 && !s.invalidated
-	s.mu.RUnlock()
-	if disabled {
-		return nil
-	}
-	if s.catalogFresh() {
+	if !s.needsRefresh() {
 		return nil
 	}
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
-	s.mu.RLock()
-	disabled = s.cacheTTL == 0 && !s.invalidated
-	s.mu.RUnlock()
-	if disabled {
-		return nil
-	}
-	if s.catalogFresh() {
+	if !s.needsRefresh() {
 		return nil
 	}
 	return s.refreshNow(ctx)
 }
 
-func (s *CatalogService) catalogFresh() bool {
+func (s *CatalogService) needsRefresh() bool {
 	s.mu.RLock()
-	loadedAt := s.loadedAt
-	cacheTTL := s.cacheTTL
-	now := s.now
-	s.mu.RUnlock()
-	return !loadedAt.IsZero() && now().Sub(loadedAt) < cacheTTL
+	defer s.mu.RUnlock()
+	return s.loadedAt.IsZero() || (s.cacheTTL > 0 && s.now().Sub(s.loadedAt) >= s.cacheTTL)
 }
 
 // Invalidate marks the in-process catalog stale without discarding the last
 // valid engine. The next TTL-aware Refresh or unpinned pricing call reloads it.
 func (s *CatalogService) Invalidate() {
-	if s == nil {
-		return
+	if s != nil {
+		s.invalidate(false)
 	}
+}
+
+// A committed activation makes the previous engine unsafe even for callers
+// reading Engine directly. A manual refresh request keeps it available.
+func (s *CatalogService) invalidate(activated bool) {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	s.mu.Lock()
 	s.loadedAt = time.Time{}
-	s.invalidated = true
+	if activated {
+		s.engine = nil
+		s.activeID = ""
+		s.activeVersion = 0
+		clear(s.versionEngines)
+	}
 	s.mu.Unlock()
 }
 
@@ -230,7 +246,7 @@ func (s *CatalogService) CalculateForUser(ctx context.Context, userID string, me
 }
 
 func (s *CatalogService) quoteForUser(ctx context.Context, userID string, metrics UsageMetrics) (CostBreakdown, *ExpectedPricing, error) {
-	_, breakdown, expected, err := s.quoteForUserWithMetrics(ctx, userID, func(*PricingEngine) UsageMetrics { return metrics })
+	breakdown, expected, _, err := s.quoteForAdmission(ctx, userID, metrics)
 	return breakdown, expected, err
 }
 
@@ -242,28 +258,39 @@ func (s *CatalogService) quoteForUserWithMetrics(ctx context.Context, userID str
 	if err != nil {
 		return UsageMetrics{}, CostBreakdown{}, nil, err
 	}
-	if plan.CatalogVersion == nil {
-		if err := s.RefreshIfStale(ctx); err != nil {
-			return UsageMetrics{}, CostBreakdown{}, nil, err
-		}
+	return s.quotePlanWithMetrics(ctx, plan, buildMetrics)
+}
+
+// Keep pricing and admission on the same plan snapshot, including on retry.
+func (s *CatalogService) quoteForAdmission(ctx context.Context, userID string, metrics UsageMetrics) (CostBreakdown, *ExpectedPricing, *GetUserPlanResult, error) {
+	plan, err := s.store.GetUserPlan(ctx, userID)
+	if err != nil {
+		return CostBreakdown{}, nil, nil, err
 	}
+	_, breakdown, expected, err := s.quotePlanWithMetrics(ctx, plan, func(*PricingEngine) UsageMetrics { return metrics })
+	return breakdown, expected, &plan, err
+}
+
+func (s *CatalogService) quotePlanWithMetrics(ctx context.Context, plan GetUserPlanResult, buildMetrics func(*PricingEngine) UsageMetrics) (UsageMetrics, CostBreakdown, *ExpectedPricing, error) {
+	var err error
 	var engine *PricingEngine
 	var version int
 	if plan.CatalogVersion == nil {
+		if err := s.Refresh(ctx); err != nil {
+			return UsageMetrics{}, CostBreakdown{}, nil, err
+		}
 		// Read the active engine and its revision together; a concurrent refresh
 		// must never pair an old price with a new revision number.
 		s.mu.RLock()
 		engine = s.engine
-		if s.revision != nil {
-			version = s.revision.Version
-		}
+		version = s.activeVersion
 		s.mu.RUnlock()
 		if engine == nil || version == 0 {
 			return UsageMetrics{}, CostBreakdown{}, nil, NewError("catalog is not loaded", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
 		}
 	} else {
 		version = *plan.CatalogVersion
-		engine, err = s.engineForVersion(ctx, plan.CatalogVersion)
+		engine, err = s.engineForVersion(ctx, version)
 		if err != nil {
 			return UsageMetrics{}, CostBreakdown{}, nil, err
 		}
@@ -304,8 +331,7 @@ func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID 
 	if pricingContext.OperationType != "" && metrics.Operation != pricingContext.OperationType {
 		return CostBreakdown{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "usage operation must match reserved operation")
 	}
-	version := pricingContext.CatalogVersion
-	engine, err := s.engineForVersion(ctx, &version)
+	engine, err := s.engineForVersion(ctx, pricingContext.CatalogVersion)
 	if err != nil {
 		return CostBreakdown{}, err
 	}
@@ -319,17 +345,14 @@ func (s *CatalogService) CalculateForLease(ctx context.Context, userID, leaseID 
 	return engine.Calculate(metrics, PricingOptions{RateCard: rateCard})
 }
 
-func (s *CatalogService) engineForVersion(ctx context.Context, version *int) (*PricingEngine, error) {
-	if version == nil {
-		return s.Engine()
-	}
+func (s *CatalogService) engineForVersion(ctx context.Context, version int) (*PricingEngine, error) {
 	s.mu.RLock()
-	engine := s.versionEngines[*version]
+	engine := s.versionEngines[version]
 	s.mu.RUnlock()
 	if engine != nil {
 		return engine, nil
 	}
-	revision, err := s.store.GetCatalogRevision(ctx, *version)
+	revision, err := s.GetRevision(ctx, version)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +360,7 @@ func (s *CatalogService) engineForVersion(ctx context.Context, version *int) (*P
 		return nil, NewError("catalog revision is unavailable for the pinned plan", ErrorOptions{
 			Code:     ErrorCodeCatalogNotLoaded,
 			Category: ErrorCategoryNotFound,
-			Details:  map[string]any{"catalog_version": *version},
+			Details:  map[string]any{"catalog_version": version},
 		})
 	}
 	config, err := LoadConfigFromMapWithEnvironment(revision.Config, s.providerEnvironment())
@@ -349,10 +372,10 @@ func (s *CatalogService) engineForVersion(ctx context.Context, version *int) (*P
 		return nil, err
 	}
 	s.mu.Lock()
-	if cached := s.versionEngines[*version]; cached != nil {
+	if cached := s.versionEngines[version]; cached != nil {
 		engine = cached
 	} else {
-		s.versionEngines[*version] = engine
+		s.versionEngines[version] = engine
 	}
 	s.mu.Unlock()
 	return engine, nil
@@ -385,7 +408,7 @@ func (s *CatalogService) Activate(ctx context.Context, version int, rollout Cata
 	// refresh failure into an apparent mutation failure: callers could retry a
 	// successful activation and amplify side effects. Mark the cache stale so
 	// the next read performs the refresh and reports any read failure there.
-	s.Invalidate()
+	s.invalidate(true)
 	return result, nil
 }
 
@@ -405,7 +428,7 @@ func (s *CatalogService) PublishAndActivate(ctx context.Context, config map[stri
 	}
 	// Publishing and activation commit atomically in storage. Keep the mutation
 	// result unambiguous and make the following read refresh the local cache.
-	s.Invalidate()
+	s.invalidate(true)
 	return result, nil
 }
 
@@ -440,20 +463,17 @@ func (s *CatalogService) install(revision *CatalogRevision) error {
 		return err
 	}
 	s.mu.Lock()
-	s.revision = revision
-	s.config = config
+	s.activeID, s.activeVersion = revision.ID, revision.Version
 	s.engine = engine
-	s.versionEngines = make(map[int]*PricingEngine)
-	s.versionEngines[revision.Version] = engine
+	s.versionEngines = map[int]*PricingEngine{revision.Version: engine}
 	s.loadedAt = s.now().UTC()
-	s.invalidated = false
 	s.mu.Unlock()
 	return nil
 }
 
 // providerEnvironment returns the store's bound namespace for publication.
 func (s *CatalogService) providerEnvironment() string {
-	if bound, ok := s.store.(interface{ ProviderEnvironment() ProviderEnvironment }); ok {
+	if bound, ok := s.store.(providerEnvironmentSource); ok {
 		return string(bound.ProviderEnvironment())
 	}
 	return ""

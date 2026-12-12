@@ -7,7 +7,6 @@ import (
 )
 
 type accountProvisionStub struct {
-	CreditStore
 	calls    []AccountCreatedInput
 	failures []error
 }

@@ -455,3 +455,31 @@ func TestPostgresClientPureLifecycleAndErrorBranches(t *testing.T) {
 		t.Fatal("generic error was not classified")
 	}
 }
+
+func TestCreditMetadataWireNamesAndConflicts(t *testing.T) {
+	input := CreditMetadata{
+		"reference_type": "purchase", "reference_id": "xyz", "provider_request_id": "abc",
+		"trace_id": "0123456789abcdef0123456789abcdef", "span_id": "fedcba9876543210",
+		"note": nil,
+	}
+	data, err := marshalCreditMetadata(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire CreditMetadata
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) != 5 {
+		t.Fatalf("unexpected metadata: %v", wire)
+	}
+	for _, pair := range metadataAliases {
+		if wire[pair[1]] != input[pair[0]] || input[pair[0]] == nil {
+			t.Errorf("missing canonical key %q in %v", pair[1], wire)
+		}
+	}
+	input["referenceType"] = "other"
+	if _, err := marshalCreditMetadata(input); err == nil {
+		t.Fatal("conflicting aliases accepted")
+	}
+}

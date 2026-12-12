@@ -25,6 +25,26 @@ import (
 var tenantSlugPattern = regexp.MustCompile(`^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?$`)
 var diagnosticCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
 
+// Component participates in startup and shutdown. Runtime closes only components it creates.
+type Component interface {
+	Start(context.Context) error
+	Flush(context.Context) error
+	Close(context.Context) error
+}
+
+// HealthChecker provides an optional active dependency probe.
+type HealthChecker interface {
+	Health(context.Context) error
+}
+
+// UsageStore keeps projection writes and both read paths on the same tenant.
+type UsageStore interface {
+	bursar.UsageEventSink
+	bursar.UsageAnalyticsStore
+	bursar.UsageChargeStore
+	TenantID() string
+}
+
 // Options configures a complete tenant runtime. The primary connection is
 // used for all financial and tenant-scoped operations. The operator
 // connection is deliberately separate and unscoped.
@@ -39,10 +59,9 @@ type Options struct {
 	Postgres            bursar.PostgresStoreOptions
 	Operator            bursar.PostgresClientOptions
 	CreditsOptions      bursar.CreditsServiceOptions
-	Emitter             bursar.CreditEventSink
 	BillingOptions      *bursar.BillingServiceOptions
 	CommerceOptions     *bursar.CommerceOptions
-	UsageSink           bursar.UsageEventSink
+	UsageSink           UsageStore
 	ClickHouse          *clickhouse.Options
 	BillingArchive      bursar.BillingPayloadArchive
 	S3                  *s3.Options
@@ -57,13 +76,13 @@ type Options struct {
 // borrowed component fails to start, its owner remains responsible for final
 // shutdown.
 type Dependencies struct {
-	Bursar               *bursar.Bursar
-	Recovery             bursar.OutboxRecoveryStore
-	ProjectionRepository bursar.StorageProjectionRepository
-	Maintenance          *bursar.BursarMaintenance
-	OperatorMaintenance  *bursar.BursarOperatorMaintenance
-	Worker               *bursar.OutboxWorker
-	Components           []bursar.RuntimeComponent
+	Bursar   *bursar.Bursar
+	Recovery bursar.OutboxRecoveryStore
+
+	Maintenance         *bursar.BursarMaintenance
+	OperatorMaintenance *bursar.BursarOperatorMaintenance
+	Worker              *bursar.OutboxWorker
+	Components          []Component
 }
 
 // StartOptions controls catalog loading and its bounded retry policy. A nil
@@ -86,12 +105,12 @@ type RuntimeHealth struct {
 
 // RuntimeState records lifecycle state and the configured dependency count.
 type RuntimeState struct {
-	Started        bool
-	Closed         bool
-	CatalogLoaded  bool
-	Components     int
-	DependenciesOK bool
-	Worker         bursar.OutboxWorkerSnapshot
+	Started       bool
+	Closed        bool
+	CatalogLoaded bool
+	Components    int
+
+	Worker bursar.OutboxWorkerSnapshot
 }
 
 // DependencyStatus is the outcome of an explicit dependency check.
@@ -129,32 +148,6 @@ type OutboxDependencyCheck struct {
 	Limit    int
 }
 
-// unavailableRecovery keeps privileged operations explicit when no operator
-// connection was configured; it never falls back to the tenant connection.
-type unavailableRecovery struct{}
-
-func (unavailableRecovery) Claim(context.Context, []string, int, int) ([]bursar.OutboxEvent, error) {
-	return nil, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) Renew(context.Context, bursar.OutboxEvent, int) (bool, error) {
-	return false, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) Complete(context.Context, bursar.OutboxEvent) (bool, error) {
-	return false, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) Fail(context.Context, bursar.OutboxEvent, string, int, int) (bool, error) {
-	return false, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) Stats(context.Context) (bursar.OutboxStats, error) {
-	return bursar.OutboxStats{}, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) ListDeadLetters(context.Context, bursar.OutboxDeadLetterListOptions) (bursar.OutboxDeadLetterPage, error) {
-	return bursar.OutboxDeadLetterPage{}, errors.New("operator connection is required for outbox recovery")
-}
-func (unavailableRecovery) Requeue(context.Context, string) (bool, error) {
-	return false, errors.New("operator connection is required for outbox recovery")
-}
-
 // Diagnostics combines state with dependency outcomes.
 type Diagnostics struct {
 	CheckedAt       time.Time
@@ -171,7 +164,7 @@ type Diagnostics struct {
 }
 
 type runtimeComponent struct {
-	component bursar.RuntimeComponent
+	component Component
 	owned     bool
 }
 
@@ -179,34 +172,35 @@ type runtimeComponent struct {
 // supplied pools are borrowed by the underlying Postgres clients and remain
 // open after Close.
 type Runtime struct {
-	Bursar               *bursar.Bursar
-	PrimaryStore         *bursar.PostgresStore
-	OperatorClient       *bursar.PostgresClient
-	tenantOperator       *bursar.PostgresClient
-	Recovery             bursar.OutboxRecoveryStore
-	projectionRepository bursar.StorageProjectionRepository
-	Maintenance          *bursar.BursarMaintenance
-	OperatorMaintenance  *bursar.BursarOperatorMaintenance
-	Worker               *bursar.OutboxWorker
-	UsageSink            bursar.UsageEventSink
-	BillingArchive       bursar.BillingPayloadArchive
+	Bursar         *bursar.Bursar
+	PrimaryStore   *bursar.PostgresStore
+	OperatorClient *bursar.PostgresClient
+	tenantOperator *bursar.PostgresClient
+	// Recovery is nil when no operator connection or recovery store is configured.
+	Recovery bursar.OutboxRecoveryStore
 
-	components []runtimeComponent
-	mu         sync.Mutex
-	startMu    sync.Mutex
-	started    bool
-	closed     bool
-	closeErr   error
-	startErr   error
-	ownsBursar bool
-	tenantID   string
-	tenantSlug string
+	Maintenance         *bursar.BursarMaintenance
+	OperatorMaintenance *bursar.BursarOperatorMaintenance
+	Worker              *bursar.OutboxWorker
+	UsageSink           UsageStore
+	BillingArchive      bursar.BillingPayloadArchive
+
+	components  []runtimeComponent
+	mu          sync.Mutex
+	lifecycleMu sync.Mutex
+	started     bool
+	closed      bool
+	closeErr    error
+	startErr    error
+	ownsBursar  bool
+	tenantID    string
+	tenantSlug  string
 }
 
-// NewBursarRuntime composes the complete runtime from database URLs or
+// New composes the complete runtime from database URLs or
 // caller-owned pools. Dependencies mode is intended for deterministic tests
 // and advanced hosts that construct their own facade.
-func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
+func New(ctx context.Context, options Options) (*Runtime, error) {
 	if ctx == nil {
 		return nil, errors.New("runtime context is required")
 	}
@@ -221,142 +215,81 @@ func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	cleanupProjections := func() {
-		for index := len(projectionComponents) - 1; index >= 0; index-- {
-			if projectionComponents[index].owned {
-				_ = projectionComponents[index].component.Close(context.Background())
-			}
-		}
+	r := &Runtime{
+		UsageSink: usageSink, BillingArchive: archive, components: projectionComponents,
+		tenantID: tenantID, tenantSlug: tenantSlug, ownsBursar: true,
 	}
-	usageBackend := "postgres"
-	if usageSink != nil {
-		usageBackend = "clickhouse"
+	if err := r.configure(ctx, options, environment); err != nil {
+		return nil, errors.Join(err, r.Close(context.Background()))
 	}
-	payloadBackend := "postgres"
-	if archive != nil {
-		payloadBackend = "s3"
-	}
-
-	primaryOptions := options.Postgres
-	primaryOptions.TenantID = tenantID
-	primaryOptions.ProviderEnvironment = environment
-	primaryOptions.Pool = options.Pool
-	primaryOptions.UsageBackend = usageBackend
-	primaryOptions.BillingPayloadBackend = payloadBackend
-	primary, err := bursar.NewPostgresStore(ctx, strings.TrimSpace(options.DatabaseURL), primaryOptions)
-	if err != nil {
-		cleanupProjections()
-		return nil, fmt.Errorf("create primary PostgreSQL store: %w", err)
-	}
-
-	operatorOptions := options.Operator
-	operatorOptions.TenantID = ""
-	operatorOptions.AccessRole = bursar.PostgresAccessRoleOperator
-	operatorOptions.ProviderEnvironment = environment
-	operatorOptions.UsageBackend = usageBackend
-	operatorOptions.BillingPayloadBackend = payloadBackend
-	var operator, tenantOperator *bursar.PostgresClient
-	if strings.TrimSpace(options.OperatorDatabaseURL) != "" || options.OperatorPool != nil {
-		operator, err = newOperatorClient(ctx, strings.TrimSpace(options.OperatorDatabaseURL), options.OperatorPool, operatorOptions)
-		if err != nil {
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, fmt.Errorf("create operator PostgreSQL client: %w", err)
-		}
-		tenantOperator, err = operator.ForTenant(tenantID)
-		if err != nil {
-			_ = operator.Close()
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, fmt.Errorf("create tenant operator PostgreSQL client: %w", err)
-		}
-	}
-	closeOperator := func() {
-		if operator != nil {
-			_ = operator.Close()
-		}
-	}
-	creditsOptions := options.CreditsOptions
-	if usageSink != nil {
-		analytics, _ := usageSink.(bursar.UsageAnalyticsStore)
-		if creditsOptions.Analytics != nil {
-			closeOperator()
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, errors.New("configure usage analytics through the runtime usage sink")
-		}
-		charges, _ := usageSink.(bursar.UsageChargeStore)
-		guarded := guardedUsage{store: primary, analytics: analytics, charges: charges}
-		creditsOptions.Analytics = guarded
-		if creditsOptions.UsageStore != nil {
-			closeOperator()
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, errors.New("configure usage receipts through the runtime usage sink")
-		}
-		creditsOptions.UsageStore = guarded
-	}
-
-	facade, err := bursar.New(bursar.Options{
-		CreditStore:     primary,
-		CreditsOptions:  creditsOptions,
-		Emitter:         options.Emitter,
-		BillingStore:    primary,
-		BillingOptions:  options.BillingOptions,
-		CommerceOptions: options.CommerceOptions,
-	})
-	if err != nil {
-		closeOperator()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create Bursar facade: %w", err)
-	}
-
-	var recovery bursar.OutboxRecoveryStore = unavailableRecovery{}
-	var projectionRepository bursar.StorageProjectionRepository
-	var operatorMaintenance *bursar.BursarOperatorMaintenance
-	if tenantOperator != nil {
-		storageRepository, createErr := bursar.NewPostgresStorageRepository(tenantOperator)
-		if createErr != nil {
-			closeOperator()
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, fmt.Errorf("create storage repository: %w", createErr)
-		}
-		recovery = storageRepository
-		projectionRepository = storageRepository
-		operatorMaintenance, err = bursar.NewBursarOperatorMaintenance(operator)
-		if err != nil {
-			closeOperator()
-			_ = primary.Close()
-			cleanupProjections()
-			return nil, fmt.Errorf("create operator maintenance: %w", err)
-		}
-	}
-	maintenance, err := newMaintenance(primary, facade)
-	if err != nil {
-		closeOperator()
-		_ = primary.Close()
-		cleanupProjections()
-		return nil, fmt.Errorf("create maintenance: %w", err)
-	}
-
-	runtime := &Runtime{
-		Bursar: facade, PrimaryStore: primary, OperatorClient: operator, tenantOperator: tenantOperator,
-		Recovery: recovery, Maintenance: maintenance, OperatorMaintenance: operatorMaintenance,
-		projectionRepository: projectionRepository, UsageSink: usageSink, BillingArchive: archive,
-		components: projectionComponents, ownsBursar: true, tenantID: tenantID, tenantSlug: tenantSlug,
-	}
-	if err := runtime.addProjectionWorker(options, recovery, projectionRepository, usageSink, archive); err != nil {
-		_ = runtime.Close(context.Background())
-		return nil, err
-	}
-	return runtime, nil
+	return r, nil
 }
 
-// New is an alias for NewBursarRuntime.
-func New(ctx context.Context, options Options) (*Runtime, error) {
-	return NewBursarRuntime(ctx, options)
+// Register owned resources on the runtime as they are created. A partial
+// setup follows the same shutdown path as a fully initialized instance.
+func (r *Runtime) configure(ctx context.Context, options Options, environment bursar.ProviderEnvironment) error {
+	primary := options.Postgres
+	primary.TenantID = r.tenantID
+	primary.ProviderEnvironment = environment
+	primary.Pool = options.Pool
+	primary.UsageBackend = "postgres"
+	primary.BillingPayloadBackend = "postgres"
+	if r.UsageSink != nil {
+		primary.UsageBackend = "clickhouse"
+	}
+	if r.BillingArchive != nil {
+		primary.BillingPayloadBackend = "s3"
+	}
+	var err error
+	r.PrimaryStore, err = bursar.NewPostgresStore(ctx, strings.TrimSpace(options.DatabaseURL), primary)
+	if err != nil {
+		return fmt.Errorf("create primary PostgreSQL store: %w", err)
+	}
+
+	credits := options.CreditsOptions
+	if r.UsageSink != nil {
+		guarded := guardedUsage{store: r.PrimaryStore, target: r.UsageSink}
+		credits.Analytics = guarded
+		credits.UsageStore = guarded
+	}
+	r.Bursar, err = bursar.New(bursar.Options{
+		CreditStore: r.PrimaryStore, CreditsOptions: credits, BillingStore: r.PrimaryStore,
+		BillingOptions: options.BillingOptions, CommerceOptions: options.CommerceOptions,
+	})
+	if err != nil {
+		return fmt.Errorf("create Bursar facade: %w", err)
+	}
+	r.Maintenance, err = newMaintenance(r.PrimaryStore, r.Bursar)
+	if err != nil {
+		return fmt.Errorf("create maintenance: %w", err)
+	}
+	if strings.TrimSpace(options.OperatorDatabaseURL) == "" && options.OperatorPool == nil {
+		return nil
+	}
+	operator := options.Operator
+	operator.TenantID = ""
+	operator.AccessRole = bursar.PostgresAccessRoleOperator
+	operator.ProviderEnvironment = environment
+	operator.UsageBackend = primary.UsageBackend
+	operator.BillingPayloadBackend = primary.BillingPayloadBackend
+	r.OperatorClient, err = newOperatorClient(ctx, strings.TrimSpace(options.OperatorDatabaseURL), options.OperatorPool, operator)
+	if err != nil {
+		return fmt.Errorf("create operator PostgreSQL client: %w", err)
+	}
+	r.tenantOperator, err = r.OperatorClient.ForTenant(r.tenantID)
+	if err != nil {
+		return fmt.Errorf("create tenant operator PostgreSQL client: %w", err)
+	}
+	repository, err := bursar.NewPostgresStorageRepository(r.tenantOperator)
+	if err != nil {
+		return fmt.Errorf("create storage repository: %w", err)
+	}
+	r.Recovery = repository
+	r.OperatorMaintenance, err = bursar.NewBursarOperatorMaintenance(r.OperatorClient)
+	if err != nil {
+		return fmt.Errorf("create operator maintenance: %w", err)
+	}
+	return r.addProjectionWorker(options, repository)
 }
 
 // TenantID returns the validated tenant UUID bound to this runtime.
@@ -386,9 +319,12 @@ func newDependencyRuntime(options Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	if id := options.Dependencies.Bursar.TenantID(); id != "" && id != tenantID {
+		return nil, errors.New("Bursar tenant ID must match runtime tenant ID")
+	}
 	r := &Runtime{Bursar: options.Dependencies.Bursar, Recovery: options.Dependencies.Recovery,
-		projectionRepository: options.Dependencies.ProjectionRepository,
-		Maintenance:          options.Dependencies.Maintenance, OperatorMaintenance: options.Dependencies.OperatorMaintenance,
+
+		Maintenance: options.Dependencies.Maintenance, OperatorMaintenance: options.Dependencies.OperatorMaintenance,
 		Worker: options.Dependencies.Worker, tenantID: tenantID, tenantSlug: tenantSlug}
 	for _, component := range options.Dependencies.Components {
 		if component == nil {
@@ -406,6 +342,12 @@ func normalizeOptions(options *Options) (string, string, bursar.ProviderEnvironm
 	tenantID, tenantSlug, environment, err := normalizeIdentity(options)
 	if err != nil {
 		return "", "", "", err
+	}
+	if options.CreditsOptions.Analytics != nil || options.CreditsOptions.UsageStore != nil {
+		return "", "", "", errors.New("configure usage analytics and history through the runtime usage store")
+	}
+	if strings.TrimSpace(options.DatabaseURL) != "" && options.Pool != nil {
+		return "", "", "", errors.New("primary database URL and pool are mutually exclusive")
 	}
 	if strings.TrimSpace(options.DatabaseURL) == "" && options.Pool == nil {
 		return "", "", "", errors.New("primary database URL or pool is required")
@@ -464,10 +406,19 @@ func newMaintenance(store *bursar.PostgresStore, facade *bursar.Bursar) (*bursar
 	return bursar.NewBursarMaintenanceFromStore(store, expireGrace)
 }
 
-func prepareProjectionPorts(options Options, tenantID string) (bursar.UsageEventSink, bursar.BillingPayloadArchive, []runtimeComponent, error) {
+func prepareProjectionPorts(options Options, tenantID string) (UsageStore, bursar.BillingPayloadArchive, []runtimeComponent, error) {
 	usageSink := options.UsageSink
 	if usageSink != nil && options.ClickHouse != nil {
 		return nil, nil, nil, errors.New("usage sink and ClickHouse options are mutually exclusive")
+	}
+	if usageSink != nil {
+		id, err := uuid.Parse(strings.TrimSpace(usageSink.TenantID()))
+		if err != nil || id.String() != tenantID {
+			return nil, nil, nil, errors.New("usage store tenant ID must match runtime tenant ID")
+		}
+	}
+	if options.BillingArchive != nil && options.S3 != nil {
+		return nil, nil, nil, errors.New("billing archive and S3 options are mutually exclusive")
 	}
 	components := make([]runtimeComponent, 0, 2)
 	if options.ClickHouse != nil {
@@ -483,19 +434,11 @@ func prepareProjectionPorts(options Options, tenantID string) (bursar.UsageEvent
 		}
 		usageSink = store
 		components = append(components, runtimeComponent{component: store, owned: true})
-	} else if component, ok := usageSink.(bursar.RuntimeComponent); ok {
+	} else if component, ok := usageSink.(Component); ok {
 		components = append(components, runtimeComponent{component: component})
 	}
 
 	archive := options.BillingArchive
-	if archive != nil && options.S3 != nil {
-		for index := len(components) - 1; index >= 0; index-- {
-			if components[index].owned {
-				_ = components[index].component.Close(context.Background())
-			}
-		}
-		return nil, nil, nil, errors.New("billing archive and S3 options are mutually exclusive")
-	}
 	if options.S3 != nil {
 		archiveValue, err := s3.NewBillingArchive(*options.S3)
 		if err != nil {
@@ -508,29 +451,29 @@ func prepareProjectionPorts(options Options, tenantID string) (bursar.UsageEvent
 		}
 		archive = archiveValue
 		components = append(components, runtimeComponent{component: archiveValue, owned: true})
-	} else if component, ok := archive.(bursar.RuntimeComponent); ok {
+	} else if component, ok := archive.(Component); ok {
 		components = append(components, runtimeComponent{component: component})
 	}
 	return usageSink, archive, components, nil
 }
 
-func (r *Runtime) addProjectionWorker(options Options, recovery bursar.OutboxRecoveryStore, projectionRepository bursar.StorageProjectionRepository, usageSink bursar.UsageEventSink, archive bursar.BillingPayloadArchive) error {
-	if options.DisableOutbox || (usageSink == nil && archive == nil) {
+func (r *Runtime) addProjectionWorker(options Options, repository bursar.StorageProjectionRepository) error {
+	if options.DisableOutbox || (r.UsageSink == nil && r.BillingArchive == nil) {
 		return nil
 	}
-	if projectionRepository == nil || recovery == nil {
+	if repository == nil || r.Recovery == nil {
 		return errors.New("projection and recovery repositories are required when configuring the outbox")
 	}
 	handlers := make([]bursar.OutboxHandler, 0, 2)
-	if usageSink != nil {
-		handler, err := bursar.NewUsageChargeOutboxHandler(projectionRepository, usageSink)
+	if r.UsageSink != nil {
+		handler, err := bursar.NewUsageChargeOutboxHandler(repository, r.UsageSink)
 		if err != nil {
 			return fmt.Errorf("create usage outbox handler: %w", err)
 		}
 		handlers = append(handlers, handler)
 	}
-	if archive != nil {
-		handler, err := bursar.NewBillingPayloadOutboxHandler(projectionRepository, archive)
+	if r.BillingArchive != nil {
+		handler, err := bursar.NewBillingPayloadOutboxHandler(repository, r.BillingArchive)
 		if err != nil {
 			return fmt.Errorf("create billing outbox handler: %w", err)
 		}
@@ -540,7 +483,7 @@ func (r *Runtime) addProjectionWorker(options Options, recovery bursar.OutboxRec
 	if options.Outbox != nil {
 		workerOptions = *options.Outbox
 	}
-	worker, err := bursar.NewOutboxWorker(recovery, handlers, workerOptions)
+	worker, err := bursar.NewOutboxWorker(r.Recovery, handlers, workerOptions)
 	if err != nil {
 		return fmt.Errorf("create outbox worker: %w", err)
 	}
@@ -558,8 +501,8 @@ func (r *Runtime) Start(ctx context.Context, options ...StartOptions) error {
 	if ctx == nil {
 		return errors.New("runtime context is required")
 	}
-	r.startMu.Lock()
-	defer r.startMu.Unlock()
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -595,40 +538,27 @@ func (r *Runtime) Start(ctx context.Context, options ...StartOptions) error {
 			retry = *startOptions.Retry
 		}
 		if _, err := bursar.RetryBursarOperation(ctx, func(ctx context.Context) (struct{}, error) {
-			return struct{}{}, r.Bursar.LoadCatalog(ctx)
+			return struct{}{}, r.Bursar.Catalog.Load(ctx)
 		}, retry); err != nil {
 			return err
 		}
 	}
-	started := 0
 	for index, component := range r.components {
 		if err := component.component.Start(ctx); err != nil {
-			if component.owned {
-				_ = component.component.Close(context.Background())
-			}
 			for rollback := index - 1; rollback >= 0; rollback-- {
 				_ = r.components[rollback].component.Flush(ctx)
-				if r.components[rollback].owned {
-					_ = r.components[rollback].component.Close(context.Background())
-				}
 			}
+			// Close even the components whose Start was not reached. Their
+			// constructors can already own resources. Close must not repeat this.
+			cleanup := r.closeComponents(context.Background(), false)
 			r.mu.Lock()
+			err = errors.Join(err, cleanup)
 			r.startErr = err
 			r.mu.Unlock()
 			return err
 		}
-		started++
 	}
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		for rollback := started - 1; rollback >= 0; rollback-- {
-			if r.components[rollback].owned {
-				_ = r.components[rollback].component.Close(context.Background())
-			}
-		}
-		return errors.New("runtime closed during startup")
-	}
 	r.started = true
 	r.mu.Unlock()
 	return nil
@@ -663,8 +593,7 @@ func (r *Runtime) verifyTenantIdentity(ctx context.Context) error {
 
 // Health reports a local readiness snapshot. It never calls component health
 // checks or touches PostgreSQL, allowing probes to be used safely on hot paths.
-// The context parameter remains for source compatibility and is ignored.
-func (r *Runtime) Health(_ context.Context) RuntimeHealth {
+func (r *Runtime) Health() RuntimeHealth {
 	if r == nil {
 		return RuntimeHealth{Closed: true}
 	}
@@ -696,7 +625,7 @@ func (r *Runtime) State() RuntimeState {
 	if r.Worker != nil {
 		worker = r.Worker.Snapshot()
 	}
-	return RuntimeState{Started: started, Closed: closed, CatalogLoaded: loaded, Components: len(r.components), DependenciesOK: started && !closed, Worker: worker}
+	return RuntimeState{Started: started, Closed: closed, CatalogLoaded: loaded, Components: len(r.components), Worker: worker}
 }
 
 // CheckDependencies performs explicit active dependency checks. Unlike Health,
@@ -704,7 +633,7 @@ func (r *Runtime) State() RuntimeState {
 // health implementations.
 func (r *Runtime) CheckDependencies(ctx context.Context) Diagnostics {
 	checked := time.Now().UTC()
-	diagnostics := Diagnostics{CheckedAt: checked, Health: r.Health(ctx)}
+	diagnostics := Diagnostics{CheckedAt: checked, Health: r.Health()}
 	if r == nil {
 		diagnostics.Catalog = CatalogDependencyCheck{DependencyCheck: DependencyCheck{Name: "catalog", Error: "catalog is not configured", Status: DependencyError}}
 		diagnostics.Postgres = DependencyCheck{Name: "postgres", Error: "postgres is not configured", Status: DependencyUnsupported, Reason: "primary PostgreSQL store is not configured"}
@@ -715,18 +644,17 @@ func (r *Runtime) CheckDependencies(ctx context.Context) Diagnostics {
 	if diagnostics.State.Closed {
 		return r.skippedDiagnostics(diagnostics)
 	}
-	if r.PrimaryStore == nil {
-		diagnostics.Postgres = DependencyCheck{Name: "postgres", Status: DependencyUnsupported, Reason: "primary PostgreSQL store is not configured"}
-	} else {
-		start := time.Now()
-		_, err := r.PrimaryStore.GetActiveCatalog(ctx)
-		diagnostics.Postgres = dependencyCheck("postgres", start, err)
-	}
+	diagnostics.Postgres = DependencyCheck{Name: "postgres", Status: DependencyUnsupported, Reason: "primary PostgreSQL store is not configured"}
 	if r.Bursar == nil || r.Bursar.Catalog == nil {
 		diagnostics.Catalog = CatalogDependencyCheck{DependencyCheck: DependencyCheck{Name: "catalog", Error: "catalog is not configured", Status: DependencyError}, Loaded: diagnostics.State.CatalogLoaded}
 	} else {
 		start := time.Now()
 		revision, err := r.Bursar.Catalog.GetActive(ctx)
+		// A composed runtime reads the active catalog from its primary store.
+		// Use that same query for both checks so their results share a snapshot.
+		if r.PrimaryStore != nil {
+			diagnostics.Postgres = dependencyCheck("postgres", start, err)
+		}
 		catalogCheck := dependencyCheck("catalog", start, err)
 		diagnostics.Catalog = CatalogDependencyCheck{DependencyCheck: catalogCheck, Loaded: diagnostics.State.CatalogLoaded}
 		if revision != nil {
@@ -734,8 +662,7 @@ func (r *Runtime) CheckDependencies(ctx context.Context) Diagnostics {
 			diagnostics.Catalog.CurrentRevision = revision.Version
 		}
 	}
-	_, unavailable := r.Recovery.(unavailableRecovery)
-	if r.Recovery == nil || unavailable {
+	if r.Recovery == nil {
 		diagnostics.Outbox = OutboxDependencyCheck{DependencyCheck: DependencyCheck{Name: "outbox", Status: DependencyUnsupported, Reason: "the configured outbox store does not expose bounded status"}, Limit: 100}
 	} else {
 		start := time.Now()
@@ -749,7 +676,7 @@ func (r *Runtime) CheckDependencies(ctx context.Context) Diagnostics {
 	diagnostics.Components = make([]DependencyCheck, 0, len(r.components))
 	componentsReady := true
 	for index, component := range r.components {
-		checker, ok := component.component.(bursar.RuntimeHealthChecker)
+		checker, ok := component.component.(HealthChecker)
 		if !ok {
 			diagnostics.Components = append(diagnostics.Components, DependencyCheck{Name: fmt.Sprintf("component_%d", index), Status: DependencySkipped, Skipped: true, Reason: "component does not expose an active health check"})
 			continue
@@ -818,8 +745,8 @@ func (r *Runtime) Flush(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("runtime context is required")
 	}
-	r.startMu.Lock()
-	defer r.startMu.Unlock()
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
 	closed := r.closed
 	started := r.started
@@ -848,65 +775,48 @@ func (r *Runtime) Close(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("runtime context is required")
 	}
-	r.startMu.Lock()
-	defer r.startMu.Unlock()
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
-	if r.closeErr != nil {
-		err := r.closeErr
-		r.mu.Unlock()
-		return err
-	}
 	if r.closed {
 		r.mu.Unlock()
-		return nil
+		return r.closeErr
 	}
 	r.closed = true
-	components := append([]runtimeComponent(nil), r.components...)
 	started := r.started
-	bursarFacade := r.Bursar
-	ownsBursar := r.ownsBursar
-	operator := r.OperatorClient
-	tenantOperator := r.tenantOperator
 	r.mu.Unlock()
 	var failures []error
-	for index := len(components) - 1; index >= 0; index-- {
-		if started {
-			shouldFlush := true
-			if worker, ok := components[index].component.(*bursar.OutboxWorker); ok && worker.Snapshot().Lifecycle == bursar.OutboxWorkerStopped {
-				shouldFlush = false
-			}
-			if shouldFlush {
-				if err := components[index].component.Flush(ctx); err != nil {
-					failures = append(failures, err)
-				}
-			}
-		}
-		if components[index].owned {
-			if err := components[index].component.Close(ctx); err != nil {
-				failures = append(failures, err)
-			}
+	if r.startErr == nil {
+		failures = append(failures, r.closeComponents(ctx, started))
+	}
+	if r.ownsBursar {
+		if r.Bursar != nil {
+			failures = append(failures, r.Bursar.Close())
+		} else if r.PrimaryStore != nil {
+			failures = append(failures, r.PrimaryStore.Close())
 		}
 	}
-	if ownsBursar && bursarFacade != nil {
-		if err := bursarFacade.Close(); err != nil {
-			failures = append(failures, err)
+	if r.tenantOperator != nil {
+		failures = append(failures, r.tenantOperator.Close())
+	}
+	if r.OperatorClient != nil {
+		failures = append(failures, r.OperatorClient.Close())
+	}
+	r.closeErr = errors.Join(failures...)
+	return r.closeErr
+}
+
+func (r *Runtime) closeComponents(ctx context.Context, flush bool) error {
+	var failures []error
+	for i := len(r.components) - 1; i >= 0; i-- {
+		c := r.components[i]
+		worker, ok := c.component.(*bursar.OutboxWorker)
+		if flush && (!ok || worker.Snapshot().Lifecycle != bursar.OutboxWorkerStopped) {
+			failures = append(failures, c.component.Flush(ctx))
+		}
+		if c.owned {
+			failures = append(failures, c.component.Close(ctx))
 		}
 	}
-	if tenantOperator != nil {
-		if err := tenantOperator.Close(); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	if operator != nil {
-		if err := operator.Close(); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	err := errors.Join(failures...)
-	if err != nil {
-		r.mu.Lock()
-		r.closeErr = err
-		r.mu.Unlock()
-	}
-	return err
+	return errors.Join(failures...)
 }

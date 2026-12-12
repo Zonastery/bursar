@@ -47,9 +47,13 @@ describe("Bursar facade", () => {
   it("owns one credit service and exposes catalog operations", async () => {
     const active = { version: 3 };
     const getActiveCatalog = vi.fn().mockResolvedValue(active);
+    const getCatalogHistory = vi.fn().mockResolvedValue([active]);
+    const getCatalogRevision = vi.fn().mockResolvedValue(active);
     const applyDuePlanChanges = vi.fn().mockResolvedValue(2);
     const creditStore = testCreditStore({
       getActiveCatalog,
+      getCatalogHistory,
+      getCatalogRevision,
       applyDuePlanChanges,
     });
     const bursar = new Bursar({ creditStore });
@@ -57,6 +61,9 @@ describe("Bursar facade", () => {
     expect(bursar.billing).toBeNull();
     expect(bursar.catalog).toBeDefined();
     await expect(bursar.catalog.getActive()).resolves.toBe(active);
+    await expect(bursar.catalog.getHistory()).resolves.toEqual([active]);
+    await expect(bursar.catalog.getRevision(3)).resolves.toBe(active);
+    expect(getCatalogRevision).toHaveBeenCalledExactlyOnceWith(3);
     await expect(bursar.catalog.applyDueChanges(25)).resolves.toBe(2);
     expect(applyDuePlanChanges).toHaveBeenCalledWith(25);
   });
@@ -197,6 +204,10 @@ describe("Bursar facade", () => {
     const otherId = "00000000-0000-0000-0000-00000000000b";
     const creditStore = new PostgresStore({ ...options, tenantId });
     const otherStore = new PostgresBillingStore({ ...options, tenantId: otherId });
+    const otherUsage = new PostgresStore({ ...options, tenantId: otherId });
+    for (const creditsOptions of [{ analytics: otherUsage }, { usageStore: otherUsage }]) {
+      expect(() => new Bursar({ creditStore, creditsOptions })).toThrow(/tenant IDs must match/);
+    }
     expect(() => new Bursar({ creditStore, billingStore: otherStore })).toThrow(
       /tenant IDs must match/,
     );

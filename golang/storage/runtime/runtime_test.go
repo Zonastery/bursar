@@ -103,10 +103,10 @@ func (c *blockedFlushComponent) Close(context.Context) error {
 
 func (*blockedFlushComponent) Health(context.Context) error { return nil }
 
-func TestNewBursarRuntimeRejectsInvalidTenantAndConnections(t *testing.T) {
+func TestNewRejectsInvalidTenantAndConnections(t *testing.T) {
 	t.Parallel()
 
-	_, err := NewBursarRuntime(context.Background(), Options{
+	_, err := New(context.Background(), Options{
 		TenantID:            "not-a-uuid",
 		DatabaseURL:         "postgres://primary",
 		OperatorDatabaseURL: "postgres://operator",
@@ -115,7 +115,7 @@ func TestNewBursarRuntimeRejectsInvalidTenantAndConnections(t *testing.T) {
 		t.Fatal("expected invalid tenant ID error")
 	}
 
-	_, err = NewBursarRuntime(context.Background(), Options{
+	_, err = New(context.Background(), Options{
 		TenantID:            "00000000-0000-0000-0000-000000000001",
 		TenantSlug:          "bad slug",
 		DatabaseURL:         "postgres://primary",
@@ -125,7 +125,7 @@ func TestNewBursarRuntimeRejectsInvalidTenantAndConnections(t *testing.T) {
 		t.Fatal("expected invalid tenant slug error")
 	}
 
-	_, err = NewBursarRuntime(context.Background(), Options{
+	_, err = New(context.Background(), Options{
 		TenantID:            "00000000-0000-0000-0000-000000000001",
 		DatabaseURL:         "postgres://same",
 		OperatorDatabaseURL: "postgres://same",
@@ -192,7 +192,7 @@ func TestRuntimeTenantSlugPostgres(t *testing.T) {
 		{"operator unavailable", id, slug, operatorPool, "verify operator tenant slug"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime, err := NewBursarRuntime(ctx, Options{
+			runtime, err := New(ctx, Options{
 				TenantID: tc.tenantID, TenantSlug: tc.slug, ProviderEnvironment: bursar.ProviderEnvironmentTest,
 				DatabaseURL: dsn, OperatorPool: tc.pool,
 			})
@@ -225,7 +225,7 @@ func TestTenantOnlyRuntimePostgres(t *testing.T) {
 	if tenantID == "" {
 		t.Fatal("BURSAR_TENANT_ID is required")
 	}
-	runtime, err := NewBursarRuntime(context.Background(), Options{
+	runtime, err := New(context.Background(), Options{
 		TenantID: tenantID, DatabaseURL: dsn, ProviderEnvironment: bursar.ProviderEnvironmentTest,
 	})
 	if err != nil {
@@ -243,7 +243,7 @@ func TestTenantOnlyRuntimePostgres(t *testing.T) {
 	if !diagnostics.Postgres.OK || diagnostics.Outbox.Status != DependencyUnsupported || runtime.OperatorClient != nil {
 		t.Fatalf("tenant-only diagnostics = %#v", diagnostics)
 	}
-	if _, err := runtime.Recovery.Stats(context.Background()); err == nil {
+	if runtime.Recovery != nil {
 		t.Fatal("outbox recovery unexpectedly available")
 	}
 	if result := runtime.OperatorMaintenance.RunOnce(context.Background(), bursar.OperatorMaintenanceRunOptions{}); result.Error == nil {
@@ -255,12 +255,12 @@ func TestDependencyRuntimeLifecycleAndOwnership(t *testing.T) {
 	t.Parallel()
 
 	component := &componentStub{}
-	runtime, err := NewBursarRuntime(context.Background(), Options{Dependencies: &Dependencies{
+	runtime, err := New(context.Background(), Options{Dependencies: &Dependencies{
 		Bursar:     &bursar.Bursar{},
-		Components: []bursar.RuntimeComponent{component},
+		Components: []Component{component},
 	}, TenantID: "00000000-0000-0000-0000-000000000001"})
 	if err != nil {
-		t.Fatalf("NewBursarRuntime() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
 	loadCatalog := false
 	if err := runtime.Start(context.Background(), StartOptions{LoadCatalog: &loadCatalog}); err != nil {
@@ -422,12 +422,12 @@ func TestDependencyRuntimeHealthReportsComponentFailure(t *testing.T) {
 	t.Parallel()
 
 	component := &componentStub{health: errors.New("projection unavailable")}
-	runtime, err := NewBursarRuntime(context.Background(), Options{Dependencies: &Dependencies{
+	runtime, err := New(context.Background(), Options{Dependencies: &Dependencies{
 		Bursar:     &bursar.Bursar{},
-		Components: []bursar.RuntimeComponent{component},
+		Components: []Component{component},
 	}, TenantID: "00000000-0000-0000-0000-000000000001"})
 	if err != nil {
-		t.Fatalf("NewBursarRuntime() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
 	diagnostics := runtime.CheckDependencies(context.Background())
 	if len(diagnostics.Components) != 1 || diagnostics.Components[0].OK {
@@ -442,14 +442,14 @@ func TestRuntimeHealthRequiresSuccessfulStart(t *testing.T) {
 	t.Parallel()
 
 	component := &componentStub{}
-	runtime, err := NewBursarRuntime(context.Background(), Options{Dependencies: &Dependencies{
+	runtime, err := New(context.Background(), Options{Dependencies: &Dependencies{
 		Bursar:     &bursar.Bursar{},
-		Components: []bursar.RuntimeComponent{component},
+		Components: []Component{component},
 	}, TenantID: "00000000-0000-0000-0000-000000000001"})
 	if err != nil {
-		t.Fatalf("NewBursarRuntime() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-	if health := runtime.Health(context.Background()); health.Ready || health.FinancialReady || health.ProjectionReady || health.Degraded {
+	if health := runtime.Health(); health.Ready || health.FinancialReady || health.ProjectionReady || health.Degraded {
 		t.Fatalf("health before Start() = %#v", health)
 	}
 	if err := runtime.Close(context.Background()); err != nil {
@@ -458,7 +458,7 @@ func TestRuntimeHealthRequiresSuccessfulStart(t *testing.T) {
 	if component.flushes != 0 || component.closes != 0 {
 		t.Fatalf("unstarted caller component flushes/closes = %d/%d, want 0/0", component.flushes, component.closes)
 	}
-	if health := runtime.Health(context.Background()); !health.Closed || health.ProjectionReady {
+	if health := runtime.Health(); !health.Closed || health.ProjectionReady {
 		t.Fatalf("health after Close() = %#v", health)
 	}
 }
@@ -467,7 +467,7 @@ func TestNilRuntimeHealthAndDiagnosticsAreSafe(t *testing.T) {
 	t.Parallel()
 
 	var runtime *Runtime
-	if health := runtime.Health(context.Background()); !health.Closed || health.Ready {
+	if health := runtime.Health(); !health.Closed || health.Ready {
 		t.Fatalf("nil runtime health = %#v", health)
 	}
 	diagnostics := runtime.CheckDependencies(context.Background())
@@ -494,11 +494,11 @@ func TestDependencyRuntimeBorrowsFacade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCreditsService() error = %v", err)
 	}
-	runtime, err := NewBursarRuntime(context.Background(), Options{Dependencies: &Dependencies{
+	runtime, err := New(context.Background(), Options{Dependencies: &Dependencies{
 		Bursar: &bursar.Bursar{Credits: credits, Catalog: credits.Catalog()},
 	}, TenantID: "00000000-0000-0000-0000-000000000001"})
 	if err != nil {
-		t.Fatalf("NewBursarRuntime() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
 	if err := runtime.Close(context.Background()); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -513,12 +513,12 @@ func TestDependencyRuntimeDoesNotRestartAfterPartialStartupFailure(t *testing.T)
 
 	first := &componentStub{}
 	second := &componentStub{startErr: errors.New("start failed")}
-	runtime, err := NewBursarRuntime(context.Background(), Options{Dependencies: &Dependencies{
+	runtime, err := New(context.Background(), Options{Dependencies: &Dependencies{
 		Bursar:     &bursar.Bursar{},
-		Components: []bursar.RuntimeComponent{first, second},
+		Components: []Component{first, second},
 	}, TenantID: "00000000-0000-0000-0000-000000000001"})
 	if err != nil {
-		t.Fatalf("NewBursarRuntime() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
 	loadCatalog := false
 	if err := runtime.Start(context.Background(), StartOptions{LoadCatalog: &loadCatalog}); err == nil {

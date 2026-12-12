@@ -38,6 +38,14 @@ bursar = Bursar(credit_store=store)
 Apply the database schema with `bursar migrate` before constructing a store —
 the package never runs migrations from the store itself.
 
+## Catalog
+
+Use `bursar.catalog.load()` to force a reload. `refresh()` only reads when
+pricing is missing, expired or invalidated. A zero `catalog_cache_ttl_ms`
+disables time-based expiry. `get_history()` lists revision summaries and
+`get_revision(version)` retrieves one document. After a successful `activate()`
+or `publish_and_activate()`, the next unpinned quote reloads pricing.
+
 ## Errors, deadlines, and retries
 
 All Bursar-classified failures extend `BursarError` and expose stable `code`,

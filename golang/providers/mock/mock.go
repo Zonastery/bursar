@@ -56,9 +56,11 @@ type Provider struct {
 var _ bursar.PaymentProvider = (*Provider)(nil)
 var _ bursar.CheckoutStatusProvider = (*Provider)(nil)
 var _ bursar.CustomerPortalProvider = (*Provider)(nil)
-var _ bursar.PaymentMethodPortalProvider = (*Provider)(nil)
+var _ bursar.PaymentMethodSetupProvider = (*Provider)(nil)
+var _ bursar.UpdatePaymentMethodProvider = (*Provider)(nil)
 var _ bursar.CustomerProvider = (*Provider)(nil)
-var _ bursar.SubscriptionProvider = (*Provider)(nil)
+var _ bursar.SubscriptionCancellationProvider = (*Provider)(nil)
+var _ bursar.SubscriptionReactivationProvider = (*Provider)(nil)
 var _ bursar.InvoiceProvider = (*Provider)(nil)
 var _ bursar.PaymentMethodsProvider = (*Provider)(nil)
 var _ bursar.SavedPaymentPreviewProvider = (*Provider)(nil)
@@ -351,12 +353,6 @@ func (p *Provider) QueueEvent(event bursar.BillingEvent) error {
 	if event.Provider == "" {
 		event.Provider = p.name
 	}
-	if event.EventID == "" {
-		event.EventID = event.ID
-	}
-	if event.ID == "" {
-		event.ID = event.EventID
-	}
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = p.now().UTC()
 	}
@@ -364,7 +360,7 @@ func (p *Provider) QueueEvent(event bursar.BillingEvent) error {
 		return err
 	}
 	p.mu.Lock()
-	p.events[event.ID] = event
+	p.events[event.EventID] = event
 	p.mu.Unlock()
 	return nil
 }
@@ -439,5 +435,5 @@ func (p *Provider) HandleWebhook(_ context.Context, request bursar.WebhookReques
 	if !exists {
 		return bursar.WebhookResult{}, bursar.NewError("mock billing event not found", bursar.ErrorOptions{Code: bursar.ErrorCodeCommerceResourceNotFound, Category: bursar.ErrorCategoryNotFound})
 	}
-	return bursar.WebhookResult{Received: true, Provider: p.name, EventID: event.ID, EventType: string(event.Type), Event: &event}, nil
+	return bursar.WebhookResult{Received: true, Provider: p.name, EventID: event.EventID, EventType: string(event.Type), Event: &event}, nil
 }

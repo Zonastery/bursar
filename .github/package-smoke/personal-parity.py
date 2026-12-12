@@ -19,9 +19,6 @@ with PostgresStore(
     provider_environment="test",
 ) as store:
     service = CreditsService(store=store)
-    service.add_credits(
-        user, Decimal(10), entry_type="purchase", idempotency_key="personal:fund"
-    )
     commands = {
         "python": [
             sys.executable,
@@ -39,6 +36,13 @@ with PostgresStore(
             env=dict(env, PARITY_PHASE=phase, EXPECT_REPLAY="1" if replay else "0"),
         )
 
+    call("python", "fund")
+    for language in ("javascript", "go"):
+        call(language, "fund", True)
+    for language in commands:
+        call(language, "fund_conflict")
+        call(language, "overdraw")
+    assert service.get_balance(user).balance == Decimal(10)
     call("python", "debit")
     for language in ("javascript", "go"):
         call(language, "debit", True)

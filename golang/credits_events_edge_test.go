@@ -22,7 +22,7 @@ func TestCreditsQuotaEventsAndLowBalanceStateRemainFailureIsolated(t *testing.T)
 	emitter.On(CreditEventQuotaBlocked, func(_ context.Context, event CreditEvent) { emitted = append(emitted, event.Type) })
 	service, err := NewCreditsService(store, CreditsServiceOptions{
 		EventSink: emitter,
-		LowBalanceConfig: &LowBalanceConfig{
+		LowBalance: LowBalanceConfig{
 			Thresholds: []Amount{MustAmount("5"), MustAmount("10")},
 		},
 	})
@@ -92,7 +92,7 @@ func TestTeamAndRevocationLowBalanceCrossings(t *testing.T) {
 	var events []CreditEvent
 	emitter := NewCreditEventEmitter()
 	emitter.On(CreditEventLowBalance, func(_ context.Context, event CreditEvent) { events = append(events, event) })
-	service, err := NewCreditsService(store, CreditsServiceOptions{EventSink: emitter, LowBalance: []Amount{MustAmount("5")}})
+	service, err := NewCreditsService(store, CreditsServiceOptions{EventSink: emitter, LowBalance: LowBalanceConfig{Thresholds: []Amount{MustAmount("5")}}})
 	if err != nil {
 		t.Fatal(err)
 	}

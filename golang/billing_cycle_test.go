@@ -38,14 +38,14 @@ func TestBillingClaimCancellationPresence(t *testing.T) {
 		present   bool
 	}{
 		{"invoice reference", BillingEventInvoiceCreated, BillingSubscription{}, false},
-		{"explicit false", BillingEventInvoiceCreated, BillingSubscription{CancelAtPeriodEndPresent: true}, true},
-		{"true", BillingEventInvoiceCreated, BillingSubscription{CancelAtPeriodEnd: true}, true},
+		{"explicit false", BillingEventInvoiceCreated, BillingSubscription{CancelAtPeriodEnd: new(false)}, true},
+		{"true", BillingEventInvoiceCreated, BillingSubscription{CancelAtPeriodEnd: new(true)}, true},
 		{"reactivation", BillingEventSubscriptionCancellationUnscheduled, BillingSubscription{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			event := BillingEvent{Type: tc.eventType, Subscription: &tc.sub}
 			subscription := billingEventClaimEnvelope(event)["subscription"].(map[string]any)
-			if got, present := subscription["cancelAtPeriodEnd"]; present != tc.present || (present && got != tc.sub.CancelAtPeriodEnd) {
+			if got, present := subscription["cancelAtPeriodEnd"]; present != tc.present || (present && got != (tc.sub.CancelAtPeriodEnd != nil && *tc.sub.CancelAtPeriodEnd)) {
 				t.Fatalf("cancelAtPeriodEnd = %v, present=%v", got, present)
 			}
 		})

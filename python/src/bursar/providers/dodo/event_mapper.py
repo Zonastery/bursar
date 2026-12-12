@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from bursar.billing.contracts import BillingEventSink
 from bursar.billing.types import (
     BillingCustomerInfo,
     BillingDisputeInfo,
@@ -17,7 +18,6 @@ from bursar.billing.types import (
     BillingSubscriptionStatus,
     ProviderRef,
 )
-from bursar.bursar import BillingEventSink
 from bursar.providers._shared import (
     call_billing_event_sink,
     optional_provider_boolean,

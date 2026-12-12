@@ -68,7 +68,7 @@ func TestPostgresSDKIntegration(t *testing.T) {
 		if active == nil || active.Version < 1 {
 			t.Fatalf("active catalog = %+v, want a positive revision", active)
 		}
-		if err := sdk.LoadCatalog(ctx); err != nil {
+		if err := sdk.Catalog.Load(ctx); err != nil {
 			t.Fatalf("load catalog: %v", err)
 		}
 		if !sdk.Catalog.IsLoaded() {
@@ -344,7 +344,7 @@ func TestPostgresSDKIntegration(t *testing.T) {
 			t.Fatalf("construct secondary Bursar facade: %v", err)
 		}
 		defer secondarySDK.Close()
-		if err := secondarySDK.LoadCatalog(ctx); err != nil {
+		if err := secondarySDK.Catalog.Load(ctx); err != nil {
 			t.Fatalf("load secondary catalog: %v", err)
 		}
 

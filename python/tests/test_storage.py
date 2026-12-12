@@ -609,7 +609,7 @@ def test_runtime_retries_a_catalog_that_has_not_been_published_yet() -> None:
         )
     )
     load_catalog = Mock(side_effect=[CatalogNotLoadedError("catalog pending"), None])
-    runtime.bursar.load_catalog = load_catalog
+    runtime.bursar.catalog.load = load_catalog
 
     runtime.start(
         BursarRuntimeStartOptions(
@@ -634,11 +634,11 @@ def test_runtime_loads_catalog_by_default() -> None:
             provider_environment="test",
         )
     )
-    runtime.bursar.load_catalog = Mock()
+    runtime.bursar.catalog.load = Mock()
 
     runtime.start()
 
-    runtime.bursar.load_catalog.assert_called_once_with()
+    runtime.bursar.catalog.load.assert_called_once_with()
     runtime.close()
 
 

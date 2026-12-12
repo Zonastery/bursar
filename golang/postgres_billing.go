@@ -22,30 +22,22 @@ var (
 // ClaimBillingEvent atomically claims a verified provider event. The database
 // fingerprints provider, event ID, type, and envelope so retries are safe and
 // conflicting redeliveries are never acknowledged as duplicates.
-func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEvent, envelope map[string]any) (result BillingEventClaim, err error) {
+func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEvent) (result BillingEventClaim, err error) {
 	if s == nil || s.client == nil {
 		return result, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
 	}
 	if err := event.Validate(); err != nil {
 		return result, NewError("invalid billing event", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
-	// Claim envelopes are part of the provider-event idempotency fingerprint.
-	// Start from the same canonical document used by the Python and JavaScript
-	// services, then allow a caller to add provider-neutral diagnostic fields.
-	// Go struct aliases and raw provider payloads must not affect the hash.
-	payload := billingEventClaimEnvelope(event)
-	for key, value := range envelope {
-		payload[key] = value
-	}
-	eventID := event.canonicalEventID()
-	encoded, err := json.Marshal(payload)
+	// Exactly one canonical document determines the replay fingerprint.
+	encoded, err := json.Marshal(billingEventClaimEnvelope(event))
 	if err != nil {
 		return result, NewError("serialize billing event envelope", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
 		// json.RawMessage keeps pgx on the JSON/JSONB codec path. A bare []byte
 		// is encoded as bytea and cannot resolve this SQL RPC overload.
-		rows, callErr := tx.Call(ctx, "claim_billing_event", event.Provider, eventID, string(event.Type), json.RawMessage(encoded))
+		rows, callErr := tx.Call(ctx, "claim_billing_event", event.Provider, event.EventID, string(event.Type), json.RawMessage(encoded))
 		if callErr != nil {
 			return callErr
 		}
@@ -173,8 +165,8 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 	if event.Subscription != nil && strings.TrimSpace(event.Subscription.AccountID) != "" {
 		return strings.TrimSpace(event.Subscription.AccountID), nil
 	}
-	if event.Customer != nil && event.Customer.canonicalProviderCustomerID() != "" {
-		customer, err := s.GetBillingCustomerByProvider(ctx, event.Provider, event.Customer.canonicalProviderCustomerID())
+	if event.Customer != nil && event.Customer.ProviderCustomerID != "" {
+		customer, err := s.GetBillingCustomerByProvider(ctx, event.Provider, event.Customer.ProviderCustomerID)
 		if err != nil {
 			return "", err
 		}
@@ -182,8 +174,8 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 			return customer.AccountID, nil
 		}
 	}
-	if event.Subscription != nil && event.Subscription.canonicalProviderSubscriptionID() != "" {
-		subscription, err := s.GetBillingSubscriptionByProvider(ctx, event.Provider, event.Subscription.canonicalProviderSubscriptionID())
+	if event.Subscription != nil && event.Subscription.ProviderSubscriptionID != "" {
+		subscription, err := s.GetBillingSubscriptionByProvider(ctx, event.Provider, event.Subscription.ProviderSubscriptionID)
 		if err != nil {
 			return "", err
 		}
@@ -193,11 +185,11 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 	}
 	providerPaymentID := ""
 	if event.Payment != nil {
-		providerPaymentID = event.Payment.canonicalProviderPaymentID()
+		providerPaymentID = event.Payment.ProviderPaymentID
 	} else if event.Refund != nil {
-		providerPaymentID = event.Refund.canonicalProviderPaymentID()
+		providerPaymentID = event.Refund.ProviderPaymentID
 	} else if event.Dispute != nil {
-		providerPaymentID = event.Dispute.canonicalProviderPaymentID()
+		providerPaymentID = event.Dispute.ProviderPaymentID
 	}
 	if providerPaymentID != "" {
 		payment, err := s.GetBillingPaymentByProvider(ctx, event.Provider, providerPaymentID)

@@ -1125,17 +1125,17 @@ func commerceStateInvoiceFromRow(row map[string]any, operation string) (*Billing
 		return nil, err
 	}
 	return &BillingInvoice{
-		ID:              providerInvoiceID,
-		Provider:        provider,
-		AccountID:       accountID,
-		SubscriptionID:  optionalRowText(row, "subscription_id"),
-		Status:          status,
-		Currency:        currency,
-		AmountPaidMinor: amountPaid,
-		AmountDueMinor:  amountDue,
-		PeriodStart:     periodStart,
-		PeriodEnd:       periodEnd,
-		Metadata:        metadata,
+		ProviderInvoiceID: providerInvoiceID,
+		Provider:          provider,
+		AccountID:         accountID,
+		SubscriptionID:    optionalRowText(row, "subscription_id"),
+		Status:            status,
+		Currency:          currency,
+		AmountPaidMinor:   amountPaid,
+		AmountDueMinor:    amountDue,
+		PeriodStart:       periodStart,
+		PeriodEnd:         periodEnd,
+		Metadata:          metadata,
 	}, nil
 }
 

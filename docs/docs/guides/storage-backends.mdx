@@ -176,7 +176,7 @@ pools:
   <TabItem value="python" label="Python">
 
 ```python
-from bursar.storage import BursarRuntimeOptions, BursarRuntimeStartOptions, create_bursar_runtime
+from bursar.storage import BursarRuntimeOptions, create_bursar_runtime
 
 runtime = create_bursar_runtime(
     BursarRuntimeOptions(
@@ -189,7 +189,7 @@ runtime = create_bursar_runtime(
         outbox=outbox_options,
     )
 )
-runtime.start(BursarRuntimeStartOptions(load_catalog=True))
+runtime.start()
 ```
 
   </TabItem>
@@ -207,18 +207,19 @@ const runtime = await createBursarRuntime({
   s3: s3Options,
   outbox: outboxOptions,
 });
-await runtime.start({ loadCatalog: true });
+await runtime.start();
 ```
 
   </TabItem>
 </Tabs>
 
-The runtime exposes the composed `bursar` facade plus the underlying
-`creditStore` and `billingStore`. SDK runtimes claim outbox events through
-the tenant-filtered overload, so one runtime can never take another tenant's
-work. When ClickHouse is configured, analytics and usage-history methods route
-to ClickHouse; when S3 is configured, billing envelopes route to S3. Without
-either adapter, the runtime uses PostgreSQL for those methods and payloads.
+Use `runtime.bursar` for application calls. The runtime claims events with
+`claim_tenant_outbox_events`. With ClickHouse enabled, analytics and usage
+history read from the same tenant-bound store that receives usage events.
+Custom usage adapters must expose the runtime tenant ID and implement writes,
+analytics, and receipt history. S3 handles billing envelopes when configured.
+PostgreSQL handles each workload that has no external adapter.
+
 On startup, the built-in ClickHouse adapter performs a non-mutating schema
 compatibility check before the outbox worker starts, including after optional
 SDK-owned table creation.

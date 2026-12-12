@@ -14,7 +14,7 @@ with PostgresStore(
     provider_environment="test",
 ) as store:
     sdk = Bursar(credit_store=store)
-    sdk.load_catalog()
+    sdk.catalog.load()
     phase = os.environ["PARITY_PHASE"]
     metrics = UsageMetrics(
         operation="completion_alternate"

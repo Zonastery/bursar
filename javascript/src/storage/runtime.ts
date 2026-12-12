@@ -74,9 +74,7 @@ export interface BursarRuntimeOptions {
    */
   tenantSlug?: string;
   s3?: BillingPayloadArchive | S3BillingArchiveOptions;
-  clickhouse?:
-    | (UsageEventSink & UsageAnalyticsStore & UsageChargeStore)
-    | ClickHouseUsageStoreOptions;
+  clickhouse?: RuntimeUsageStore | ClickHouseUsageStoreOptions;
   /**
    * Background delivery configuration. Set false only when another process
    * consumes Bursar's outbox.
@@ -192,7 +190,7 @@ export class BursarRuntime {
   readonly billingStore: PostgresBillingStore;
   readonly maintenance: BursarMaintenance;
   readonly worker: OutboxWorker | null;
-  readonly clickhouse: RuntimeClickhouseHistoryStore | null;
+  readonly clickhouse: RuntimeUsageStore | null;
   readonly s3: BillingPayloadArchive | null;
 
   private readonly pool: PostgresPool;
@@ -315,22 +313,7 @@ export class BursarRuntime {
     ) {
       throw new TypeError("BursarRuntime owns commerceOptions.tenantId and providerEnvironment");
     }
-    if (
-      options.clickhouse &&
-      !("writeUsage" in options.clickhouse) &&
-      normalizeTenantId(options.clickhouse.tenantId) !== this.tenantId
-    ) {
-      throw new TypeError("ClickHouse tenantId must match runtime tenantId");
-    }
-    const clickhouse = options.clickhouse
-      ? "writeUsage" in options.clickhouse
-        ? options.clickhouse
-        : new ClickHouseUsageStore({ ...options.clickhouse, tenantId: this.tenantId })
-      : null;
-    if (clickhouse && !supportsUsageHistory(clickhouse)) {
-      throw new TypeError("ClickHouse usage store must support listUsageCharges");
-    }
-    this.clickhouse = clickhouse;
+    this.clickhouse = resolveUsageStore(options.clickhouse, this.tenantId);
     this.usageBatcher = this.clickhouse ? new UsageWriteBatcher(this.clickhouse) : null;
     this.s3 = options.s3
       ? "archive" in options.s3
@@ -360,30 +343,7 @@ export class BursarRuntime {
         }
       : undefined;
     const usage = this.clickhouse;
-    const guardedAnalytics: UsageAnalyticsStore | undefined = usage
-      ? {
-          spendByUser: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.spendByUser(start, end)),
-          spendByModel: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.spendByModel(start, end)),
-          topUsers: (limit, start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () =>
-              usage.topUsers(limit, start, end),
-            ),
-          dailySpend: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.dailySpend(start, end)),
-          aggregateStats: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.aggregateStats(start, end)),
-        }
-      : undefined;
-    const guardedHistory: UsageChargeStore | undefined = usage
-      ? {
-          listUsageCharges: (userId, options) =>
-            this.creditStore.withUsageBackend("clickhouse", () =>
-              usage.listUsageCharges(userId, options),
-            ),
-        }
-      : undefined;
+    const guarded = usage ? guardUsageReads(this.creditStore, usage) : undefined;
     this.bursar = new Bursar({
       ...bursarOptions,
       commerceOptions,
@@ -391,8 +351,8 @@ export class BursarRuntime {
       billingStore: this.billingStore,
       creditsOptions: {
         ...(bursarOptions.creditsOptions ?? {}),
-        analytics: guardedAnalytics,
-        usageStore: guardedHistory,
+        analytics: guarded,
+        usageStore: guarded,
       },
     });
 
@@ -502,7 +462,7 @@ export class BursarRuntime {
         startOptions.shouldRetry ??
         ((cause: unknown) =>
           cause instanceof CatalogNotLoadedError || isRetryableBursarError(cause));
-      await retryBursarOperation(() => this.bursar.loadCatalog(), {
+      await retryBursarOperation(() => this.bursar.catalog.load(), {
         maxAttempts: startOptions.maxAttempts,
         baseDelayMs: startOptions.retryDelayMs,
         maxDelayMs: 5_000,
@@ -712,13 +672,51 @@ function createOwnedPool(
   return new pg.Pool(postgresPoolConfig(connectionString, options)) as PostgresPool;
 }
 
-type RuntimeClickhouseStore = UsageEventSink & UsageAnalyticsStore;
-type RuntimeClickhouseHistoryStore = RuntimeClickhouseStore & UsageChargeStore;
+type RuntimeUsageStore = UsageEventSink &
+  UsageAnalyticsStore &
+  UsageChargeStore & {
+    readonly tenantId: string;
+  };
 
-function supportsUsageHistory(
-  value: RuntimeClickhouseStore,
-): value is RuntimeClickhouseHistoryStore {
-  return z.object({ listUsageCharges: z.function() }).safeParse(value).success;
+const usageStoreSchema = z.object({
+  writeUsage: z.function(),
+  listUsageCharges: z.function(),
+  spendByUser: z.function(),
+  spendByModel: z.function(),
+  topUsers: z.function(),
+  dailySpend: z.function(),
+  aggregateStats: z.function(),
+});
+
+function resolveUsageStore(
+  options: BursarRuntimeOptions["clickhouse"],
+  tenantId: string,
+): RuntimeUsageStore | null {
+  if (!options) return null;
+  if ("writeUsage" in options && !usageStoreSchema.safeParse(options).success) {
+    throw new TypeError(
+      "ClickHouse usage store must support writeUsage, analytics and listUsageCharges",
+    );
+  }
+  if (normalizeTenantId(options.tenantId) !== tenantId) {
+    throw new TypeError("ClickHouse tenantId must match runtime tenantId");
+  }
+  return "writeUsage" in options ? options : new ClickHouseUsageStore(options);
+}
+
+function guardUsageReads(
+  store: PostgresStore,
+  usage: RuntimeUsageStore,
+): UsageAnalyticsStore & UsageChargeStore {
+  const guard = <T>(read: () => Promise<T>) => store.withUsageBackend("clickhouse", read);
+  return {
+    spendByUser: (...args) => guard(() => usage.spendByUser(...args)),
+    spendByModel: (...args) => guard(() => usage.spendByModel(...args)),
+    topUsers: (...args) => guard(() => usage.topUsers(...args)),
+    dailySpend: (...args) => guard(() => usage.dailySpend(...args)),
+    aggregateStats: (...args) => guard(() => usage.aggregateStats(...args)),
+    listUsageCharges: (...args) => guard(() => usage.listUsageCharges(...args)),
+  };
 }
 
 function normalizeTenantSlug(value: string): string {

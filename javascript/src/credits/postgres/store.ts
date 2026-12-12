@@ -1,3 +1,4 @@
+import { callerMetadata } from "../rated-wire.js";
 import { PricingDecimal } from "../../pricing-decimal.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
@@ -5,6 +6,8 @@ import { z } from "zod";
 import {
   CatalogNotLoadedError,
   ConfigError,
+  IdempotencyConflictError,
+  InsufficientCreditsError,
   StaleQuoteError,
   StoreClosedError,
   StoreError,
@@ -446,10 +449,8 @@ export class PostgresStore extends CreditStore {
     options: AddCreditsOptions,
   ): Promise<AddCreditsResult> {
     const stableKey = requireStableKey(options?.idempotencyKey);
-    const meta: CreditMetadata = { ...(options?.metadata ?? {}) };
-    if (options?.expiresAt) {
-      meta.expires_at = options.expiresAt.toISOString();
-    }
+    const metadata = JSON.stringify(callerMetadata(options.metadata));
+    const expiresAt = options.expiresAt?.toISOString() ?? null;
     return this.postgres.withTransaction(async (query) => {
       const repository = new BalanceRepository((name, params) =>
         this.callproc(name, params, query),
@@ -458,12 +459,20 @@ export class PostgresStore extends CreditStore {
         userId,
         decParam(amount),
         options?.type ?? "adjustment",
-        JSON.stringify(meta),
-        options?.expiresAt?.toISOString() ?? null,
+        metadata,
+        expiresAt,
         options?.bucket ?? null,
         stableKey,
       );
       if (row.error !== null) {
+        if (row.error === "idempotency_conflict") {
+          throw new IdempotencyConflictError(
+            "Idempotency key conflicts with a prior credit posting",
+          );
+        }
+        if (row.error === "insufficient_credits") {
+          throw new InsufficientCreditsError("Insufficient credits for this debit");
+        }
         throw new StoreError(`post_credit: ${row.error}`);
       }
       return {
@@ -922,7 +931,7 @@ export class PostgresStore extends CreditStore {
       options?.amount != null ? decParam(new PricingDecimal(options.amount)) : null,
       stableKey,
       options?.reason ?? null,
-      JSON.stringify(options?.metadata ?? {}),
+      JSON.stringify(callerMetadata(options?.metadata)),
     );
     if (row.error !== null) {
       return {
@@ -1220,7 +1229,7 @@ export class PostgresStore extends CreditStore {
       eventKey: request.eventKey,
       referrerSubjectId: request.referrerSubjectId ?? null,
       region: request.region ?? null,
-      metadata: JSON.stringify(request.metadata ?? {}),
+      metadata: JSON.stringify(callerMetadata(request.metadata)),
     });
     return rows.map(grantProgramAward);
   }

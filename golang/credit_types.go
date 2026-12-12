@@ -675,11 +675,8 @@ type CreditsServiceOptions struct {
 	MaxConcurrent   *int
 	DefaultLeaseTTL time.Duration
 	EventSink       CreditEventSink
-	// LowBalance is retained as the concise threshold-only form. Use
-	// LowBalanceConfig for a callback or bounded per-user edge state.
-	LowBalance       []Amount
-	LowBalanceConfig *LowBalanceConfig
-	LazyExpiry       bool
+	LowBalance      LowBalanceConfig
+	LazyExpiry      bool
 	// CatalogCacheTTL defaults to five minutes. A non-nil zero value disables
 	// automatic refresh while preserving explicit Catalog.Load calls.
 	CatalogCacheTTL *time.Duration

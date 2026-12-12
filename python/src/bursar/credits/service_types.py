@@ -32,9 +32,6 @@ ExactAmount = Decimal | int | str
 MetricsOrAmount = UsageMetrics | ExactAmount
 
 
-ReplayKey = StableKey
-
-
 def _parse_exact_amount(value: object, field_name: str) -> Decimal:
     if isinstance(value, Decimal):
         return value
@@ -97,7 +94,7 @@ class CreditsServiceOptions(_CreditsServiceModel):
 
 
 class ReserveOptions(_CreditsServiceModel):
-    idempotency_key: ReplayKey
+    idempotency_key: StableKey
     operation_type: str | None = None
     billing_mode: BillingMode | None = None
     ttl: int | None = Field(default=None, strict=True, ge=1)
@@ -107,7 +104,7 @@ class ReserveOptions(_CreditsServiceModel):
 
 
 class SettleOptions(_CreditsServiceModel):
-    idempotency_key: ReplayKey | None = None
+    idempotency_key: StableKey | None = None
     metadata: CreditMetadata | None = None
     feature: str | None = None
 
@@ -121,42 +118,38 @@ class CanAffordOptions(_CreditsServiceModel):
 class GrantSubscriptionCycleOptions(_CreditsServiceModel):
     bucket: str = "subscription"
     expires_at: datetime | None = None
-    idempotency_key: ReplayKey
+    idempotency_key: StableKey
     metadata: CreditMetadata | None = None
-
-
-class RunBilledOptions(_CreditsServiceModel):
-    estimate: MetricsOrAmount
-    do_work: Callable[[], tuple[Any, MetricsOrAmount]]
-    operation_type: str | None = None
-    billing_mode: BillingMode | None = None
-    operation_key: ReplayKey
-    ttl: int | None = Field(default=None, strict=True, ge=1)
-    feature: str | None = None
-    metadata: CreditMetadata | None = None
-    settlement_attempts: int = Field(default=3, strict=True, ge=1)
-
-
-class RunBilledAsyncOptions(_CreditsServiceModel):
-    estimate: MetricsOrAmount
-    do_work: Callable[[], Awaitable[tuple[Any, MetricsOrAmount]]]
-    operation_type: str | None = None
-    billing_mode: BillingMode | None = None
-    operation_key: ReplayKey
-    ttl: int | None = Field(default=None, strict=True, ge=1)
-    feature: str | None = None
-    metadata: CreditMetadata | None = None
-    settlement_attempts: int = Field(default=3, strict=True, ge=1)
 
 
 class BeginBilledOperationOptions(_CreditsServiceModel):
     estimate: MetricsOrAmount
-    operation_key: ReplayKey
+    operation_key: StableKey
     operation_type: str | None = None
     billing_mode: BillingMode | None = None
     ttl: int | None = Field(default=None, strict=True, ge=1)
     feature: str | None = None
     metadata: CreditMetadata | None = None
+
+    @field_validator("estimate", mode="before")
+    @classmethod
+    def validate_estimate(cls, value: object) -> object:
+        if isinstance(value, (UsageMetrics, dict)):
+            return value
+        amount = _parse_exact_amount(value, "estimate")
+        if not amount.is_finite() or amount < 0:
+            raise ValueError("estimate must be finite and non-negative")
+        return amount
+
+
+class RunBilledOptions(BeginBilledOperationOptions):
+    do_work: Callable[[], tuple[Any, MetricsOrAmount]]
+    settlement_attempts: int = Field(default=3, strict=True, ge=1)
+
+
+class RunBilledAsyncOptions(BeginBilledOperationOptions):
+    do_work: Callable[[], Awaitable[tuple[Any, MetricsOrAmount]]]
+    settlement_attempts: int = Field(default=3, strict=True, ge=1)
 
 
 __all__ = [

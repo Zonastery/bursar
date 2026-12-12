@@ -5,23 +5,8 @@ package bursar
 
 import (
 	"context"
-	"fmt"
-	"sort"
-	"time"
+	"reflect"
 )
-
-// BillingServiceOptions configures application-owned behavior around Bursar's
-// durable billing event lifecycle. Handlers and DefaultHandler are explicit
-// lifecycle overrides. EventHandlers are post-completion notifications: they
-// cannot replace persistence or make an already committed event fail.
-type BillingServiceOptions struct {
-	Handlers                    map[BillingEventType]BillingEventHandler
-	DefaultHandler              BillingEventHandler
-	EventHandlers               map[BillingEventType]BillingEventCallback
-	Provisioning                BillingProvisioningPort
-	AutoSelectEntitlementSource *bool
-	PastDueGracePeriod          *time.Duration
-}
 
 // Options constructs Bursar's single application-facing facade. CreditStore
 // is always required. Billing and commerce are optional capabilities, but
@@ -29,7 +14,6 @@ type BillingServiceOptions struct {
 type Options struct {
 	CreditStore     CreditStore
 	CreditsOptions  CreditsServiceOptions
-	Emitter         CreditEventSink
 	BillingStore    BillingStore
 	BillingOptions  *BillingServiceOptions
 	CommerceOptions *CommerceOptions
@@ -44,106 +28,71 @@ type Bursar struct {
 	Accounts *AccountService
 	Billing  *BillingService
 	Commerce *CommerceService
+	tenantID string
 }
 
 // New constructs the application-facing Bursar facade.
 func New(options Options) (*Bursar, error) {
-	if options.CreditStore == nil {
-		return nil, NewError("Bursar requires a credit store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-	}
 	if options.BillingStore == nil && (options.BillingOptions != nil || options.CommerceOptions != nil) {
-		return nil, NewError("billing and commerce options require a billing store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+		return nil, newConfigError("billing and commerce options require a billing store", nil)
 	}
-	if options.Emitter != nil && options.CreditsOptions.EventSink != nil {
-		return nil, NewError("configure a credit event sink with either Emitter or CreditsOptions.EventSink", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-	}
-	if err := validateFacadeEnvironments(options); err != nil {
-		return nil, err
-	}
-
-	creditsOptions := options.CreditsOptions
-	if options.Emitter != nil {
-		creditsOptions.EventSink = options.Emitter
-	}
-	credits, err := NewCreditsService(options.CreditStore, creditsOptions)
+	credits, err := NewCreditsService(options.CreditStore, options.CreditsOptions)
 	if err != nil {
 		return nil, err
 	}
-	catalog := credits.Catalog()
-	if options.CommerceOptions != nil && options.CommerceOptions.Providers != nil {
-		catalog.storefrontEnvironment = options.CommerceOptions.Providers.Environment()
-		catalog.storefrontProviders = options.CommerceOptions.Providers.Configured()
-		catalog.storefrontProvidersConfigured = true
+	accounts, _ := options.CreditStore.(AccountProvisioningStore)
+	sdk := &Bursar{
+		Credits:  credits,
+		Catalog:  credits.Catalog(),
+		Accounts: &AccountService{store: accounts},
+		tenantID: credits.scope.TenantID,
 	}
-	accounts, err := NewAccountService(options.CreditStore)
-	if err != nil {
-		return nil, err
-	}
-	sdk := &Bursar{Credits: credits, Catalog: catalog, Accounts: accounts}
 	if options.BillingStore == nil {
 		return sdk, nil
 	}
-	var billing *BillingService
-	if options.BillingOptions == nil {
-		billing, err = NewBillingService(options.BillingStore)
-	} else {
-		billing, err = NewBillingService(options.BillingStore, *options.BillingOptions)
+
+	var billingOptions BillingServiceOptions
+	if options.BillingOptions != nil {
+		billingOptions = *options.BillingOptions
+		if billingOptions.Provisioning != nil {
+			return nil, newConfigError("Bursar owns billing provisioning through its credit store", nil)
+		}
 	}
+	billingOptions.Provisioning = credits
+	sdk.Billing, err = NewBillingService(options.BillingStore, billingOptions)
 	if err != nil {
 		return nil, err
 	}
-	if billing.provisioning == nil {
-		billing.provisioning = credits
-	}
-	autoRechargeStore, _ := options.BillingStore.(AutoRechargeStore)
-	autoRechargeOptions := AutoRechargeServiceOptions{}
-	if options.CommerceOptions != nil {
-		if options.CommerceOptions.AutoRechargeStore != nil {
-			autoRechargeStore = options.CommerceOptions.AutoRechargeStore
-		}
-		autoRechargeOptions = options.CommerceOptions.AutoRechargeOptions
-	}
-	if autoRechargeStore != nil {
-		billing.AutoRecharge, err = NewAutoRechargeService(catalog, autoRechargeStore, autoRechargeOptions)
-		if err != nil {
-			return nil, err
-		}
-	}
-	sdk.Billing = billing
+	sdk.tenantID = sdk.Billing.scope.TenantID
 	if options.CommerceOptions == nil {
+		if store, ok := options.BillingStore.(AutoRechargeStore); ok {
+			sdk.Billing.AutoRecharge, err = NewAutoRechargeService(sdk.Catalog, store, AutoRechargeServiceOptions{})
+			if err != nil {
+				return nil, err
+			}
+		}
 		return sdk, nil
 	}
-	commerceOptions := *options.CommerceOptions
-	if commerceOptions.Store == nil {
-		if store, ok := options.BillingStore.(CommerceStore); ok {
-			commerceOptions.Store = store
-		}
-	}
-	if commerceOptions.StateStore == nil {
-		if store, ok := options.BillingStore.(CommerceStateStore); ok {
-			commerceOptions.StateStore = store
-		}
-	}
-	if commerceOptions.AutoRechargeStore == nil {
-		if store, ok := options.BillingStore.(AutoRechargeStore); ok {
-			commerceOptions.AutoRechargeStore = store
-		}
-	}
-	commerce, err := NewCommerceService(billing, catalog, credits, commerceOptions)
+
+	sdk.Commerce, err = NewCommerceService(sdk.Billing, sdk.Catalog, credits, *options.CommerceOptions)
 	if err != nil {
 		return nil, err
 	}
-	sdk.Commerce = commerce
+	providers := sdk.Commerce.providers
+	sdk.tenantID = providers.context.TenantID
+	sdk.Catalog.storefrontEnvironment = providers.Environment()
+	sdk.Catalog.storefrontProviders = providers.Configured()
+	sdk.Catalog.storefrontProvidersConfigured = true
 	return sdk, nil
 }
 
-// LoadCatalog loads the active persisted catalog into this process's exact
-// pricing engine. It must succeed before callers use Catalog.Engine.
-func (b *Bursar) LoadCatalog(ctx context.Context) error {
-	if b == nil || b.Catalog == nil {
-		return NewError("Bursar catalog capability is not configured", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryUnavailable})
+// TenantID returns the canonical tenant UUID, or an empty string for custom
+// stores that expose no tenant binding.
+func (b *Bursar) TenantID() string {
+	if b == nil {
+		return ""
 	}
-	return b.Catalog.Load(ctx)
+	return b.tenantID
 }
 
 // RequireBilling returns billing or a typed capability error.
@@ -195,113 +144,50 @@ type tenantIDSource interface {
 	TenantID() string
 }
 
-func validateFacadeEnvironments(options Options) error {
-	if credit, ok := options.CreditStore.(tenantIDSource); ok && options.BillingStore != nil {
-		if billing, ok := options.BillingStore.(tenantIDSource); ok {
-			creditTenant, err := normalizeTenantID(credit.TenantID())
+// resolveScope validates every advertised binding before composing independently
+// supplied stores or providers. Custom stores can omit either capability.
+func resolveScope(scope ProviderFactoryContext, sources ...any) (ProviderFactoryContext, error) {
+	for _, source := range sources {
+		if source == nil {
+			continue
+		}
+		if isNilDependency(source) {
+			return scope, newConfigError("configured dependency must not be nil", nil)
+		}
+		if bound, ok := source.(tenantIDSource); ok {
+			id, err := normalizeTenantID(bound.TenantID())
 			if err != nil {
-				return err
+				return scope, err
 			}
-			billingTenant, err := normalizeTenantID(billing.TenantID())
-			if err != nil {
-				return err
+			if scope.TenantID != "" && scope.TenantID != id {
+				return scope, newConfigError("Bursar tenant IDs must match", nil)
 			}
-			if creditTenant != billingTenant {
-				return NewError("Bursar credit and billing store tenant IDs must match", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+			scope.TenantID = id
+		}
+		if bound, ok := source.(providerEnvironmentSource); ok {
+			environment := bound.ProviderEnvironment()
+			if err := environment.Validate(); err != nil {
+				return scope, newConfigError("invalid provider environment", err)
 			}
+			if scope.ProviderEnvironment != "" && scope.ProviderEnvironment != environment {
+				return scope, newConfigError("Bursar provider environments must match", nil)
+			}
+			scope.ProviderEnvironment = environment
 		}
 	}
-	environments := map[string]ProviderEnvironment{}
-	if source, ok := options.CreditStore.(providerEnvironmentSource); ok {
-		if environment := source.ProviderEnvironment(); environment != "" {
-			environments["credit_store"] = environment
-		}
-	}
-	if options.BillingStore != nil {
-		environments["billing_store"] = options.BillingStore.ProviderEnvironment()
-	}
-	if options.CommerceOptions != nil && options.CommerceOptions.Providers != nil {
-		if environment := options.CommerceOptions.Providers.Environment(); environment != "" {
-			environments["commerce_providers"] = environment
-		}
-	}
-	if len(environments) < 2 {
-		return nil
-	}
-	values := make([]ProviderEnvironment, 0, len(environments))
-	for _, environment := range environments {
-		if err := environment.Validate(); err != nil {
-			return err
-		}
-		values = append(values, environment)
-	}
-	for _, environment := range values[1:] {
-		if environment != values[0] {
-			keys := make([]string, 0, len(environments))
-			for key := range environments {
-				keys = append(keys, key)
-			}
-			sort.Strings(keys)
-			parts := make([]string, 0, len(keys))
-			for _, key := range keys {
-				parts = append(parts, fmt.Sprintf("%s=%s", key, environments[key]))
-			}
-			return NewError("Bursar provider environments must match: "+joinStrings(parts, ", "), ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-		}
-	}
-	return nil
+	return scope, nil
 }
 
-func applyBillingOptions(service *BillingService, options *BillingServiceOptions) error {
-	if options == nil {
-		return nil
+// An interface holding a nil pointer is non-nil. Check it at the boundary
+// before calling metadata methods on third-party implementations.
+func isNilDependency(dependency any) bool {
+	value := reflect.ValueOf(dependency)
+	switch value.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
 	}
-	keys := make([]string, 0, len(options.Handlers))
-	for eventType := range options.Handlers {
-		keys = append(keys, string(eventType))
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		eventType := BillingEventType(key)
-		if err := service.On(eventType, options.Handlers[eventType]); err != nil {
-			return err
-		}
-	}
-	service.SetDefaultHandler(options.DefaultHandler)
-	eventKeys := make([]string, 0, len(options.EventHandlers))
-	for eventType := range options.EventHandlers {
-		eventKeys = append(eventKeys, string(eventType))
-	}
-	sort.Strings(eventKeys)
-	for _, key := range eventKeys {
-		eventType := BillingEventType(key)
-		if err := service.OnEvent(eventType, options.EventHandlers[eventType]); err != nil {
-			return err
-		}
-	}
-	if options.Provisioning != nil {
-		service.provisioning = options.Provisioning
-	}
-	service.autoSelectEntitlementSource = true
-	if options.AutoSelectEntitlementSource != nil {
-		service.autoSelectEntitlementSource = *options.AutoSelectEntitlementSource
-	}
-	if options.PastDueGracePeriod != nil && *options.PastDueGracePeriod < 0 {
-		return NewError("billing past-due grace period must be non-negative", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-	}
-	if options.PastDueGracePeriod != nil {
-		service.pastDueGracePeriod = *options.PastDueGracePeriod
-	}
-	return nil
-}
-
-func joinStrings(values []string, separator string) string {
-	if len(values) == 0 {
-		return ""
-	}
-	result := values[0]
-	for _, value := range values[1:] {
-		result += separator + value
-	}
-	return result
 }

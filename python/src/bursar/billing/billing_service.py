@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
-import math
-import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -35,7 +32,6 @@ from bursar.billing.types import (
     BillingAutoRechargeProfile,
     BillingCustomerRecord,
     BillingEvent,
-    BillingEventHandler,
     BillingEventResult,
     BillingEventType,
     BillingInvoiceCursor,
@@ -53,6 +49,7 @@ from bursar.billing.types import (
     SubscriptionEntitlementOutcome,
 )
 from bursar.errors import StoreError
+from bursar.shared.callbacks import wait_for_callback
 from bursar.shared.diagnostics import bounded_diagnostic_message, persisted_diagnostic_summary
 from bursar.shared.logger import NormalizedLogger, normalize_logger
 
@@ -61,31 +58,6 @@ class _BillingEventRejectedError(StoreError):
     def __init__(self, result: BillingEventResult) -> None:
         super().__init__(result.error or "billing_event_not_handled")
         self.result = result
-
-
-def _wait_for_handler(awaitable: Any) -> None:
-    async def wait() -> None:
-        await awaitable
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        asyncio.run(wait())
-        return
-
-    errors: list[BaseException] = []
-
-    def runner() -> None:
-        try:
-            asyncio.run(wait())
-        except BaseException as exc:  # pragma: no cover - re-raised below
-            errors.append(exc)
-
-    worker = threading.Thread(target=runner, daemon=True)
-    worker.start()
-    worker.join()
-    if errors:
-        raise errors[0]
 
 
 def _camelize_model_keys(value: Any) -> Any:
@@ -155,30 +127,15 @@ class BillingService:
         billing_store: BillingStore,
         options: BillingServiceOptions | None = None,
         *,
-        event_handlers: dict[BillingEventType, BillingEventHandler] | None = None,
-        auto_select_entitlement_source: bool | None = None,
         provisioning: BillingProvisioningPort | None = None,
-        past_due_grace_period_ms: float | None = None,
     ) -> None:
         options = options or BillingServiceOptions()
-        event_handlers = event_handlers if event_handlers is not None else options.event_handlers
-        auto_select_entitlement_source = (
-            auto_select_entitlement_source
-            if auto_select_entitlement_source is not None
-            else options.auto_select_entitlement_source
-        )
-        provisioning = provisioning if provisioning is not None else options.provisioning
-        past_due_grace_period_ms = (
-            past_due_grace_period_ms if past_due_grace_period_ms is not None else options.past_due_grace_period_ms
-        )
-        if not math.isfinite(past_due_grace_period_ms) or past_due_grace_period_ms < 0:
-            raise ValueError("past_due_grace_period_ms must be a finite non-negative number")
         self._store = billing_store
         self._logger: NormalizedLogger = normalize_logger(options.logger)
         self._provisioning = provisioning
-        self._event_handlers = event_handlers or {}
-        self._auto_select_entitlement_source = auto_select_entitlement_source
-        self._past_due_grace_period_ms = past_due_grace_period_ms
+        self._event_handlers = options.event_handlers
+        self._auto_select_entitlement_source = options.auto_select_entitlement_source
+        self._past_due_grace_period_ms = options.past_due_grace_period_ms
         self.auto_recharge = AutoRechargeService(self)
         self._handlers = {
             BillingEventType.customer_created: self._handle_customer_upserted,
@@ -770,7 +727,7 @@ class BillingService:
         try:
             result = handler(event, account_id)
             if inspect.isawaitable(result):
-                _wait_for_handler(result)
+                wait_for_callback(result)
         except Exception as exc:
             self._logger.error(
                 "event handler failed",

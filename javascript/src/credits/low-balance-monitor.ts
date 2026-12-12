@@ -13,7 +13,7 @@ type EmitCreditEvent = (type: CreditEventType, userId: string, data?: Structured
  * Emits notifications from committed balance changes without per-user state.
  */
 export class LowBalanceMonitor {
-  private readonly thresholds: Decimal[] | null;
+  private readonly thresholds: Decimal[];
   private readonly handler: ((event: CreditEvent) => void | Promise<void>) | null;
 
   constructor(
@@ -22,8 +22,8 @@ export class LowBalanceMonitor {
     private readonly logger: NormalizedLogger,
   ) {
     this.thresholds = config?.thresholds?.length
-      ? config.thresholds.map(toDecimal).sort((left, right) => right.comparedTo(left))
-      : null;
+      ? config.thresholds.map(toDecimal).sort((left, right) => left.comparedTo(right))
+      : [new Decimal(0)];
     this.handler = config?.onTrigger ?? null;
   }
 
@@ -44,15 +44,10 @@ export class LowBalanceMonitor {
     balanceAfter: Decimal,
     context?: StructuredObject,
   ): Promise<void> {
-    const newlyCrossed = (this.thresholds ?? [new Decimal(0)]).filter(
+    const lowest = this.thresholds.find(
       (threshold) => balanceBefore.gt(threshold) && balanceAfter.lte(threshold),
     );
-    if (newlyCrossed.length > 0) {
-      const lowest = newlyCrossed.reduce((minimum, threshold) =>
-        threshold.lt(minimum) ? threshold : minimum,
-      );
-      await this.fire(userId, balanceAfter, lowest, context);
-    }
+    if (lowest) await this.fire(userId, balanceAfter, lowest, context);
   }
 
   private async fire(

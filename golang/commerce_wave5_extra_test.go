@@ -85,7 +85,7 @@ func TestCommerceWebhookFailuresRemainTypedAndProviderScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	billing, err := NewBillingService(&checkoutBillingStoreStub{})
+	billing, err := NewBillingService(&checkoutBillingStoreStub{}, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

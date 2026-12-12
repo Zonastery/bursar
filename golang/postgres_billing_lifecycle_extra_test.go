@@ -120,7 +120,7 @@ func TestPostgresBillingLifecycleEventMatrix(t *testing.T) {
 		updated := *subscription
 		updated.Refs = nil
 		updated.Status = event.status
-		updated.CancelAtPeriodEnd = event.cancel
+		updated.CancelAtPeriodEnd = new(event.cancel)
 		result := process(BillingEvent{EventID: "evt-" + runID + "-state-" + string(rune('a'+index)), Provider: "alpha", Type: event.typ, OccurredAt: now.Add(time.Duration(index+8) * time.Minute), Subscription: &updated})
 		if result.AccountID != accountID {
 			t.Fatalf("%s account = %q, want %q", event.typ, result.AccountID, accountID)

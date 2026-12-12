@@ -19,14 +19,14 @@ func (s *billingReceiptLookupStore) FindBillingSubscriptionChange(_ context.Cont
 func TestBillingFindSubscriptionChangeRequiresAndUsesLookup(t *testing.T) {
 	ctx := context.Background()
 	store := &billingManagementStore{billingLifecycleStoreStub: &billingLifecycleStoreStub{environment: ProviderEnvironmentTest}}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.FindBillingSubscriptionChange(ctx, "stripe", "sub", "operation"); err == nil {
 		t.Fatal("missing lookup accepted")
 	}
-	service, err = NewBillingService(&billingReceiptLookupStore{store})
+	service, err = NewBillingService(&billingReceiptLookupStore{store}, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestBillingManagementDelegatesOptionalStoreCapabilities(t *testing.T) {
 		autoRechargeStoreStub:     &autoRechargeStoreStub{profile: autoRechargeActiveProfile(), topup: &AutoRechargeTopup{ID: "topup-1"}},
 		activeCatalog:             &CatalogRevision{Config: map[string]any{"version": 1}},
 	}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestBillingManagementDelegatesOptionalStoreCapabilities(t *testing.T) {
 }
 
 func TestBillingManagementCapabilityAndGraceBoundaries(t *testing.T) {
-	service, err := NewBillingService(&billingLifecycleStoreStub{environment: ProviderEnvironmentTest})
+	service, err := NewBillingService(&billingLifecycleStoreStub{environment: ProviderEnvironmentTest}, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestBillingManagementCapabilityAndGraceBoundaries(t *testing.T) {
 		billingLifecycleStoreStub: &billingLifecycleStoreStub{environment: ProviderEnvironmentTest},
 		checkoutStoreStub:         &checkoutStoreStub{},
 	}
-	emptyCatalogService, err := NewBillingService(emptyCatalogStore)
+	emptyCatalogService, err := NewBillingService(emptyCatalogStore, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestBillingManagementCapabilityAndGraceBoundaries(t *testing.T) {
 		expired:                   []CommerceSubscription{{ID: "sub-row", AccountID: "a", Provider: "stripe", ProviderSubscriptionID: "sub-1", Status: "past_due", GraceEndsAt: &graceEnds}},
 		activeCatalog:             &CatalogRevision{Config: map[string]any{"version": 1}},
 	}
-	service, err = NewBillingService(store)
+	service, err = NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestPublicFacadeSupportBoundaries(t *testing.T) {
 	if _, err := (&Bursar{}).RequireCommerce(); err == nil {
 		t.Fatal("missing commerce accepted")
 	}
-	if err := (&Bursar{}).LoadCatalog(context.Background()); err == nil {
+	if err := (&Bursar{}).Catalog.Load(context.Background()); err == nil {
 		t.Fatal("missing catalog accepted")
 	}
 	if _, err := (&Bursar{}).IngestBillingEvent(context.Background(), lifecycleEvent(BillingEventPaymentSucceeded)); err == nil {
@@ -374,13 +374,6 @@ func TestPublicFacadeSupportBoundaries(t *testing.T) {
 	if err := (&Bursar{}).Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := joinStrings([]string{"a", "b"}, ","); got != "a,b" {
-		t.Fatal(got)
-	}
-	if err := (&BursarRuntime{}).Flush(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
 	for _, value := range []ProviderEnvironment{"", "invalid"} {
 		if value.Validate() == nil {
 			t.Fatalf("environment %q accepted", value)
@@ -420,42 +413,12 @@ func TestCreditEmitterClearAndUnsubscribe(t *testing.T) {
 	emitter.Clear(CreditEventAdded)
 	emitter.Emit(context.Background(), CreditEvent{Type: CreditEventAdded})
 	emitter.ClearAll()
-	if runtimeName := runtimeComponentName(0); runtimeName != "component_1" {
-		t.Fatal(runtimeName)
-	}
-	if dependencyOutcome("dependency", time.Now(), errors.New("secret")).Error == "secret" {
-		t.Fatal("dependency leaked raw error")
-	}
 }
 
-func TestRuntimeDependencyDiagnosticsAndMetricBoundaries(t *testing.T) {
-	catalog := &CatalogService{store: &catalogWaveStore{active: &CatalogRevision{Config: map[string]any{"version": 1}}}}
-	runtime, err := NewBursarRuntime(BursarRuntimeOptions{Bursar: &Bursar{Catalog: catalog}, Components: []RuntimeComponent{&runtimeComponentStub{}, &runtimeComponentNoHealth{}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	diagnostics := runtime.CheckDependencies(context.Background())
-	if diagnostics.Catalog.Skipped || !diagnostics.Catalog.OK || len(diagnostics.Components) != 2 || !diagnostics.Components[1].Skipped {
-		t.Fatalf("diagnostics = %#v", diagnostics)
-	}
-	if got := (&BursarRuntime{}).CheckDependencies(context.Background()); !got.Catalog.Skipped {
-		t.Fatalf("nil diagnostics = %#v", got)
-	}
-	if err := runtime.Close(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := runtime.CheckDependencies(context.Background()); !got.Catalog.Skipped {
-		t.Fatalf("closed diagnostics = %#v", got)
-	}
+func TestMetricBoundaries(t *testing.T) {
 	for _, metrics := range []UsageMetrics{{Operation: "op", Measures: map[string]Amount{"tokens": MustAmount("-1")}}, {Operation: "op", Dimensions: map[string]any{"": "bad"}}} {
 		if err := metrics.Validate(); err == nil {
 			t.Fatalf("invalid metrics accepted: %#v", metrics)
 		}
 	}
 }
-
-type runtimeComponentNoHealth struct{}
-
-func (*runtimeComponentNoHealth) Start(context.Context) error { return nil }
-func (*runtimeComponentNoHealth) Flush(context.Context) error { return nil }
-func (*runtimeComponentNoHealth) Close(context.Context) error { return nil }

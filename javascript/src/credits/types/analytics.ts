@@ -46,6 +46,7 @@ export interface AggregateStats {
  * accounting receipts out of PostgreSQL.
  */
 export interface UsageAnalyticsStore {
+  readonly tenantId?: string;
   spendByUser(start: Date, end: Date): Promise<SpendByUserRow[]>;
   spendByModel(start: Date, end: Date): Promise<SpendByModelRow[]>;
   topUsers(limit: number, start: Date, end: Date): Promise<TopUserRow[]>;
@@ -55,5 +56,6 @@ export interface UsageAnalyticsStore {
 
 /** Read-only usage history backend selected with the analytics backend. */
 export interface UsageChargeStore {
+  readonly tenantId?: string;
   listUsageCharges(userId: string, options?: ListUsageChargesOptions): Promise<UsageChargePage>;
 }

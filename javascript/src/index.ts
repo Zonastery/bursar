@@ -99,9 +99,8 @@ export type {
 // Application facade. Credit/billing orchestration is internal to Bursar.
 export { AccountService, Bursar, CatalogService } from "./bursar.js";
 export type {
-  AccountCreatedInput,
-  AccountCreatedResult,
   BillingBursarOptions,
+  BillingServiceOptions,
   BursarOptions,
   BillingCapability,
   BillingEventSink,
@@ -111,105 +110,18 @@ export type {
 } from "./bursar.js";
 export * from "./commerce/index.js";
 
-// Types
-export type {
-  AddCreditsResult,
-  AddTeamMemberResult,
-  AggregateStats,
-  AllowanceResult,
-  AvailableResult,
-  BalanceResult,
-  BillingMode,
-  CatalogRevisionSummary,
-  CatalogRevision,
-  BucketBalance,
-  BucketBalancesResult,
-  BucketDefinition,
-  CanAffordResult,
-  CheckFeatureResult,
-  CreateTeamResult,
-  CreditMetadata,
-  DailySpendRow,
-  DeductionResult,
-  DeductionFailure,
-  DeductionSuccess,
-  DeductWithAllowanceOptions,
-  ExecuteGrantProgramRequest,
-  GetUserPlanResult,
-  GrantProgramAwardResult,
-  GrantProgramTrigger,
-  LeaseResult,
-  LeaseFailure,
-  LeaseSuccess,
-  LeasePricingContext,
-  ListQuotaEventsOptions,
-  PlanAllowancePolicy,
-  PlanAdmissionPolicy,
-  PlanCreditPolicy,
-  PlanMigrationBatchResult,
-  PlanMigrationStartResult,
-  QuotaEvent,
-  QuotaState,
-  RefundResult,
-  RefundFailure,
-  RefundSuccess,
-  RevokeCreditsResult,
-  ReleaseResult,
-  SetUserPlanResult,
-  SpendByModelRow,
-  SpendByUserRow,
-  ListLedgerEntriesOptions,
-  ListUsageChargesOptions,
-  ListUsageEntriesOptions,
-  LedgerCursor,
-  LedgerPage,
-  LedgerEntry,
-  OperationReceipt,
-  UsageCharge,
-  UsageChargeCursor,
-  UsageChargePage,
-  UsageRecordResult,
-  UsageRecordFailure,
-  UsageRecordSuccess,
-  SweepResult,
-  Team,
-  TeamBalanceResult,
-  TeamDeductionResult,
-  TeamDeductionFailure,
-  TeamDeductionSuccess,
-  TeamMember,
-  TopUserRow,
-  UsageAnalyticsStore,
-} from "./credits/types/index.js";
+// Credit domain models and facade method inputs.
+export type * from "./credits/types/index.js";
+export type * from "./credits/service-types.js";
 
 // Store options
 export type {
   CreateLeaseOptions,
   CreateTeamOptions,
   DeductTeamStoreOptions,
+  OperationUsageOptions,
   SettleLeaseOptions,
 } from "./credits/store.js";
-export type {
-  AddCreditsOptions,
-  BeginBilledOperationOptions,
-  CanAffordOptions,
-  CreditsServiceOptions,
-  DeductCreditsOptions,
-  DeductFlatJobOptions,
-  DeductOptions,
-  DeductTeamOptions,
-  ExactAmount,
-  GrantSubscriptionCycleOptions,
-  LowBalanceConfig,
-  MetricsOrAmount,
-  PostDeductionContext,
-  RecordUsageOptions,
-  RefundCreditsOptions,
-  ReserveOptions,
-  RunBilledOptions,
-  SettleOptions,
-} from "./credits/service-types.js";
-
 // Stores
 export { CreditStore } from "./credits/store.js";
 export { PostgresStore } from "./credits/postgres/store.js";
@@ -224,43 +136,28 @@ export type { CreditEvent, CreditEventType } from "./credits/events.js";
 export { CreditEventEmitter } from "./credits/events.js";
 
 // Billing
-export { BillingStore, PostgresBillingStore } from "./billing/index.js";
-export { AUTO_RECHARGE_STATES, BillingEventType } from "./billing/index.js";
-export type { BillingServiceOptions } from "./billing/billing-service.js";
-
-export type {
-  BillingAutoRechargeAttempt,
-  BillingAutoRechargeAttemptState,
-  BillingAutoRechargeProfile,
-  BillingAutoRechargeStatus,
-  BillingProvisioningPort,
-  BillingCreditPostingResult,
-  BillingCustomerInfo,
-  BillingCustomerRecord,
-  BillingDisputeInfo,
-  BillingEvent,
-  BillingEventClaim,
-  BillingEventHandler,
-  BillingEventResult,
-  BillingInvoiceInfo,
-  BillingInvoiceRecord,
-  BillingInvoiceCursor,
-  BillingInvoicePage,
-  ListBillingInvoicesOptions,
-  BillingOfferInterval,
-  BillingPaymentInfo,
-  BillingPaymentRecord,
-  BillingPreferences,
-  PostgresBillingStoreOptions,
-  BillingRefundInfo,
-  BillingSubscriptionInfo,
-  BillingSubscriptionChange,
-  BillingSubscriptionChangeInput,
-  BillingSubscriptionOfferContext,
-  BillingSubscriptionChangeState,
-  BillingSubscriptionState,
-  BillingSubscriptionStatus,
-  EntitlementMode,
-  ProviderRef,
-  SubscriptionGrant,
+export {
+  BillingStore,
+  PostgresBillingStore,
+  AUTO_RECHARGE_STATES,
+  BillingEventType,
 } from "./billing/index.js";
+export type * from "./billing/types/index.js";
+export type {
+  AutoRechargeAttemptClaim,
+  AutoRechargeAttemptUpdate,
+  AutoRechargeProviderPaymentUpdate,
+  AutoRechargeOutcome,
+  AutoRechargeProcessResult,
+  BillingCreditGrantCreate,
+  BillingDisputeUpsert,
+  BillingInvoiceUpsert,
+  BillingPaymentUpsert,
+  BillingRefundUpsert,
+  BillingSubscriptionChangeUpdate,
+  BillingSubscriptionConflictCreate,
+  CheckoutIntentCreate,
+  CheckoutIntentUpdate,
+  PostgresBillingStoreOptions,
+} from "./billing/index.js";
+export type { BillingRefundAction } from "./billing/billing-store.js";

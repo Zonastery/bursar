@@ -33,7 +33,7 @@ func (p *dodoInvoiceProvider) GetInvoiceURL(_ context.Context, ref InvoiceRefere
 func TestDodoInvoiceRequiresOwnedPaymentRelationship(t *testing.T) {
 	ctx := context.Background()
 	account := "account-1"
-	state := &commerceWaveState{invoices: []BillingInvoice{{ID: "pay-1", Provider: "dodo", AccountID: account, Status: "paid"}}}
+	state := &commerceWaveState{invoices: []BillingInvoice{{ProviderInvoiceID: "pay-1", Provider: "dodo", AccountID: account, Status: "paid"}}}
 	store := &dodoInvoicePaymentStore{}
 	provider := &dodoInvoiceProvider{commerceWaveProvider: commerceWaveProvider{checkoutProviderStub: checkoutProviderStub{name: "dodo"}}}
 	registry, err := NewProviderRegistry(ProviderFactoryContext{ProviderEnvironment: ProviderEnvironmentTest}, map[string]ProviderFactory{"dodo": func(context.Context, ProviderFactoryContext) (PaymentProvider, error) { return provider, nil }})
@@ -68,7 +68,7 @@ func TestDodoInvoiceRequiresOwnedPaymentRelationship(t *testing.T) {
 			t.Fatalf("invalid payment reached provider: %v", provider.requested)
 		}
 	}
-	state.invoices = []BillingInvoice{{ID: "invoice-old", Provider: "dodo", AccountID: account, Status: "paid"}}
+	state.invoices = []BillingInvoice{{ProviderInvoiceID: "invoice-old", Provider: "dodo", AccountID: account, Status: "paid"}}
 	collision := valid
 	collision.ProviderPaymentID = "invoice-old"
 	collision.ProviderInvoiceID = ""

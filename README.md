@@ -166,14 +166,37 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := sdk.LoadCatalog(ctx); err != nil {
+	if err := sdk.Catalog.Load(ctx); err != nil {
 		log.Fatal(err)
 	}
 }
 ```
 
-Pricing is one strict, versioned document. Publish and activate it through the
-facade:
+## SDK structure
+
+The three SDKs group operations by responsibility. Start with the tenant-bound
+`Bursar` facade. Use the runtime when the application also needs startup checks,
+outbox delivery or managed storage connections.
+
+| Service | Responsibility |
+| --- | --- |
+| `accounts` | Provision an account and grant signup credits exactly once per event key |
+| `catalog` | Read revisions, publish pricing and manage rollouts |
+| `credits` | Post adjustments, charge usage, manage leases and read receipts |
+| `billing` | Process verified provider events and manage financial records |
+| `commerce` | Handle checkout, subscription changes and auto-recharge |
+
+Billing requires a billing store. Commerce also requires provider configuration.
+Use `require_billing()` and `require_commerce()` in Python, `requireBilling()`
+and `requireCommerce()` in TypeScript, or `RequireBilling()` and
+`RequireCommerce()` in Go to check these optional services.
+
+## Pricing
+
+Publish and activate a versioned configuration through the catalog service.
+Activation returns the committed revision ID. The next unpinned quote loads the
+active revision. For an explicit reload, use `sdk.catalog.load()` in Python,
+`await sdk.catalog.load()` in TypeScript, or `sdk.Catalog.Load(ctx)` in Go.
 
 ```yaml
 version: 1

@@ -40,11 +40,11 @@ from bursar.billing.types import (
 from bursar.errors import StoreError
 
 
-def test_billing_service_uses_provisioning_from_options() -> None:
+def test_billing_service_accepts_explicit_provisioning() -> None:
     provisioning = MagicMock(spec=BillingProvisioningPort)
     service = BillingService(
         MagicMock(),
-        BillingServiceOptions(provisioning=provisioning),
+        provisioning=provisioning,
     )
 
     assert service._provisioning is provisioning
@@ -225,7 +225,7 @@ def test_async_billing_event_handler_is_awaited() -> None:
 
     service = BillingService(
         MagicMock(),
-        event_handlers={BillingEventType.customer_created: handler},
+        options=BillingServiceOptions(event_handlers={BillingEventType.customer_created: handler}),
     )
     event = BillingEvent(
         provider="stripe",
@@ -401,7 +401,7 @@ def test_stale_renewal_suppresses_cycle_grant_and_callback() -> None:
     service = BillingService(
         store,
         provisioning=MagicMock(spec=BillingProvisioningPort),
-        event_handlers={BillingEventType.subscription_renewed: callback},
+        options=BillingServiceOptions(event_handlers={BillingEventType.subscription_renewed: callback}),
     )
     event = BillingEvent(
         provider="stripe",

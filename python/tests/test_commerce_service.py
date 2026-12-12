@@ -13,6 +13,7 @@ from typing import Any, cast
 import pytest
 
 from bursar.billing.auto_recharge_service import AutoRechargeProcessResult
+from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import CheckoutIntentCreate, CheckoutIntentUpdate
 from bursar.billing.types import (
     BillingAutoRechargeProfile,
@@ -52,6 +53,7 @@ from bursar.commerce import (
     UnknownOfferError,
 )
 from bursar.commerce.service import _js_decimal_string, _js_json_bytes
+from bursar.credits.service import CreditsService
 from bursar.credits.types import (
     AllowanceResult,
     AvailableResult,
@@ -638,15 +640,6 @@ class FakeCredits:
         return self.ledger_entry if self.ledger_entry and self.ledger_entry.entry_id == entry_id else None
 
 
-class Sink:
-    def __init__(self) -> None:
-        self.events: list[BillingEvent] = []
-
-    def ingest_billing_event(self, event: BillingEvent) -> BillingEventResult:
-        self.events.append(event)
-        return BillingEventResult(handled=True, action="ok")
-
-
 def active_subscription(**overrides: Any) -> BillingSubscriptionState:
     values = {
         "user_id": "user-1",
@@ -722,9 +715,8 @@ def make_harness(
     if selected.provider != "alpha":
         providers[selected.provider] = lambda _context: selected
     service = CommerceService(
-        billing,
-        credits,
-        Sink(),
+        cast(BillingService, billing),
+        cast(CreditsService, credits),
         CommerceOptions(provider_environment="test", providers=providers),
     )
     return service, billing, credits, selected

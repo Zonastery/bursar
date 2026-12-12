@@ -43,6 +43,23 @@ const systemKeys = new Set([
   "idempotency_key",
 ]);
 
+const metadataSchema = z.object({
+  providerRequestId: z
+    .string()
+    .refine((value) => Array.from(value).length <= 512)
+    .optional(),
+  referenceType: z.string().optional(),
+  referenceId: z.string().optional(),
+  traceId: z
+    .string()
+    .regex(/^[0-9a-f]{32}$/)
+    .optional(),
+  spanId: z
+    .string()
+    .regex(/^[0-9a-f]{16}$/)
+    .optional(),
+});
+
 export function callerMetadata(
   values: CreditMetadata | null | undefined,
   rated = false,
@@ -65,22 +82,6 @@ export function callerMetadata(
       Object.assign(result, { [camel]: result[snake] });
     delete result[snake];
   }
-  const known = z.object({
-    providerRequestId: z
-      .string()
-      .refine((value) => Array.from(value).length <= 512)
-      .optional(),
-    referenceType: z.string().optional(),
-    referenceId: z.string().optional(),
-    traceId: z
-      .string()
-      .regex(/^[0-9a-f]{32}$/)
-      .optional(),
-    spanId: z
-      .string()
-      .regex(/^[0-9a-f]{16}$/)
-      .optional(),
-  });
-  known.parse(result);
+  metadataSchema.parse(result);
   return result;
 }

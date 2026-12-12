@@ -3,10 +3,7 @@ package bursar
 import (
 	"context"
 	"errors"
-
 	"fmt"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/shopspring/decimal"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -15,12 +12,16 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/shopspring/decimal"
 )
 
 // CreditsService is the portable orchestration layer over CreditStore. It does
 // not calculate or persist accounting locally: it delegates admission, quota,
 // allowance, idempotency, and ledger mutations to the configured store.
 type CreditsService struct {
+	scope           ProviderFactoryContext
 	store           CreditStore
 	catalog         *CatalogService
 	instrumentation Instrumentation
@@ -43,7 +44,7 @@ type CreditsService struct {
 
 // NewCreditsService constructs a service around a durable CreditStore.
 func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*CreditsService, error) {
-	if store == nil {
+	if isNilDependency(store) {
 		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "credit store is required")
 	}
 	policy := options.Policy
@@ -60,8 +61,11 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 			return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "overdraft floor must be less than or equal to zero")
 		}
 	}
-	if options.MaxConcurrent != nil && *options.MaxConcurrent < 1 {
-		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "max concurrent operations must be positive")
+	if options.MaxConcurrent != nil {
+		if *options.MaxConcurrent < 1 {
+			return nil, newConfigError("max concurrent operations must be positive", nil)
+		}
+		options.MaxConcurrent = new(*options.MaxConcurrent)
 	}
 	defaultTTL := options.DefaultLeaseTTL
 	if defaultTTL == 0 {
@@ -70,15 +74,7 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 	if _, err := requirePositiveDuration(defaultTTL, "default lease TTL"); err != nil {
 		return nil, err
 	}
-	if options.LowBalanceConfig != nil && len(options.LowBalance) > 0 {
-		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "configure low balance with either LowBalance or LowBalanceConfig")
-	}
-	lowBalance := append([]Amount(nil), options.LowBalance...)
-	lowBalanceHandler := CreditEventHandler(nil)
-	if options.LowBalanceConfig != nil {
-		lowBalance = append([]Amount(nil), options.LowBalanceConfig.Thresholds...)
-		lowBalanceHandler = options.LowBalanceConfig.OnTrigger
-	}
+	lowBalance := append([]Amount(nil), options.LowBalance.Thresholds...)
 	for _, threshold := range lowBalance {
 		if threshold.IsNegative() {
 			return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "low balance thresholds must not be negative")
@@ -100,18 +96,23 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 		return nil, err
 	}
 	instrumentation := options.Instrumentation
-	if isNilInstrumentation(instrumentation) {
+	if isNilDependency(instrumentation) {
 		instrumentation = DefaultInstrumentation()
 	}
-	analytics := options.Analytics
-	if isNilCreditsReadBackend(analytics) {
-		analytics = store
+	var analytics UsageAnalyticsStore = store
+	if !isNilDependency(options.Analytics) {
+		analytics = options.Analytics
 	}
-	usageStore := options.UsageStore
-	if isNilCreditsReadBackend(usageStore) {
-		usageStore = store
+	var usageStore UsageChargeStore = store
+	if !isNilDependency(options.UsageStore) {
+		usageStore = options.UsageStore
+	}
+	scope, err := resolveScope(ProviderFactoryContext{}, store, analytics, usageStore)
+	if err != nil {
+		return nil, err
 	}
 	return &CreditsService{
+		scope:               scope,
 		store:               store,
 		catalog:             catalog,
 		instrumentation:     instrumentation,
@@ -123,31 +124,15 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 		defaultLeaseTTL:     defaultTTL,
 		events:              options.EventSink,
 		lowBalance:          lowBalance,
-		lowBalanceHandler:   lowBalanceHandler,
+		lowBalanceHandler:   options.LowBalance.OnTrigger,
 		lazyExpiry:          options.LazyExpiry,
 		postDeductionHooks:  postDeductionHooks,
 		nextPostDeductionID: nextPostDeductionID,
 	}, nil
 }
 
-// Optional read backends are commonly passed as pointers. Treat a typed nil
-// the same as an omitted interface so Go callers get the documented
-// PostgreSQL fallback rather than a delayed nil-receiver failure.
-func isNilCreditsReadBackend(backend any) bool {
-	if backend == nil {
-		return true
-	}
-	value := reflect.ValueOf(backend)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
 func (s *CreditsService) telemetry() Instrumentation {
-	if s == nil || isNilInstrumentation(s.instrumentation) {
+	if s == nil || isNilDependency(s.instrumentation) {
 		return NoopInstrumentation{}
 	}
 	return s.instrumentation
@@ -354,7 +339,7 @@ func (s *CreditsService) deductQuotedUsage(ctx context.Context, userID string, m
 	if err := validateMetadataAliases(options.Metadata); err != nil {
 		return DeductionResult{}, err
 	}
-	operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, options.Feature, options.Metadata)
+	operationOptions := pricedOperationOptions(metrics, options.Feature)
 	operationOptions.ExpectedPricing = expected
 	result, err := s.Deduct(ctx, userID, breakdown.Total, DeductWithAllowanceOptions{
 		OperationUsageOptions: operationOptions,
@@ -404,24 +389,47 @@ func (s *CreditsService) DeductFlatJob(ctx context.Context, userID, jobName stri
 	})
 }
 
-func (s *CreditsService) resolvedLeaseOptions(options ReserveOptions) (CreateLeaseOptions, string, error) {
+// SQL checks these values against the locked assignment and enforces both limits.
+func (s *CreditsService) admissionPolicy(ctx context.Context, userID, operation string, mode BillingMode, plan *GetUserPlanResult) (CreateLeaseOptions, error) {
+	if mode != "" {
+		if _, err := requireBillingMode(mode); err != nil {
+			return CreateLeaseOptions{}, err
+		}
+	}
+	if plan == nil {
+		current, err := s.store.GetUserPlan(ctx, userID)
+		if err != nil {
+			return CreateLeaseOptions{}, err
+		}
+		plan = &current
+	}
+	overdraft := s.policy == CreditPolicyOverdraft
+	floor, limit := s.overdraftFloor, s.maxConcurrent
+	if plan.PlanID != "" {
+		overdraft = plan.CreditPolicy != nil && plan.CreditPolicy.Type == "credit_line"
+		if overdraft && plan.CreditPolicy.CreditLimit != nil {
+			floor = plan.CreditPolicy.CreditLimit.Neg()
+		}
+		limit = nil
+		if plan.Admission != nil {
+			limit = plan.Admission.Operations[operation].MaxInFlight
+			if limit == nil {
+				limit = plan.Admission.MaxInFlight
+			}
+		}
+	}
+	if mode == BillingModeOverdraft || (mode == "" && overdraft) {
+		return CreateLeaseOptions{BillingMode: BillingModeOverdraft, Floor: floor, OverdraftFloor: creditAmountPointer(floor), MaxConcurrent: limit}, nil
+	}
+	return CreateLeaseOptions{BillingMode: BillingModeStrict, Floor: DecimalZero, MaxConcurrent: limit}, nil
+}
+
+func (s *CreditsService) resolvedLeaseOptions(ctx context.Context, userID string, options ReserveOptions, plan *GetUserPlanResult) (CreateLeaseOptions, string, error) {
 	operationType := strings.TrimSpace(options.OperationType)
 	if operationType == "" {
 		operationType = "usage"
 	}
 	idempotencyKey, err := requireStableKey(options.IdempotencyKey, "reserve idempotency key")
-	if err != nil {
-		return CreateLeaseOptions{}, "", err
-	}
-	mode := options.BillingMode
-	if mode == "" {
-		if s.policy == CreditPolicyOverdraft {
-			mode = BillingModeOverdraft
-		} else {
-			mode = BillingModeStrict
-		}
-	}
-	mode, err = requireBillingMode(mode)
 	if err != nil {
 		return CreateLeaseOptions{}, "", err
 	}
@@ -432,63 +440,60 @@ func (s *CreditsService) resolvedLeaseOptions(options ReserveOptions) (CreateLea
 	if _, err = requirePositiveDuration(ttl, "lease TTL"); err != nil {
 		return CreateLeaseOptions{}, "", err
 	}
-	floor := DecimalZero
-	var overdraftFloor *Amount
-	if mode == BillingModeOverdraft {
-		floor = s.overdraftFloor
-		overdraftFloor = creditAmountPointer(floor)
+	resolved, err := s.admissionPolicy(ctx, userID, operationType, options.BillingMode, plan)
+	if err != nil {
+		return CreateLeaseOptions{}, "", err
 	}
-	return CreateLeaseOptions{
-		OperationUsageOptions: options.OperationUsageOptions,
-		IdempotencyKey:        idempotencyKey,
-		BillingMode:           mode,
-		Floor:                 floor,
-		MaxConcurrent:         s.maxConcurrent,
-		OverdraftFloor:        overdraftFloor,
-		TTL:                   ttl,
-		Metadata:              options.Metadata,
-	}, operationType, nil
+	resolved.OperationUsageOptions = options.OperationUsageOptions
+	resolved.IdempotencyKey = idempotencyKey
+	resolved.TTL = ttl
+	resolved.Metadata = options.Metadata
+	return resolved, operationType, nil
 }
 
 // Reserve atomically admits work by acquiring a durable credit lease.
 func (s *CreditsService) Reserve(ctx context.Context, userID string, amount Amount, options ReserveOptions) (LeaseResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsReserve, nil, func(ctx context.Context) (LeaseResult, error) {
-		if s == nil || s.store == nil {
-			return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-		}
-		if _, err := requireNonNegativeAmount(amount, "reserve"); err != nil {
-			return LeaseResult{}, err
-		}
-		storeOptions, operationType, err := s.resolvedLeaseOptions(options)
-		if err != nil {
-			return LeaseResult{}, err
-		}
-		result, err := s.store.CreateLease(ctx, userID, QuantizeMoney(amount), operationType, storeOptions)
-		if err != nil {
-			return LeaseResult{}, err
-		}
-		if result.ErrorCode != "" {
-			emitCreditEvent(ctx, s.events, CreditEventDeductFailed, userID, CreditMetadata{
-				"error":          result.ErrorCode,
-				"amount":         amount,
-				"stage":          "reserve",
-				"operation_type": operationType,
-			})
-			return result, creditBusinessError("reserve", userID, result.ErrorCode)
-		}
-		if result.LeaseID == "" || result.Amount == nil || result.MinimumBalance == nil || result.ExpiresAt == nil {
-			return result, NewStoreError("reserve succeeded without a committed lease", ErrorOptions{})
-		}
-		emitCreditEvent(ctx, s.events, CreditEventReserved, userID, CreditMetadata{
-			"lease_id":       result.LeaseID,
-			"amount":         *result.Amount,
-			"available":      result.Available,
-			"billing_mode":   result.BillingMode,
-			"operation_type": operationType,
-			"expires_at":     *result.ExpiresAt,
-		})
-		return result, nil
+		return s.reserve(ctx, userID, amount, options, nil)
 	})
+}
+
+func (s *CreditsService) reserve(ctx context.Context, userID string, amount Amount, options ReserveOptions, plan *GetUserPlanResult) (LeaseResult, error) {
+	if s == nil || s.store == nil {
+		return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	if _, err := requireNonNegativeAmount(amount, "reserve"); err != nil {
+		return LeaseResult{}, err
+	}
+	storeOptions, operationType, err := s.resolvedLeaseOptions(ctx, userID, options, plan)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	result, err := s.store.CreateLease(ctx, userID, QuantizeMoney(amount), operationType, storeOptions)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	if result.ErrorCode != "" {
+		emitCreditEvent(ctx, s.events, CreditEventDeductFailed, userID, CreditMetadata{
+			"error":          result.ErrorCode,
+			"amount":         amount,
+			"stage":          "reserve",
+			"operation_type": operationType,
+		})
+		return result, creditBusinessError("reserve", userID, result.ErrorCode)
+	}
+	if result.LeaseID == "" || result.Amount == nil || result.MinimumBalance == nil || result.ExpiresAt == nil {
+		return result, NewStoreError("reserve succeeded without a committed lease", ErrorOptions{})
+	}
+	emitCreditEvent(ctx, s.events, CreditEventReserved, userID, CreditMetadata{
+		"lease_id":       result.LeaseID,
+		"amount":         *result.Amount,
+		"available":      result.Available,
+		"billing_mode":   result.BillingMode,
+		"operation_type": operationType,
+		"expires_at":     *result.ExpiresAt,
+	})
+	return result, nil
 }
 
 // ReserveUsage prices metrics with the subject's current effective catalog
@@ -503,7 +508,7 @@ func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metric
 			return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
 		return withFreshQuote(ctx, s.catalog, func() (LeaseResult, error) {
-			breakdown, expected, err := s.catalog.quoteForUser(ctx, userID, metrics)
+			breakdown, expected, plan, err := s.catalog.quoteForAdmission(ctx, userID, metrics)
 			if err != nil {
 				return LeaseResult{}, err
 			}
@@ -512,10 +517,10 @@ func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metric
 			} else if options.OperationType != metrics.Operation {
 				return LeaseResult{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "operation type must match usage operation")
 			}
-			options.OperationUsageOptions = pricedOperationOptions(metrics, breakdown, options.IdempotencyKey, options.Feature, options.Metadata)
+			options.OperationUsageOptions = pricedOperationOptions(metrics, options.Feature)
 			options.ExpectedPricing = expected
-			options.Metadata = callerMetadata(options.Metadata, false)
-			result, err := s.Reserve(ctx, userID, breakdown.Total, options)
+			options.Metadata = callerMetadata(options.Metadata, true)
+			result, err := s.reserve(ctx, userID, breakdown.Total, options, plan)
 			if err != nil {
 				if result.ErrorCode == "quota_exceeded" {
 					s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
@@ -545,23 +550,14 @@ func (s *CreditsService) Settle(ctx context.Context, userID, leaseID string, amo
 		if _, err := requireStableKey(options.IdempotencyKey, "settle idempotency key"); err != nil {
 			return DeductionResult{}, err
 		}
-		legacyMetadata := options.Metadata
-		_, hadKey := legacyMetadata["idempotency_key"]
+		if err := validateMetadataAliases(options.Metadata); err != nil {
+			return DeductionResult{}, err
+		}
 		options.Metadata = callerMetadata(options.Metadata, false)
 		options.Metadata["idempotency_key"] = options.IdempotencyKey
 		result, err := s.store.SettleLease(ctx, userID, leaseID, QuantizeMoney(amount), SettleLeaseOptions(options))
 		if err != nil {
 			return DeductionResult{}, err
-		}
-		// Older Go releases omitted this system field from raw settlements.
-		// Retry that exact historical payload only after a digest conflict; the
-		// database still compares every other request field before replaying.
-		if result.ErrorCode == "settlement_conflict" && !hadKey {
-			options.Metadata = legacyMetadata
-			result, err = s.store.SettleLease(ctx, userID, leaseID, QuantizeMoney(amount), SettleLeaseOptions(options))
-			if err != nil {
-				return DeductionResult{}, err
-			}
 		}
 		if result.ErrorCode != "" {
 			emitCreditEvent(ctx, s.events, CreditEventDeductFailed, userID, CreditMetadata{
@@ -612,7 +608,7 @@ func (s *CreditsService) SettleUsage(ctx context.Context, userID, leaseID string
 		if strings.TrimSpace(options.IdempotencyKey) == "" {
 			options.IdempotencyKey = "lease:" + strings.TrimSpace(leaseID) + ":settle"
 		}
-		options.OperationUsageOptions = pricedOperationOptions(metrics, breakdown, options.IdempotencyKey, options.Feature, options.Metadata)
+		options.OperationUsageOptions = pricedOperationOptions(metrics, options.Feature)
 		options.Metadata = pricedMetadata(metrics, breakdown, options.IdempotencyKey, options.Metadata)
 		result, err := s.Settle(ctx, userID, leaseID, breakdown.Total, options)
 		if err != nil {
@@ -671,57 +667,49 @@ func (s *CreditsService) Renew(ctx context.Context, userID, leaseID string, ttl 
 // concurrency-safe admission gate.
 func (s *CreditsService) CanAfford(ctx context.Context, userID string, worstCase Amount, options CanAffordOptions) (CanAffordResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsCanAfford, nil, func(ctx context.Context) (CanAffordResult, error) {
-		if s == nil || s.store == nil {
-			return CanAffordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-		}
-		if _, err := requireNonNegativeAmount(worstCase, "can afford"); err != nil {
-			return CanAffordResult{}, err
-		}
-		available, err := s.store.GetAvailable(ctx, userID)
-		if err != nil {
-			return CanAffordResult{}, err
-		}
-		mode := options.BillingMode
-		if mode == "" {
-			if s.policy == CreditPolicyOverdraft {
-				mode = BillingModeOverdraft
-			} else {
-				mode = BillingModeStrict
-			}
-		}
-		mode, err = requireBillingMode(mode)
-		if err != nil {
-			return CanAffordResult{}, err
-		}
-		floor := DecimalZero
-		if mode == BillingModeOverdraft {
-			floor = s.overdraftFloor
-		}
-		allowance, err := s.store.CheckAllowance(ctx, userID)
-		if err != nil {
-			return CanAffordResult{}, err
-		}
-		spendable := available.Available.Sub(floor)
-		if allowance != nil {
-			spendable = spendable.Add(allowance.AllowanceRemaining)
-		}
-		result := CanAffordResult{Affordable: spendable.GreaterThanOrEqual(worstCase), Spendable: spendable, WorstCase: QuantizeMoney(worstCase)}
-		if options.Feature != "" {
-			feature, err := s.store.CheckFeature(ctx, userID, options.Feature)
-			if err != nil {
-				return CanAffordResult{}, err
-			}
-			if !feature.HasFeature {
-				result.Affordable = false
-				result.Reason = "feature_not_entitled"
-				return result, nil
-			}
-		}
-		if !result.Affordable {
-			result.Reason = "insufficient_credits"
-		}
-		return result, nil
+		return s.canAfford(ctx, userID, worstCase, options, nil)
 	})
+}
+
+func (s *CreditsService) canAfford(ctx context.Context, userID string, worstCase Amount, options CanAffordOptions, plan *GetUserPlanResult) (CanAffordResult, error) {
+	if s == nil || s.store == nil {
+		return CanAffordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	if _, err := requireNonNegativeAmount(worstCase, "can afford"); err != nil {
+		return CanAffordResult{}, err
+	}
+	policy, err := s.admissionPolicy(ctx, userID, options.OperationType, options.BillingMode, plan)
+	if err != nil {
+		return CanAffordResult{}, err
+	}
+	available, err := s.store.GetAvailable(ctx, userID)
+	if err != nil {
+		return CanAffordResult{}, err
+	}
+	allowance, err := s.store.CheckAllowance(ctx, userID)
+	if err != nil {
+		return CanAffordResult{}, err
+	}
+	spendable := available.Available.Sub(policy.Floor)
+	if allowance != nil {
+		spendable = spendable.Add(allowance.AllowanceRemaining)
+	}
+	result := CanAffordResult{Affordable: spendable.GreaterThanOrEqual(worstCase), Spendable: spendable, WorstCase: QuantizeMoney(worstCase)}
+	if options.Feature != "" {
+		feature, err := s.store.CheckFeature(ctx, userID, options.Feature)
+		if err != nil {
+			return CanAffordResult{}, err
+		}
+		if !feature.HasFeature {
+			result.Affordable = false
+			result.Reason = "feature_not_entitled"
+			return result, nil
+		}
+	}
+	if !result.Affordable {
+		result.Reason = "insufficient_credits"
+	}
+	return result, nil
 }
 
 // CanAffordUsage is the metric-priced advisory counterpart to ReserveUsage.
@@ -732,7 +720,7 @@ func (s *CreditsService) CanAffordUsage(ctx context.Context, userID string, metr
 		if s == nil || s.catalog == nil {
 			return CanAffordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 		}
-		breakdown, err := s.catalog.CalculateForUser(ctx, userID, metrics)
+		breakdown, _, plan, err := s.catalog.quoteForAdmission(ctx, userID, metrics)
 		if err != nil {
 			return CanAffordResult{}, err
 		}
@@ -741,7 +729,7 @@ func (s *CreditsService) CanAffordUsage(ctx context.Context, userID string, metr
 		} else if options.OperationType != metrics.Operation {
 			return CanAffordResult{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "operation type must match usage operation")
 		}
-		return s.CanAfford(ctx, userID, breakdown.Total, options)
+		return s.canAfford(ctx, userID, breakdown.Total, options, plan)
 	})
 }
 
@@ -931,73 +919,6 @@ func (s *CreditsService) SweepExpiredCredits(ctx context.Context, dryRun bool, u
 	return result, nil
 }
 
-// GetActiveCatalog returns the active tenant catalog revision.
-func (s *CreditsService) GetActiveCatalog(ctx context.Context) (*CatalogRevision, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.GetActiveCatalog(ctx)
-}
-
-// PublishAndActivateCatalog validates, canonicalizes, and publishes through
-// the shared catalog service so every public publishing path persists the same
-// default-complete document and refreshes the in-process pricing cache.
-func (s *CreditsService) PublishAndActivateCatalog(ctx context.Context, config map[string]any, label string, rollout CatalogRollout) (string, error) {
-	if s == nil || s.store == nil || s.catalog == nil {
-		return "", NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.catalog.PublishAndActivate(ctx, config, label, rollout)
-}
-
-// PublishCatalogDraft validates and canonicalizes an inactive revision through
-// the shared catalog service.
-func (s *CreditsService) PublishCatalogDraft(ctx context.Context, config map[string]any, label string) (string, error) {
-	if s == nil || s.store == nil || s.catalog == nil {
-		return "", NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.catalog.PublishDraft(ctx, config, label)
-}
-
-// GetCatalogHistory lists historical catalog revisions.
-func (s *CreditsService) GetCatalogHistory(ctx context.Context) ([]CatalogRevisionSummary, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.GetCatalogHistory(ctx)
-}
-
-// GetCatalogRevision reads a historical catalog revision.
-func (s *CreditsService) GetCatalogRevision(ctx context.Context, version int) (*CatalogRevision, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.GetCatalogRevision(ctx, version)
-}
-
-// ActivateCatalogRevision moves the live catalog to a historical version.
-func (s *CreditsService) ActivateCatalogRevision(ctx context.Context, version int, rollout CatalogRollout) (string, error) {
-	if s == nil || s.store == nil {
-		return "", NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.ActivateCatalogRevision(ctx, version, rollout)
-}
-
-// SetPlanRevisionPin controls whether an assignment follows later catalog revisions.
-func (s *CreditsService) SetPlanRevisionPin(ctx context.Context, userID string, pinned bool) (bool, error) {
-	if s == nil || s.store == nil {
-		return false, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.SetPlanRevisionPin(ctx, userID, pinned)
-}
-
-// ApplyDuePlanChanges advances a bounded scheduled-plan batch.
-func (s *CreditsService) ApplyDuePlanChanges(ctx context.Context, limit int) (int, error) {
-	if s == nil || s.store == nil {
-		return 0, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	return s.store.ApplyDuePlanChanges(ctx, limit)
-}
-
 // StartPlanMigration creates a resumable plan migration.
 func (s *CreditsService) StartPlanMigration(ctx context.Context, fromPlanID, toPlanID string) (PlanMigrationStartResult, error) {
 	if s == nil || s.store == nil {
@@ -1077,7 +998,7 @@ func (s *CreditsService) RecordUsageMetrics(ctx context.Context, userID string, 
 			if err != nil {
 				return UsageRecordResult{}, err
 			}
-			operationOptions := pricedOperationOptions(metrics, breakdown, idempotencyKey, "", options.Metadata)
+			operationOptions := pricedOperationOptions(metrics, "")
 			operationOptions.ExpectedPricing = expected
 			return s.RecordUsage(ctx, userID, metrics.Operation, breakdown.Total, RecordUsageOptions{
 				OperationUsageOptions: operationOptions,
@@ -1690,7 +1611,7 @@ func normalizeSettlementAttempts(attempts int) (int, error) {
 	return attempts, nil
 }
 
-func pricedOperationOptions(metrics UsageMetrics, _ CostBreakdown, _ string, feature string, _ CreditMetadata) OperationUsageOptions {
+func pricedOperationOptions(metrics UsageMetrics, feature string) OperationUsageOptions {
 	measures := make(map[string]Amount, len(metrics.Measures))
 	for key, value := range metrics.Measures {
 		measures[key] = value
@@ -1729,7 +1650,6 @@ func pricedMetadata(metrics UsageMetrics, breakdown CostBreakdown, idempotencyKe
 	for key, value := range metrics.Measures {
 		measures[key] = value.String()
 	}
-	delete(metadata, "breakdown_total")
 	metadata["operation"] = metrics.Operation
 	metadata["measures"] = measures
 	metadata["dimensions"] = pricedWireDimensions(metrics.Dimensions)

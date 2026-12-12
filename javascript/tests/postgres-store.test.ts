@@ -1674,8 +1674,7 @@ describe("PostgresStore", () => {
     expect(calls[0]!.params[2]!).toBe("0.0001");
   });
 
-  // PG4 — expiresAt serialized as ISO string, not a Date object
-  it("addCredits serializes expiresAt as ISO string (PG4)", async () => {
+  it("passes credit expiry separately without changing the replay metadata", async () => {
     const { ctor, calls } = makeRecordingPool([
       {
         entry_id: "tx-3",
@@ -1693,13 +1692,10 @@ describe("PostgresStore", () => {
     await store.addCredits("user-1", D(50), {
       type: "purchase",
       expiresAt,
+      metadata: { referenceId: "order-1" },
       idempotencyKey: "expiring-50",
     });
-    // params[5]! is p_request; p_expires_at is also passed explicitly at params[8]!.
-    const requestPayload = z.string().parse(calls[0]!.params[5]);
-    const meta = z.record(z.string(), z.json()).parse(JSON.parse(requestPayload));
-    expect(z.string().safeParse(meta.expires_at).success).toBe(true);
-    expect(meta.expires_at).toBe("2024-01-15T00:00:00.000Z");
+    expect(calls[0]!.params[5]).toBe(JSON.stringify({ referenceId: "order-1" }));
     expect(calls[0]!.params[8]!).toBe("2024-01-15T00:00:00.000Z");
   });
 

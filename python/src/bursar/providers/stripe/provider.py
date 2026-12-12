@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import stripe as stripe_mod
 
-from bursar.bursar import BillingEventSink
+from bursar.billing.contracts import BillingEventSink
 from bursar.errors import ProviderResponseError
 from bursar.providers.stripe.event_mapper import handle_stripe_billing_event
 from bursar.providers.types import (

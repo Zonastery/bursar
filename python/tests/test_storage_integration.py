@@ -21,6 +21,7 @@ from bursar.credits.types import (
     SpendByModelRow,
     SpendByUserRow,
     TopUserRow,
+    UsageChargePage,
 )
 from bursar.errors import ConfigError, StoreClosedError
 from bursar.shared.postgres_client import PostgresClient
@@ -53,6 +54,11 @@ def _operator_database_url(database_url: str) -> str:
 
 
 class RecordingUsageSink:
+    tenant_id = UUID(TEST_TENANT_ID)
+
+    def list_usage_charges(self, *args: Any, **kwargs: Any) -> UsageChargePage:
+        return UsageChargePage(items=[], next_cursor=None)
+
     def __init__(self) -> None:
         self.initialized = False
         self.writes: list[tuple[UsageChargeExport, str]] = []

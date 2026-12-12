@@ -18,9 +18,11 @@ func TestProviderImplementsPortableCapabilities(t *testing.T) {
 	}
 	var _ bursar.PaymentProvider = provider
 	var _ bursar.CustomerPortalProvider = provider
-	var _ bursar.PaymentMethodPortalProvider = provider
+	var _ bursar.PaymentMethodSetupProvider = provider
+	var _ bursar.UpdatePaymentMethodProvider = provider
 	var _ bursar.CustomerProvider = provider
-	var _ bursar.SubscriptionProvider = provider
+	var _ bursar.SubscriptionCancellationProvider = provider
+	var _ bursar.SubscriptionReactivationProvider = provider
 	var _ bursar.InvoiceProvider = provider
 	var _ bursar.PaymentMethodsProvider = provider
 	var _ bursar.SavedPaymentPreviewProvider = provider
@@ -79,7 +81,7 @@ func TestQueueEventUsesCanonicalEventID(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := provider.HandleWebhook(t.Context(), bursar.WebhookRequest{Header: http.Header{"X-Bursar-Mock-Event": []string{"evt_1"}}})
-	if err != nil || result.Event == nil || result.Event.EventID != "evt_1" || result.Event.ID != "evt_1" {
+	if err != nil || result.Event == nil || result.Event.EventID != "evt_1" {
 		t.Fatalf("unexpected queued event: %#v, %v", result, err)
 	}
 }

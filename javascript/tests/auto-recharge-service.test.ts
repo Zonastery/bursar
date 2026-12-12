@@ -1,8 +1,10 @@
 import { Decimal } from "decimal.js";
 import { expect, it, vi } from "vitest";
 
-import type { AutoRechargeBillingPort } from "../src/billing/auto-recharge-port.js";
-import { AutoRechargeService } from "../src/billing/auto-recharge-service.js";
+import {
+  AutoRechargeService,
+  type AutoRechargeStore,
+} from "../src/billing/auto-recharge-service.js";
 import type { PaymentProvider } from "../src/providers/types.js";
 
 const catalog = {
@@ -61,9 +63,9 @@ it("does not resubmit an unknown auto-recharge outcome", async () => {
     chargeSavedPaymentMethod,
   };
   const updateAutoRechargeAttempt = vi.fn().mockResolvedValue(undefined);
-  const billing: AutoRechargeBillingPort = {
+  const billing: AutoRechargeStore = {
     getActiveCatalogDocument: vi.fn().mockResolvedValue(catalog),
-    resolveTopup: vi.fn().mockResolvedValue({
+    resolveCreditTopup: vi.fn().mockResolvedValue({
       topupId: "00000000-0000-0000-0000-000000000010",
       topupKey: "small_pack",
       creditsPerUnit: new Decimal(1000),
@@ -76,8 +78,8 @@ it("does not resubmit an unknown auto-recharge outcome", async () => {
       minAmountMinor: 500,
       maxAmountMinor: 1500,
     }),
-    resolveTopupByLookup: vi.fn(),
-    getCustomerByUserId: vi.fn().mockResolvedValue({
+    resolveCreditTopupByLookup: vi.fn(),
+    getBillingCustomerByUserId: vi.fn().mockResolvedValue({
       provider: "stripe",
       providerCustomerId: "customer-1",
     }),
@@ -124,7 +126,6 @@ it("does not resubmit an unknown auto-recharge outcome", async () => {
       count: 1,
     }),
     resumeAutoRechargeProfile: vi.fn().mockResolvedValue(true),
-    countAutoRechargeAttempts: vi.fn().mockResolvedValue(1),
   };
 
   await expect(

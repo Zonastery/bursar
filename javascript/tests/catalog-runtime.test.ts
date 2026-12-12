@@ -105,6 +105,7 @@ describe("CatalogRuntime lease pricing", () => {
     await runtime.refreshIfStale();
     expect(getActiveCatalog).not.toHaveBeenCalled();
     runtime.invalidate();
+    expect(runtime.currentEngine).toBeNull();
     await runtime.refreshIfStale();
     expect(getActiveCatalog).toHaveBeenCalledOnce();
     expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
@@ -145,7 +146,7 @@ describe("CatalogRuntime lease pricing", () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it("installs a published catalog only after persistence succeeds", async () => {
+  it("invalidates the active engine only after publication succeeds", async () => {
     const original = PricingEngine.fromDict(CONFIG);
     const publishAndActivateCatalog = vi.fn().mockResolvedValue("revision-2");
     const store = testStore({
@@ -156,7 +157,10 @@ describe("CatalogRuntime lease pricing", () => {
 
     await expect(runtime.publishAndActivate(CONFIG, "release-2")).resolves.toBe("revision-2");
 
-    expect(runtime.currentEngine).not.toBe(original);
+    expect(runtime.currentEngine).toBeNull();
+    expect(store.getActiveCatalog).not.toHaveBeenCalled();
+    await runtime.refreshIfStale();
+    expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
     expect(publishAndActivateCatalog).toHaveBeenCalledOnce();
   });
 
@@ -173,13 +177,17 @@ describe("CatalogRuntime lease pricing", () => {
   });
 
   it.each(["publish", "activate"] as const)(
-    "does not retain stale pricing when %s succeeds but reload fails",
+    "returns the committed %s result even if subsequent active pricing fails",
     async (action) => {
+      const getActiveCatalog = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("read failed"))
+        .mockResolvedValueOnce({ id: "revision-2", version: 2, config: CONFIG });
       const runtime = new CatalogRuntime(
         testStore({
           publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-2"),
           activateCatalogRevision: vi.fn().mockResolvedValue("revision-2"),
-          getActiveCatalog: vi.fn().mockRejectedValue(new Error("read failed")),
+          getActiveCatalog,
         }),
         PricingEngine.fromDict(CONFIG),
         noopLogger,
@@ -187,11 +195,15 @@ describe("CatalogRuntime lease pricing", () => {
       );
       await expect(
         action === "publish" ? runtime.publishAndActivate(CONFIG) : runtime.activateRevision(2),
-      ).rejects.toThrow("read failed");
+      ).resolves.toBe("revision-2");
       expect(runtime.currentEngine).toBeNull();
+      expect(getActiveCatalog).not.toHaveBeenCalled();
       await expect(
         runtime.costOf({ operation: "completion", measures: { tokens: 1 } }),
-      ).rejects.toThrow(/Catalog is not loaded/);
+      ).rejects.toThrow("read failed");
+      expect(runtime.currentEngine).toBeNull();
+      await runtime.refreshIfStale();
+      expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
     },
   );
 
@@ -218,10 +230,12 @@ describe("CatalogRuntime lease pricing", () => {
     const refresh = runtime.refreshIfStale();
     await Promise.resolve();
     await runtime.activateRevision(2);
-    const active = runtime.currentEngine;
+    expect(runtime.currentEngine).toBeNull();
     oldRead.resolve({ id: "revision-1", version: 1, config: CONFIG });
     await expect(refresh).rejects.toThrow();
-    expect(runtime.currentEngine).toBe(active);
+    expect(runtime.currentEngine).toBeNull();
+    await runtime.refreshIfStale();
+    expect(runtime.pricingVersion(runtime.currentEngine!)).toBe(2);
   });
 
   it.each(["load", "publish", "activate"] as const)(
@@ -254,6 +268,7 @@ describe("CatalogRuntime lease pricing", () => {
       if (laterAction === "load") await runtime.loadFromStore();
       else if (laterAction === "publish") await runtime.publishAndActivate(CONFIG);
       else await runtime.activateRevision(2);
+      await runtime.refreshIfStale();
       const current = runtime.currentEngine;
       expect(current).not.toBeNull();
       expect(runtime.pricingVersion(current!)).toBe(2);
@@ -264,46 +279,33 @@ describe("CatalogRuntime lease pricing", () => {
   );
 
   it.each(["publish", "activate"] as const)(
-    "does not let an older %s reload replace a newer activation",
-    async (earlierAction) => {
-      const oldRead = Promise.withResolvers<{
-        id: string;
-        version: number;
-        config: typeof CONFIG;
-      }>();
-      const entered = Promise.withResolvers<void>();
-      const getActiveCatalog = vi
-        .fn()
-        .mockImplementationOnce(() => {
-          entered.resolve();
-          return oldRead.promise;
-        })
-        .mockResolvedValueOnce({
-          id: "revision-3",
-          version: 3,
-          config: CONFIG,
-        });
+    "loads a cold catalog for the first active quote after %s with expiry disabled",
+    async (action) => {
+      const config = {
+        ...CONFIG,
+        pricing: {
+          ...CONFIG.pricing,
+          rate_cards: { captured: CONFIG.pricing.rate_cards.captured },
+        },
+      };
+      const getActiveCatalog = vi.fn().mockResolvedValue({ id: "revision-3", version: 3, config });
       const runtime = new CatalogRuntime(
         testStore({
           getActiveCatalog,
-          publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-2"),
+          publishAndActivateCatalog: vi.fn().mockResolvedValue("revision-3"),
           activateCatalogRevision: vi.fn().mockResolvedValue("revision-3"),
         }),
-        PricingEngine.fromDict(CONFIG),
+        null,
         noopLogger,
         0,
       );
-      const oldAction =
-        earlierAction === "publish"
-          ? runtime.publishAndActivate(CONFIG)
-          : runtime.activateRevision(2);
-      await entered.promise;
-      await runtime.activateRevision(3);
-      const current = runtime.currentEngine;
-      oldRead.resolve({ id: "revision-2", version: 2, config: CONFIG });
-      await expect(oldAction).rejects.toThrow(/Catalog changed while loading/);
-      expect(runtime.currentEngine).toBe(current);
-      expect(runtime.pricingVersion(current!)).toBe(3);
+      if (action === "publish") await runtime.publishAndActivate(config);
+      else await runtime.activateRevision(3);
+      expect(getActiveCatalog).not.toHaveBeenCalled();
+      const metrics = { operation: "completion", measures: { tokens: 1 } };
+      const quotes = await Promise.all([runtime.costOf(metrics), runtime.costOf(metrics)]);
+      expect(quotes.map((quote) => quote.catalogVersion)).toEqual([3, 3]);
+      expect(getActiveCatalog).toHaveBeenCalledOnce();
     },
   );
 
@@ -329,6 +331,36 @@ describe("CatalogRuntime lease pricing", () => {
     expect(getActiveCatalog).toHaveBeenCalledOnce();
     response.resolve({ id: "revision-2", version: 2, config: CONFIG });
     await Promise.all([first, second]);
+  });
+
+  it("shares the active engine and coalesces concurrent reads of each immutable revision", async () => {
+    const getCatalogRevision = vi.fn().mockResolvedValue({ id: "v1", version: 1, config: CONFIG });
+    const runtime = new CatalogRuntime(
+      testStore({
+        getCatalogRevision,
+        getActiveCatalog: vi.fn().mockResolvedValue({ id: "v2", version: 2, config: CONFIG }),
+        getUserPlan: vi
+          .fn()
+          .mockResolvedValueOnce({ catalogVersion: 2, rateCard: "captured" })
+          .mockResolvedValue({ catalogVersion: 1, rateCard: "captured" }),
+      }),
+      null,
+      noopLogger,
+      0,
+    );
+    await runtime.loadFromStore();
+    const metrics = { operation: "completion", measures: { tokens: 3 } };
+    const active = await runtime.costOf(metrics, "active-user");
+    expect(active.catalogVersion).toBe(2);
+    expect(getCatalogRevision).not.toHaveBeenCalled();
+    const pinned = await Promise.all([
+      runtime.costOf(metrics, "pinned-user-1"),
+      runtime.costOf(metrics, "pinned-user-2"),
+    ]);
+    expect(pinned.map((quote) => quote.catalogVersion)).toEqual([1, 1]);
+    await runtime.loadFromStore();
+    await runtime.costOf(metrics, "pinned-user-3");
+    expect(getCatalogRevision).toHaveBeenCalledExactlyOnceWith(1);
   });
 
   it("uses one plan snapshot for the catalog revision and rate card", async () => {

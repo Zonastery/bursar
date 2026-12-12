@@ -90,3 +90,57 @@ async def test_run_billed_async_offloads_release_after_work_failure(monkeypatch)
 
     assert offloaded == [begin, operation.release]
     operation.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", ["reserve", "work", "settle"])
+@pytest.mark.asyncio
+async def test_run_billed_async_cancellation_releases_only_before_successful_work(stage: str) -> None:
+    from threading import Event
+
+    entered = asyncio.Event()
+    unblock = Event()
+    loop = asyncio.get_running_loop()
+    operation = Mock()
+    service = CreditsService(store=cast(Any, object()))
+
+    def pause() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert unblock.wait(5)
+
+    def begin(*_args):
+        if stage == "reserve":
+            pause()
+        return operation
+
+    def settle(_actual):
+        if stage == "settle":
+            pause()
+        return _deduction()
+
+    async def work() -> tuple[str, Decimal]:
+        if stage == "work":
+            entered.set()
+            await asyncio.Event().wait()
+        return "ok", Decimal(1)
+
+    service.begin_billed_operation = Mock(side_effect=begin)
+    operation.settle.side_effect = settle
+    task = asyncio.create_task(
+        service.run_billed_async(
+            "user-1",
+            RunBilledAsyncOptions(estimate=1, operation_key="job:cancel", do_work=work),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+    finally:
+        unblock.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if stage == "settle":
+        operation.settle.assert_called_once_with(Decimal(1))
+        operation.release.assert_not_called()
+    else:
+        operation.release.assert_called_once_with()
+        operation.settle.assert_not_called()

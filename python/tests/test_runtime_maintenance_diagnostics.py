@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 
 from bursar.errors import ConfigError
+from bursar.storage.adapters.clickhouse import ClickHouseUsageStore, ClickHouseUsageStoreOptions
 from bursar.storage.diagnostics import (
     CatalogRevisionSnapshot,
     OutboxStatusSnapshot,
@@ -283,11 +284,35 @@ def test_diagnostics_do_not_expose_active_check_exception_messages() -> None:
     assert "secret" not in (diagnostics.postgres.error or "")
 
 
+def test_runtime_rejects_prebuilt_usage_store_for_another_tenant() -> None:
+    client = Mock()
+    usage = ClickHouseUsageStore(ClickHouseUsageStoreOptions(client=client, tenant_id=UUID(int=2)))
+    with pytest.raises(ValueError, match="tenant_id must match"):
+        create_bursar_runtime(
+            BursarRuntimeOptions(
+                postgres=_Pool(), tenant_id=TENANT_ID, provider_environment="test", clickhouse=usage, outbox=False
+            )
+        )
+    assert not client.mock_calls
+
+
+def test_runtime_context_closes_on_failed_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = create_bursar_runtime(
+        BursarRuntimeOptions(postgres=_Pool(), tenant_id=TENANT_ID, provider_environment="test")
+    )
+    monkeypatch.setattr(runtime.bursar.catalog, "load", Mock(side_effect=RuntimeError("catalog unavailable")))
+    with pytest.raises(RuntimeError, match="catalog unavailable"), runtime:
+        pytest.fail("unavailable catalog accepted")
+    assert runtime.health().closed
+
+
 def test_runtime_validates_projection_schema_before_startup_completes() -> None:
     order: list[str] = []
     clickhouse = cast(
         UsageAnalyticsSink,
         SimpleNamespace(
+            tenant_id=TENANT_ID,
+            list_usage_charges=Mock(),
             initialize=lambda: order.append("initialize"),
             check_schema_compatibility=lambda: order.append("check"),
             write_usage=lambda _event, _outbox_event_id: None,

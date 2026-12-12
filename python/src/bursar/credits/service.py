@@ -1,48 +1,9 @@
-"""High-level credit manager.
-
-Orchestrates the credit lifecycle. The hot "calculate cost then charge now"
-path is a single atomic, idempotency-keyed store transaction
-(``deduct_with_allowance``) — allowance, entitlement, quota, and debit all
-commit or roll back together inside the store.
-
-Example::
-
-    from bursar import PostgresStore, UsageMetrics
-    from bursar.credits import CreditsService
-
-    store = PostgresStore(
-        database_url,
-        tenant_id=tenant_id,
-        provider_environment="test",
-    )
-    manager = CreditsService(store=store)
-
-    # One-time setup (creates tables + RPCs)
-    # Apply database migrations with the CLI before constructing the service.
-
-    # Load the active catalog revision.
-    manager.load_catalog_from_store()
-
-    # Deduct credits for a usage event
-    result = manager.deduct(
-        user_id="user_abc",
-        metrics=UsageMetrics(
-            operation="completion",
-            measures={"input_tokens": 500, "output_tokens": 200},
-            dimensions={"model": "claude-opus-4"},
-        ),
-        idempotency_key="chat_42_turn_7",
-    )
-    print(f"Deducted {result.amount} credits, balance: {result.balance_after}")
-"""
+"""Credit operations, usage pricing and lease orchestration."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-import threading
-import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,7 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from bursar.config import BursarConfigData, ConfigError
+from bursar.config import ConfigError
+from bursar.credits.catalog import CatalogService
 from bursar.credits.events import CreditEvent, CreditEventEmitter, CreditEventType
 from bursar.credits.service_types import (
     BeginBilledOperationOptions,
@@ -66,6 +28,7 @@ from bursar.credits.service_types import (
     RunBilledAsyncOptions,
     RunBilledOptions,
     SettleOptions,
+    _parse_exact_amount,
 )
 from bursar.credits.store import (
     CapReachedError,
@@ -84,7 +47,6 @@ from bursar.credits.types import (
     BillingMode,
     BucketBalancesResult,
     CanAffordResult,
-    CatalogRevision,
     CheckFeatureResult,
     CreditMetadata,
     DailySpendRow,
@@ -92,7 +54,6 @@ from bursar.credits.types import (
     ExecuteGrantProgramRequest,
     GetUserPlanResult,
     GrantProgramAwardResult,
-    LeasePricingContext,
     LeaseResult,
     LedgerCursor,
     LedgerEntry,
@@ -120,7 +81,6 @@ from bursar.credits.types import (
 )
 from bursar.engine import PricingEngine
 from bursar.errors import (
-    CatalogNotLoadedError,
     ConcurrencyLimitError,
     CreditError,
     FeatureNotEntitledError,
@@ -134,8 +94,10 @@ from bursar.errors import (
 )
 from bursar.metrics import UsageMetrics
 from bursar.retry import BursarRetryOptions, retry_bursar_operation
+from bursar.shared.callbacks import wait_for_callback
 from bursar.shared.idempotency import require_stable_key, scope_stable_key
 from bursar.shared.logger import NormalizedLogger, normalize_logger
+from bursar.shared.scope import validate_scopes
 from bursar.telemetry import Instrumentation, get_default_instrumentation
 
 
@@ -193,16 +155,6 @@ def _caller_metadata(metadata: CreditMetadata | None, *, rated: bool = False) ->
     }
 
 
-#: Default lease TTL (seconds) for ``reserve`` and ``run_billed``.
-#: Long batch/agentic jobs call :meth:`CreditsService.renew` before this elapses.
-DEFAULT_LEASE_TTL_SECONDS = 600
-
-#: Built-in financial-safety presets. ``strict_prepaid`` keeps
-#: the floor ``>= 0`` (structural zero debt); ``overdraft`` permits a negative floor
-#: and bills the full actual cost at settle.
-POLICY_PRESETS = frozenset({"strict_prepaid", "overdraft"})
-
-
 class RunBilledResult(BaseModel):
     """Typed result from :meth:`run_billed`."""
 
@@ -239,26 +191,15 @@ class BilledOperation:
             ),
         )
 
-    def renew(self, ttl: int | None = None) -> None:
-        self._service.renew(self.user_id, self.lease_id, ttl)
+    def renew(self, ttl: int | None = None) -> LeaseResult:
+        return self._service.renew(self.user_id, self.lease_id, ttl)
 
-    def release(self) -> None:
-        self._service.release(self.user_id, self.lease_id)
+    def release(self) -> ReleaseResult:
+        return self._service.release(self.user_id, self.lease_id)
 
 
 class CreditsService:
-    """Orchestrates credit operations: pricing -> atomic deduct.
-
-    Args:
-        store: A ``CreditStore`` adapter (e.g. ``PostgresStore``).
-        engine: An optional pre-configured ``PricingEngine``. If omitted,
-            call ``load_catalog_from_store()`` or ``publish_and_activate_catalog()``
-            before ``deduct()``.
-        emitter: An optional ``CreditEventEmitter`` for lifecycle events.
-        options: Typed policy, catalog-cache, analytics, low-balance, and
-            post-deduction configuration. ``catalog_cache_ttl_ms`` is expressed in
-            milliseconds and defaults to five minutes.
-    """
+    """Price usage and coordinate atomic credit operations for one tenant."""
 
     def get_operation_receipt(
         self, user_id: str, key: str, kind: Literal["charge", "lease"]
@@ -274,59 +215,32 @@ class CreditsService:
         emitter: CreditEventEmitter | None = None,
         options: CreditsServiceOptions | None = None,
     ) -> None:
+        if store is None:
+            raise ConfigError("CreditsService requires a credit store")
         options = options or CreditsServiceOptions()
-        policy = options.policy
-        overdraft_floor = options.overdraft_floor
-        max_concurrent = options.max_concurrent
-        low_balance = options.low_balance
-        default_ttl_seconds = options.default_ttl_seconds
-        catalog_cache_ttl_ms = options.catalog_cache_ttl_ms
-        analytics = options.analytics
-        usage_store = options.usage_store
-        lazy_expiry = options.lazy_expiry
-        post_deduction = options.post_deduction
-        if policy not in POLICY_PRESETS:
-            raise ValueError(f"unknown policy preset {policy!r}; expected one of {sorted(POLICY_PRESETS)}")
+        if options.analytics is not None or options.usage_store is not None:
+            validate_scopes(store, options.analytics, options.usage_store)
         self._store = store
         self._instrumentation: Instrumentation = options.instrumentation or get_default_instrumentation()
-        self._analytics = analytics or store
-        self._usage_store = usage_store or store
-        self._engine = engine
-        self._active_pricing: tuple[PricingEngine, int | None] | None = (engine, None) if engine else None
+        self._analytics = options.analytics if options.analytics is not None else store
+        self._usage_store = options.usage_store if options.usage_store is not None else store
+        self.catalog = CatalogService(store, cache_ttl_ms=options.catalog_cache_ttl_ms, engine=engine)
         self._emitter = emitter
         self._logger: NormalizedLogger = normalize_logger(options.logger)
-        # Financial-safety policy. ``policy`` is the preset
-        # default used for planless users; per-plan / per-call policy layers on top.
-        self._policy = policy
-        self._overdraft_floor = Decimal(overdraft_floor) if overdraft_floor is not None else None
-        self._default_max_concurrent = max_concurrent
-        self._default_ttl = default_ttl_seconds
-        # Multi-level low-balance thresholds, sorted
-        # high→low. None when no LowBalanceConfig (or an empty thresholds list)
-        # was supplied -- the threshold is then derived lazily at deduct time.
-        self._low_balance_thresholds = (
-            sorted((Decimal(t) for t in low_balance.thresholds), reverse=True)
-            if low_balance is not None and low_balance.thresholds
-            else None
-        )
+        self._policy = options.policy
+        self._overdraft_floor = Decimal(options.overdraft_floor) if options.overdraft_floor is not None else None
+        self._default_max_concurrent = options.max_concurrent
+        self._default_ttl = options.default_ttl_seconds
+        self._lazy_expiry = options.lazy_expiry
+        low_balance = options.low_balance
+        thresholds = low_balance.thresholds if low_balance is not None else None
+        self._low_balance_thresholds = sorted({Decimal(value) for value in thresholds or [0]})
         self._on_low_balance = low_balance.on_trigger if low_balance is not None else None
-        # Catalog staleness tracking. Public options use milliseconds while
-        # monotonic timestamps use seconds internally.
-        self._catalog_cache_ttl_seconds = catalog_cache_ttl_ms / 1_000
-        self._lazy_expiry = lazy_expiry
-        self._catalog_loaded_at: float = time.monotonic() if engine is not None else 0.0
-        self._catalog_invalidated = False
-        # Guards refresh_catalog_if_stale() so only one thread loads the catalog
-        # at a time. Double-checked locking (the time check runs before AND after
-        # acquiring the lock) prevents stampede when the TTL expires concurrently.
-        self._catalog_refresh_lock = threading.RLock()
-        self._version_engines: OrderedDict[int, PricingEngine] = OrderedDict()
-        self._version_engines_lock = threading.RLock()
         self._post_deduction_hooks: set[Callable[[PostDeductionContext], None | Awaitable[None]]] = set()
-        if post_deduction is not None:
-            self._post_deduction_hooks.add(post_deduction)
+        if options.post_deduction is not None:
+            self._post_deduction_hooks.add(options.post_deduction)
 
-    def add_post_deduction_hook(
+    def _add_post_deduction_hook(
         self,
         hook: Callable[[PostDeductionContext], None | Awaitable[None]],
     ) -> Callable[[], None]:
@@ -338,37 +252,14 @@ class CreditsService:
 
         return remove
 
-    @staticmethod
-    def _wait_for_hook(awaitable: Awaitable[None]) -> None:
-        async def wait() -> None:
-            await awaitable
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            asyncio.run(wait())
-            return
-
-        error: list[BaseException] = []
-
-        def runner() -> None:
-            try:
-                asyncio.run(wait())
-            except BaseException as exc:  # pragma: no cover - re-raised below
-                error.append(exc)
-
-        worker = threading.Thread(target=runner, daemon=True)
-        worker.start()
-        worker.join()
-        if error:
-            raise error[0]
-
     def _after_deduction(
         self,
         user_id: str,
         source: PostDeductionSource,
         deduction: DeductionResult,
     ) -> None:
+        if not self._post_deduction_hooks:
+            return
         context = PostDeductionContext(
             user_id=user_id,
             source=source,
@@ -378,7 +269,7 @@ class CreditsService:
             try:
                 result = hook(context)
                 if inspect.isawaitable(result):
-                    self._wait_for_hook(result)
+                    wait_for_callback(result)
             except Exception as exc:
                 self._logger.warn(
                     "post-deduction hook failed",
@@ -389,46 +280,15 @@ class CreditsService:
                     },
                 )
 
-    def _engine_for_catalog_version(self, catalog_version: int) -> PricingEngine:
-        """Load an immutable historical revision, retaining a bounded LRU."""
-        with self._version_engines_lock:
-            cached = self._version_engines.get(catalog_version)
-            if cached is not None:
-                self._version_engines.move_to_end(catalog_version)
-                return cached
-            cfg = self._store.get_catalog_revision(catalog_version)
-            if cfg is None or cfg.config is None:
-                raise CatalogNotLoadedError(f"Catalog revision {catalog_version} is unavailable for the pinned plan")
-            engine = PricingEngine.from_dict(
-                cfg.config if isinstance(cfg.config, dict) else {}, getattr(self._store, "provider_environment", None)
-            )
-            self._version_engines[catalog_version] = engine
-            if len(self._version_engines) > 128:
-                self._version_engines.popitem(last=False)
-            return engine
-
-    def _pricing_snapshot(self, user_id: str) -> tuple[Any, PricingEngine, int | None]:
-        """Select pricing and its guard from one assignment and one active snapshot."""
+    def _pricing_snapshot(self, user_id: str) -> tuple[GetUserPlanResult, PricingEngine, int | None]:
+        """Select pricing and its guard from a single assignment read."""
         plan = self._store.get_user_plan(user_id)
-        version = getattr(plan, "catalog_version", None)
-        if isinstance(version, int):
-            return plan, self._engine_for_catalog_version(version), version
-        snapshot = self._active_pricing
-        get_active = getattr(self._store, "get_active_catalog", None)
-        if snapshot is None:
-            if callable(get_active):
-                with self._catalog_refresh_lock:
-                    if self._active_pricing is None:
-                        self.load_catalog_from_store()
-                    snapshot = self._active_pricing
-        elif callable(get_active):
-            self.refresh_catalog_if_stale()
-            snapshot = self._active_pricing
-        if snapshot is None:
-            raise CatalogNotLoadedError("Catalog is not loaded; call catalog.load() first.")
-        return plan, snapshot[0], snapshot[1]
+        if plan.catalog_version is not None:
+            return plan, self.catalog._engine_for_version(plan.catalog_version), plan.catalog_version
+        engine, version = self.catalog._snapshot()
+        return plan, engine, version
 
-    def _with_fresh_quote(self, action: Callable[[], Any]) -> Any:
+    def _with_fresh_quote[T](self, action: Callable[[], T]) -> T:
         for attempt in range(2):
             try:
                 return action()
@@ -438,30 +298,8 @@ class CreditsService:
                 if attempt:
                     raise StaleQuoteError("Pricing changed before admission", cause=error) from error
                 if callable(getattr(self._store, "get_active_catalog", None)):
-                    with self._catalog_refresh_lock:
-                        self.load_catalog_from_store()
+                    self.catalog.load()
         raise RuntimeError("unreachable")
-
-    def _engine_for_user(self, user_id: str | None) -> PricingEngine:
-        """Return the pricing engine pinned to the user's catalog version."""
-        if user_id is None:
-            if not self._engine:
-                raise CatalogNotLoadedError(
-                    "Catalog is not loaded; call catalog.load() or catalog.publish_and_activate() first."
-                )
-            return self._engine
-
-        plan = self._store.get_user_plan(user_id)
-        catalog_version = plan.catalog_version
-        if catalog_version is None:
-            self.refresh_catalog_if_stale()
-            if not self._engine:
-                raise CatalogNotLoadedError(
-                    "Catalog is not loaded; call catalog.load() or catalog.publish_and_activate() first."
-                )
-            return self._engine
-
-        return self._engine_for_catalog_version(catalog_version)
 
     def _emit(self, type_: CreditEventType, user_id: str, data: dict[str, Any] | None = None) -> None:
         """Emit a credit lifecycle event. No-op if no emitter is configured."""
@@ -476,7 +314,7 @@ class CreditsService:
             )
 
     def _emit_quota_events(self, user_id: str, idempotency_key: str) -> None:
-        if self._emitter is None:
+        if self._emitter is None or not self._emitter.has_listeners("credits.quota_blocked", "credits.quota_threshold"):
             return
         try:
             events = self._store.list_quota_events(
@@ -501,157 +339,18 @@ class CreditsService:
                 self._emit("credits.quota_threshold", user_id, data)
 
     @staticmethod
-    def _to_decimal(value: ExactAmount) -> Decimal:
-        """Coerce exact public input without accepting binary floating-point values."""
-        if isinstance(value, Decimal):
-            return value
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise ValueError("amount must be a Decimal, integer, or decimal string")
-        try:
-            return Decimal(value)
-        except ArithmeticError as error:
-            raise ValueError("amount must be a valid decimal string") from error
-
-    @classmethod
-    def _positive_amount(cls, value: ExactAmount, operation: str) -> Decimal:
-        amount = cls._to_decimal(value)
+    def _positive_amount(value: ExactAmount, operation: str) -> Decimal:
+        amount = _parse_exact_amount(value, "amount")
         if not amount.is_finite() or amount <= 0:
             raise ValueError(f"{operation} amount must be finite and greater than zero")
         return amount
 
-    @classmethod
-    def _non_negative_amount(cls, value: ExactAmount) -> Decimal:
-        amount = cls._to_decimal(value)
+    @staticmethod
+    def _non_negative_amount(value: ExactAmount) -> Decimal:
+        amount = _parse_exact_amount(value, "amount")
         if not amount.is_finite() or amount < 0:
             raise ValueError("amount must be finite and non-negative")
         return amount
-
-    def _resolve_low_balance_threshold(self) -> Decimal:
-        """Return the zero default used when no explicit threshold is configured."""
-        return Decimal(0)
-
-    # -- Catalog configuration -------------------------------------------
-
-    def load_catalog_from_store(self) -> None:
-        """Load the active catalog revision from the store."""
-        with self._catalog_refresh_lock:
-            active = self._store.get_active_catalog()
-            if active is None:
-                raise CatalogNotLoadedError("No active catalog revision is available")
-            engine_dict = active.config if isinstance(active.config, dict) else {}
-            engine = PricingEngine.from_dict(engine_dict, getattr(self._store, "provider_environment", None))
-            self._engine = engine
-            self._active_pricing = (engine, active.version)
-            with self._version_engines_lock:
-                self._version_engines[active.version] = engine
-                self._version_engines.move_to_end(active.version)
-                if len(self._version_engines) > 128:
-                    self._version_engines.popitem(last=False)
-            self._catalog_loaded_at = time.monotonic()
-            self._catalog_invalidated = False
-
-    def publish_and_activate_catalog(
-        self,
-        config: BursarConfigData,
-        label: str | None = None,
-        rollout: dict[str, Any] | None = None,
-    ) -> str:
-        """Publish and activate a catalog revision, then update the local engine."""
-        from bursar.config import canonical_bursar_config_dict
-
-        canonical = canonical_bursar_config_dict(config, getattr(self._store, "provider_environment", None))
-        next_engine = PricingEngine.from_dict(canonical, getattr(self._store, "provider_environment", None))
-        with self._catalog_refresh_lock:
-            revision_id = (
-                self._store.publish_and_activate_catalog(canonical, label)
-                if rollout is None
-                else self._store.publish_and_activate_catalog(canonical, label, rollout)
-            )
-            self._engine = next_engine
-            self._active_pricing = (
-                None if callable(getattr(self._store, "get_active_catalog", None)) else (next_engine, None)
-            )
-            with self._version_engines_lock:
-                self._version_engines.clear()
-            self._catalog_loaded_at = time.monotonic()
-            return revision_id
-
-    def publish_catalog_draft(
-        self,
-        config: BursarConfigData,
-        label: str | None = None,
-    ) -> str:
-        """Publish an inactive catalog draft without mutating the live catalog."""
-        from bursar.config import canonical_bursar_config_dict
-
-        canonical = canonical_bursar_config_dict(config, getattr(self._store, "provider_environment", None))
-        return self._store.publish_catalog_draft(canonical, label)
-
-    def activate_catalog_revision(
-        self,
-        version: int,
-        rollout: dict[str, Any] | None = None,
-    ) -> str:
-        """Activate a previously published catalog version and reload it."""
-        with self._catalog_refresh_lock:
-            result = (
-                self._store.activate_catalog_revision(version)
-                if rollout is None
-                else self._store.activate_catalog_revision(version, rollout)
-            )
-            self._engine = None
-            self._active_pricing = None
-            self._catalog_loaded_at = 0.0
-            with self._version_engines_lock:
-                self._version_engines.clear()
-            self.load_catalog_from_store()
-            return result
-
-    def refresh_catalog_if_stale(self) -> None:
-        """If the cached ``PricingEngine`` is stale (TTL expired), reload it
-        from the store. A ``catalog_cache_ttl_ms`` of ``0`` disables automatic
-        refresh, but explicit invalidation still causes a reload.
-
-        Double-checked locking prevents stampede when multiple threads observe
-        the TTL expiring concurrently — only the first thread past the lock
-        calls ``load_catalog_from_store()``; the rest see the updated timestamp
-        on re-check and skip.
-        """
-        if self._catalog_cache_ttl_seconds == 0 and not self._catalog_invalidated:
-            return
-        now = time.monotonic()
-        if self._catalog_loaded_at > 0 and now - self._catalog_loaded_at < self._catalog_cache_ttl_seconds:
-            return
-        with self._catalog_refresh_lock:
-            if self._catalog_cache_ttl_seconds == 0 and not self._catalog_invalidated:
-                return
-            now = time.monotonic()
-            if self._catalog_loaded_at > 0 and now - self._catalog_loaded_at < self._catalog_cache_ttl_seconds:
-                return
-            self.load_catalog_from_store()
-
-    def invalidate_catalog(self) -> None:
-        """Force the next ``refresh_catalog_if_stale()`` call to reload from the store."""
-        with self._catalog_refresh_lock:
-            self._catalog_loaded_at = 0.0
-            self._catalog_invalidated = True
-
-    @property
-    def pricing_engine(self) -> PricingEngine | None:
-        """The current PricingEngine, or None if not loaded."""
-        return self._engine
-
-    def get_active_catalog(self) -> CatalogRevision | None:
-        """Fetch the active catalog revision directly from the store.
-
-        Unlike load_catalog_from_store (which loads into the engine),
-        this returns the raw CatalogRevision without updating engine state.
-        Callers that need the engine should use the engine property or
-        load_catalog_from_store.
-        """
-        return self._store.get_active_catalog()
-
-    # -- Credit operations -----------------------------------------------
 
     def _maybe_lazy_expire(self, user_id: str) -> None:
         if self._lazy_expiry:
@@ -919,14 +618,6 @@ class CreditsService:
         )
         return result
 
-    def set_plan_revision_pin(self, user_id: str, pinned: bool) -> bool:
-        """Pin or unpin the user's current assignment revision."""
-        return self._store.set_plan_revision_pin(user_id, pinned)
-
-    def apply_due_plan_changes(self, limit: int = 100) -> int:
-        """Apply one bounded batch of renewal-effective plan changes."""
-        return self._store.apply_due_plan_changes(limit)
-
     def start_plan_migration(
         self,
         from_plan_id: str | None,
@@ -1032,7 +723,7 @@ class CreditsService:
         operation_type: str,
         billing_mode_override: BillingMode | None = None,
         *,
-        plan_snapshot: Any = None,
+        plan_snapshot: GetUserPlanResult | None = None,
     ) -> OperationPolicy:
         """Resolve policy in precedence order: per-call override, plan, preset.
 
@@ -1086,36 +777,19 @@ class CreditsService:
             return policy.overdraft_floor if policy.overdraft_floor is not None else Decimal(0)
         return Decimal(0)
 
-    def _cost_of(
-        self,
-        metrics_or_amount: MetricsOrAmount,
-        user_id: str | None = None,
-        *,
-        lease_id: str | None = None,
-    ) -> tuple[Decimal, str | None]:
-        """Compute a credit cost, pinning leased work to its admission catalog."""
-        if not isinstance(metrics_or_amount, UsageMetrics):
-            return self._non_negative_amount(metrics_or_amount), None
-
-        pricing_context: LeasePricingContext | None = None
-        if lease_id is not None:
-            if user_id is None:
-                raise ValueError("user_id is required when pricing a lease")
-            pricing_context = self._store.get_lease_pricing_context(user_id, lease_id)
-            if pricing_context is None:
-                raise LeaseNotFoundError(f"Lease not found. User={user_id}")
-            if pricing_context.operation is not None and pricing_context.operation != metrics_or_amount.operation:
-                raise ValueError("usage metrics operation must match the reserved operation")
-            engine = self._engine_for_catalog_version(pricing_context.catalog_version)
-            rate_card = pricing_context.rate_card or engine.get_rate_card_for_plan(pricing_context.plan_key)
-        else:
-            engine = self._engine_for_user(user_id)
-            rate_card = None
-        if user_id is not None and pricing_context is None:
-            plan = self._store.get_user_plan(user_id)
-            rate_card = engine.get_rate_card_for_plan(plan.plan_key)
-        breakdown = engine.calculate(metrics_or_amount, rate_card=rate_card)
-        model = metrics_or_amount.dimensions.get("model")
+    def _settlement_cost(self, user_id: str, lease_id: str, actual: MetricsOrAmount) -> tuple[Decimal, str | None]:
+        """Price leased work using the revision and rate card captured at admission."""
+        if not isinstance(actual, UsageMetrics):
+            return self._non_negative_amount(actual), None
+        context = self._store.get_lease_pricing_context(user_id, lease_id)
+        if context is None:
+            raise LeaseNotFoundError(f"Lease not found. User={user_id}")
+        if context.operation is not None and context.operation != actual.operation:
+            raise ValueError("usage metrics operation must match the reserved operation")
+        engine = self.catalog._engine_for_version(context.catalog_version)
+        rate_card = context.rate_card or engine.get_rate_card_for_plan(context.plan_key)
+        breakdown = engine.calculate(actual, rate_card=rate_card)
+        model = actual.dimensions.get("model")
         return breakdown.total, model if isinstance(model, str) else None
 
     def _raise_lease_error(self, error: str, user_id: str, amount: Decimal) -> None:
@@ -1201,7 +875,7 @@ class CreditsService:
             dimension_model = metrics_or_amount.dimensions.get("model")
             derived_model = dimension_model if isinstance(dimension_model, str) else None
         else:
-            amount, derived_model = self._cost_of(metrics_or_amount, user_id)
+            amount, derived_model = self._non_negative_amount(metrics_or_amount), None
         policy = self._resolve_policy(
             user_id,
             effective_operation,
@@ -1230,9 +904,11 @@ class CreditsService:
                 ttl_seconds=ttl_seconds,
                 model=effective_model,
                 overdraft_floor=policy.overdraft_floor,
-                metadata=CreditMetadata(**_caller_metadata(options.metadata)),
+                metadata=CreditMetadata(
+                    **_caller_metadata(options.metadata, rated=isinstance(metrics_or_amount, UsageMetrics))
+                ),
                 feature=options.feature,
-                region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
+                region=region if isinstance(region := dimensions.get("region"), str) else None,
                 idempotency_key=lease_idempotency_key,
                 measures=measures,
                 dimensions=dimensions,
@@ -1306,11 +982,7 @@ class CreditsService:
         to :meth:`reserve`.
         """
         options = options or SettleOptions()
-        amount, model = self._cost_of(
-            metrics_or_amount,
-            user_id,
-            lease_id=lease_id,
-        )
+        amount, model = self._settlement_cost(user_id, lease_id, metrics_or_amount)
         effective_idempotency_key = options.idempotency_key or f"lease:{lease_id}:settle"
 
         if isinstance(metrics_or_amount, UsageMetrics):
@@ -1320,8 +992,8 @@ class CreditsService:
                 effective_idempotency_key,
                 options.metadata,
             )
-            measures = _rated_measures(metrics_or_amount)
-            dimensions = _rated_dimensions(metrics_or_amount)
+            measures = tx_meta.measures or {}
+            dimensions = tx_meta.dimensions or {}
         else:
             base: dict[str, Any] = _caller_metadata(options.metadata)
             base["idempotency_key"] = effective_idempotency_key
@@ -1334,7 +1006,7 @@ class CreditsService:
             model=model,
             metadata=tx_meta,
             feature=options.feature,
-            region=dimensions.get("region") if isinstance(dimensions.get("region"), str) else None,
+            region=region if isinstance(region := dimensions.get("region"), str) else None,
             measures=measures,
             dimensions=dimensions,
         )
@@ -1344,18 +1016,6 @@ class CreditsService:
             amount,
             settle_options,
         )
-        # Older Go SDKs omitted the system idempotency field for raw amounts.
-        # The database still compares all other fields on this legacy replay.
-        if (
-            result.error == "settlement_conflict"
-            and not isinstance(metrics_or_amount, UsageMetrics)
-            and "idempotency_key" not in _caller_metadata(options.metadata)
-        ):
-            legacy = CreditMetadata(**_caller_metadata(options.metadata))
-            result = self._store.settle_lease(
-                user_id, lease_id, amount, settle_options.model_copy(update={"metadata": legacy})
-            )
-
         if result.error:
             self._emit(
                 "credits.deduct_failed",
@@ -1412,7 +1072,7 @@ class CreditsService:
     def renew(self, user_id: str, lease_id: str, ttl: int | None = None) -> LeaseResult:
         """Extend an active lease without changing its captured policy snapshot."""
         ttl_seconds = ttl if ttl is not None else self._default_ttl
-        if ttl_seconds < 1:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 1:
             raise ValueError("ttl must be a positive integer")
         result = self._store.renew_lease(user_id, lease_id, ttl_seconds)
         if result.error:
@@ -1443,18 +1103,21 @@ class CreditsService:
             and options.operation_type != metrics_or_amount.operation
         ):
             raise ValueError("operation_type must match the usage metrics operation")
-        worst_case, _ = self._cost_of(metrics_or_amount, user_id)
+        plan = None
+        if isinstance(metrics_or_amount, UsageMetrics):
+            plan, engine, _ = self._pricing_snapshot(user_id)
+            worst_case = engine.calculate(metrics_or_amount, rate_card=plan.rate_card).total
+        else:
+            worst_case = self._non_negative_amount(metrics_or_amount)
         avail = self._store.get_available(user_id)
 
-        # can_afford() is an advisory / UI method — it must never raise (#7).
-        # _resolve_policy may call store.get_user_plan; wrap it so a transient
-        # store outage returns a cautious affordable=False rather than an exception.
         try:
             policy = self._resolve_policy(
                 user_id,
                 options.operation_type
                 or (metrics_or_amount.operation if isinstance(metrics_or_amount, UsageMetrics) else "usage"),
                 options.billing_mode,
+                plan_snapshot=plan,
             )
         except Exception:
             return CanAffordResult(
@@ -1526,19 +1189,7 @@ class CreditsService:
         ``feature`` names an entitlement required by both admission and
         settlement. The database remains the authoritative policy gate.
         """
-        operation_key = options.operation_key
-        operation = self.begin_billed_operation(
-            user_id,
-            BeginBilledOperationOptions(
-                estimate=options.estimate,
-                operation_key=operation_key,
-                operation_type=options.operation_type,
-                billing_mode=options.billing_mode,
-                ttl=options.ttl,
-                feature=options.feature,
-                metadata=options.metadata,
-            ),
-        )
+        operation = self.begin_billed_operation(user_id, options)
         try:
             work_result, actual = options.do_work()
         except Exception:
@@ -1564,24 +1215,17 @@ class CreditsService:
     ) -> RunBilledResult:
         """Async counterpart to :meth:`run_billed`."""
 
-        operation_key = options.operation_key
-        operation = await asyncio.to_thread(
-            self.begin_billed_operation,
-            user_id,
-            BeginBilledOperationOptions(
-                estimate=options.estimate,
-                operation_key=operation_key,
-                operation_type=options.operation_type,
-                billing_mode=options.billing_mode,
-                ttl=options.ttl,
-                feature=options.feature,
-                metadata=options.metadata,
-            ),
-        )
+        # Cancelling the caller cannot interrupt a synchronous reservation already
+        # running in a worker. Keep its result available so we can release the hold.
+        reservation = asyncio.create_task(asyncio.to_thread(self.begin_billed_operation, user_id, options))
         try:
+            operation = await asyncio.shield(reservation)
             work_result, actual = await options.do_work()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            if reservation.done() and (reservation.cancelled() or reservation.exception() is not None):
+                raise
             try:
+                operation = await reservation
                 await asyncio.to_thread(operation.release)
             except Exception as cleanup_error:
                 self._logger.warn("failed to release lease after work failure", {"error": str(cleanup_error)})
@@ -1635,6 +1279,10 @@ class CreditsService:
     ) -> BilledOperation:
         """Recreate a handle from durable callback/job state."""
 
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string")
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise ValueError("lease_id must be a non-empty string")
         operation_key = require_stable_key(operation_key, "operation_key")
         return BilledOperation(
             _service=self,
@@ -1680,16 +1328,10 @@ class CreditsService:
         self, user_id: str, balance_before: Decimal, balance_after: Decimal, context: dict[str, Any] | None = None
     ) -> None:
         """Emit an edge-triggered low-balance event at the deepest crossed level."""
-        if self._low_balance_thresholds:
-            newly_crossed = [t for t in self._low_balance_thresholds if balance_before > t >= balance_after]
-            fire_level = min(newly_crossed) if newly_crossed else None
-            if fire_level is not None:
-                self._fire_low_balance(user_id, balance_after, fire_level, context)
-            return
-
-        threshold = self._resolve_low_balance_threshold()
-        if balance_before > threshold >= balance_after:
-            self._fire_low_balance(user_id, balance_after, threshold, context)
+        for threshold in self._low_balance_thresholds:
+            if balance_before > threshold >= balance_after:
+                self._fire_low_balance(user_id, balance_after, threshold, context)
+                break
 
     def _fire_low_balance(
         self, user_id: str, balance: Decimal, threshold: Decimal, context: dict[str, Any] | None = None
@@ -1702,7 +1344,7 @@ class CreditsService:
             try:
                 result = self._on_low_balance(event)
                 if inspect.isawaitable(result):
-                    self._wait_for_hook(result)
+                    wait_for_callback(result)
             except Exception as exc:  # never fail a committed operation because of a handler
                 self._logger.error(
                     "on_low_balance handler failed",
@@ -1726,7 +1368,6 @@ class CreditsService:
         base["operation"] = metrics.operation
         base["measures"] = _rated_measures(metrics)
         base["dimensions"] = _rated_dimensions(metrics)
-        base.pop("breakdown_total", None)
         base["breakdownTotal"] = format(breakdown_total, ".6f")
         base["idempotency_key"] = idempotency_key
         return CreditMetadata(**base)
@@ -1857,8 +1498,8 @@ class CreditsService:
             feature=feature,
             model=model_dimension if isinstance(model_dimension, str) else None,
             region=region_dimension if isinstance(region_dimension, str) else None,
-            measures=_rated_measures(metrics),
-            dimensions=_rated_dimensions(metrics),
+            measures=tx_meta.measures,
+            dimensions=tx_meta.dimensions,
             metadata=tx_meta,
         )
 
@@ -1942,8 +1583,8 @@ class CreditsService:
             expected_revision_no=expected_version,
             model=model_dimension if isinstance(model_dimension, str) else None,
             region=region_dimension if isinstance(region_dimension, str) else None,
-            measures=_rated_measures(metrics),
-            dimensions=_rated_dimensions(metrics),
+            measures=tx_meta.measures,
+            dimensions=tx_meta.dimensions,
             metadata=tx_meta,
         )
         if result.error is not None:
@@ -2117,17 +1758,7 @@ class CreditsService:
         breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
         cost = breakdown.total  # exact Decimal, no truncation
 
-        team_metadata_data = _caller_metadata(metadata, rated=True)
-        team_metadata_data.pop("breakdown_total", None)
-        team_metadata_data.update(
-            {
-                "operation": metrics.operation,
-                "measures": _rated_measures(metrics),
-                "dimensions": _rated_dimensions(metrics),
-                "breakdownTotal": format(breakdown.total, ".6f"),
-            }
-        )
-        team_metadata = CreditMetadata(**team_metadata_data)
+        team_metadata = self._build_tx_metadata(metrics, cost, effective_idempotency_key, metadata)
         result = self._store.deduct_team(
             team_id,
             user_id,
@@ -2275,7 +1906,3 @@ class CreditsService:
     def aggregate_stats(self, start: datetime, end: datetime) -> AggregateStats:
         """Aggregate statistics across all users in a time window."""
         return self._analytics.aggregate_stats(start, end)
-
-    def close(self) -> None:
-        """Release resources owned by the configured credit store."""
-        self._store.close()

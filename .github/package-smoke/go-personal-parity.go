@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"time"
+
 	bursar "github.com/Zonastery/bursar/golang/v3"
 	"github.com/shopspring/decimal"
-	"os"
 )
 
 func main() {
@@ -23,7 +25,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	if err = sdk.LoadCatalog(ctx); err != nil {
+	if err = sdk.Catalog.Load(ctx); err != nil {
 		panic(err)
 	}
 	phase, user := os.Getenv("PARITY_PHASE"), os.Getenv("PERSONAL_USER_ID")
@@ -53,6 +55,25 @@ func main() {
 	}
 	replay := os.Getenv("EXPECT_REPLAY") == "1"
 	switch phase {
+	case "fund", "fund_conflict":
+		expiry := time.Date(2099, time.January, 1, 0, 0, 0, 0, time.UTC)
+		if phase == "fund_conflict" {
+			expiry = expiry.Add(24 * time.Hour)
+		}
+		grant, err := sdk.Credits.AddCredits(ctx, user, bursar.MustAmount("10"), bursar.AddCreditsOptions{
+			Type: "purchase", IdempotencyKey: "personal:fund", ExpiresAt: &expiry,
+			Metadata: bursar.CreditMetadata{"referenceType": "order", "referenceId": "42"},
+		})
+		if phase == "fund_conflict" {
+			requireCode(err, bursar.ErrorCodeIdempotencyConflict)
+			return
+		}
+		if err != nil || grant.Idempotent != replay {
+			panic(fmt.Sprintf("fund = %+v, %v", grant, err))
+		}
+	case "overdraw":
+		_, err := sdk.Credits.DeductCredits(ctx, user, bursar.MustAmount("11"), bursar.AddCreditsOptions{IdempotencyKey: "personal:overdraw"})
+		requireCode(err, bursar.ErrorCodeInsufficientCredits)
 	case "reserve":
 		result, err := sdk.Credits.ReserveUsage(ctx, user, metrics, bursar.ReserveOptions{IdempotencyKey: "personal:reserve", Metadata: metadata})
 		if err != nil || result.LeaseID == "" || (os.Getenv("LEASE_ID") != "" && result.LeaseID != os.Getenv("LEASE_ID")) {
@@ -71,14 +92,18 @@ func main() {
 	default:
 		result, err := sdk.Credits.DeductUsage(ctx, user, metrics, bursar.PricedUsageOptions{IdempotencyKey: "personal:debit", Metadata: metadata})
 		if phase == "conflict" {
-			var actual *bursar.BursarError
-			if !errors.As(err, &actual) || actual.Code != bursar.ErrorCodeIdempotencyConflict {
-				panic(fmt.Sprintf("expected conflict: %v", err))
-			}
+			requireCode(err, bursar.ErrorCodeIdempotencyConflict)
 			return
 		}
 		if err != nil || result.Idempotent != replay || !result.Amount.Equal(bursar.MustAmount("1")) {
 			panic(fmt.Sprintf("deduct: %+v %v", result, err))
 		}
+	}
+}
+
+func requireCode(err error, code bursar.ErrorCode) {
+	var actual *bursar.BursarError
+	if !errors.As(err, &actual) || actual.Code != code {
+		panic(fmt.Sprintf("expected %s, got %v", code, err))
 	}
 }

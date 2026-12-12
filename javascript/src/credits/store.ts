@@ -128,7 +128,6 @@ export abstract class CreditStore {
   readonly tenantId?: string;
   /** Optional provider namespace exposed by environment-aware stores. */
   readonly providerEnvironment?: ProviderEnvironment;
-  constructor() {}
 
   abstract getBalance(userId: string): Promise<BalanceResult>;
   abstract addCredits(
@@ -151,9 +150,7 @@ export abstract class CreditStore {
   //
   // The lease is the canonical admission primitive.
   // ``reserve``/``settle``/``release`` on the manager map onto these.
-  // Leases reuse the credit_reservations table/records extended with a status
-  // (active → settled | released | expired), a billing mode, and an overdraft
-  // floor. ``available = balance − Σ(amount WHERE status='active' AND unexpired)``.
+  // ``available = balance − Σ(amount WHERE status='active' AND unexpired)``.
 
   /**
    * Atomically acquire a lease (hold) — the only authoritative admission control.
@@ -204,10 +201,10 @@ export abstract class CreditStore {
   abstract releaseLease(userId: string, leaseId: string): Promise<ReleaseResult>;
 
   /**
-   * Extend an active lease's TTL (long batch/agentic jobs, resolves B4).
+   * Extend an active lease for a long-running job.
    *
-   * Returns ``error="lease_expired"`` if the TTL already elapsed and
-   * ``error="lease_not_found"`` if missing/other-user/finalized.
+   * Returns ``error="expired_lease"`` if the TTL already elapsed and
+   * ``error="missing_lease"`` if missing/other-user/finalized.
    */
   abstract renewLease(userId: string, leaseId: string, ttlSeconds: number): Promise<LeaseResult>;
 

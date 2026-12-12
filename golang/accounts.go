@@ -26,7 +26,7 @@ type AccountCreatedResult struct {
 
 // AccountService applies the account-created lifecycle through the store.
 type AccountService struct {
-	store CreditStore
+	store AccountProvisioningStore
 }
 
 // AccountProvisioningStore performs signup assignment and grants atomically.
@@ -35,9 +35,9 @@ type AccountProvisioningStore interface {
 }
 
 // NewAccountService constructs the account lifecycle capability.
-func NewAccountService(store CreditStore) (*AccountService, error) {
-	if store == nil {
-		return nil, NewError("accounts require a credit store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+func NewAccountService(store AccountProvisioningStore) (*AccountService, error) {
+	if isNilDependency(store) {
+		return nil, NewError("accounts require a provisioning store", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
 	return &AccountService{store: store}, nil
 }
@@ -46,7 +46,7 @@ func NewAccountService(store CreditStore) (*AccountService, error) {
 // account has no plan, then runs each account_created grant program in stable
 // key order. All grants carry the caller's durable event key.
 func (s *AccountService) OnAccountCreated(ctx context.Context, input AccountCreatedInput) (AccountCreatedResult, error) {
-	if s == nil || s.store == nil {
+	if s == nil {
 		return AccountCreatedResult{}, NewError("account service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
 	}
 	accountID, err := requireText(input.AccountID, "account ID")
@@ -57,12 +57,11 @@ func (s *AccountService) OnAccountCreated(ctx context.Context, input AccountCrea
 	if err != nil {
 		return AccountCreatedResult{}, err
 	}
-	store, ok := s.store.(AccountProvisioningStore)
-	if !ok {
+	if s.store == nil {
 		return AccountCreatedResult{}, NewError("account provisioning is not supported by this store", ErrorOptions{Code: ErrorCodeCapabilityNotSupported, Category: ErrorCategoryInvalidRequest})
 	}
 	input.AccountID, input.EventKey, input.Metadata = accountID, eventKey, input.Metadata.Clone()
 	return RetryBursarOperation(ctx, func(ctx context.Context) (AccountCreatedResult, error) {
-		return store.ProvisionSubjectAccount(ctx, input)
+		return s.store.ProvisionSubjectAccount(ctx, input)
 	})
 }

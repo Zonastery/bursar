@@ -671,8 +671,18 @@ func floatSlice(value any, field string) ([]float64, error) {
 // JSON marshaling helpers deliberately return json.RawMessage rather than a
 // bare []byte. pgx encodes a bare byte slice as bytea, while RawMessage uses
 // its JSON codec when PostgreSQL resolves an RPC argument as json/jsonb.
+func marshalCreditMetadata(metadata CreditMetadata) (json.RawMessage, error) {
+	if err := validateMetadataAliases(metadata); err != nil {
+		return nil, err
+	}
+	return marshalMetadata(callerMetadata(metadata, false))
+}
+
 func marshalMetadata(metadata CreditMetadata) (json.RawMessage, error) {
-	encoded, err := json.Marshal(metadata.Clone())
+	if metadata == nil {
+		return json.RawMessage("{}"), nil
+	}
+	encoded, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, NewError("credit metadata must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
@@ -734,7 +744,7 @@ func operationPayload(options OperationUsageOptions, metadata CreditMetadata) (m
 			dimensions["region"] = options.Region
 		}
 	}
-	metadataJSON, err = marshalMetadata(metadata)
+	metadataJSON, err = marshalCreditMetadata(metadata)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -840,11 +850,7 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 	if entryType == "" {
 		entryType = "adjustment"
 	}
-	metadata := options.Metadata.Clone()
-	if options.ExpiresAt != nil {
-		metadata["expires_at"] = options.ExpiresAt.UTC().Format(time.RFC3339Nano)
-	}
-	metadataJSON, err := marshalMetadata(metadata)
+	metadataJSON, err := marshalCreditMetadata(options.Metadata)
 	if err != nil {
 		return result, err
 	}
@@ -884,6 +890,9 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 
 func addCreditsResultFromRow(userID string, amount Amount, row map[string]any) (AddCreditsResult, error) {
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
+		if errorCode == "idempotency_conflict" || errorCode == "insufficient_credits" {
+			return AddCreditsResult{}, creditBusinessError("post_credit", userID, errorCode)
+		}
 		return AddCreditsResult{}, NewStoreError("post_credit failed: "+errorCode, ErrorOptions{Details: map[string]any{"error_code": errorCode}})
 	}
 	entryID, err := requiredRowText(row, "entry_id", "post_credit")
@@ -1466,7 +1475,7 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 	if err != nil {
 		return nil, err
 	}
-	metadata, err := marshalMetadata(request.Metadata)
+	metadata, err := marshalCreditMetadata(request.Metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -1483,7 +1492,7 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 
 // ProvisionSubjectAccount applies the active signup policy in one transaction.
 func (s *PostgresStore) ProvisionSubjectAccount(ctx context.Context, input AccountCreatedInput) (result AccountCreatedResult, err error) {
-	metadata, err := marshalMetadata(input.Metadata)
+	metadata, err := marshalCreditMetadata(input.Metadata)
 	if err != nil {
 		return result, err
 	}
@@ -2421,7 +2430,7 @@ func (s *PostgresStore) RefundCredits(ctx context.Context, entryID string, amoun
 			return result, err
 		}
 	}
-	metadataJSON, err := marshalMetadata(metadata)
+	metadataJSON, err := marshalCreditMetadata(metadata)
 	if err != nil {
 		return result, err
 	}
@@ -3242,7 +3251,7 @@ func (s *PostgresStore) DeductTeam(ctx context.Context, teamID, userID string, a
 		meta = CreditMetadata{}
 	}
 	meta["idempotency_key"] = idempotencyKey
-	metadata, err := marshalMetadata(meta)
+	metadata, err := marshalCreditMetadata(meta)
 	if err != nil {
 		return result, err
 	}

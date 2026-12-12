@@ -1,5 +1,5 @@
 import { Decimal } from "decimal.js";
-import { z } from "zod";
+import { type NormalizedLogger, normalizeLogger } from "../shared/logger.js";
 import {
   CapReachedError,
   ConfigError,
@@ -10,21 +10,20 @@ import {
   StoreError,
 } from "../errors.js";
 import type { PricingEngine } from "../engine.js";
-import type { BursarConfigData, CatalogRollout } from "../config.js";
+import type { PublicCatalogScope } from "../catalog.js";
+import { CatalogService } from "../catalog-service.js";
 import type {
   AddCreditsResult,
   AggregateStats,
   AllowanceResult,
   AvailableResult,
   BalanceResult,
-  CatalogRevision,
   BucketBalancesResult,
   CanAffordResult,
   CheckFeatureResult,
   CreditMetadata,
   DailySpendRow,
-  DeductionResult,
-  DeductWithAllowanceOptions,
+  DeductionSuccess,
   ExecuteGrantProgramRequest,
   GetUserPlanResult,
   GrantProgramAwardResult,
@@ -47,12 +46,12 @@ import type {
   SpendByModelRow,
   SpendByUserRow,
   SweepResult,
-  TeamDeductionResult,
+  TeamDeductionSuccess,
   TopUserRow,
   UsageChargePage,
   UsageAnalyticsStore,
   UsageChargeStore,
-  UsageRecordResult,
+  UsageRecordSuccess,
   OperationReceipt,
 } from "./types/index.js";
 import type { CreditStore } from "./store.js";
@@ -85,35 +84,20 @@ import type {
   RecordUsageOptions,
   RefundCreditsOptions,
   ReserveOptions,
+  ResumeBilledOperationOptions,
   RunBilledOptions,
   SettleOptions,
 } from "./service-types.js";
 
-export type {
-  AddCreditsOptions,
-  BeginBilledOperationOptions,
-  BilledOperation,
-  CanAffordOptions,
-  CreditsServiceOptions,
-  DeductCreditsOptions,
-  DeductFlatJobOptions,
-  DeductOptions,
-  DeductTeamOptions,
-  ExactAmount,
-  GrantSubscriptionCycleOptions,
-  LowBalanceConfig,
-  PolicyPreset,
-  PostDeductionContext,
-  RecordUsageOptions,
-  RefundCreditsOptions,
-  ReserveOptions,
-  RunBilledOptions,
-  SettleOptions,
-} from "./service-types.js";
-/**
- * Default lease TTL (seconds) for ``reserve`` and ``runBilled``.
- * Long batch/agentic jobs call the configured lease TTL before this elapses.
- */
+export type * from "./service-types.js";
+
+interface CreditsServiceSettings {
+  options?: CreditsServiceOptions;
+  emitter?: CreditEventEmitter;
+  engine?: PricingEngine;
+  storefrontScope?: PublicCatalogScope;
+}
+
 const DEFAULT_LEASE_TTL_SECONDS = 600;
 
 const POLICY_PRESETS = new Set<PolicyPreset>(["strict_prepaid", "overdraft"]);
@@ -126,57 +110,26 @@ function positiveAmount(value: ExactAmount, operation: string): Decimal {
   return amount;
 }
 
-import { type NormalizedLogger, normalizeLogger } from "../shared/logger.js";
-
-/**
- * Orchestrates credit operations.
- *
- * The deduction path is a single atomic, idempotency-keyed store call
- * (``deductWithAllowance``) that consumes free allowance, enforces plan policy,
- * and debits the net amount in one transaction. The service calculates the cost, maps
- * the store's typed ``error`` codes to exceptions, and emits lifecycle events
- * **only after** the operation has succeeded.
- *
- * Optionally accepts a ``CreditEventEmitter`` to emit lifecycle events
- * (deducted, deduct_failed, added, refunded, refund_failed, expired,
- * low_balance).
- */
+/** Prices credit operations and emits lifecycle events after each store call. */
 export class CreditsService {
-  /** Look up a durable charge or lease after an ambiguous outcome. */
-  async getOperationReceipt(
-    userId: string,
-    key: string,
-    kind: "charge" | "lease",
-  ): Promise<OperationReceipt | null> {
-    return this.store.getOperationReceipt(userId, requireStableKey(key), kind);
-  }
-  private readonly store: CreditStore;
-
-  get providerEnvironment() {
-    return this.store.providerEnvironment;
-  }
+  readonly catalog: CatalogService;
   private readonly analytics: UsageAnalyticsStore;
   private readonly usageStore: UsageChargeStore;
   private readonly catalogRuntime: CatalogRuntime;
   private readonly leases: CreditLeaseWorkflow;
-  private emitter: CreditEventEmitter | null = null;
-  private balanceMonitor: LowBalanceMonitor;
-  // Lazy-on-read credit expiry (closes the gap with allowance windows/lease
-  // TTLs, which are already lazy-on-read). Default `false` — unchanged
-  // behaviour; explicit `sweepExpiredCredits`/cron remains required.
-  private lazyExpiry: boolean;
-  private logger: NormalizedLogger;
+  private readonly emitter?: CreditEventEmitter;
+  private readonly balanceMonitor: LowBalanceMonitor;
+  private readonly lazyExpiry: boolean;
+  private readonly logger: NormalizedLogger;
   private readonly instrumentation: Instrumentation;
   private readonly postDeductionHooks = new Set<
     (context: PostDeductionContext) => void | Promise<void>
   >();
+
   constructor(
-    store: CreditStore,
-    engine?: PricingEngine | null,
-    emitter?: CreditEventEmitter | null,
-    options?: CreditsServiceOptions | null,
+    private readonly store: CreditStore,
+    { options, engine, emitter, storefrontScope }: CreditsServiceSettings = {},
   ) {
-    this.store = store;
     this.instrumentation = options?.instrumentation ?? getDefaultInstrumentation();
     this.analytics = options?.analytics ?? store;
     this.usageStore = options?.usageStore ?? store;
@@ -186,7 +139,7 @@ export class CreditsService {
         `unknown policy preset '${policy}'; expected one of ${[...POLICY_PRESETS].sort().join(", ")}`,
       );
     }
-    if (emitter) this.emitter = emitter;
+    this.emitter = emitter;
     this.logger = normalizeLogger(options?.logger);
     if (options?.postDeduction) this.postDeductionHooks.add(options.postDeduction);
     this.catalogRuntime = new CatalogRuntime(
@@ -195,6 +148,7 @@ export class CreditsService {
       this.logger,
       options?.catalogCacheTtlMs ?? 300_000,
     );
+    this.catalog = new CatalogService(this.catalogRuntime, storefrontScope);
     this.balanceMonitor = new LowBalanceMonitor(
       options?.lowBalance,
       (type, userId, data) => this.emit(type, userId, data),
@@ -205,16 +159,31 @@ export class CreditsService {
       store,
       this.catalogRuntime,
       this.logger,
-      this.balanceMonitor,
-      policy,
-      options?.overdraftFloor != null ? toDecimal(options.overdraftFloor) : null,
-      options?.maxConcurrent ?? null,
-      options?.defaultTtlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
-      (type, userId, data) => this.emit(type, userId, data),
-      (userId, idempotencyKey) => this.emitQuotaEvents(userId, idempotencyKey),
-      (userId) => this.maybeLazyExpire(userId),
-      (userId, result) => this.afterDeduction(userId, "settle", result),
+      {
+        preset: policy,
+        overdraftFloor: options?.overdraftFloor != null ? toDecimal(options.overdraftFloor) : null,
+        maxConcurrent: options?.maxConcurrent ?? null,
+        ttlSeconds: options?.defaultTtlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
+      },
+      {
+        emit: (type, userId, data) => this.emit(type, userId, data),
+        emitQuotaEvents: (userId, idempotencyKey) => this.emitQuotaEvents(userId, idempotencyKey),
+        maybeLazyExpire: (userId) => this.maybeLazyExpire(userId),
+        afterSettlement: (userId, key, result) => this.afterCharge(userId, key, "settle", result),
+      },
     );
+  }
+
+  private async afterCharge(
+    userId: string,
+    key: string,
+    source: "deduct" | "settle",
+    result: DeductionSuccess,
+  ): Promise<void> {
+    if (result.idempotent) return;
+    await this.balanceMonitor.afterCharge(userId, result);
+    await this.emitQuotaEvents(userId, key);
+    await this.afterDeduction(userId, source, result);
   }
 
   /**
@@ -244,37 +213,39 @@ export class CreditsService {
     }
   }
 
-  async getActiveCatalog(): Promise<CatalogRevision | null> {
-    return this.store.getActiveCatalog();
+  /** Look up a durable charge or lease after an ambiguous outcome. */
+  async getOperationReceipt(
+    userId: string,
+    key: string,
+    kind: "charge" | "lease",
+  ): Promise<OperationReceipt | null> {
+    return this.store.getOperationReceipt(userId, requireStableKey(key), kind);
   }
 
-  async getUserPlan(userId: string): Promise<GetUserPlanResult> {
+  getUserPlan(userId: string): Promise<GetUserPlanResult> {
     return this.store.getUserPlan(userId);
   }
 
-  async checkFeature(userId: string, feature: string): Promise<CheckFeatureResult> {
+  checkFeature(userId: string, feature: string): Promise<CheckFeatureResult> {
     return this.store.checkFeature(userId, feature);
   }
 
-  async getQuotaState(userId: string, quotaKey?: string | null): Promise<QuotaState[]> {
+  getQuotaState(userId: string, quotaKey?: string | null): Promise<QuotaState[]> {
     return this.store.getQuotaState(userId, quotaKey);
   }
 
-  async listQuotaEvents(userId: string, options?: ListQuotaEventsOptions): Promise<QuotaEvent[]> {
+  listQuotaEvents(userId: string, options?: ListQuotaEventsOptions): Promise<QuotaEvent[]> {
     return this.store.listQuotaEvents(userId, options);
   }
 
-  async startPlanMigration(
+  startPlanMigration(
     fromPlanId: string | null,
     toPlanId: string,
   ): Promise<PlanMigrationStartResult> {
     return this.store.startPlanMigration(fromPlanId, toPlanId);
   }
 
-  async migratePlanBatch(
-    migrationId: string,
-    batchSize?: number,
-  ): Promise<PlanMigrationBatchResult> {
+  migratePlanBatch(migrationId: string, batchSize?: number): Promise<PlanMigrationBatchResult> {
     return this.store.migratePlanBatch(migrationId, batchSize);
   }
 
@@ -305,46 +276,43 @@ export class CreditsService {
     );
   }
 
-  async getLedgerEntry(userId: string, entryId: string): Promise<LedgerEntry | null> {
+  getLedgerEntry(userId: string, entryId: string): Promise<LedgerEntry | null> {
     return this.store.getLedgerEntry(userId, entryId);
   }
 
-  async getAvailable(userId: string): Promise<AvailableResult> {
+  getAvailable(userId: string): Promise<AvailableResult> {
     return this.store.getAvailable(userId);
   }
 
-  async aggregateStats(start: Date, end: Date): Promise<AggregateStats> {
+  aggregateStats(start: Date, end: Date): Promise<AggregateStats> {
     return this.analytics.aggregateStats(start, end);
   }
 
-  async spendByUser(start: Date, end: Date): Promise<SpendByUserRow[]> {
+  spendByUser(start: Date, end: Date): Promise<SpendByUserRow[]> {
     return this.analytics.spendByUser(start, end);
   }
 
-  async spendByModel(start: Date, end: Date): Promise<SpendByModelRow[]> {
+  spendByModel(start: Date, end: Date): Promise<SpendByModelRow[]> {
     return this.analytics.spendByModel(start, end);
   }
 
-  async listLedgerEntries(userId: string, options?: ListLedgerEntriesOptions): Promise<LedgerPage> {
+  listLedgerEntries(userId: string, options?: ListLedgerEntriesOptions): Promise<LedgerPage> {
     return this.store.listLedgerEntries(userId, options);
   }
 
-  async listUsageEntries(userId: string, options?: ListUsageEntriesOptions): Promise<LedgerPage> {
+  listUsageEntries(userId: string, options?: ListUsageEntriesOptions): Promise<LedgerPage> {
     return this.store.listUsageEntries(userId, options);
   }
 
-  async listUsageCharges(
-    userId: string,
-    options?: ListUsageChargesOptions,
-  ): Promise<UsageChargePage> {
+  listUsageCharges(userId: string, options?: ListUsageChargesOptions): Promise<UsageChargePage> {
     return this.usageStore.listUsageCharges(userId, options);
   }
 
-  async topUsers(limit: number, start: Date, end: Date): Promise<TopUserRow[]> {
+  topUsers(limit: number, start: Date, end: Date): Promise<TopUserRow[]> {
     return this.analytics.topUsers(limit, start, end);
   }
 
-  async dailySpend(start: Date, end: Date): Promise<DailySpendRow[]> {
+  dailySpend(start: Date, end: Date): Promise<DailySpendRow[]> {
     return this.analytics.dailySpend(start, end);
   }
 
@@ -354,8 +322,12 @@ export class CreditsService {
   }
 
   private async emitQuotaEvents(userId: string, idempotencyKey: string): Promise<void> {
-    if (!this.emitter) return;
-    let events: Awaited<ReturnType<CreditStore["listQuotaEvents"]>>;
+    if (
+      !this.emitter?.hasListeners("credits.quota_blocked") &&
+      !this.emitter?.hasListeners("credits.quota_threshold")
+    )
+      return;
+    let events: QuotaEvent[];
     try {
       events = await this.store.listQuotaEvents(userId, {
         idempotencyKey,
@@ -384,64 +356,6 @@ export class CreditsService {
         this.emit("credits.quota_threshold", userId, data);
       }
     }
-  }
-
-  /** Load the active catalog revision from the store. */
-  async loadCatalogFromStore(): Promise<void> {
-    await this.catalogRuntime.loadFromStore();
-  }
-
-  /**
-   * If the cached PricingEngine is stale (TTL expired), reload it from the
-   * store. Concurrent callers are deduplicated via the underlying
-   * ``lru-cache.fetch()`` — only one ``loadCatalogFromStore`` runs and all
-   * callers await the same result.
-   *
-   * When ``catalogCacheTtlMs`` is ``0``, this is a no-op (the consumer must call
-   * ``loadCatalogFromStore`` manually).
-   */
-  async refreshCatalogIfStale(): Promise<void> {
-    await this.catalogRuntime.refreshIfStale();
-  }
-
-  /**
-   * Invalidate the catalog cache so the next ``refreshCatalogIfStale`` call
-   * reloads from the store. Useful after a manual ``loadCatalogFromStore``
-   * that bypasses the cache, or when the consumer knows the remote config
-   * has changed.
-   */
-  invalidateCatalog(): void {
-    this.catalogRuntime.invalidate();
-  }
-
-  /**
-   * Publish and activate a catalog revision, then update the local engine.
-   *
-   * The store write is awaited, so
-   * a persistence failure surfaces to the caller instead of becoming an
-   * unhandled promise rejection.
-   */
-  async publishAndActivateCatalog(
-    config: BursarConfigData,
-    label?: string | null,
-    rollout?: CatalogRollout | null,
-  ): Promise<string> {
-    return this.catalogRuntime.publishAndActivate(config, label, rollout);
-  }
-
-  /** Publish a validated, inactive catalog draft. */
-  async publishCatalogDraft(config: BursarConfigData, label?: string | null): Promise<string> {
-    return this.catalogRuntime.publishDraft(config, label);
-  }
-
-  /** Activate an existing catalog version and reload the local engine. */
-  async activateCatalogRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
-    return this.catalogRuntime.activateRevision(version, rollout);
-  }
-
-  /** The current PricingEngine, or null if not loaded. */
-  get pricingEngine(): PricingEngine | null {
-    return this.catalogRuntime.currentEngine;
   }
 
   /**
@@ -479,16 +393,6 @@ export class CreditsService {
       timestamp: new Date().toISOString(),
     });
     return result;
-  }
-
-  /** Pin or unpin the user's current assignment revision. */
-  async setPlanRevisionPin(userId: string, pinned: boolean): Promise<boolean> {
-    return this.store.setPlanRevisionPin(userId, pinned);
-  }
-
-  /** Apply one bounded batch of renewal-effective plan changes. */
-  async applyDuePlanChanges(limit = 100): Promise<number> {
-    return this.store.applyDuePlanChanges(limit);
   }
 
   /** Sweep this user's expired lots when lazy expiry is enabled. */
@@ -682,7 +586,7 @@ export class CreditsService {
     leaseId: string,
     metricsOrAmount: MetricsOrAmount,
     options?: SettleOptions,
-  ): Promise<DeductionResult> {
+  ): Promise<DeductionSuccess> {
     return this.instrumentation.run("credits.settle", undefined, () =>
       this.leases.settle(userId, leaseId, metricsOrAmount, options),
     );
@@ -694,11 +598,11 @@ export class CreditsService {
     );
   }
 
-  async renew(userId: string, leaseId: string, ttl?: number | null): Promise<LeaseSuccess> {
+  renew(userId: string, leaseId: string, ttl?: number | null): Promise<LeaseSuccess> {
     return this.leases.renew(userId, leaseId, ttl);
   }
 
-  async canAfford(
+  canAfford(
     userId: string,
     metricsOrAmount: MetricsOrAmount,
     options?: CanAffordOptions,
@@ -706,44 +610,103 @@ export class CreditsService {
     return this.leases.canAfford(userId, metricsOrAmount, options);
   }
 
-  async getBucketBalances(userId: string): Promise<BucketBalancesResult> {
+  getBucketBalances(userId: string): Promise<BucketBalancesResult> {
     return this.leases.getBucketBalances(userId);
   }
 
-  async checkAllowance(userId: string): Promise<AllowanceResult | null> {
+  checkAllowance(userId: string): Promise<AllowanceResult | null> {
     return this.leases.checkAllowance(userId);
   }
 
   async runBilled<T>(
     userId: string,
     options: RunBilledOptions<T>,
-  ): Promise<{ result: T; deduction: DeductionResult }> {
+  ): Promise<{ result: T; deduction: DeductionSuccess }> {
     return this.leases.runBilled(userId, options);
   }
 
-  async beginBilledOperation(
+  beginBilledOperation(
     userId: string,
     options: BeginBilledOperationOptions,
   ): Promise<BilledOperation> {
     return this.leases.beginBilledOperation(userId, options);
   }
 
-  /**
-   * Full deduction flow as one atomic store call.
-   *
-   * 1. ``breakdown = engine.calculate(metrics)``; ``cost = breakdown.total``
-   *    (exact `Decimal`, **no truncation**).
-   * 2. ``store.deductWithAllowance`` records the usage, enforces policy, consumes
-   *    allowance, and debits any remainder — idempotency-keyed end-to-end.
-   *
-   * On a store ``error`` a ``credits.deduct_failed`` event is emitted and a
-   * typed exception is thrown. No success event is emitted on error.
-   */
+  /** Rebuild a lease handle from durable job state without acquiring another hold. */
+  resumeBilledOperation(
+    userId: string,
+    leaseId: string,
+    options: ResumeBilledOperationOptions,
+  ): BilledOperation {
+    return this.leases.resumeBilledOperation(userId, leaseId, options);
+  }
+
+  /** Price each charge against one plan snapshot, including record-only and team usage. */
+  private async quoteUsage(
+    userId: string,
+    metrics: UsageMetrics,
+    metadata: CreditMetadata | null | undefined,
+    flatJob = false,
+  ) {
+    const plan = await this.store.getUserPlan(userId);
+    const engine = await this.catalogRuntime.engineForPlan(plan);
+    if (flatJob && engine.hasMeasure(metrics.operation, "jobs")) {
+      metrics = { ...metrics, measures: { jobs: 1 } };
+    }
+    const { total } = engine.calculate(metrics, { rateCard: plan.rateCard ?? undefined });
+    const measures = ratedMeasures(metrics.measures);
+    const dimensions = ratedDimensions(metrics.dimensions);
+    return {
+      amount: total,
+      expectedPricing: this.catalogRuntime.expectedPricing(
+        plan,
+        plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
+      ),
+      metadata: {
+        ...callerMetadata(metadata, true),
+        operation: metrics.operation,
+        measures,
+        dimensions,
+        breakdownTotal: total.toFixed(6),
+      },
+    };
+  }
+
+  private async usageRequest(
+    userId: string,
+    metrics: UsageMetrics,
+    idempotencyKey: string,
+    caller: CreditMetadata | null | undefined,
+    flatJob = false,
+  ) {
+    const { amount, expectedPricing, metadata } = await this.quoteUsage(
+      userId,
+      metrics,
+      caller,
+      flatJob,
+    );
+    const { model, region } = metrics.dimensions ?? {};
+    return {
+      amount,
+      request: {
+        idempotencyKey,
+        expectedPricing,
+        operation: metadata.operation,
+        model: typeof model === "string" ? model : null,
+        region: typeof region === "string" ? region : null,
+        measures: metadata.measures,
+        dimensions: metadata.dimensions,
+        metadata: { ...metadata, idempotency_key: idempotencyKey },
+      },
+    };
+  }
+
+  /** Atomically enforce allowance and quota policy, then debit the net usage charge. */
   async deduct(
     userId: string,
     metrics: UsageMetrics,
     options: DeductOptions,
-  ): Promise<DeductionResult> {
+  ): Promise<DeductionSuccess> {
     return this.instrumentation.run("credits.deduct", undefined, () =>
       this.catalogRuntime.withFreshQuote(() => this.deductUninstrumented(userId, metrics, options)),
     );
@@ -754,58 +717,25 @@ export class CreditsService {
     metrics: UsageMetrics,
     options: DeductOptions,
     flatJob = false,
-  ): Promise<DeductionResult> {
+  ): Promise<DeductionSuccess> {
+    const key = requireStableKey(options?.idempotencyKey);
     await this.maybeLazyExpire(userId);
-    this.logger.debug("[CreditsService] deduct", {
-      model: metrics.dimensions?.model,
-      feature: options.feature,
-    });
-    const plan = await this.store.getUserPlan(userId);
-    const engine = await this.catalogRuntime.engineForPlan(plan);
-    const quoteVersion = plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine);
-    if (flatJob && engine.hasMeasure(metrics.operation, "jobs"))
-      metrics = { ...metrics, measures: { jobs: 1 } };
-    const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
-    const model = z.string().safeParse(metrics.dimensions?.model).data ?? null;
-    const region = z.string().safeParse(metrics.dimensions?.region).data ?? null;
-
-    // 1) Calculate cost as an exact Decimal, never truncated.
-    const breakdown = engine.calculate(metrics, {
-      rateCard: plan.rateCard ?? undefined,
-    });
-    const cost = breakdown.total;
-
-    const measures = ratedMeasures(metrics.measures);
-    const dimensions = ratedDimensions(metrics.dimensions);
-
-    // Build ledger metadata: caller fields FIRST, system fields LAST so the
-    // protected system fields win.
-    const meta: CreditMetadata = callerMetadata(options.metadata, true);
-    meta["operation"] = metrics.operation;
-    meta["measures"] = measures;
-    meta["dimensions"] = dimensions;
-    meta["breakdownTotal"] = breakdown.total.toFixed(6);
-    meta["idempotency_key"] = effectiveIdempotencyKey;
-
-    const deductionOptions: DeductWithAllowanceOptions = {
-      idempotencyKey: effectiveIdempotencyKey,
-      expectedPricing: this.catalogRuntime.expectedPricing(plan, quoteVersion),
-      operation: metrics.operation,
+    const { amount: cost, request } = await this.usageRequest(
+      userId,
+      metrics,
+      key,
+      options.metadata,
+      flatJob,
+    );
+    // Zero-cost usage must still pass authorization and quota checks.
+    const result = await this.store.deductWithAllowance(userId, cost, {
+      ...request,
       feature: options.feature ?? null,
-      model,
-      region,
-      measures,
-      dimensions,
-      metadata: meta,
-    };
-
-    // 2) Atomic charge. This records zero-cost usage too, so authorization,
-    // quotas, and usage history cannot be bypassed by a free rate.
-    const result = await this.store.deductWithAllowance(userId, cost, deductionOptions);
+    });
 
     if (result.error !== null) {
       if (result.error === "quota_exceeded") {
-        await this.emitQuotaEvents(userId, effectiveIdempotencyKey);
+        await this.emitQuotaEvents(userId, request.idempotencyKey);
       }
       this.logger.warn("[CreditsService] deduct failed", {
         error: result.error,
@@ -821,7 +751,6 @@ export class CreditsService {
       raiseDeductError(result.error, userId, cost);
     }
 
-    // Success — emit deducted, then any cap warning, then edge-triggered low-balance.
     this.emit("credits.deducted", userId, {
       entryId: result.entryId,
       amount: result.amount,
@@ -831,93 +760,31 @@ export class CreditsService {
       idempotent: result.idempotent,
     });
 
-    // low_balance is edge-triggered: only fire when this deduction crossed
-    // the threshold. A replayed (idempotent) result did not move the balance, so
-    // it never crosses. The store's amount is already net of allowance.
-    if (!result.idempotent) {
-      const balanceBefore = result.balanceAfter.plus(result.amount);
-      await this.balanceMonitor.signalCrossing(userId, balanceBefore, result.balanceAfter);
-      await this.emitQuotaEvents(userId, effectiveIdempotencyKey);
-      await this.afterDeduction(userId, "deduct", result);
-    }
-
+    await this.afterCharge(userId, request.idempotencyKey, "deduct", result);
     return result;
   }
 
-  /**
-   * Record priced usage for a workflow without debiting the account again.
-   *
-   * This supports priced usage receipts that should be retained without
-   * affecting the account balance, such as externally billed usage.
-   */
+  /** Record priced usage without debiting the account. */
   async recordUsage(
     userId: string,
     metrics: UsageMetrics,
     options: RecordUsageOptions,
-  ): Promise<UsageRecordResult> {
-    return this.catalogRuntime.withFreshQuote(() => this.recordUsageOnce(userId, metrics, options));
+  ): Promise<UsageRecordSuccess> {
+    const key = requireStableKey(options?.idempotencyKey);
+    return this.catalogRuntime.withFreshQuote(async () => {
+      const { amount, request } = await this.usageRequest(userId, metrics, key, options.metadata);
+      const result = await this.store.recordUsage(userId, request.operation, amount, request);
+      if (result.error !== null) raiseDeductError(result.error, userId, amount);
+      return result;
+    });
   }
 
-  private async recordUsageOnce(
-    userId: string,
-    metrics: UsageMetrics,
-    options: RecordUsageOptions,
-  ): Promise<UsageRecordResult> {
-    const plan = await this.store.getUserPlan(userId);
-    const engine = await this.catalogRuntime.engineForPlan(plan);
-    const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
-    const model = z.string().safeParse(metrics.dimensions?.model).data ?? null;
-    const region = z.string().safeParse(metrics.dimensions?.region).data ?? null;
-    const breakdown = engine.calculate(metrics, {
-      rateCard: plan.rateCard ?? undefined,
-    });
-    const measures = ratedMeasures(metrics.measures);
-    const dimensions = ratedDimensions(metrics.dimensions);
-    const meta: CreditMetadata = callerMetadata(options.metadata, true);
-    meta.operation = metrics.operation;
-    meta.measures = measures;
-    meta.dimensions = dimensions;
-    meta.breakdownTotal = breakdown.total.toFixed(6);
-    meta.idempotency_key = effectiveIdempotencyKey;
-
-    const result = await this.store.recordUsage(userId, metrics.operation, breakdown.total, {
-      idempotencyKey: effectiveIdempotencyKey,
-      expectedPricing: this.catalogRuntime.expectedPricing(
-        plan,
-        plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
-      ),
-      operation: metrics.operation,
-      model,
-      region,
-      measures,
-      dimensions,
-      metadata: meta,
-    });
-    if (result.error !== null) {
-      if (result.error === "idempotency_conflict") {
-        throw new IdempotencyConflictError(
-          `Idempotency key conflicts with a prior request. user=${userId}`,
-        );
-      }
-      throw new StoreError(`Usage record failed: ${result.error}`);
-    }
-    return result;
-  }
-
-  /**
-   * Refund a previous credit deduction.
-   *
-   * Returns the RefundResult. A successful refund
-   * emits ``credits.refunded``; a failed/duplicate/over-refund emits
-   * ``credits.refund_failed`` (no success event is ever emitted for a failed
-   * refund).
-   */
   /** Deduct the configured fixed cost for one named job. */
   async deductFlatJob(
     userId: string,
     jobName: string,
     options: DeductFlatJobOptions,
-  ): Promise<DeductionResult> {
+  ): Promise<DeductionSuccess> {
     return this.instrumentation.run("credits.deduct", undefined, () =>
       this.catalogRuntime.withFreshQuote(() =>
         this.deductUninstrumented(userId, { operation: jobName }, options, true),
@@ -925,6 +792,7 @@ export class CreditsService {
     );
   }
 
+  /** Refund a committed debit, raising a typed error for invalid or duplicate refunds. */
   async refundCredits(entryId: string, options: RefundCreditsOptions): Promise<RefundSuccess> {
     return this.instrumentation.run("credits.refund", undefined, () =>
       this.refundCreditsUninstrumented(entryId, options),
@@ -986,35 +854,20 @@ export class CreditsService {
     userId: string,
     metrics: UsageMetrics,
     options: DeductTeamOptions,
-  ): Promise<TeamDeductionResult> {
+  ): Promise<TeamDeductionSuccess> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
     return this.catalogRuntime.withFreshQuote(async () => {
       await this.maybeLazyExpire(userId);
-      const plan = await this.store.getUserPlan(userId);
-      const engine = await this.catalogRuntime.engineForPlan(plan);
-      const breakdown = engine.calculate(metrics, {
-        rateCard: plan.rateCard ?? undefined,
-      });
-      const cost = breakdown.total;
-
-      const teamMetadata: CreditMetadata = {
-        ...callerMetadata(options.metadata, true),
-        operation: metrics.operation,
-        measures: ratedMeasures(metrics.measures),
-        dimensions: ratedDimensions(metrics.dimensions),
-        breakdownTotal: breakdown.total.toFixed(6),
-      };
+      const {
+        amount: cost,
+        expectedPricing,
+        metadata,
+      } = await this.quoteUsage(userId, metrics, options.metadata);
       const result = await this.store.deductTeam(teamId, userId, cost, {
-        metadata: teamMetadata,
+        metadata,
         idempotencyKey,
-        expectedPricing: this.catalogRuntime.expectedPricing(
-          plan,
-          plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
-        ),
+        expectedPricing,
       });
-      // Surface store errors: emit credits.deduct_failed and throw,
-      // mirroring the Python credit service implementation. Previously returned a silent
-      // success-shaped object with an .error field, so failed charges looked OK.
       if (result.error !== null) {
         this.emit("credits.deduct_failed", userId, {
           error: result.error,

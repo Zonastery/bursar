@@ -318,7 +318,7 @@ func TestPostgresNonCycleFinancialDocumentsPreserveSubscription(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, invoice := range invoices.Items {
-		seen[invoice.canonicalProviderInvoiceID()] = true
+		seen[invoice.ProviderInvoiceID] = true
 	}
 	if !seen[invoiceID] || !seen[syntheticID] {
 		t.Fatalf("missing linked invoices: %+v", invoices)
@@ -916,7 +916,7 @@ func TestPostgresSubscriptionLifecycleAndAccountProjection(t *testing.T) {
 		t.Fatalf("invoice event = %+v, error = %v", invoiceResult, err)
 	}
 	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
-	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].canonicalProviderInvoiceID() != invoiceID || invoices.Items[0].Status != "paid" {
+	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].ProviderInvoiceID != invoiceID || invoices.Items[0].Status != "paid" {
 		t.Fatalf("persisted invoices = %+v, error = %v", invoices, err)
 	}
 
@@ -930,7 +930,7 @@ func TestPostgresSubscriptionLifecycleAndAccountProjection(t *testing.T) {
 	if len(overview.PaymentMethods) != 1 || overview.PaymentMethods[0].Last4 != "4242" {
 		t.Fatalf("payment methods = %+v", overview.PaymentMethods)
 	}
-	if len(overview.ProviderInvoices) != 1 || overview.ProviderInvoices[0].canonicalProviderInvoiceID() != invoiceID {
+	if len(overview.ProviderInvoices) != 1 || overview.ProviderInvoices[0].ProviderInvoiceID != invoiceID {
 		t.Fatalf("provider invoices = %+v", overview.ProviderInvoices)
 	}
 }

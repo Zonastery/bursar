@@ -7,8 +7,8 @@ description: The bursar credits service — balances and adjustments, metered ch
 # Credits service
 
 `bursar.credits` owns credit balances, usage charging, the lease lifecycle,
-plans, ledger history, analytics, and team charging. Every method is
-synchronous, and every monetary amount is a `Decimal` quantized to six decimal
+plans, ledger history, analytics, and team charging. Use `run_billed_async`
+for asynchronous work. Every monetary amount is a `Decimal` quantized to six decimal
 places with half-up rounding. The account model is bucket-based: credits live
 in named buckets (e.g. `promotional` priority 1, `purchased` priority 10) and
 are consumed highest-priority-first.
@@ -41,8 +41,7 @@ caller-stable `idempotency_key`: retrying with the same key replays the
 original result instead of double-applying. `deduct_credits` threads its key
 through to the store, so administrative deductions are replay-safe too.
 
-The high-volume path, however, is `deduct(metrics, idempotency_key)` — see
-below.
+Use `deduct` to price and charge metered usage.
 
 | Method                | Parameters                                                                                                                                            | Returns                |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
@@ -59,10 +58,10 @@ below.
 prices a `UsageMetrics` event with the active pricing engine and charges the
 cost in one atomic, idempotency-keyed transaction. The idempotency key is
 **the** replay guard for metered usage. Reusing a key with the same request
-returns the original committed receipt and balance, even if the balance has since
-changed. Reusing it for different usage or metadata raises
-`IdempotencyConflictError`. A replay uses its original priced amount if the
-catalog or plan has changed.
+returns the original receipt. The SDK prices metrics before the database
+checks replay. Changes to a price can produce `IdempotencyConflictError`,
+and a removed operation can fail during pricing. Use `get_operation_receipt`
+to look up a committed operation by its original key.
 
 `catalog_cache_ttl_ms` controls automatic catalog refresh. Setting it to `0`
 disables automatic refresh; an explicitly invalidated catalog still reloads on
@@ -179,6 +178,12 @@ bursar.credits.settle(
 `idempotency_key`, `metadata`, and `feature`. A caller-supplied settlement key
 is validated like every other replay key; if it is omitted, Bursar derives the
 stable key from the lease ID because a lease can settle only once.
+
+Use `bursar.credits.begin_billed_operation(user_id, options)` when work
+continues in another process. Save the lease ID, operation key and original
+feature and metadata. `bursar.credits.resume_billed_operation(user_id, lease_id,
+operation_key, feature=feature, metadata=metadata)` rebuilds the handle without
+reserving again. Call `settle`, `renew` or `release` on the handle.
 
 ## Plans
 

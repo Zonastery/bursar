@@ -470,7 +470,7 @@ def test_concurrent_migrations_serialize_pristine_database(pg_database_url: str)
 
 def test_invalid_charge_receipt_rolls_back_mutation(store: PostgresStore, monkeypatch: pytest.MonkeyPatch) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="rollback-funding")
     repository = store._deduction_repo
     callproc = repository._callproc
@@ -502,7 +502,7 @@ def test_quota_denial_commits_notification(store: PostgresStore) -> None:
         }
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="quota-funding")
     result = store.deduct_with_allowance(
@@ -526,7 +526,7 @@ def test_lease_reserves_the_assignment_quota_window_used_by_direct_charges(store
         }
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     store.set_user_plan(USER_ID, "pro", datetime.now(UTC) - timedelta(days=1))
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="quota-fund")
     lease = store.create_lease(
@@ -581,7 +581,7 @@ def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: Po
         }
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     store.set_user_plan(USER_ID, "pro")
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="rolling-fund")
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
@@ -609,7 +609,7 @@ def test_concurrent_unique_deductions_prevent_double_spend(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000921"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONCURRENCY_CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONCURRENCY_CONFIG))
     service.add_credits(
         user_id,
         Decimal("5"),
@@ -659,7 +659,7 @@ def test_concurrent_same_key_deduction_replays_one_logical_debit(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000922"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONCURRENCY_CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONCURRENCY_CONFIG))
     service.add_credits(
         user_id,
         Decimal("10"),
@@ -703,7 +703,7 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
     max_concurrent_user = "00000000-0000-0000-0000-000000000923"
     headroom_user = "00000000-0000-0000-0000-000000000924"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONCURRENCY_CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONCURRENCY_CONFIG))
     service.add_credits(
         max_concurrent_user,
         Decimal("100"),
@@ -829,7 +829,7 @@ def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000925"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(
         user_id,
         Decimal("10"),
@@ -900,14 +900,14 @@ def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
         assert cursor.fetchone() == ("settled", Decimal("3.000000"), Decimal("2.000000"))
 
 
-def test_raw_settlement_replays_legacy_go_receipt_without_masking_changed_metadata(store: PostgresStore) -> None:
+def test_raw_settlement_replays_only_an_identical_receipt(store: PostgresStore) -> None:
     user_id = str(uuid4())
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
-    service.add_credits(user_id, Decimal("5"), entry_type="purchase", idempotency_key="legacy-funding")
-    lease = service.reserve(user_id, Decimal("3"), ReserveOptions(idempotency_key="legacy-reserve"))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
+    service.add_credits(user_id, Decimal("5"), entry_type="purchase", idempotency_key="raw-funding")
+    lease = service.reserve(user_id, Decimal("3"), ReserveOptions(idempotency_key="raw-reserve"))
     assert lease.lease_id is not None
-    original = store.settle_lease(user_id, lease.lease_id, Decimal("2"), SettleLeaseOptions(idempotency_key="final"))
+    original = service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="final"))
     assert original.error is None
     replay = service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="final"))
     assert replay.idempotent and replay.entry_id == original.entry_id
@@ -925,7 +925,7 @@ def test_raw_settlement_replays_legacy_go_receipt_without_masking_changed_metada
 
 def test_lease_release_is_idempotent_and_prevents_renewal(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="release-funding")
     lease = service.reserve(USER_ID, Decimal("3"), ReserveOptions(idempotency_key="release-hold"))
     assert lease.lease_id is not None
@@ -943,7 +943,7 @@ def test_expired_lease_releases_reservation_and_cannot_settle(
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000926"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(user_id, Decimal("4"), idempotency_key="lease-expiry-funding")
 
     lease = service.reserve(
@@ -1013,7 +1013,7 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
     config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
     config["plans"]["pro"]["credit_policy"] = "line"
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(user_id, "pro")
 
     lease = service.reserve(
@@ -1031,7 +1031,7 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
 
     if change_to_prepaid:
         del config["plans"]["pro"]["credit_policy"]
-        service.publish_and_activate_catalog(config)
+        service.catalog.publish_and_activate(config)
         service.set_user_plan(user_id, "pro")
         with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
             cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
@@ -1079,7 +1079,7 @@ def test_debt_is_reconstructible_from_ledger_and_lot_movements(store: PostgresSt
     config = deepcopy(CONFIG)
     config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
     config["plans"]["pro"].update({"allowed_operations": ["completion"], "credit_policy": "line"})
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     funding = service.add_credits(USER_ID, Decimal("2"), entry_type="purchase", idempotency_key="fund")
     charge = service.deduct(
@@ -1144,7 +1144,7 @@ def test_refund_replays_original_balance_after_restored_credits_expire(store: Po
     service = CreditsService(store=store)
     config = deepcopy(CONFIG)
     config["plans"]["pro"]["allowed_operations"] = ["completion"]
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     expiring = service.add_credits(USER_ID, Decimal("2"), bucket="grant", idempotency_key="expiring")
     service.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="permanent")
@@ -1178,7 +1178,7 @@ def test_refund_replays_original_balance_after_restored_credits_expire(store: Po
 
 
 def test_timestamped_credit_requests_replay_across_session_timezones(store: PostgresStore) -> None:
-    CreditsService(store=store).publish_and_activate_catalog(CONFIG)
+    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
     expiry = datetime.now(UTC) + timedelta(days=7)
     event_at = datetime.now(UTC)
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
@@ -1222,7 +1222,7 @@ def test_settlement_reports_net_debit_and_full_allowance_replay(store: PostgresS
         "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     service.add_credits(USER_ID, Decimal("12"), idempotency_key="settlement-allowance-fund")
     lease = service.reserve(
@@ -1251,7 +1251,7 @@ def test_allowance_is_consumed_before_purchased_bucket_debit(
         "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(user_id, "pro")
     service.add_credits(
         user_id,
@@ -1300,7 +1300,7 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
     }
     config["plans"]["plus"] = {**config["plans"]["pro"], "display_name": "Plus", "rank": 1}
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     store.set_user_plan(USER_ID, "pro")
     service.add_credits(USER_ID, Decimal("3"), idempotency_key="fund")
 
@@ -1322,7 +1322,7 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
 
 def test_add_credits_idempotent_replay_uses_one_ledger_entry(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(CONFIG)
+    service.catalog.publish_and_activate(CONFIG)
     first = service.add_credits(
         REPLAY_USER_ID,
         Decimal("25"),
@@ -1351,7 +1351,7 @@ def test_public_config_round_trips_and_prices_generic_usage(store: PostgresStore
         "rules": [],
         "unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "0"}},
     }
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.add_credits(
         USER_ID,
         Decimal("100"),
@@ -1389,7 +1389,7 @@ def test_public_config_round_trips_and_prices_generic_usage(store: PostgresStore
 
 def test_record_usage_appends_external_usage_without_debiting(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(CONFIG)
+    service.catalog.publish_and_activate(CONFIG)
     service.add_credits(
         USER_ID,
         Decimal("100"),
@@ -1516,7 +1516,7 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
         }
     )
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     service.add_credits(
         USER_ID,
@@ -1554,7 +1554,7 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
     changed_config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"]["charge"][
         "formula"
     ] = "input_tokens * 100 + output_tokens * 100"
-    service.publish_and_activate_catalog(changed_config)
+    service.catalog.publish_and_activate(changed_config)
     service.set_user_plan(USER_ID, "pro")
 
     deduction = service.settle(
@@ -1647,7 +1647,7 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
 
 def test_bucket_priority_is_applied_by_postgres_store(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(CONFIG)
+    service.catalog.publish_and_activate(CONFIG)
     service.add_credits(
         USER_ID,
         Decimal("10"),
@@ -1701,7 +1701,7 @@ def test_account_created_grant_program_posts_every_award(
         }
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
 
     service.add_credits(
         REPLAY_USER_ID,
@@ -1745,7 +1745,7 @@ def test_manual_grant_program_is_exposed_by_python_sdk(store: PostgresStore) -> 
         }
     }
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     request = ExecuteGrantProgramRequest(
         trigger="manual",
         program_key="manual_bonus",
@@ -1768,7 +1768,7 @@ def test_manual_grant_program_is_exposed_by_python_sdk(store: PostgresStore) -> 
 
 def test_expire_leases_respects_batch_limit(store: PostgresStore) -> None:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(CONFIG)
+    service.catalog.publish_and_activate(CONFIG)
     service.add_credits(USER_ID, Decimal("10"), idempotency_key="lease-expiry-credit")
     leases = [
         store.create_lease(
@@ -1815,7 +1815,7 @@ def test_remove_team_member_is_exposed_by_python_store(store: PostgresStore) -> 
 
 
 def test_team_creation_replay_posts_one_initial_grant(store: PostgresStore) -> None:
-    CreditsService(store=store).publish_and_activate_catalog(CONFIG)
+    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
     idempotency_key = "team:create:replay"
 
     first = store.create_team(
@@ -1846,7 +1846,7 @@ def test_team_creation_replay_posts_one_initial_grant(store: PostgresStore) -> N
 
 
 def test_team_creation_conflicts_have_no_persistent_side_effects(store: PostgresStore) -> None:
-    CreditsService(store=store).publish_and_activate_catalog(CONFIG)
+    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
     idempotency_key = "team:create:conflict"
     store.create_team(
         TEAM_REPLAY_OWNER_ID,
@@ -1883,7 +1883,7 @@ def test_team_creation_conflicts_have_no_persistent_side_effects(store: Postgres
 
 @pytest.mark.concurrency
 def test_concurrent_team_creation_returns_one_logical_team(store: PostgresStore) -> None:
-    CreditsService(store=store).publish_and_activate_catalog(CONFIG)
+    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
     idempotency_key = "team:create:concurrent"
     worker_count = 12
 
@@ -1943,7 +1943,7 @@ def test_plan_policies_persist_as_typed_references(
         }
     )
 
-    CreditsService(store=store).publish_and_activate_catalog(config)
+    CreditsService(store=store).catalog.publish_and_activate(config)
 
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(

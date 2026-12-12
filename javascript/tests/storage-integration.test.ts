@@ -419,6 +419,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       initialize: async () => {
         initialized = true;
       },
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (event: UsageChargeExport, outboxEventId: string) => {
         usageWrites.push({ event, outboxEventId });
       },
@@ -533,6 +534,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const batches: (readonly [UsageChargeExport, string])[][] = [];
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       writeUsageBatch: async (
         entries: readonly (readonly [UsageChargeExport, string])[],
@@ -581,6 +583,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     await seedUsageOnly(pool, undefined, undefined, true);
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       writeUsageBatch: async (): Promise<void> => {
         throw new Error("analytics sink unavailable");
@@ -746,6 +749,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     }> = [];
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
         writes += 1;
         if (writes !== 1) return;
@@ -841,6 +845,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const archivePointerMissingId = "00000000-0000-0000-0000-0000000000b6";
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
         usageWrites.push(outboxEventId);
       },
@@ -954,6 +959,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const failedOperatorPool = new pg.Pool({ connectionString: DATABASE_URL!, max: 1 });
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       spendByUser: async () => [],
       spendByModel: async () => [],
@@ -1033,6 +1039,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       providerEnvironment: "test",
       clickhouse: {
         initialize: async () => {},
+        tenantId: TEST_TENANT_ID,
         writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
           writes.push(outboxEventId);
         },

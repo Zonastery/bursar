@@ -951,7 +951,7 @@ func overviewDocuments(invoices []BillingInvoice, transactions []LedgerEntry) []
 	documents := make([]BillingDocumentRef, 0, len(invoices)+len(transactions))
 	for _, invoice := range invoices {
 		documents = append(documents, BillingDocumentRef{
-			Kind: "provider_invoice", Provider: invoice.Provider, ProviderDocumentID: firstNonEmpty(invoice.ProviderInvoiceID, invoice.ID),
+			Kind: "provider_invoice", Provider: invoice.Provider, ProviderDocumentID: invoice.ProviderInvoiceID,
 			Status: invoice.Status, AmountPaidMinor: invoice.AmountPaidMinor, AmountDueMinor: invoice.AmountDueMinor,
 			Currency: invoice.Currency, PeriodStart: invoice.PeriodStart, PeriodEnd: invoice.PeriodEnd,
 		})

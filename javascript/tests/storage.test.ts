@@ -699,7 +699,7 @@ describe("BursarRuntime", () => {
       tenantId: TEST_TENANT_ID,
     });
     const loadCatalog = vi
-      .spyOn(runtime.bursar, "loadCatalog")
+      .spyOn(runtime.bursar.catalog, "load")
       .mockRejectedValueOnce(new CatalogNotLoadedError("catalog pending"))
       .mockResolvedValue(undefined);
 
@@ -784,17 +784,17 @@ describe("BursarRuntime", () => {
       insert: vi.fn().mockResolvedValue(undefined),
       query: vi.fn().mockResolvedValue({ json: async () => [] }),
     };
-    await expect(
-      createBursarRuntime({
-        postgres: pool,
-        tenantId: TEST_TENANT_ID,
-        clickhouse: {
-          client: clickhouseClient,
-          tenantId: "00000000-0000-0000-0000-000000000002",
-          createTable: false,
-        },
-      }),
-    ).rejects.toThrow("ClickHouse tenantId must match runtime tenantId");
+    const options = {
+      client: clickhouseClient,
+      tenantId: "00000000-0000-0000-0000-000000000002",
+    };
+    for (const clickhouse of [options, new ClickHouseUsageStore(options)]) {
+      await expect(
+        createBursarRuntime({ postgres: pool, tenantId: TEST_TENANT_ID, clickhouse }),
+      ).rejects.toThrow("ClickHouse tenantId must match runtime tenantId");
+    }
+    expect(pool.connect).not.toHaveBeenCalled();
+    expect(clickhouseClient.query).not.toHaveBeenCalled();
   });
 
   it("rejects an empty postgres connection string", async () => {
@@ -856,7 +856,7 @@ describe("BursarRuntime", () => {
       tenantSlug: "zonastery",
       providerEnvironment: "test",
     });
-    const loadCatalog = vi.spyOn(runtime.bursar, "loadCatalog");
+    const loadCatalog = vi.spyOn(runtime.bursar.catalog, "load");
 
     await expect(runtime.start()).rejects.toThrow("resolves to a different tenant ID");
     expect(loadCatalog).not.toHaveBeenCalled();
@@ -929,6 +929,7 @@ describe("BursarRuntime", () => {
     };
     const clickhouse = {
       initialize: vi.fn(() => initializing.promise),
+      tenantId: TEST_TENANT_ID,
       writeUsage: vi.fn().mockResolvedValue(undefined),
       spendByUser: vi.fn().mockResolvedValue([]),
       spendByModel: vi.fn().mockResolvedValue([]),
@@ -1050,7 +1051,7 @@ describe("BursarRuntime", () => {
       tenantId: TEST_TENANT_ID,
     });
     const loadCatalog = vi
-      .spyOn(runtime.bursar, "loadCatalog")
+      .spyOn(runtime.bursar.catalog, "load")
       .mockRejectedValue(new Error("catalog corrupt"));
     await expect(runtime.start({ loadCatalog: true, maxAttempts: 3 })).rejects.toThrow(
       "catalog corrupt",
@@ -1067,6 +1068,7 @@ describe("BursarRuntime", () => {
     };
     const clickhouse = {
       initialize: vi.fn().mockResolvedValue(undefined),
+      tenantId: TEST_TENANT_ID,
       writeUsage: vi.fn().mockResolvedValue(undefined),
       spendByUser: vi.fn().mockResolvedValue([]),
       spendByModel: vi.fn().mockResolvedValue([]),

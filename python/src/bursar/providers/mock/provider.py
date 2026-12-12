@@ -4,8 +4,8 @@ import json
 from datetime import UTC, datetime
 from itertools import count
 
+from bursar.billing.contracts import BillingEventSink
 from bursar.billing.types import BillingEvent
-from bursar.bursar import BillingEventSink
 from bursar.providers.types import (
     ChangePlanParams,
     ChangePlanPreview,

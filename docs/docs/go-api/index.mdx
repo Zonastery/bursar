@@ -26,7 +26,7 @@ See the [quickstart](../quickstart.mdx).
 
 | Area                     | Public Go surface                                                                                                                          |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Facade and runtime       | `bursar.New`, `Bursar`, lightweight `NewBursarRuntime`, and `storage/runtime.NewBursarRuntime`                                             |
+| Facade and runtime       | `bursar.New`, `Bursar`, and `storage/runtime.New`                                                                                          |
 | Catalog and pricing      | `CatalogService`, `PricingEngine`, `UsageMetrics`                                                                                          |
 | Credits and accounting   | `CreditsService`, exact `Amount`, priced usage, leases, plans, quotas, teams, ledger, and analytics                                        |
 | Billing and commerce     | `BillingService`, normalized lifecycle events, customer/subscription/invoice/payment state, checkout, auto-recharge, and `CommerceService` |
@@ -65,7 +65,7 @@ import (
 
 func main() {
 	ctx := context.Background()
-	runtime, err := storageRuntime.NewBursarRuntime(ctx, storageRuntime.Options{
+	runtime, err := storageRuntime.New(ctx, storageRuntime.Options{
 		TenantID:            os.Getenv("BURSAR_TENANT_ID"), // UUID
 		TenantSlug:          os.Getenv("BURSAR_TENANT_SLUG"),
 		ProviderEnvironment: bursar.ProviderEnvironmentTest,
@@ -74,18 +74,18 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := runtime.Start(ctx); err != nil { // Verifies identity and retries catalog loading.
-		log.Fatal(err)
-	}
 	defer runtime.Close(context.Background())
-
-	if !runtime.Health(ctx).Ready {
-		log.Fatal("Bursar runtime is not ready")
+	if err := runtime.Start(ctx); err != nil {
+		log.Print(err)
+		return
+	}
+	if !runtime.Health().Ready {
+		log.Print("Bursar runtime is not ready")
 	}
 }
 ```
 
-`storage/runtime.NewBursarRuntime` validates the tenant UUID and optional slug,
+`storage/runtime.New` validates the tenant UUID and optional slug,
 constructs the facade, recovery and maintenance handles, optional
 ClickHouse/S3 projections, and the outbox worker. Its `Start`, `Health`,
 `State`, `CheckDependencies`, `Flush`, and `Close` methods own that lifecycle.
@@ -101,14 +101,21 @@ delivery, operator maintenance or outbox recovery. For S3 or ClickHouse with
 external outbox delivery, set `DisableOutbox: true`. Outbox diagnostics
 report `unsupported` without an operator connection.
 
-The root `bursar.NewBursarRuntime` is the lightweight alternative. It accepts
-an already constructed `*bursar.Bursar` plus optional `RuntimeComponent`
-instances and coordinates catalog loading, component lifecycle, readiness,
-dependency checks, flush, and close; it does not create stores, projections,
-or workers. Both runtimes leave migrations and CLI administration to Python.
+If your application already owns a facade, pass it to `runtime.New` in
+`Options.Dependencies` with the same `TenantID`. The runtime starts and flushes
+injected components. Your application closes them and the facade. With
+database URLs, the runtime closes its own components and pools. Caller-supplied
+pools stay open in either case. Check `Recovery` for `nil` before using it
+without an operator connection.
 
 `Bursar` exposes `Credits`, `Catalog`, `Accounts`, and optional `Billing` and
 `Commerce` capabilities.
+
+Use `sdk.Catalog.Load(ctx)` to force a reload and `sdk.Catalog.Refresh(ctx)`
+to load missing or stale pricing. `GetHistory` lists revision summaries and
+`GetRevision` retrieves one configuration. A successful `Activate` or
+`PublishAndActivate` returns the committed ID and clears the active engine.
+The next unpinned quote reloads pricing.
 
 ## Exact and metric-priced credits
 

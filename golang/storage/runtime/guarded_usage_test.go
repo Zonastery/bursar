@@ -30,7 +30,7 @@ func TestGuardedUsageDelegatesAnalyticsAndReceiptReadsUnderCutoverFence(t *testi
 	ctx := context.Background()
 	start, end := time.Now().UTC().Add(-time.Hour), time.Now().UTC()
 	guard := &usageBackendGuardStub{}
-	usage := guardedUsage{store: guard, analytics: runtimeAnalyticsStub{}, charges: runtimeUsageStoreStub{}}
+	usage := guardedUsage{store: guard, target: runtimeProjectionSink{}}
 
 	if _, err := usage.SpendByUser(ctx, start, end); err != nil {
 		t.Fatalf("SpendByUser() error = %v", err)
@@ -60,10 +60,13 @@ func TestGuardedUsageDelegatesAnalyticsAndReceiptReadsUnderCutoverFence(t *testi
 	}
 }
 
-func TestGuardedUsageRequiresReceiptHistoryPort(t *testing.T) {
+func TestGuardedUsageReturnsReadFailure(t *testing.T) {
 	t.Parallel()
-	usage := guardedUsage{store: &usageBackendGuardStub{}, analytics: runtimeAnalyticsStub{}}
-	if _, err := usage.ListUsageCharges(context.Background(), "user-1", bursar.ListUsageChargesOptions{}); err == nil || err.Error() != "ClickHouse usage receipt history is not configured" {
-		t.Fatalf("ListUsageCharges() without receipt port error = %v", err)
+	want := errors.New("usage unavailable")
+	_, err := readUsage(context.Background(), &usageBackendGuardStub{}, func() (int, error) {
+		return 0, want
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("readUsage() error = %v", err)
 	}
 }

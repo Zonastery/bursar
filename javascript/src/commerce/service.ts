@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import type { BillingCapability, BillingEventSink } from "../billing/contracts.js";
+import type { BillingCapability, CheckoutIntentCreate } from "../billing/contracts.js";
 import type {
   BillingPreferences,
   BillingSubscriptionChange,
+  BillingSubscriptionChangeInput,
   BillingSubscriptionState,
   CheckoutIntent,
 } from "../billing/types/index.js";
@@ -19,18 +20,8 @@ import type {
   SubscriptionChangePolicy,
   SubscriptionOffer,
 } from "../config/types.js";
-import type {
-  AllowanceResult,
-  AvailableResult,
-  BalanceResult,
-  BucketBalancesResult,
-  GetUserPlanResult,
-  LedgerEntry,
-  LedgerPage,
-  ListLedgerEntriesOptions,
-  ListUsageChargesOptions,
-  UsageChargePage,
-} from "../credits/types/index.js";
+import type { CreditsService } from "../credits/service.js";
+import type { GetUserPlanResult, LedgerEntry } from "../credits/types/index.js";
 import { ProviderResponseError, StoreError } from "../errors.js";
 import { ProviderOperationOutcomeUnknownError } from "../providers/types.js";
 import type {
@@ -136,7 +127,6 @@ function assertCreateCheckoutInput(input: CreateCheckoutInput): void {
 
 const TERMINAL_CHECKOUT_STATUSES = new Set(["failed", "cancelled", "requires_payment_method"]);
 const CURRENT_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "incomplete"]);
-const BLOCKING_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "incomplete"]);
 const TERMINAL_SUBSCRIPTION_STATUSES = new Set([
   "canceled",
   "unpaid",
@@ -285,16 +275,17 @@ interface PlanChangeContext {
 }
 
 /** Minimal credit boundary required by commerce orchestration. */
-export interface CommerceCredits {
-  getBalance(accountId: string): Promise<BalanceResult>;
-  getAvailable(accountId: string): Promise<AvailableResult>;
-  getBucketBalances(accountId: string): Promise<BucketBalancesResult>;
-  getUserPlan(accountId: string): Promise<GetUserPlanResult>;
-  checkAllowance(accountId: string): Promise<AllowanceResult | null>;
-  listLedgerEntries(accountId: string, options: ListLedgerEntriesOptions): Promise<LedgerPage>;
-  listUsageCharges(accountId: string, options: ListUsageChargesOptions): Promise<UsageChargePage>;
-  getLedgerEntry(accountId: string, entryId: string): Promise<LedgerEntry | null>;
-}
+export type CommerceCredits = Pick<
+  CreditsService,
+  | "getBalance"
+  | "getAvailable"
+  | "getBucketBalances"
+  | "getUserPlan"
+  | "checkAllowance"
+  | "listLedgerEntries"
+  | "listUsageCharges"
+  | "getLedgerEntry"
+>;
 
 class CommerceAutoRechargeService implements CommerceAutoRecharge {
   constructor(
@@ -374,7 +365,6 @@ export class CommerceService {
   constructor(
     readonly billing: BillingCapability,
     readonly credits: CommerceCredits,
-    eventSink: BillingEventSink,
     readonly options: CommerceOptions,
   ) {
     if (
@@ -388,7 +378,7 @@ export class CommerceService {
     this.providers = new CommerceProviderRegistry(options, {
       tenantId: options.tenantId,
       providerEnvironment,
-      eventSink,
+      eventSink: billing,
     });
     this.autoRecharge = new CommerceAutoRechargeService(this, (name) => this.providers.get(name));
   }
@@ -587,7 +577,7 @@ export class CommerceService {
         Date.now() + (this.options.checkoutIntentTtlMs ?? DEFAULT_CHECKOUT_INTENT_TTL_MS),
       ).toISOString();
     const createIntent = () => {
-      const request: Parameters<BillingCapability["createOrGetCheckoutIntent"]>[0] = {
+      const request: CheckoutIntentCreate = {
         subjectId: input.subjectId,
         accountId: input.accountId,
         provider: provider.provider,
@@ -859,10 +849,10 @@ export class CommerceService {
 
   private accountSubscriptionSummary(
     accountId: string,
-    subscription: Awaited<ReturnType<BillingCapability["getUserSubscription"]>>,
-    entitlement: Awaited<ReturnType<CommerceCredits["getUserPlan"]>>,
+    subscription: BillingSubscriptionState | null,
+    entitlement: GetUserPlanResult,
     config: ParsedBursarConfig,
-    pending: Awaited<ReturnType<BillingCapability["getOpenBillingSubscriptionChange"]>>,
+    pending: BillingSubscriptionChange | null,
   ): AccountSubscriptionSummary {
     let pendingChange: AccountSubscriptionSummary["pendingChange"] = null;
     if (pending) {
@@ -911,7 +901,7 @@ export class CommerceService {
       accessState: isEntitled ? (inGrace ? "grace" : "entitled") : status ? "blocked" : "none",
       isCurrent,
       isEntitled,
-      isBlockingCheckout: status != null && BLOCKING_SUBSCRIPTION_STATUSES.has(status),
+      isBlockingCheckout: status != null && CURRENT_SUBSCRIPTION_STATUSES.has(status),
       isCancellable:
         status != null &&
         ["active", "trialing", "past_due"].includes(status) &&
@@ -1145,7 +1135,7 @@ export class CommerceService {
         "The provider did not return the scheduled change date",
       );
     }
-    const changeInput: Parameters<BillingCapability["createBillingSubscriptionChange"]>[0] = {
+    const changeInput: BillingSubscriptionChangeInput = {
       provider: context.subscription.provider,
       providerSubscriptionId: context.subscription.providerSubscriptionId,
       toOfferId: context.targetOfferId,

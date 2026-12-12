@@ -85,11 +85,11 @@ func TestCatalogBoundaryErrorsNeverUseStaleFinancialState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.RefreshIfStale(ctx); err != nil {
-		t.Fatalf("zero-TTL refresh should remain disabled: %v", err)
+	if err := service.Refresh(ctx); !errors.Is(err, storeError) {
+		t.Fatalf("zero-TTL refresh should load a cold cache: %v", err)
 	}
 	service.Invalidate()
-	if err := service.RefreshIfStale(ctx); !errors.Is(err, storeError) {
+	if err := service.Refresh(ctx); !errors.Is(err, storeError) {
 		t.Fatalf("explicit invalidation must refresh even at zero TTL: %v", err)
 	}
 	if err := service.Load(ctx); !errors.Is(err, storeError) {
@@ -131,12 +131,12 @@ func TestCatalogBoundaryErrorsNeverUseStaleFinancialState(t *testing.T) {
 
 	version := 9
 	store.revisionErr = storeError
-	if _, err := service.engineForVersion(ctx, &version); !errors.Is(err, storeError) {
+	if _, err := service.engineForVersion(ctx, version); !errors.Is(err, storeError) {
 		t.Fatalf("historical catalog error = %v", err)
 	}
 	store.revisionErr = nil
 	store.revision = &CatalogRevision{Version: version, Config: map[string]any{"version": 2}}
-	if _, err := service.engineForVersion(ctx, &version); err == nil {
+	if _, err := service.engineForVersion(ctx, version); err == nil {
 		t.Fatal("invalid historical catalog was cached")
 	}
 
@@ -172,4 +172,39 @@ func TestCatalogBoundaryErrorsNeverUseStaleFinancialState(t *testing.T) {
 	if err := service.Load(ctx); !errors.Is(err, storeError) {
 		t.Fatalf("explicit reload after committed mutation = %v", err)
 	}
+}
+
+func TestZeroTTLCatalogLoadsOnceAndClearsActivatedPrices(t *testing.T) {
+	ctx := t.Context()
+	store := &catalogWaveStore{active: &CatalogRevision{ID: "one", Version: 1, Config: pricedCreditsCatalog("pro", "1")}}
+	catalog, err := NewCatalogServiceWithOptions(store, CatalogServiceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPrice := func(total string, reads int) {
+		t.Helper()
+		quote, err := catalog.CalculateForUser(ctx, "user", pricedCreditsMetrics("1000"))
+		if err != nil || store.activeReads != reads {
+			t.Fatalf("quote reads=%d, want %d: %v", store.activeReads, reads, err)
+		}
+		assertAmount(t, quote.Total, total)
+	}
+	checkPrice("1", 1)
+	checkPrice("1", 1)
+	store.active = &CatalogRevision{ID: "two", Version: 2, Config: pricedCreditsCatalog("pro", "2")}
+	if _, err = catalog.Activate(ctx, 2, CatalogRollout{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Engine(); err == nil || catalog.IsLoaded() || store.activeReads != 1 {
+		t.Fatal("activation kept the previous engine or performed a follow-up query")
+	}
+	checkPrice("2", 2)
+	store.active = &CatalogRevision{ID: "three", Version: 3, Config: pricedCreditsCatalog("pro", "3")}
+	if _, err = catalog.PublishAndActivate(ctx, store.active.Config, "", CatalogRollout{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = catalog.Engine(); err == nil || catalog.IsLoaded() || store.activeReads != 2 {
+		t.Fatal("publishing kept the previous engine or performed a follow-up query")
+	}
+	checkPrice("3", 3)
 }

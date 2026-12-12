@@ -32,9 +32,18 @@ const bursar = new Bursar({ creditStore: store });
   capabilities (`ingestBillingEvent`, checkouts, subscriptions, auto-recharge).
 - `emitter` receives credit lifecycle events (`CreditEventEmitter`).
 
-Every facade method returns a `Promise`. Exact monetary inputs accept
-`Decimal | string` and reject native JavaScript numbers; returned and stored
-amounts are `Decimal`.
+Database operations return promises. Local operations such as
+`requireBilling()`, `requireCommerce()`, and `catalog.invalidate()` are
+synchronous. Use `Decimal` or a decimal string for monetary inputs. Results
+use `Decimal`.
+
+## Catalog
+
+Use `await bursar.catalog.load()` to force a reload. `refresh()` only reads
+when pricing is missing, expired or invalidated. A zero `catalogCacheTtlMs`
+disables time-based expiry. `getHistory()` lists revision summaries and
+`getRevision(version)` retrieves one document. After a successful `activate()`
+or `publishAndActivate()`, the next unpinned quote reloads pricing.
 
 ## Error and retry contract
 

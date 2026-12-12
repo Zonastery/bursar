@@ -97,7 +97,7 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 		"price":            map[string]any{"amount_minor": 9000, "currency": "USD"},
 		"providers":        map[string]any{"alpha": map[string]any{"type": "stripe_price", "price_id": "alpha-pro-year"}},
 	}
-	if _, err := sdk.Credits.PublishAndActivateCatalog(ctx, catalog, "go-persistence-billing", newAssignmentsRollout(catalog)); err != nil {
+	if _, err := sdk.Catalog.PublishAndActivate(ctx, catalog, "go-persistence-billing", newAssignmentsRollout(catalog)); err != nil {
 		if typed, ok := AsBursarError(err); ok && typed.Unwrap() != nil {
 			t.Fatalf("publish isolated change catalog: %v: %v", err, typed.Unwrap())
 		}
@@ -194,7 +194,7 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 		t.Fatalf("upsert invoice: %v", err)
 	}
 	invoices, err := sdk.Billing.ListBillingInvoices(ctx, accountID, ListBillingInvoicesOptions{})
-	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].canonicalProviderInvoiceID() != invoiceID {
+	if err != nil || len(invoices.Items) != 1 || invoices.Items[0].ProviderInvoiceID != invoiceID {
 		t.Fatalf("invoices = %+v, error = %v", invoices, err)
 	}
 
@@ -221,7 +221,7 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	}
 
 	claimEvent := BillingEvent{EventID: "evt-claim-" + runID, Provider: "alpha", Type: BillingEventCustomerCreated, OccurredAt: now, AccountID: accountID, Customer: &BillingCustomer{ProviderCustomerID: "cus-" + runID}}
-	claim, err := store.ClaimBillingEvent(ctx, claimEvent, map[string]any{"source": "integration"})
+	claim, err := store.ClaimBillingEvent(ctx, claimEvent)
 	if err != nil || claim.State != BillingEventClaimed || claim.ClaimToken == "" {
 		t.Fatalf("claim = %+v, error = %v", claim, err)
 	}
@@ -233,14 +233,14 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	if err != nil || !completed {
 		t.Fatalf("complete claim = %v, error = %v", completed, err)
 	}
-	duplicateClaim, err := store.ClaimBillingEvent(ctx, claimEvent, map[string]any{"source": "integration"})
+	duplicateClaim, err := store.ClaimBillingEvent(ctx, claimEvent)
 	if err != nil || duplicateClaim.State != BillingEventDuplicate {
 		t.Fatalf("duplicate claim = %+v, error = %v", duplicateClaim, err)
 	}
 
 	retryEvent := claimEvent
 	retryEvent.EventID = "evt-retry-" + runID
-	retryClaim, err := store.ClaimBillingEvent(ctx, retryEvent, nil)
+	retryClaim, err := store.ClaimBillingEvent(ctx, retryEvent)
 	if err != nil || retryClaim.State != BillingEventClaimed {
 		t.Fatalf("retry claim = %+v, error = %v", retryClaim, err)
 	}
@@ -248,7 +248,7 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	if err != nil || !failed {
 		t.Fatalf("fail claim = %v, error = %v", failed, err)
 	}
-	retryAgain, err := store.ClaimBillingEvent(ctx, retryEvent, nil)
+	retryAgain, err := store.ClaimBillingEvent(ctx, retryEvent)
 	if err != nil || retryAgain.State != BillingEventClaimed {
 		t.Fatalf("reclaimed event = %+v, error = %v", retryAgain, err)
 	}
@@ -391,15 +391,15 @@ func TestPostgresCreditPersistenceSurface(t *testing.T) {
 		t.Fatalf("team balance = %+v, error = %v", balance, err)
 	}
 
-	active, err := sdk.Credits.GetActiveCatalog(ctx)
+	active, err := sdk.Catalog.GetActive(ctx)
 	if err != nil || active == nil || active.Version < 1 {
 		t.Fatalf("active catalog = %+v, error = %v", active, err)
 	}
-	history, err := sdk.Credits.GetCatalogHistory(ctx)
+	history, err := sdk.Catalog.GetHistory(ctx)
 	if err != nil || len(history) == 0 {
 		t.Fatalf("catalog history = %+v, error = %v", history, err)
 	}
-	revision, err := sdk.Credits.GetCatalogRevision(ctx, active.Version)
+	revision, err := sdk.Catalog.GetRevision(ctx, active.Version)
 	if err != nil || revision == nil || revision.Version != active.Version {
 		t.Fatalf("catalog revision = %+v, error = %v", revision, err)
 	}
