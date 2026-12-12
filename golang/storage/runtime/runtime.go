@@ -320,7 +320,7 @@ func newDependencyRuntime(options Options) (*Runtime, error) {
 		return nil, err
 	}
 	if id := options.Dependencies.Bursar.TenantID(); id != "" && id != tenantID {
-		return nil, errors.New("Bursar tenant ID must match runtime tenant ID")
+		return nil, errors.New("runtime tenant ID must match the Bursar tenant ID")
 	}
 	r := &Runtime{Bursar: options.Dependencies.Bursar, Recovery: options.Dependencies.Recovery,
 
