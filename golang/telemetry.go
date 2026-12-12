@@ -17,7 +17,7 @@ import (
 // InstrumentationScope identifies this Go module to telemetry providers. Each
 // Bursar SDK uses its package/module name while sharing operation names and
 // attributes across languages.
-const InstrumentationScope = "github.com/Zonastery/bursar/golang/v2"
+const InstrumentationScope = "github.com/Zonastery/bursar/golang/v3"
 
 const unknownInstrumentationVersion = "0+unknown"
 

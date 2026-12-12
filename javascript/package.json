@@ -1,6 +1,6 @@
 {
   "name": "@zonastery/bursar",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "description": "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS",
   "keywords": [
     "ai-billing",

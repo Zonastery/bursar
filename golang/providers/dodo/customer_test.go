@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 type dodoRoundTripper func(*http.Request) (*http.Response, error)
