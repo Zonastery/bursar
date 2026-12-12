@@ -1,14 +1,9 @@
-import { PricingDecimal } from "../../../pricing-decimal.js";
-import { Decimal } from "decimal.js";
+import { PositiveDecimalSchema } from "./schemas.js";
+import type { BillingOfferResult } from "../../types/index.js";
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import { postgresUuid, safeParse, unwrapJsonb } from "../../../shared/postgres-validation.js";
-
-const PositiveDecimalSchema = z
-  .union([z.string(), z.number(), z.instanceof(Decimal)])
-  .transform((value) => new PricingDecimal(value))
-  .refine((value) => value.isFinite() && value.gt(0), "expected a finite positive decimal");
 
 const CatalogOfferRowSchema = z
   .object({
@@ -41,29 +36,6 @@ const CatalogOfferRowSchema = z
     }
   });
 
-interface BillingOfferRowBase {
-  id: string;
-  planId: string;
-  offerKey: string;
-  plan: string;
-  interval: "day" | "week" | "month" | "year";
-  intervalCount: number;
-}
-
-export type BillingOfferRow = BillingOfferRowBase &
-  (
-    | {
-        grantCredits: null;
-        grantBucket: null;
-        grantReplacePrior: false;
-      }
-    | {
-        grantCredits: Decimal;
-        grantBucket: string;
-        grantReplacePrior: boolean;
-      }
-  );
-
 /** Repository for billing offer resolution. */
 export class BillingOfferRepository {
   constructor(private readonly query: QueryFn) {}
@@ -73,7 +45,7 @@ export class BillingOfferRepository {
     priceId: string | null,
     productId: string | null,
     checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
-  ): Promise<BillingOfferRow | null> {
+  ): Promise<BillingOfferResult | null> {
     const lookupType =
       priceId !== null ? "price_id" : productId !== null ? "product_id" : "subscription";
     return this.resolve(
@@ -85,7 +57,7 @@ export class BillingOfferRepository {
     );
   }
 
-  async resolveByLookup(provider: string, lookupKey: string): Promise<BillingOfferRow | null> {
+  async resolveByLookup(provider: string, lookupKey: string): Promise<BillingOfferResult | null> {
     return this.resolve(provider, "subscription", lookupKey, "resolveByLookup");
   }
 
@@ -95,7 +67,7 @@ export class BillingOfferRepository {
     lookupValue: string | null,
     operation: string,
     checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
-  ): Promise<BillingOfferRow | null> {
+  ): Promise<BillingOfferResult | null> {
     if (!provider.trim()) throw new TypeError("provider must not be empty");
     if (!lookupValue?.trim()) return null;
 
@@ -112,32 +84,22 @@ export class BillingOfferRepository {
     const raw = unwrapJsonb(rows);
     if (raw?.id == null) return null;
     const offer = safeParse(CatalogOfferRowSchema, raw, context);
-    const resolvedOffer: BillingOfferRowBase = {
-      id: offer.id,
+    return {
+      offerId: offer.id,
       planId: offer.plan_id,
       offerKey: offer.offer_key,
       plan: offer.plan_key,
       interval: offer.billing_unit,
       intervalCount: offer.billing_count,
-    };
-    if (offer.cycle_grant_amount === null) {
-      return {
-        ...resolvedOffer,
-        grantCredits: null,
-        grantBucket: null,
-        grantReplacePrior: false,
-      };
-    }
-    if (offer.cycle_grant_bucket_key === null || offer.cycle_grant_renewal === null) {
-      throw new StoreError(`${context}: resolved offer has an incomplete cycle grant`, {
-        details: { offerId: offer.id, catalogRevisionId: offer.catalog_revision_id },
-      });
-    }
-    return {
-      ...resolvedOffer,
-      grantCredits: offer.cycle_grant_amount,
-      grantBucket: offer.cycle_grant_bucket_key,
-      grantReplacePrior: offer.cycle_grant_renewal === "replace_previous",
+      grant:
+        offer.cycle_grant_amount === null || offer.cycle_grant_bucket_key === null
+          ? null
+          : {
+              mode: "cycle_grant",
+              credits: offer.cycle_grant_amount,
+              bucket: offer.cycle_grant_bucket_key,
+              replacePrior: offer.cycle_grant_renewal === "replace_previous",
+            },
     };
   }
 }

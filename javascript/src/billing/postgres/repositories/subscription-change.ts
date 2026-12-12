@@ -17,13 +17,8 @@ import {
   requireResultField,
   safeParse,
 } from "../../../shared/postgres-validation.js";
+import { BillingTimestamp } from "./schemas.js";
 
-const timestamp = z
-  .union([
-    z.string().datetime({ offset: true }),
-    z.date().refine((value) => !Number.isNaN(value.getTime())),
-  ])
-  .transform((value) => (value instanceof Date ? value.toISOString() : value));
 const positiveBigint = z
   .union([z.string().regex(/^[1-9]\d*$/), z.number().int().positive().safe()])
   .transform(String);
@@ -47,7 +42,6 @@ const OpenChangeResultSchema = z
       ])
       .nullable(),
   })
-  .strict()
   .superRefine((row, ctx) => {
     const succeeded = row.error_code === null;
     if (succeeded !== (row.id !== null && row.state !== null)) {
@@ -58,73 +52,37 @@ const OpenChangeResultSchema = z
     }
   });
 
-const ChangeRowSchema = z
-  .object({
-    id: positiveBigint,
-    subscription_id: postgresUuid,
-    from_offer_id: postgresUuid,
-    from_catalog_revision_id: postgresUuid,
-    to_offer_id: postgresUuid,
-    to_catalog_revision_id: postgresUuid,
-    effective_at: timestamp.nullable(),
-    effective_behavior: effectiveBehavior,
-    state: changeState,
-    proration_behavior: prorationBehavior,
-    idempotency_key: z.string().min(1),
-    region: z.string().nullable(),
-    quote_fingerprint: z.string().nullable(),
-    provider_operation_id: z.string().min(1).nullable(),
-    error_message: z.string().min(1).max(8192).nullable(),
-  })
-  .strict();
+const ChangeRowSchema = z.object({
+  id: positiveBigint,
+  subscription_id: postgresUuid,
+  from_offer_id: postgresUuid,
+  from_catalog_revision_id: postgresUuid,
+  to_offer_id: postgresUuid,
+  to_catalog_revision_id: postgresUuid,
+  effective_at: BillingTimestamp.nullable(),
+  effective_behavior: effectiveBehavior,
+  state: changeState,
+  proration_behavior: prorationBehavior,
+  idempotency_key: z.string().min(1),
+  region: z.string().nullable(),
+  quote_fingerprint: z.string().nullable(),
+  provider_operation_id: z.string().min(1).nullable(),
+  error_message: z.string().min(1).max(8192).nullable(),
+});
 
 type ChangeRow = z.infer<typeof ChangeRowSchema>;
 
-const OfferContextRowSchema = z
-  .object({
-    side: z.enum(["from", "to"]),
-    offer_id: postgresUuid,
-    offer_key: z.string().min(1),
-    plan_id: postgresUuid,
-    plan_key: z.string().min(1),
-    billing_unit: z.enum(["day", "week", "month", "year"]),
-    billing_count: z.number().int().positive(),
-  })
-  .strict();
+const OfferContextRowSchema = z.object({
+  side: z.enum(["from", "to"]),
+  offer_id: postgresUuid,
+  offer_key: z.string().min(1),
+  plan_id: postgresUuid,
+  plan_key: z.string().min(1),
+  billing_unit: z.enum(["day", "week", "month", "year"]),
+  billing_count: z.number().int().positive(),
+});
 
 type OfferContextRow = z.infer<typeof OfferContextRowSchema>;
-
-function projectChange(row: PostgresRow) {
-  return {
-    id: row.id,
-    subscription_id: row.subscription_id,
-    from_offer_id: row.from_offer_id,
-    from_catalog_revision_id: row.from_catalog_revision_id,
-    to_offer_id: row.to_offer_id,
-    to_catalog_revision_id: row.to_catalog_revision_id,
-    effective_at: row.effective_at,
-    effective_behavior: row.effective_behavior,
-    state: row.state,
-    proration_behavior: row.proration_behavior,
-    idempotency_key: row.idempotency_key,
-    region: row.region,
-    quote_fingerprint: row.quote_fingerprint,
-    provider_operation_id: row.provider_operation_id,
-    error_message: row.error_message,
-  };
-}
-
-function projectContext(row: PostgresRow) {
-  return {
-    side: row.side,
-    offer_id: row.offer_id,
-    offer_key: row.offer_key,
-    plan_id: row.plan_id,
-    plan_key: row.plan_key,
-    billing_unit: row.billing_unit,
-    billing_count: row.billing_count,
-  };
-}
 
 function publicContext(row: OfferContextRow): BillingSubscriptionOfferContext {
   return {
@@ -163,12 +121,7 @@ export class BillingSubscriptionChangeRepository {
     const raw = requireRecordRow(rows, "BillingSubscriptionChangeRepository.create");
     const result = safeParse(
       OpenChangeResultSchema,
-      {
-        id: raw.id,
-        state: raw.state,
-        error_code: raw.error_code,
-        created: raw.created,
-      },
+      raw,
       "BillingSubscriptionChangeRepository.create",
       { indeterminate: true },
     );
@@ -237,7 +190,7 @@ export class BillingSubscriptionChangeRepository {
     context: string,
     indeterminate = false,
   ): Promise<BillingSubscriptionChange> {
-    const row = safeParse(ChangeRowSchema, projectChange(raw), context, { indeterminate });
+    const row = safeParse(ChangeRowSchema, raw, context, { indeterminate });
     const contexts = await this.getOfferContexts(row, context);
     return {
       id: row.id,
@@ -284,7 +237,7 @@ export class BillingSubscriptionChangeRepository {
       });
     }
     const parsed = rows.map((candidate) =>
-      safeParse(OfferContextRowSchema, projectContext(candidate), `${context}.context`),
+      safeParse(OfferContextRowSchema, candidate, `${context}.context`),
     );
     const bySide = new Map(parsed.map((candidate) => [candidate.side, candidate]));
     const from = bySide.get("from");

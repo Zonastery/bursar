@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 
 from bursar.billing.contracts import BillingSubscriptionChangeUpdate
+from bursar.billing.postgres.repositories.schemas import ProjectedRow
 from bursar.billing.types import (
     BillingOfferInterval,
     BillingSubscriptionChange,
@@ -20,6 +21,7 @@ from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
     require_boolean_result,
     require_mapping_row,
+    validate_row,
 )
 from bursar.errors import StoreError
 from bursar.shared.diagnostics import optional_bounded_diagnostic_message
@@ -37,11 +39,7 @@ _OpenError = Literal[
 ]
 
 
-class _Row(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class _OpenChangeResult(_Row):
+class _OpenChangeResult(ProjectedRow):
     id: int | None = Field(default=None, gt=0)
     state: _ChangeState | None = None
     error_code: _OpenError | None = None
@@ -55,32 +53,25 @@ class _OpenChangeResult(_Row):
         return self
 
 
-class _ChangeRow(_Row):
+class _ChangeRow(ProjectedRow):
     id: int = Field(gt=0)
     subscription_id: UUID
     from_offer_id: UUID
     from_catalog_revision_id: UUID
     to_offer_id: UUID
     to_catalog_revision_id: UUID
-    effective_at: datetime | None
+    effective_at: AwareDatetime | None
     effective_behavior: _EffectiveBehavior
     state: _ChangeState
     proration_behavior: _ProrationBehavior
     idempotency_key: str = Field(min_length=1)
-    region: str | None
-    quote_fingerprint: str | None
+    region: str | None = None
+    quote_fingerprint: str | None = None
     provider_operation_id: str | None = Field(min_length=1)
     error_message: str | None = Field(min_length=1, max_length=8192)
 
-    @field_validator("effective_at")
-    @classmethod
-    def validate_effective_at(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.utcoffset() is None:
-            raise ValueError("effective_at must include a timezone")
-        return value
 
-
-class _OfferContextRow(_Row):
+class _OfferContextRow(ProjectedRow):
     side: Literal["from", "to"]
     offer_id: UUID
     offer_key: str = Field(min_length=1)
@@ -88,50 +79,6 @@ class _OfferContextRow(_Row):
     plan_key: str = Field(min_length=1)
     billing_unit: Literal["day", "week", "month", "year"]
     billing_count: int = Field(gt=0)
-
-
-def _validate[T: BaseModel](model: type[T], value: object, context: str, *, indeterminate: bool = False) -> T:
-    try:
-        return model.model_validate(value)
-    except ValidationError as error:
-        raise StoreError(
-            f"{context}: row validation failed",
-            cause=error,
-            indeterminate=indeterminate,
-            details={"context": context, "model": model.__name__},
-        ) from error
-
-
-def _project_change(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": row.get("id"),
-        "subscription_id": row.get("subscription_id"),
-        "from_offer_id": row.get("from_offer_id"),
-        "from_catalog_revision_id": row.get("from_catalog_revision_id"),
-        "to_offer_id": row.get("to_offer_id"),
-        "to_catalog_revision_id": row.get("to_catalog_revision_id"),
-        "effective_at": row.get("effective_at"),
-        "effective_behavior": row.get("effective_behavior"),
-        "state": row.get("state"),
-        "proration_behavior": row.get("proration_behavior"),
-        "idempotency_key": row.get("idempotency_key"),
-        "region": row.get("region"),
-        "quote_fingerprint": row.get("quote_fingerprint"),
-        "provider_operation_id": row.get("provider_operation_id"),
-        "error_message": row.get("error_message"),
-    }
-
-
-def _project_context(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "side": row.get("side"),
-        "offer_id": row.get("offer_id"),
-        "offer_key": row.get("offer_key"),
-        "plan_id": row.get("plan_id"),
-        "plan_key": row.get("plan_key"),
-        "billing_unit": row.get("billing_unit"),
-        "billing_count": row.get("billing_count"),
-    }
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -176,14 +123,9 @@ class BillingSubscriptionChangeRepository:
             ],
         )
         raw = require_mapping_row(rows, "BillingSubscriptionChangeRepository.create")
-        result = _validate(
+        result = validate_row(
             _OpenChangeResult,
-            {
-                "id": raw.get("id"),
-                "state": raw.get("state"),
-                "error_code": raw.get("error_code"),
-                "created": raw.get("created"),
-            },
+            raw,
             "BillingSubscriptionChangeRepository.create",
             indeterminate=True,
         )
@@ -236,7 +178,7 @@ class BillingSubscriptionChangeRepository:
     def _parse_change(
         self, raw: dict[str, Any], context: str, *, indeterminate: bool = False
     ) -> BillingSubscriptionChange:
-        row = _validate(_ChangeRow, _project_change(raw), context, indeterminate=indeterminate)
+        row = validate_row(_ChangeRow, raw, context, indeterminate=indeterminate)
         from_offer, to_offer = self._offer_contexts(row, context)
         return BillingSubscriptionChange(
             id=str(row.id),
@@ -283,7 +225,7 @@ class BillingSubscriptionChangeRepository:
                 details={"subscription_change_id": str(row.id), "row_count": len(rows)},
             )
         parsed = [
-            _validate(_OfferContextRow, _project_context(candidate), f"{context}.context")
+            validate_row(_OfferContextRow, candidate, f"{context}.context")
             for candidate in rows
             if isinstance(candidate, dict)
         ]

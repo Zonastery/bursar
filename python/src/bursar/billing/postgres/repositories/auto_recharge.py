@@ -6,19 +6,21 @@ from decimal import Decimal
 from typing import Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import AwareDatetime, Field, StrictBool, field_validator, model_validator
 
 from bursar.billing.contracts import (
     AutoRechargeAttemptClaim,
     AutoRechargeAttemptUpdate,
     AutoRechargeProviderPaymentUpdate,
 )
+from bursar.billing.postgres.repositories.schemas import ProjectedRow
 from bursar.billing.types import BillingAutoRechargeAttempt, BillingAutoRechargeProfile
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
     require_boolean_result,
     require_mapping_row,
+    validate_row,
 )
 from bursar.errors import StoreError
 from bursar.shared.diagnostics import optional_bounded_diagnostic_message
@@ -34,11 +36,7 @@ _AttemptState = Literal[
 ]
 
 
-class _RowModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class _ProfileRow(_RowModel):
+class _ProfileRow(ProjectedRow):
     subject_id: UUID
     enabled: StrictBool
     armed: StrictBool
@@ -53,20 +51,13 @@ class _ProfileRow(_RowModel):
     window_count: int = Field(gt=0)
     window_anchor: Literal["calendar", "rolling"]
     window_timezone: str = Field(min_length=1)
-    updated_at: datetime
+    updated_at: AwareDatetime
 
     @field_validator("provider")
     @classmethod
     def validate_provider(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("provider must not be empty")
-        return value
-
-    @field_validator("updated_at")
-    @classmethod
-    def validate_timestamp(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
-            raise ValueError("updated_at must include a timezone")
         return value
 
     @model_validator(mode="after")
@@ -78,7 +69,7 @@ class _ProfileRow(_RowModel):
         return self
 
 
-class _AttemptRow(_RowModel):
+class _AttemptRow(ProjectedRow):
     id: UUID
     subject_id: UUID
     provider: str = Field(min_length=1)
@@ -87,22 +78,15 @@ class _AttemptRow(_RowModel):
     topup_id: UUID
     quantity: int = Field(gt=0)
     state: _AttemptState
-    window_start: datetime
-    window_end: datetime
+    window_start: AwareDatetime
+    window_end: AwareDatetime
     quoted_amount_minor: int | None = Field(ge=0, le=9_007_199_254_740_991)
     currency: str | None = Field(pattern=r"^[A-Z]{3}$")
     failure_code: str | None = Field(min_length=1)
     failure_message: str | None = Field(min_length=1)
     metadata: dict[str, Any]
-    created_at: datetime
-    updated_at: datetime
-
-    @field_validator("window_start", "window_end", "created_at", "updated_at")
-    @classmethod
-    def validate_timestamp(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
-            raise ValueError("auto-recharge timestamps must include a timezone")
-        return value
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
 
     @model_validator(mode="after")
     def validate_window_and_quote(self) -> Self:
@@ -113,39 +97,12 @@ class _AttemptRow(_RowModel):
         return self
 
 
-def _validate_row[T: _RowModel](model: type[T], row: dict[str, Any], context: str) -> T:
-    try:
-        return model.model_validate(row)
-    except ValueError as error:
-        raise StoreError(f"{context}: row validation failed", cause=error, details={"context": context}) from error
-
-
 def _iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
 def _profile_from_row(row: dict[str, Any]) -> BillingAutoRechargeProfile:
-    parsed = _validate_row(
-        _ProfileRow,
-        {
-            "subject_id": row.get("subject_id"),
-            "enabled": row.get("enabled"),
-            "armed": row.get("armed"),
-            "state": row.get("state"),
-            "provider": row.get("provider"),
-            "topup_id": row.get("topup_id"),
-            "topup_key": row.get("topup_key"),
-            "quantity": row.get("quantity"),
-            "threshold": row.get("threshold"),
-            "max_charges_per_window": row.get("max_charges_per_window"),
-            "window_unit": row.get("window_unit"),
-            "window_count": row.get("window_count"),
-            "window_anchor": row.get("window_anchor"),
-            "window_timezone": row.get("window_timezone"),
-            "updated_at": row.get("updated_at"),
-        },
-        "BillingAutoRechargeRepository.profile",
-    )
+    parsed = validate_row(_ProfileRow, row, "BillingAutoRechargeRepository.profile")
     return BillingAutoRechargeProfile(
         user_id=str(parsed.subject_id),
         enabled=parsed.enabled,
@@ -166,29 +123,7 @@ def _profile_from_row(row: dict[str, Any]) -> BillingAutoRechargeProfile:
 
 
 def _attempt_from_row(row: dict[str, Any]) -> BillingAutoRechargeAttempt:
-    parsed = _validate_row(
-        _AttemptRow,
-        {
-            "id": row.get("id"),
-            "subject_id": row.get("subject_id"),
-            "provider": row.get("provider"),
-            "idempotency_key": row.get("idempotency_key"),
-            "provider_attempt_id": row.get("provider_attempt_id"),
-            "topup_id": row.get("topup_id"),
-            "quantity": row.get("quantity"),
-            "state": row.get("state"),
-            "window_start": row.get("window_start"),
-            "window_end": row.get("window_end"),
-            "quoted_amount_minor": row.get("quoted_amount_minor"),
-            "currency": row.get("currency"),
-            "failure_code": row.get("failure_code"),
-            "failure_message": row.get("failure_message"),
-            "metadata": row.get("metadata"),
-            "created_at": row.get("created_at"),
-            "updated_at": row.get("updated_at"),
-        },
-        "BillingAutoRechargeRepository.attempt",
-    )
+    parsed = validate_row(_AttemptRow, row, "BillingAutoRechargeRepository.attempt")
     return BillingAutoRechargeAttempt(
         id=str(parsed.id),
         user_id=str(parsed.subject_id),

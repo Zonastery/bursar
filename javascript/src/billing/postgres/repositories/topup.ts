@@ -1,19 +1,8 @@
-import { Decimal } from "decimal.js";
-import { PricingDecimal } from "../../../pricing-decimal.js";
+import { PositiveDecimalSchema, SafeMinorUnitsSchema } from "./schemas.js";
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import { postgresUuid, safeParse, unwrapJsonb } from "../../../shared/postgres-validation.js";
-
-const PositiveDecimalSchema = z
-  .union([z.string(), z.number(), z.instanceof(Decimal)])
-  .transform((value) => new PricingDecimal(value))
-  .refine((value) => value.isFinite() && value.gt(0), "expected a finite positive decimal");
-
-const SafeMinorUnitsSchema = z
-  .union([z.string().regex(/^\d+$/), z.number().int().nonnegative().safe()])
-  .transform(Number)
-  .refine(Number.isSafeInteger, "minor-unit amount exceeds JavaScript's safe integer range");
 
 const BillingTopupRowSchema = z
   .object({
@@ -28,7 +17,6 @@ const BillingTopupRowSchema = z
     max_quantity: z.number().int().positive(),
     default_quantity: z.number().int().positive(),
   })
-  .strict()
   .superRefine((row, ctx) => {
     if (row.max_quantity < row.min_quantity) {
       ctx.addIssue({
@@ -114,21 +102,6 @@ export class BillingTopupRepository {
     }
     const raw = unwrapJsonb(rows);
     if (raw?.id == null) return null;
-    return safeParse(
-      BillingTopupRowSchema,
-      {
-        id: raw.id,
-        topup_key: raw.topup_key,
-        credits_per_unit: raw.credits_per_unit,
-        bucket_key: raw.bucket_key,
-        amount_minor: raw.amount_minor,
-        tax_behavior: raw.tax_behavior,
-        currency: raw.currency,
-        min_quantity: raw.min_quantity,
-        max_quantity: raw.max_quantity,
-        default_quantity: raw.default_quantity,
-      },
-      context,
-    );
+    return safeParse(BillingTopupRowSchema, raw, context);
   }
 }

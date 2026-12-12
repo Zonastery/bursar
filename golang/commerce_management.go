@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -121,7 +122,7 @@ func (s *CommerceService) CancelSubscription(ctx context.Context, input Subscrip
 	if subscription == nil {
 		return SubscriptionCommandResult{}, NewError("no active subscription was found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
 	}
-	if !containsText(cancellableSubscriptionStates, subscription.Status) || subscription.CancelAtPeriodEnd {
+	if !slices.Contains(cancellableSubscriptionStates, subscription.Status) || subscription.CancelAtPeriodEnd {
 		return SubscriptionCommandResult{OK: true}, nil
 	}
 	provider, err := s.providers.Get(ctx, subscription.Provider)
@@ -197,7 +198,7 @@ func (s *CommerceService) CancelAllSubscriptions(ctx context.Context, accountID,
 	})
 	result := CancelAllSubscriptionsResult{AccountID: accountID, Subscriptions: make([]SubscriptionCancellationResult, 0, len(subscriptions))}
 	for _, subscription := range subscriptions {
-		if !containsText(cancellableSubscriptionStates, subscription.Status) || subscription.CancelAtPeriodEnd {
+		if !slices.Contains(cancellableSubscriptionStates, subscription.Status) || subscription.CancelAtPeriodEnd {
 			continue
 		}
 		childKey, keyErr := commerceScopedKey(operationKey, subscription.Provider+":"+subscription.ProviderSubscriptionID)
@@ -1092,7 +1093,7 @@ func (s *CommerceService) subscriptionForCommand(ctx context.Context, accountID,
 	}
 	for index := range subscriptions {
 		subscription := &subscriptions[index]
-		if (subscription.ID == subscriptionID || subscription.ProviderSubscriptionID == subscriptionID) && (len(statuses) == 0 || containsText(statuses, subscription.Status)) {
+		if (subscription.ID == subscriptionID || subscription.ProviderSubscriptionID == subscriptionID) && (len(statuses) == 0 || slices.Contains(statuses, subscription.Status)) {
 			return subscription, nil
 		}
 	}
@@ -1120,7 +1121,7 @@ func buildSubscriptionSummary(accountID string, subscription *CommerceSubscripti
 			planKey = subscription.PlanKey
 		}
 	}
-	isCurrent := containsText(currentSubscriptionStatuses, status)
+	isCurrent := slices.Contains(currentSubscriptionStatuses, status)
 	isEntitled := entitlement.PlanKey != ""
 	inGrace := status == "past_due" && subscription != nil && subscription.GraceEndsAt != nil && subscription.GraceEndsAt.After(time.Now().UTC())
 	access := "none"
@@ -1133,7 +1134,7 @@ func buildSubscriptionSummary(accountID string, subscription *CommerceSubscripti
 	} else if status != "" {
 		access = "blocked"
 	}
-	return AccountSubscriptionSummary{AccountID: accountID, PlanKey: planKey, Status: status, LifecycleState: firstNonEmpty(status, "none"), AccessState: access, IsCurrent: isCurrent, IsEntitled: isEntitled, IsBlockingCheckout: containsText(blockingSubscriptionStatuses, status), IsCancellable: containsText(cancellableSubscriptionStates, status) && (subscription == nil || !subscription.CancelAtPeriodEnd), IsTerminal: containsText(terminalSubscriptionStatuses, status), Subscription: subscription, PendingChange: pending}
+	return AccountSubscriptionSummary{AccountID: accountID, PlanKey: planKey, Status: status, LifecycleState: firstNonEmpty(status, "none"), AccessState: access, IsCurrent: isCurrent, IsEntitled: isEntitled, IsBlockingCheckout: slices.Contains(blockingSubscriptionStatuses, status), IsCancellable: slices.Contains(cancellableSubscriptionStates, status) && (subscription == nil || !subscription.CancelAtPeriodEnd), IsTerminal: slices.Contains(terminalSubscriptionStatuses, status), Subscription: subscription, PendingChange: pending}
 }
 
 func offerIsAvailable(a *Availability, region string) bool {
@@ -1156,7 +1157,7 @@ func offerIsAvailableAt(a *Availability, region string, now time.Time) bool {
 			return false
 		}
 	}
-	return len(a.Regions) == 0 || containsText(a.Regions, region)
+	return len(a.Regions) == 0 || slices.Contains(a.Regions, region)
 }
 
 func classifyPlanChange(config *BursarConfig, currentPlan, currentInterval, targetPlan, targetInterval string) (PlanChangeClassification, error) {
@@ -1165,7 +1166,7 @@ func classifyPlanChange(config *BursarConfig, currentPlan, currentInterval, targ
 func classifyPlanChangeWithOffer(config *BursarConfig, currentPlan, currentInterval string, currentCount int, targetPlan, targetInterval string, targetCount int, sameOffer bool) (PlanChangeClassification, error) {
 	currentInterval = strings.ToLower(currentInterval)
 	targetInterval = strings.ToLower(targetInterval)
-	if !containsText([]string{"day", "week", "month", "year"}, currentInterval) || !containsText([]string{"day", "week", "month", "year"}, targetInterval) {
+	if !billingInterval(currentInterval) || !billingInterval(targetInterval) {
 		return "", NewError("subscription cadence is unknown", ErrorOptions{Code: ErrorCodeCoreBillingDataUnavailable, Category: ErrorCategoryUnavailable})
 	}
 	if _, ok := config.Plans[currentPlan]; !ok {

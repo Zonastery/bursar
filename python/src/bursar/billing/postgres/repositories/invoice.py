@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
-from typing import Literal
 
 from pydantic import ValidationError
 
+from bursar.billing.contracts import BillingInvoiceUpsert
 from bursar.billing.types import BillingInvoiceCursor, BillingInvoicePage, BillingInvoiceRecord
 from bursar.credits.postgres.repositories._types import DbQuery
-from bursar.credits.postgres.repositories._utils import require_identifier_result, validate_non_empty
+from bursar.credits.postgres.repositories._utils import (
+    require_boolean_result,
+    require_identifier_result,
+    validate_non_empty,
+)
 from bursar.errors import StoreError
 
 
@@ -78,61 +83,30 @@ class BillingInvoiceRepository:
         return BillingInvoicePage(items=invoices, next_cursor=next_cursor)
 
     def has_for_user(self, user_id: str, provider: str, invoice_id: str) -> bool:
-        from bursar.credits.postgres.repositories._utils import require_boolean_result
-
         rows = self._execute(
             "SELECT bursar.has_billing_invoice(%s::uuid,%s,%s) AS found", [user_id, provider, invoice_id]
         )
         return require_boolean_result(rows, "found", "BillingInvoiceRepository.has_for_user")
 
-    def upsert(
-        self,
-        subject_id: str,
-        provider: str,
-        provider_invoice_id: str,
-        subscription_id: str | None,
-        status: Literal["draft", "open", "paid", "void", "uncollectible"],
-        amount_due_minor: int,
-        amount_paid_minor: int,
-        currency: str,
-        period_start: str | None,
-        period_end: str | None,
-        metadata: str,
-        provider_updated_at: str,
-    ) -> None:
-        """Insert or update a billing invoice record.
-
-        Args:
-            provider: The billing provider identifier.
-            provider_invoice_id: The provider invoice ID.
-            provider_subscription_id: The associated subscription ID, or None.
-            user_id: The user ID, or None.
-            status: The invoice status, or None.
-            amount_paid_minor: Amount paid in minor currency units, or None.
-            amount_due_minor: Amount due in minor currency units, or None.
-            currency: The ISO 4217 currency code.
-            period_start: The billing period start, or None.
-            period_end: The billing period end, or None.
-            metadata: JSON metadata string, or None.
-        """
-        validate_non_empty(subject_id, "subject_id")
-        validate_non_empty(provider, "provider")
-        validate_non_empty(provider_invoice_id, "provider_invoice_id")
+    def upsert(self, input: BillingInvoiceUpsert, subscription_id: str | None) -> None:
+        validate_non_empty(input.user_id, "subject_id")
+        validate_non_empty(input.provider, "provider")
+        validate_non_empty(input.provider_invoice_id, "provider_invoice_id")
         rows = self._execute(
             "SELECT bursar.upsert_billing_invoice(%s::uuid,%s,%s,%s::uuid,%s,%s,%s,%s,%s,%s,%s::jsonb,%s) AS id",
             [
-                subject_id,
-                provider,
-                provider_invoice_id,
+                input.user_id,
+                input.provider,
+                input.provider_invoice_id,
                 subscription_id,
-                status,
-                amount_due_minor,
-                amount_paid_minor,
-                currency,
-                period_start,
-                period_end,
-                metadata,
-                provider_updated_at,
+                input.status,
+                input.amount_due_minor,
+                input.amount_paid_minor,
+                input.currency,
+                input.period_start,
+                input.period_end,
+                json.dumps(input.metadata or {}),
+                input.provider_updated_at,
             ],
         )
         require_identifier_result(rows, "id", "BillingInvoiceRepository.upsert")

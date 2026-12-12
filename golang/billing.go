@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -247,7 +248,7 @@ func (e BillingEvent) Validate() error {
 		if e.Invoice.AmountPaidMinor < 0 || e.Invoice.AmountDueMinor < 0 {
 			return fmt.Errorf("bursar: billing event %q invoice amounts must be non-negative minor units", e.Type)
 		}
-		if !billingCurrency(e.Invoice.Currency) {
+		if !isCurrencyCode(e.Invoice.Currency) {
 			return fmt.Errorf("bursar: billing event %q invoice currency must be an uppercase three-letter code", e.Type)
 		}
 		if err := validateBillingInstants(e.Invoice.PeriodStart, e.Invoice.PeriodEnd); err != nil {
@@ -261,7 +262,7 @@ func (e BillingEvent) Validate() error {
 		if e.Payment.AmountMinor < 0 || e.Payment.TaxMinor < 0 {
 			return fmt.Errorf("bursar: billing event %q payment amounts must be non-negative minor units", e.Type)
 		}
-		if !billingCurrency(e.Payment.Currency) {
+		if !isCurrencyCode(e.Payment.Currency) {
 			return fmt.Errorf("bursar: billing event %q payment currency must be an uppercase three-letter code", e.Type)
 		}
 		if !oneOf(e.Payment.Purpose, "subscription", "credit_topup") {
@@ -281,7 +282,7 @@ func (e BillingEvent) Validate() error {
 		if e.Refund.AmountMinor <= 0 {
 			return fmt.Errorf("bursar: billing event %q refund amount must be positive minor units", e.Type)
 		}
-		if !billingCurrency(e.Refund.Currency) {
+		if !isCurrencyCode(e.Refund.Currency) {
 			return fmt.Errorf("bursar: billing event %q refund currency must be an uppercase three-letter code", e.Type)
 		}
 		if !billingPaymentStatus(e.Refund.Status) {
@@ -451,25 +452,8 @@ func billingInterval(value string) bool {
 	return oneOf(value, "day", "week", "month", "year")
 }
 
-func billingCurrency(value string) bool {
-	if len(value) != 3 {
-		return false
-	}
-	for _, character := range value {
-		if character < 'A' || character > 'Z' {
-			return false
-		}
-	}
-	return true
-}
-
 func oneOf(value string, allowed ...string) bool {
-	for _, candidate := range allowed {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowed, value)
 }
 
 // Reject padding so claim keys, provider lookup and completion use the

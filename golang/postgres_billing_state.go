@@ -27,22 +27,13 @@ func (s *PostgresStore) GetBillingCustomerByProvider(ctx context.Context, provid
 	if providerCustomerID, err = requireText(providerCustomerID, "billing provider customer ID"); err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_customer", nil, provider, providerCustomerID)
-		if callErr != nil {
-			return callErr
+	return rpcRows(ctx, s, "get_billing_customer", func(rows []map[string]any) (*BillingCustomerRecord, error) {
+		row, err := billingOptionalSingleRow(rows, "get_billing_customer", "customers")
+		if err != nil || row == nil {
+			return nil, err
 		}
-		row, callErr := billingOptionalSingleRow(rows, "get_billing_customer", "customers")
-		if callErr != nil {
-			return callErr
-		}
-		if row == nil {
-			return nil
-		}
-		result, callErr = billingCustomerByProviderFromRow(row, provider, providerCustomerID)
-		return callErr
-	})
-	return result, err
+		return billingCustomerByProviderFromRow(row, provider, providerCustomerID)
+	}, nil, provider, providerCustomerID)
 }
 
 func billingOptionalSingleRow(rows []map[string]any, operation, resource string) (map[string]any, error) {
@@ -183,22 +174,13 @@ func (s *PostgresStore) GetBillingPaymentByProvider(ctx context.Context, provide
 	if providerPaymentID, err = requireText(providerPaymentID, "billing provider payment ID"); err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_payment_by_provider", provider, providerPaymentID)
-		if callErr != nil {
-			return callErr
+	return rpcRows(ctx, s, "get_billing_payment_by_provider", func(rows []map[string]any) (*BillingPaymentRecord, error) {
+		row, err := billingOptionalSingleRow(rows, "get_billing_payment_by_provider", "payments")
+		if err != nil || row == nil {
+			return nil, err
 		}
-		row, callErr := billingOptionalSingleRow(rows, "get_billing_payment_by_provider", "payments")
-		if callErr != nil {
-			return callErr
-		}
-		if row == nil {
-			return nil
-		}
-		result, callErr = billingPaymentByProviderFromRow(row, provider, providerPaymentID)
-		return callErr
-	})
-	return result, err
+		return billingPaymentByProviderFromRow(row, provider, providerPaymentID)
+	}, provider, providerPaymentID)
 }
 
 func billingPaymentByProviderFromRow(row map[string]any, provider, providerPaymentID string) (*BillingPaymentRecord, error) {
@@ -241,7 +223,7 @@ func billingPaymentRecordFromRow(row map[string]any, operation string) (*Billing
 		return nil, NewStoreError(operation+" returned a negative payment amount", ErrorOptions{})
 	}
 	currency, err := requiredRowText(row, "currency", operation)
-	if err != nil || !billingCurrency(currency) {
+	if err != nil || !isCurrencyCode(currency) {
 		return nil, NewStoreError(operation+" returned an invalid currency", ErrorOptions{Cause: err})
 	}
 	purpose, err := requiredRowText(row, "purpose", operation)
@@ -309,7 +291,7 @@ func (s *PostgresStore) UpsertBillingPaymentState(ctx context.Context, input Bil
 	if input.ProviderPaymentID, err = requireText(input.ProviderPaymentID, "billing provider payment ID"); err != nil {
 		return "", err
 	}
-	if input.AmountMinor < 0 || input.TaxMinor < 0 || !billingCurrency(input.Currency) || !oneOf(input.Purpose, "subscription", "credit_topup") || !billingPaymentStatus(input.Status) || input.ProviderUpdatedAt.IsZero() {
+	if input.AmountMinor < 0 || input.TaxMinor < 0 || !isCurrencyCode(input.Currency) || !oneOf(input.Purpose, "subscription", "credit_topup") || !billingPaymentStatus(input.Status) || input.ProviderUpdatedAt.IsZero() {
 		return "", NewError("billing payment input is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
 	typedAccountID, err := postgresUUID(input.AccountID, "billing payment account ID")
@@ -324,15 +306,10 @@ func (s *PostgresStore) UpsertBillingPaymentState(ctx context.Context, input Bil
 	if err != nil {
 		return "", err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "upsert_billing_payment", typedAccountID, input.Provider, input.ProviderPaymentID, input.AmountMinor, input.TaxMinor, input.Currency, input.Purpose, input.Status, input.ProviderUpdatedAt.UTC(), nullableText(input.ProviderInvoiceID), metadata, typedTopupID)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = billingRequiredTextResult(rows, "upsert_billing_payment")
-		return callErr
-	})
-	return result, err
+	return rpcScalar(ctx, s, "upsert_billing_payment", textFromScalar,
+		typedAccountID, input.Provider, input.ProviderPaymentID, input.AmountMinor, input.TaxMinor,
+		input.Currency, input.Purpose, input.Status, input.ProviderUpdatedAt.UTC(),
+		nullableText(input.ProviderInvoiceID), metadata, typedTopupID)
 }
 
 func (s *PostgresStore) ResolveBillingTopup(ctx context.Context, provider, productID, priceID, lookupKey string) (result *BillingTopupResult, err error) {
@@ -343,15 +320,9 @@ func (s *PostgresStore) ResolveBillingTopup(ctx context.Context, provider, produ
 	if lookupType == "" {
 		return nil, nil
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "resolve_catalog_topup", provider, lookupType, lookupValue)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = billingTopupResultFromRows(rows, "resolve_catalog_topup")
-		return callErr
-	})
-	return result, err
+	return rpcRows(ctx, s, "resolve_catalog_topup", func(rows []map[string]any) (*BillingTopupResult, error) {
+		return billingTopupResultFromRows(rows, "resolve_catalog_topup")
+	}, provider, lookupType, lookupValue)
 }
 
 // ResolveCheckoutBillingTopup uses the revision that created the checkout.
@@ -413,7 +384,7 @@ func billingTopupResultFromRows(rows []map[string]any, operation string) (*Billi
 		return nil, NewStoreError(operation+" returned invalid amount", ErrorOptions{Cause: err})
 	}
 	currency, err := requiredRowText(row, "currency", operation)
-	if err != nil || !billingCurrency(currency) {
+	if err != nil || !isCurrencyCode(currency) {
 		return nil, NewStoreError(operation+" returned invalid currency", ErrorOptions{Cause: err})
 	}
 	taxBehavior := optionalRowText(row, "tax_behavior")
@@ -466,15 +437,9 @@ func (s *PostgresStore) GrantBillingCredit(ctx context.Context, input BillingCre
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "grant_billing_credit", typedPaymentID, typedSubscriptionID, typedTopupID, amountArgument(input.Credits), input.Quantity, typedBillingEventID)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = billingCreditPostingResultFromRows(rows, "grant_billing_credit")
-		return callErr
-	})
-	return result, err
+	return rpcRows(ctx, s, "grant_billing_credit", func(rows []map[string]any) (BillingCreditPostingResult, error) {
+		return billingCreditPostingResultFromRows(rows, "grant_billing_credit")
+	}, typedPaymentID, typedSubscriptionID, typedTopupID, amountArgument(input.Credits), input.Quantity, typedBillingEventID)
 }
 
 func billingCreditPostingResultFromRows(rows []map[string]any, operation string) (BillingCreditPostingResult, error) {
@@ -512,7 +477,7 @@ func (s *PostgresStore) UpsertBillingRefundState(ctx context.Context, input Bill
 	if input.AccountID, err = requireText(input.AccountID, "billing refund account ID"); err != nil {
 		return "", err
 	}
-	if input.AmountMinor <= 0 || !billingCurrency(input.Currency) || !billingPaymentStatus(input.Status) || input.ProviderUpdatedAt.IsZero() {
+	if input.AmountMinor <= 0 || !isCurrencyCode(input.Currency) || !billingPaymentStatus(input.Status) || input.ProviderUpdatedAt.IsZero() {
 		return "", NewError("billing refund input is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
 	typedAccountID, err := postgresUUID(input.AccountID, "billing refund account ID")
@@ -557,7 +522,7 @@ func (s *PostgresStore) UpsertBillingInvoiceState(ctx context.Context, input Bil
 	if input.AccountID, err = requireText(input.AccountID, "billing invoice account ID"); err != nil {
 		return err
 	}
-	if !oneOf(input.Status, "draft", "open", "paid", "void", "uncollectible") || input.AmountPaidMinor < 0 || input.AmountDueMinor < 0 || !billingCurrency(input.Currency) || input.ProviderUpdatedAt.IsZero() {
+	if !oneOf(input.Status, "draft", "open", "paid", "void", "uncollectible") || input.AmountPaidMinor < 0 || input.AmountDueMinor < 0 || !isCurrencyCode(input.Currency) || input.ProviderUpdatedAt.IsZero() {
 		return NewError("billing invoice input is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
 	var subscriptionID string
@@ -583,14 +548,11 @@ func (s *PostgresStore) UpsertBillingInvoiceState(ctx context.Context, input Bil
 	if err != nil {
 		return err
 	}
-	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "upsert_billing_invoice", typedAccountID, input.Provider, input.ProviderInvoiceID, typedSubscriptionID, input.Status, input.AmountDueMinor, input.AmountPaidMinor, input.Currency, nullableTime(input.PeriodStart), nullableTime(input.PeriodEnd), metadata, input.ProviderUpdatedAt.UTC())
-		if callErr != nil {
-			return callErr
-		}
-		_, callErr = billingRequiredTextResult(rows, "upsert_billing_invoice")
-		return callErr
-	})
+	_, err = rpcScalar(ctx, s, "upsert_billing_invoice", textFromScalar,
+		typedAccountID, input.Provider, input.ProviderInvoiceID, typedSubscriptionID, input.Status,
+		input.AmountDueMinor, input.AmountPaidMinor, input.Currency, nullableTime(input.PeriodStart),
+		nullableTime(input.PeriodEnd), metadata, input.ProviderUpdatedAt.UTC())
+	return err
 }
 
 func (s *PostgresStore) UpsertBillingDisputeState(ctx context.Context, input BillingDisputeUpsert) (err error) {
@@ -621,14 +583,10 @@ func (s *PostgresStore) UpsertBillingDisputeState(ctx context.Context, input Bil
 	if err != nil {
 		return err
 	}
-	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "upsert_billing_dispute", input.Provider, input.ProviderDisputeID, typedPaymentID, input.Status, nullableText(input.Reason), metadata, input.ProviderUpdatedAt.UTC())
-		if callErr != nil {
-			return callErr
-		}
-		_, callErr = billingRequiredTextResult(rows, "upsert_billing_dispute")
-		return callErr
-	})
+	_, err = rpcScalar(ctx, s, "upsert_billing_dispute", textFromScalar,
+		input.Provider, input.ProviderDisputeID, typedPaymentID, input.Status,
+		nullableText(input.Reason), metadata, input.ProviderUpdatedAt.UTC())
+	return err
 }
 
 func (s *PostgresStore) RecordSubscriptionConflict(ctx context.Context, input BillingSubscriptionConflictCreate) (err error) {
@@ -745,15 +703,7 @@ func (s *PostgresStore) PseudonymizeFinancialSubject(ctx context.Context, accoun
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "pseudonymize_financial_subject", typedAccountID)
-		if callErr != nil {
-			return callErr
-		}
-		changed, callErr = billingRequiredBoolResult(rows, "pseudonymize_financial_subject")
-		return callErr
-	})
-	return changed, err
+	return rpcScalar(ctx, s, "pseudonymize_financial_subject", scalarBool, typedAccountID)
 }
 
 func (s *PostgresStore) UpdateAutoRechargeAttemptByProviderPayment(ctx context.Context, update AutoRechargeProviderPaymentUpdate) error {

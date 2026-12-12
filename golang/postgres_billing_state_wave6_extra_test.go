@@ -8,20 +8,20 @@ import (
 
 func TestCommerceStateStatusAndLookupBoundaries(t *testing.T) {
 	for _, status := range []string{"incomplete", "incomplete_expired", "trialing", "active", "past_due", "canceled", "unpaid", "paused", "expired"} {
-		if !commerceStateSubscriptionStatus(status) {
+		if !billingSubscriptionStatus(status) {
 			t.Errorf("subscription status %q rejected", status)
 		}
 	}
-	if commerceStateSubscriptionStatus("unknown") {
+	if billingSubscriptionStatus("unknown") {
 		t.Fatal("unknown subscription status accepted")
 	}
 	for _, statuses := range [][]string{nil, {}, {"active", " past_due "}} {
-		allowed, err := commerceStateSubscriptionStatusSet(statuses)
+		allowed, err := validatedSubscriptionStatuses(statuses)
 		if err != nil || (statuses != nil && len(allowed) != len(statuses)) {
 			t.Fatalf("status set %#v = %#v, %v", statuses, allowed, err)
 		}
 	}
-	if _, err := commerceStateSubscriptionStatusSet([]string{"unknown"}); err == nil {
+	if _, err := validatedSubscriptionStatuses([]string{"unknown"}); err == nil {
 		t.Fatal("unknown status set accepted")
 	}
 

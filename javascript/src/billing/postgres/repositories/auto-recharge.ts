@@ -42,7 +42,7 @@ const ProfileRowSchema = z
     state: z.enum(["disabled", "active", "paused"]),
     provider: z.string().min(1).nullable(),
     topup_id: postgresUuid.nullable(),
-    topup_key: z.string().min(1).nullable(),
+    topup_key: z.string().min(1).nullable().default(null),
     quantity: positiveInteger,
     threshold: decimal,
     max_charges_per_window: positiveInteger.nullable(),
@@ -52,7 +52,6 @@ const ProfileRowSchema = z
     window_timezone: z.string().min(1),
     updated_at: timestamp,
   })
-  .strict()
   .superRefine((row, ctx) => {
     if (row.enabled !== (row.state !== "disabled")) {
       ctx.addIssue({
@@ -100,7 +99,6 @@ const AttemptRowSchema = z
     created_at: timestamp,
     updated_at: timestamp,
   })
-  .strict()
   .superRefine((row, ctx) => {
     if (new Date(row.window_end).getTime() <= new Date(row.window_start).getTime()) {
       ctx.addIssue({
@@ -127,54 +125,8 @@ function attemptOutcome(rows: PostgresRow[]) {
   );
 }
 
-function projectProfile(row: PostgresRow) {
-  return {
-    subject_id: row.subject_id,
-    enabled: row.enabled,
-    armed: row.armed,
-    state: row.state,
-    provider: row.provider,
-    topup_id: row.topup_id,
-    topup_key: row.topup_key ?? null,
-    quantity: row.quantity,
-    threshold: row.threshold,
-    max_charges_per_window: row.max_charges_per_window,
-    window_unit: row.window_unit,
-    window_count: row.window_count,
-    window_anchor: row.window_anchor,
-    window_timezone: row.window_timezone,
-    updated_at: row.updated_at,
-  };
-}
-
-function projectAttempt(row: PostgresRow) {
-  return {
-    id: row.id,
-    subject_id: row.subject_id,
-    provider: row.provider,
-    idempotency_key: row.idempotency_key,
-    provider_attempt_id: row.provider_attempt_id,
-    topup_id: row.topup_id,
-    quantity: row.quantity,
-    state: row.state,
-    window_start: row.window_start,
-    window_end: row.window_end,
-    quoted_amount_minor: row.quoted_amount_minor,
-    currency: row.currency,
-    failure_code: row.failure_code,
-    failure_message: row.failure_message,
-    metadata: row.metadata,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
 function profileFromRow(row: PostgresRow): BillingAutoRechargeProfile {
-  const parsed = safeParse(
-    ProfileRowSchema,
-    projectProfile(row),
-    "BillingAutoRechargeRepository.profile",
-  );
+  const parsed = safeParse(ProfileRowSchema, row, "BillingAutoRechargeRepository.profile");
   return {
     userId: parsed.subject_id,
     enabled: parsed.enabled,
@@ -195,11 +147,7 @@ function profileFromRow(row: PostgresRow): BillingAutoRechargeProfile {
 }
 
 function attemptFromRow(row: PostgresRow): BillingAutoRechargeAttempt {
-  const parsed = safeParse(
-    AttemptRowSchema,
-    projectAttempt(row),
-    "BillingAutoRechargeRepository.attempt",
-  );
+  const parsed = safeParse(AttemptRowSchema, row, "BillingAutoRechargeRepository.attempt");
   return {
     id: parsed.id,
     userId: parsed.subject_id,

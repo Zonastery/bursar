@@ -137,7 +137,7 @@ func (p postgresBillingLifecycle) process(ctx context.Context, event BillingEven
 				if err != nil {
 					return err
 				}
-				accepted, err = commerceStateRequiredBoolResult(rows, "observe_billing_invoice_outcome")
+				accepted, err = billingRequiredBoolResult(rows, "observe_billing_invoice_outcome")
 				return err
 			})
 			if err != nil {

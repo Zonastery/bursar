@@ -1,6 +1,7 @@
 package bursar
 
 import (
+	"slices"
 	"sort"
 	"time"
 )
@@ -84,7 +85,7 @@ func projectPublicCatalog(config *BursarConfig, options *PublicCatalogOptions, e
 			return true
 		}
 		for name, ref := range offer.Providers {
-			if providersConfigured && !containsText(providers, name) {
+			if providersConfigured && !slices.Contains(providers, name) {
 				continue
 			}
 			if _, err := ResolveProviderReference(ref, environment); err == nil {

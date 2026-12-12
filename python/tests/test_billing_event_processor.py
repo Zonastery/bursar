@@ -206,3 +206,22 @@ def test_billing_event_repository_fails_closed_without_mutation_result() -> None
     with pytest.raises(StoreError) as completion_error:
         repository.complete("stripe", "evt_missing", EVENT_ROW_ID)
     assert completion_error.value.indeterminate is True
+
+
+@pytest.mark.parametrize(
+    ("result", "event_id", "claim_token"),
+    [
+        ("claimed", EVENT_ROW_ID, None),
+        ("busy", EVENT_ROW_ID, USER_ID),
+        ("duplicate", None, None),
+        ("invalid_request", EVENT_ROW_ID, None),
+        ("idempotency_conflict", None, None),
+        ("max_retries_exceeded", None, None),
+    ],
+)
+def test_rejects_inconsistent_claim_identifiers(result: str, event_id: str | None, claim_token: str | None) -> None:
+    row = {"result": result, "event_id": event_id, "claim_token": claim_token}
+    repository = BillingEventRepository(MagicMock(return_value=[row]))
+    with pytest.raises(StoreError) as error:
+        repository.claim("stripe", "evt_malformed", "invoice.paid", "{}")
+    assert error.value.indeterminate

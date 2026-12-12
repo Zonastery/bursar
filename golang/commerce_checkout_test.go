@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -103,7 +104,7 @@ func (s *checkoutStoreStub) GetBillingSubscription(_ context.Context, _ string, 
 	if s.subscriptionErr != nil {
 		return nil, s.subscriptionErr
 	}
-	if s.subscription == nil || (statuses != nil && !containsText(statuses, s.subscription.Status)) {
+	if s.subscription == nil || (statuses != nil && !slices.Contains(statuses, s.subscription.Status)) {
 		return nil, nil
 	}
 	return s.subscription, nil

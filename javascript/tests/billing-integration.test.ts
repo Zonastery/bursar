@@ -4417,6 +4417,8 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       expect.objectContaining({
         providerInvoiceId: "in_standalone",
         status: "open",
+        amountDueMinor: 1000,
+        amountPaidMinor: 0,
       }),
     ]);
   });

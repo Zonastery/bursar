@@ -76,7 +76,7 @@ func TestBillingEventValidationRejectsMalformedFinancialPayloads(t *testing.T) {
 	if err := validateBillingInstants(&time.Time{}); err == nil {
 		t.Fatal("zero instant accepted")
 	}
-	if billingCurrency("USD") != true || billingCurrency("usd") || billingCurrency("US") {
+	if isCurrencyCode("USD") != true || isCurrencyCode("usd") || isCurrencyCode("US") {
 		t.Fatal("currency validation mismatch")
 	}
 }

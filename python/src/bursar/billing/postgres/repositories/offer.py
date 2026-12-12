@@ -1,52 +1,12 @@
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import Literal, Self
-from uuid import UUID
-
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from typing import Literal
 
 from bursar.billing.postgres.repositories.schemas import BillingOfferRow
+from bursar.billing.types import BillingGrantResult, BillingOfferResult
 from bursar.credits.postgres.repositories._types import DbQuery
-from bursar.credits.postgres.repositories._utils import unwrap_jsonb, validate_non_empty
+from bursar.credits.postgres.repositories._utils import unwrap_jsonb, validate_non_empty, validate_row
 from bursar.errors import StoreError
-
-
-class _CatalogOfferRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: UUID
-    plan_id: UUID
-    catalog_revision_id: UUID
-    offer_key: str = Field(min_length=1)
-    plan_key: str = Field(min_length=1)
-    billing_unit: Literal["day", "week", "month", "year"]
-    billing_count: int = Field(gt=0)
-    cycle_grant_amount: Decimal | None = Field(gt=0)
-    cycle_grant_bucket_key: str | None = Field(min_length=1)
-    cycle_grant_renewal: Literal["replace_previous", "accumulate"] | None
-
-    @model_validator(mode="after")
-    def validate_cycle_grant(self) -> Self:
-        fields = (
-            self.cycle_grant_amount,
-            self.cycle_grant_bucket_key,
-            self.cycle_grant_renewal,
-        )
-        if any(value is None for value in fields) != all(value is None for value in fields):
-            raise ValueError("cycle grant fields must either all be set or all be null")
-        return self
-
-
-def _validate_row[T: BaseModel](model: type[T], value: object, context: str) -> T:
-    try:
-        return model.model_validate(value)
-    except ValidationError as exc:
-        raise StoreError(
-            f"{context}: result validation failed",
-            cause=exc,
-            details={"context": context},
-        ) from exc
 
 
 class BillingOfferRepository:
@@ -63,13 +23,13 @@ class BillingOfferRepository:
         account_id: str | None = None,
         intent_id: str | None = None,
         lookup_key: str | None = None,
-    ) -> BillingOfferRow | None:
+    ) -> BillingOfferResult | None:
         lookup_type = "price_id" if price_id else "product_id" if product_id else "subscription"
         return self._resolve(
             provider, lookup_type, price_id or product_id or lookup_key, "resolve_by_price", account_id, intent_id
         )
 
-    def resolve_by_lookup(self, provider: str, lookup_key: str) -> BillingOfferRow | None:
+    def resolve_by_lookup(self, provider: str, lookup_key: str) -> BillingOfferResult | None:
         return self._resolve(provider, "subscription", lookup_key, "resolve_by_lookup")
 
     def _resolve(
@@ -80,7 +40,7 @@ class BillingOfferRepository:
         operation: str,
         account_id: str | None = None,
         intent_id: str | None = None,
-    ) -> BillingOfferRow | None:
+    ) -> BillingOfferResult | None:
         validate_non_empty(provider, "provider")
         if lookup_value is None or not lookup_value.strip():
             return None
@@ -98,20 +58,21 @@ class BillingOfferRepository:
         raw_offer = unwrap_jsonb(rows)
         if raw_offer is None:
             return None
-        offer = _validate_row(_CatalogOfferRow, raw_offer, context)
-        return _validate_row(
-            BillingOfferRow,
-            {
-                "id": offer.id,
-                "plan_id": offer.plan_id,
-                "offer_key": offer.offer_key,
-                "plan": offer.plan_key,
-                "interval": offer.billing_unit,
-                "interval_count": offer.billing_count,
-                "grant_mode": "cycle_grant" if offer.cycle_grant_amount is not None else None,
-                "grant_credits": offer.cycle_grant_amount,
-                "grant_bucket": offer.cycle_grant_bucket_key,
-                "grant_replace_prior": offer.cycle_grant_renewal == "replace_previous",
-            },
-            context,
+        result = validate_row(BillingOfferRow, raw_offer, context)
+        grant = None
+        if result.cycle_grant_amount is not None and result.cycle_grant_bucket_key is not None:
+            grant = BillingGrantResult(
+                mode="cycle_grant",
+                credits=result.cycle_grant_amount,
+                bucket=result.cycle_grant_bucket_key,
+                replace_prior=result.cycle_grant_renewal == "replace_previous",
+            )
+        return BillingOfferResult(
+            offer_id=str(result.id),
+            offer_key=result.offer_key,
+            plan_id=str(result.plan_id),
+            plan=result.plan_key,
+            interval=result.billing_unit,
+            interval_count=result.billing_count,
+            grant=grant,
         )

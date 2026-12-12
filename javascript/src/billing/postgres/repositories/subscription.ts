@@ -1,8 +1,9 @@
 import { z } from "zod";
-import type {
-  BillingSubscriptionState,
-  BillingSubscriptionStatus,
-  SubscriptionEntitlementOutcome,
+import {
+  SUBSCRIPTION_STATUS,
+  type BillingSubscriptionState,
+  type BillingSubscriptionStatus,
+  type SubscriptionEntitlementOutcome,
 } from "../../types/subscriptions.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
 import type { JsonObject, PostgresRow } from "../../../shared/json.js";
@@ -26,119 +27,53 @@ const timestamp = z
       ? value.toISOString()
       : utcTimestamp(value).replace(/(\.\d{3})000Z$/, "$1Z"),
   );
-const SubscriptionStatusSchema = z.enum([
-  "incomplete",
-  "incomplete_expired",
-  "trialing",
-  "active",
-  "past_due",
-  "canceled",
-  "unpaid",
-  "paused",
-  "expired",
-]);
+const SubscriptionStatusSchema = z.enum(SUBSCRIPTION_STATUS);
 const SubscriptionEntitlementOutcomeSchema = z.enum(["applied", "revoked", "preserved", "stale"]);
-const PersistedSubscriptionRowSchema = z
-  .object({
-    id: postgresUuid,
-    subject_id: postgresUuid,
-    provider: z.string().min(1),
-    provider_subscription_id: z.string().min(1),
-    provider_customer_id: z.string().min(1).nullable(),
-    offer_id: postgresUuid,
-    catalog_revision_id: postgresUuid,
-    status: SubscriptionStatusSchema,
-    current_period_start: timestamp.nullable(),
-    current_period_end: timestamp.nullable(),
-    trial_end: timestamp.nullable(),
-    cancel_at: timestamp.nullable(),
-    ended_at: timestamp.nullable(),
-    grace_ends_at: timestamp.nullable(),
-    grace_expired_at: timestamp.nullable(),
-    provider_updated_at: timestamp,
-    cancel_at_period_end: pgBoolean,
-    metadata: z.record(z.string(), z.json()),
-  })
-  .strict();
-const OfferContextSchema = z
-  .object({
-    offer_key: z.string().min(1),
-    plan_id: postgresUuid,
-    plan_key: z.string().min(1),
-    billing_unit: z.enum(["day", "week", "month", "year"]),
-    billing_count: z.number().int().positive(),
-    cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
-  })
-  .strict();
+const PersistedSubscriptionRowSchema = z.object({
+  id: postgresUuid,
+  subject_id: postgresUuid,
+  provider: z.string().min(1),
+  provider_subscription_id: z.string().min(1),
+  provider_customer_id: z.string().min(1).nullable(),
+  offer_id: postgresUuid,
+  catalog_revision_id: postgresUuid,
+  status: SubscriptionStatusSchema,
+  current_period_start: timestamp.nullable(),
+  current_period_end: timestamp.nullable(),
+  trial_end: timestamp.nullable(),
+  cancel_at: timestamp.nullable(),
+  ended_at: timestamp.nullable(),
+  grace_ends_at: timestamp.nullable(),
+  grace_expired_at: timestamp.nullable(),
+  provider_updated_at: timestamp,
+  cancel_at_period_end: pgBoolean,
+  metadata: z.record(z.string(), z.json()),
+});
 
-const SubscriptionRowSchema = z
-  .object({
-    id: postgresUuid,
-    user_id: postgresUuid,
-    provider: z.string().min(1),
-    provider_subscription_id: z.string().min(1),
-    provider_customer_id: z.string().min(1).nullable(),
-    offer_id: postgresUuid,
-    offer_key: z.string().min(1),
-    plan_id: postgresUuid,
-    plan: z.string().min(1),
-    status: SubscriptionStatusSchema,
-    current_period_start: timestamp.nullable(),
-    current_period_end: timestamp.nullable(),
-    trial_end: timestamp.nullable(),
-    cancel_at: timestamp.nullable(),
-    ended_at: timestamp.nullable(),
-    grace_ends_at: timestamp.nullable(),
-    grace_expired_at: timestamp.nullable(),
-    provider_updated_at: timestamp,
-    cancel_at_period_end: pgBoolean,
-    interval: z.enum(["day", "week", "month", "year"]),
-    interval_count: z.number().int().positive(),
-    cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
-    metadata: z.record(z.string(), z.json()),
-  })
-  .strict();
+const SubscriptionRowSchema = PersistedSubscriptionRowSchema.extend({
+  offer_key: z.string().min(1),
+  plan_id: postgresUuid,
+  plan_key: z.string().min(1),
+  billing_unit: z.enum(["day", "week", "month", "year"]),
+  billing_count: z.number().int().positive(),
+  cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
+});
 
 export type SubscriptionRow = z.infer<typeof SubscriptionRowSchema>;
-type PersistedSubscriptionRow = z.infer<typeof PersistedSubscriptionRowSchema>;
-type EnrichedSubscriptionRow = PersistedSubscriptionRow & {
-  offer_key: string;
-  plan_id: string;
-  plan_key: string;
-  billing_unit: "day" | "week" | "month" | "year";
-  billing_count: number;
-  cycle_grant_amount?: string | number | null;
-  plan: string;
-  interval: "day" | "week" | "month" | "year";
-  interval_count: number;
-};
 
-function persistedSubscription(row: PostgresRow, context: string): PersistedSubscriptionRow {
-  const value = row;
-  return safeParse(
-    PersistedSubscriptionRowSchema,
-    {
-      id: value.id,
-      subject_id: value.subject_id,
-      provider: value.provider,
-      provider_subscription_id: value.provider_subscription_id,
-      provider_customer_id: value.provider_customer_id,
-      offer_id: value.offer_id,
-      catalog_revision_id: value.catalog_revision_id,
-      status: value.status,
-      current_period_start: value.current_period_start,
-      current_period_end: value.current_period_end,
-      trial_end: value.trial_end,
-      cancel_at: value.cancel_at,
-      ended_at: value.ended_at,
-      grace_ends_at: value.grace_ends_at,
-      grace_expired_at: value.grace_expired_at,
-      provider_updated_at: value.provider_updated_at,
-      cancel_at_period_end: value.cancel_at_period_end,
-      metadata: value.metadata,
-    },
-    context,
-  );
+function parseSubscription(row: PostgresRow): SubscriptionRow {
+  // A failed LEFT JOIN must not make a persisted subscription disappear.
+  if (row.offer_key == null) {
+    const persisted = safeParse(
+      PersistedSubscriptionRowSchema,
+      row,
+      "BillingSubscriptionRepository.subscription",
+    );
+    throw new StoreError("Billing subscription offer context is missing", {
+      details: { offerId: persisted.offer_id, catalogRevisionId: persisted.catalog_revision_id },
+    });
+  }
+  return safeParse(SubscriptionRowSchema, row, "BillingSubscriptionRepository.subscription");
 }
 
 function subscriptionWithOfferSql(source: string): string {
@@ -195,77 +130,13 @@ export class BillingSubscriptionRepository {
     requireResultField(rows, "id", postgresUuid, "BillingSubscriptionRepository.upsert");
   }
 
-  private map(row: EnrichedSubscriptionRow): SubscriptionRow {
-    const r = row;
-    return safeParse(
-      SubscriptionRowSchema,
-      {
-        id: r.id,
-        user_id: r.subject_id,
-        provider: r.provider,
-        provider_subscription_id: r.provider_subscription_id,
-        provider_customer_id: r.provider_customer_id,
-        offer_id: r.offer_id,
-        offer_key: r.offer_key,
-        plan_id: r.plan_id,
-        plan: r.plan,
-        status: r.status,
-        current_period_start: r.current_period_start,
-        current_period_end: r.current_period_end,
-        trial_end: r.trial_end,
-        cancel_at: r.cancel_at,
-        ended_at: r.ended_at,
-        grace_ends_at: r.grace_ends_at,
-        grace_expired_at: r.grace_expired_at,
-        provider_updated_at: r.provider_updated_at,
-        cancel_at_period_end: r.cancel_at_period_end,
-        interval: r.interval,
-        interval_count: r.interval_count,
-        cycle_grant_amount: r.cycle_grant_amount,
-        metadata: r.metadata,
-      },
-      "BillingSubscriptionRepository",
-    );
-  }
-
-  private withOfferContext(rawContext: PostgresRow): EnrichedSubscriptionRow {
-    const value = persistedSubscription(rawContext, "BillingSubscriptionRepository.subscription");
-    if (rawContext.offer_key == null) {
-      throw new StoreError("Billing subscription offer context is missing", {
-        details: {
-          offerId: value.offer_id,
-          catalogRevisionId: value.catalog_revision_id,
-        },
-      });
-    }
-    const context = safeParse(
-      OfferContextSchema,
-      {
-        offer_key: rawContext.offer_key,
-        plan_id: rawContext.plan_id,
-        plan_key: rawContext.plan_key,
-        billing_unit: rawContext.billing_unit,
-        billing_count: rawContext.billing_count,
-        cycle_grant_amount: rawContext.cycle_grant_amount ?? null,
-      },
-      "BillingSubscriptionRepository.withOfferContext.context",
-    );
-    return {
-      ...value,
-      ...context,
-      plan: context.plan_key,
-      interval: context.billing_unit,
-      interval_count: context.billing_count,
-    };
-  }
-
   async get(provider: string, providerSubscriptionId: string): Promise<SubscriptionRow | null> {
     const rows = await this.query(
       subscriptionWithOfferSql("bursar.list_billing_subscriptions(NULL::uuid, $1, $2)"),
       [provider, providerSubscriptionId],
     );
     const row = optionalRecordRow(rows, "BillingSubscriptionRepository.get");
-    return row === null ? null : this.map(this.withOfferContext(row));
+    return row === null ? null : parseSubscription(row);
   }
   async getUserSubscription(userId: string, statuses?: string[]): Promise<SubscriptionRow | null> {
     const allowed = safeParse(
@@ -281,14 +152,14 @@ export class BillingSubscriptionRepository {
       [userId, allowed],
     );
     const row = optionalRecordRow(rows, "BillingSubscriptionRepository.getUserSubscription");
-    return row === null ? null : this.map(this.withOfferContext(row));
+    return row === null ? null : parseSubscription(row);
   }
   async getUserSubscriptions(userId: string): Promise<SubscriptionRow[]> {
     const rows = await this.query(
       `${subscriptionWithOfferSql("bursar.list_billing_subscriptions($1::uuid)")} ORDER BY s.created_at, s.id`,
       [userId],
     );
-    return rows.map((row) => this.map(this.withOfferContext(row)));
+    return rows.map(parseSubscription);
   }
 
   async listExpiredGraceSubscriptions(now: string, limit = 100): Promise<SubscriptionRow[]> {
@@ -296,7 +167,7 @@ export class BillingSubscriptionRepository {
       `${subscriptionWithOfferSql("bursar.list_expired_grace_subscriptions($1, $2)")} ORDER BY s.grace_ends_at, s.id`,
       [now, limit],
     );
-    return rows.map((row) => this.map(this.withOfferContext(row)));
+    return rows.map(parseSubscription);
   }
 
   async reconcileEntitlement(

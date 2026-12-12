@@ -183,10 +183,11 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 	}
 	if _, err := store.UpsertBillingSubscriptionState(ctx, CommerceSubscription{
 		AccountID: selectionAccount, Provider: "alpha", ProviderSubscriptionID: "selection-active-" + uuid.NewString(),
-		OfferID: offer.ID, Status: "active", ProviderUpdatedAt: selectionNow.Add(time.Minute),
+		OfferID: offer.ID, Status: "active", ProviderUpdatedAt: selectionNow.Add(-time.Minute),
 	}); err != nil {
 		t.Fatalf("persist active selection subscription: %v", err)
 	}
+	// The query must prefer a current subscription even when a cancellation is newer.
 	selected, err := store.GetBillingSubscription(ctx, selectionAccount, nil)
 	if err != nil || selected == nil || selected.Status != "active" {
 		t.Fatalf("selected current subscription = %+v, error = %v", selected, err)
