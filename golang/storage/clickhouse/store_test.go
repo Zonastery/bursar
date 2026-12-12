@@ -13,7 +13,7 @@ import (
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 const (

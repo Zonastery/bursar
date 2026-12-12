@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Zonastery/bursar/golang/v2"
+	"github.com/Zonastery/bursar/golang/v3"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
