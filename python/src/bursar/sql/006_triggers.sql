@@ -162,12 +162,13 @@ FOR EACH ROW EXECUTE FUNCTION bursar.validate_billing_refund_transition();
 
 -- Refund accounting bounds
 
--- Apply the same locked monetary/proportional-credit bound function to refund
--- headers and their grant allocations, closing races at both write boundaries.
+-- Pending already reserves the full amount. The transition guard prevents
+-- failed/canceled rows from ever reserving funds again.
 CREATE TRIGGER refund_bounds
-BEFORE INSERT OR UPDATE ON bursar.billing_refunds
+AFTER INSERT OR UPDATE OF amount_minor, payment_id, provider, provider_environment, currency
+ON bursar.billing_refunds
 FOR EACH ROW EXECUTE FUNCTION bursar.check_refund_bounds();
 
 CREATE TRIGGER refund_grant_bounds
 BEFORE INSERT OR UPDATE ON bursar.billing_refund_grants
-FOR EACH ROW EXECUTE FUNCTION bursar.check_refund_bounds();
+FOR EACH ROW EXECUTE FUNCTION bursar.allocate_refund_credits();

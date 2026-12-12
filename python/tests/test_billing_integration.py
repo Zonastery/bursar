@@ -701,20 +701,22 @@ class TestAutoRechargeProfile:
                     catalog_revision_id,
                     quantity,
                     window_start,
-                    window_end
+                    window_end,
+                    quoted_amount_minor,
+                    currency
                 )
                 VALUES
                     (
                         %s::uuid, %s, 'live', 'live-user-1',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day'
+                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
                     ),
                     (
                         %s::uuid, %s, 'live', 'live-user-2',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day'
+                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
                     ),
                     (
                         %s::uuid, %s, 'test', 'test-user-1',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day'
+                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
                     )
                 """,
                 (

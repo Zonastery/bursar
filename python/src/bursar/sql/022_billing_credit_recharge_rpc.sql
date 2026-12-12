@@ -454,7 +454,7 @@ BEGIN
         v_id := v_existing.id;
     END IF;
 
-    -- The payment and refund are locked by the upsert and its bounds trigger.
+    -- The subject lock serializes posting. The upsert locks the resulting refund.
     -- A stale success that lost to a newer non-success cannot debit credits.
     IF v_grant_id IS NULL OR (v_existing.id IS NOT NULL AND v_existing.status <> 'succeeded') THEN
         RETURN 'refund_recorded';
@@ -468,8 +468,8 @@ BEGIN
     END IF;
 
     -- Keep zero-rounded allocations in the cumulative basis for the next refund.
-    INSERT INTO bursar.billing_refund_grants(refund_id, grant_id, amount_minor)
-    VALUES (v_id, v_grant_id, p_amount_minor)
+    INSERT INTO bursar.billing_refund_grants(refund_id, grant_id)
+    VALUES (v_id, v_grant_id)
     RETURNING credit_amount INTO v_credit_amount;
     IF v_credit_amount = 0 THEN
         RETURN 'refund_recorded';
@@ -529,9 +529,7 @@ BEGIN
     -- Disabling an existing profile must not depend on the active catalog.
     IF NOT p_enabled THEN
         UPDATE bursar.billing_auto_recharge_profiles
-        SET enabled = false,
-            armed = true,
-            state = 'disabled'
+        SET armed = true, state = 'disabled'
         WHERE subject_id = p_subject_id
           AND provider_environment = v_environment;
         RETURN true;
@@ -560,6 +558,12 @@ BEGIN
             USING ERRCODE='22023';
     END IF;
 
+    -- Keep the enrollment pinned to the active catalog until commit, as for
+    -- resume and claim. Disabling above remains independent of the catalog.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+        'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+    ));
+
     SELECT t.catalog_revision_id,t.topup_key,t.amount_minor
     INTO v_revision,v_topup_key,v_amount_minor
     FROM bursar.catalog_topups t
@@ -584,12 +588,7 @@ BEGIN
        OR p_window_count <> v_policy.period_count
        OR p_window_anchor <> v_policy.period_anchor
        OR p_window_timezone <> v_policy.period_timezone
-       OR (
-           v_policy.max_charge_minor IS NOT NULL
-           AND v_amount_minor::numeric * p_quantity
-                > v_policy.max_charge_minor
-       )
-       OR v_amount_minor::numeric * p_quantity > 9007199254740991
+       OR v_amount_minor::numeric * p_quantity > v_policy.max_charge_minor
        OR NOT EXISTS (
            SELECT 1
            FROM bursar.catalog_provider_refs AS provider_ref
@@ -612,21 +611,19 @@ BEGIN
     END IF;
 
     INSERT INTO bursar.billing_auto_recharge_profiles(
-        subject_id,enabled,armed,state,provider,provider_environment,
+        subject_id,armed,state,provider,provider_environment,
         catalog_revision_id,topup_id,quantity,threshold,rearm_above,
         max_consecutive_failures
     )
     VALUES (
-        p_subject_id,true,p_armed,p_state,
+        p_subject_id,p_armed,p_state,
         p_provider,v_environment,v_revision,p_topup_id,p_quantity,v_threshold,
         v_policy.rearm_above,
         v_policy.max_consecutive_failures
     )
     ON CONFLICT (tenant_id, subject_id, provider_environment) DO UPDATE
-    SET enabled=EXCLUDED.enabled,
-        armed=EXCLUDED.armed,
+    SET armed=EXCLUDED.armed,
         provider=EXCLUDED.provider,
-        provider_environment=EXCLUDED.provider_environment,
         catalog_revision_id=EXCLUDED.catalog_revision_id,
         topup_id=EXCLUDED.topup_id,
         quantity=EXCLUDED.quantity,

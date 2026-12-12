@@ -109,6 +109,34 @@ def test_outbox_stats_requires_an_active_tenant_even_for_an_empty_queue(pg_datab
         assert inactive.value.pgcode == "PZ001"
 
 
+def test_batch_claims_are_independent_and_expire_within_a_transaction(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute(
+            """
+            INSERT INTO bursar.event_outbox(topic, aggregate_type, aggregate_id, idempotency_key)
+            SELECT 'test', 'test', gen_random_uuid(), i::text FROM generate_series(1, 2) AS i
+            """
+        )
+        cursor.execute("SELECT event_id, claim_token FROM bursar.claim_outbox_events(2, 60) ORDER BY event_id")
+        (first, token), (second, other_token) = cursor.fetchall()
+        assert token != other_token
+        cursor.execute("SELECT bursar.complete_outbox_event(%s, %s)", (second, token))
+        assert cursor.fetchone() == (False,)
+
+        # Simulate a deadline after the transaction started but before the next statement.
+        cursor.execute("UPDATE bursar.event_outbox SET available_at = clock_timestamp() WHERE id = %s", (first,))
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        cursor.execute("SELECT bursar.renew_tenant_outbox_claim(%s, %s, %s, 30)", (TEST_TENANT_ID, first, token))
+        assert cursor.fetchone() == (False,)
+        cursor.execute("SELECT bursar.complete_outbox_event(%s, %s)", (first, token))
+        assert cursor.fetchone() == (False,)
+        cursor.execute("SELECT bursar.fail_outbox_event(%s, %s, 'test:expired')", (first, token))
+        assert cursor.fetchone() == (False,)
+        cursor.execute("SELECT event_id, claim_token <> %s FROM bursar.claim_outbox_events()", (token,))
+        assert cursor.fetchall() == [(first, True)]
+
+
 def test_recovery_cursor_requeue_renewal_and_tenant_boundary(pg_database_url: str) -> None:
     event_ids = _seed_dead_letters(pg_database_url)
     client = PostgresClient(

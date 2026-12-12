@@ -174,30 +174,11 @@ ON bursar.usage_daily_rollups (tenant_id, account_id, usage_day);
 -- Order global and topic workers by the next actionable instant: availability
 -- for pending rows or lease expiry for processing rows; terminal states are omitted.
 CREATE INDEX event_outbox_claimable_idx
-ON bursar.event_outbox (
-    (
-        CASE status
-            WHEN 'pending' THEN available_at
-            WHEN 'processing' THEN claim_expires_at
-        END
-    ),
-    created_at,
-    id
-)
+ON bursar.event_outbox (available_at, created_at, id)
 WHERE status IN ('pending', 'processing');
 
 CREATE INDEX event_outbox_topic_claimable_idx
-ON bursar.event_outbox (
-    topic,
-    (
-        CASE status
-            WHEN 'pending' THEN available_at
-            WHEN 'processing' THEN claim_expires_at
-        END
-    ),
-    created_at,
-    id
-)
+ON bursar.event_outbox (topic, available_at, created_at, id)
 WHERE status IN ('pending', 'processing');
 
 -- Webhook replay and pseudonymization are the only aggregate lookups.
@@ -206,7 +187,8 @@ ON bursar.event_outbox (tenant_id, aggregate_id)
 WHERE topic = 'billing.webhook_received';
 
 CREATE INDEX event_outbox_retention_idx
-ON bursar.event_outbox (created_at, id);
+ON bursar.event_outbox (created_at, id)
+WHERE status = 'delivered' OR payload ->> 'delivery_required' IS DISTINCT FROM 'true';
 
 CREATE INDEX event_outbox_delivered_retention_idx
 ON bursar.event_outbox (delivered_at, id)
@@ -215,17 +197,7 @@ WHERE status = 'delivered';
 -- Mirror claim, status, and dead-letter investigation paths inside one tenant so
 -- tenant-scoped workers and support queries avoid global scans.
 CREATE INDEX event_outbox_tenant_claimable_idx
-ON bursar.event_outbox (
-    tenant_id,
-    (
-        CASE status
-            WHEN 'pending' THEN available_at
-            WHEN 'processing' THEN claim_expires_at
-        END
-    ),
-    created_at,
-    id
-)
+ON bursar.event_outbox (tenant_id, available_at, created_at, id)
 WHERE status IN ('pending', 'processing');
 
 CREATE INDEX event_outbox_tenant_status_idx
@@ -241,6 +213,14 @@ ON bursar.credit_usage_charges (tenant_id, ledger_entry_id)
 WHERE ledger_entry_id IS NOT null;
 
 -- 3. Plan, quota, and lease operations
+
+CREATE INDEX plan_assignment_source_idx
+ON bursar.account_plan_assignments (tenant_id, source_id)
+WHERE source_id IS NOT null;
+
+CREATE INDEX plan_assignment_history_source_idx
+ON bursar.account_plan_assignment_history (tenant_id, source_id)
+WHERE source_id IS NOT null;
 
 -- Resolve historical quota checks for one account and pinned plan.
 CREATE INDEX plan_assignment_history_account_idx
@@ -265,20 +245,15 @@ ON bursar.allowance_windows (tenant_id, plan_id, catalog_revision_id);
 CREATE INDEX quota_windows_plan_idx
 ON bursar.quota_windows (tenant_id, plan_id, catalog_revision_id, quota_key);
 
--- Rolling sums span revisions with the same quota, operation and measure.
+-- Each plan revision has one operation and measure per quota key. Filter
+-- those two values on the matching rows across revisions, keeping three
+-- potentially 255-character keys out of a single B-tree entry.
 CREATE INDEX quota_usage_events_lineage_idx
 ON bursar.quota_usage_events (
     tenant_id,
     account_id,
     quota_key,
-    operation_key,
-    measure_key,
     event_at DESC
-)
-INCLUDE (
-    plan_id,
-    catalog_revision_id,
-    amount
 );
 
 -- Drive event retention and reverse correction/charge lookups; optional lineage
@@ -291,11 +266,11 @@ ON bursar.quota_usage_events (tenant_id, correction_of_event_id)
 WHERE correction_of_event_id IS NOT null;
 
 CREATE INDEX quota_usage_events_charge_idx
-ON bursar.quota_usage_events (tenant_id, usage_charge_id)
+ON bursar.quota_usage_events (tenant_id, usage_charge_id, account_id)
 WHERE usage_charge_id IS NOT null;
 
 CREATE INDEX quota_events_charge_idx
-ON bursar.quota_events (tenant_id, usage_charge_id)
+ON bursar.quota_events (tenant_id, usage_charge_id, account_id)
 WHERE usage_charge_id IS NOT null;
 
 CREATE INDEX quota_events_retention_idx
@@ -348,10 +323,6 @@ WHERE status = 'active' AND reserved_allowance > 0;
 -- The revision prefix supports the revision FK and the longer key covers the plan FK.
 CREATE INDEX credit_leases_revision_plan_idx
 ON bursar.credit_leases (tenant_id, catalog_revision_id, plan_id);
-
-CREATE INDEX credit_leases_ledger_entry_idx
-ON bursar.credit_leases (tenant_id, ledger_entry_id)
-WHERE ledger_entry_id IS NOT null;
 
 -- 4. Team, grant, and migration lookups
 
@@ -438,9 +409,6 @@ ON bursar.billing_events (
     tenant_id, provider, provider_environment, settlement_reference, created_at, id
 )
 WHERE event_type = 'payment.succeeded' AND resolved_topup_id IS NOT null;
-
-CREATE INDEX billing_event_payload_event_idx
-ON bursar.billing_event_payloads (tenant_id, event_id, received_at);
 
 -- Investigate subject-associated conflicts without bloating the index with
 -- provider conflicts that have not yet resolved to a subject.
@@ -641,9 +609,6 @@ WHERE ledger_entry_id IS NOT null;
 
 CREATE INDEX plan_assignment_changes_account_idx
 ON bursar.plan_assignment_changes (tenant_id, account_id);
-
-CREATE INDEX usage_rollup_contributions_event_at_idx
-ON bursar.usage_rollup_contributions (event_at, tenant_id, charge_id);
 
 CREATE INDEX billing_checkout_intents_account_fk_idx
 ON bursar.billing_checkout_intents (tenant_id, account_id);

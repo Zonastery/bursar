@@ -31,10 +31,10 @@ ON bursar.billing_events TO bursar_operator_runtime;
 GRANT SELECT (tenant_id, id, status, updated_at, dimensions, metadata), UPDATE (dimensions, metadata)
 ON bursar.credit_leases TO bursar_operator_runtime;
 GRANT SELECT, DELETE, UPDATE (
-    attempt_count, available_at, claim_expires_at, claim_token, delivered_at, last_error, status
+    attempt_count, available_at, claim_token, delivered_at, last_error, status
 ) ON bursar.event_outbox TO bursar_operator_runtime;
 GRANT SELECT, INSERT, DELETE ON bursar.usage_backend_cutover_items TO bursar_operator_runtime;
-GRANT SELECT, INSERT, DELETE, UPDATE (allowance_covered, charge_count, charged)
+GRANT SELECT, INSERT, DELETE, UPDATE (charge_count, charged)
 ON bursar.usage_daily_rollups TO bursar_operator_runtime;
 
 CREATE POLICY operator_access ON bursar.tenants TO bursar_operator_runtime USING (TRUE);

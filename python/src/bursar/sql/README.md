@@ -93,6 +93,8 @@ server-side. No JWT, auth schema, or provider-specific role is required.
 
 - Every business row has a required `tenant_id`. Composite foreign keys
   match it to the parent tenant, even on optional relationships.
+- Current and historical subscription assignments reference the tenant's
+  subscription. Migration 004 adds both keys once the billing tables exist.
 - Forced RLS scopes each tenant table to the active tenant. The tenant
   predicate compares `tenant_id` to a scalar subquery so the planner can use
   a tenant index. Rollup markers only allow tenant inserts. Backend cutover
@@ -184,16 +186,22 @@ assignments. The operator has no direct writes.
   consume allowances, update quotas or debit the ledger. A retry cannot
   change the original disposition.
 - `change_lease` locks an existing account and lease for renewal or release.
-  Settlement also posts usage and updates reserved capacity atomically.
+  Admission and settlement use the wall clock after locking the account.
+  A settled lease references its account's usage receipt for the final amount,
+  idempotency key and ledger entry. A billable charge with no debit stores
+  the original balance on the receipt so a retry can reproduce it.
 - `grant_billing_credit` locks the payment or subscription, posts the credit
   and inserts an immutable receipt with its ledger entry. A retry returns
   the original entry even if the subscription has since changed offers.
 - `upsert_billing_refund` resolves the payment and applies a successful
-  top-up refund to its original grant in the same call. Even an allocation
-  that rounds to zero contributes to the next partial refund.
+  top-up refund to its original grant in the same call. The refund owns the
+  amount in minor units. Its allocation records credits reversed. Even an
+  allocation that rounds to zero contributes to the next partial refund.
 - The tenant outbox entry points validate a required tenant before using
   the operator's shared claim, completion and failure functions. Each
-  update checks the tenant scope, token and lease where applicable.
+  claim gets its own token. `available_at` is the next retry time while
+  pending and the lease deadline while processing. Renewal, completion and
+  failure check the token and the current wall clock.
 
 ## Function conventions
 
@@ -273,7 +281,7 @@ From the Bursar package root:
 
 ```bash
 gmake test-integration
-uvx --from sqlfluff==4.2.2 sqlfluff lint python/src/bursar/sql --config .sqlfluff
+uvx --from sqlfluff==4.5.0 sqlfluff lint python/src/bursar/sql --config .sqlfluff
 ```
 
 The SQL regression programs executed by `test_redesign_integration.py` and
@@ -287,24 +295,26 @@ state in PostgreSQL permanently.
 
 The PostgreSQL mode is complete on its own. S3 and ClickHouse are optional
 delivery targets, never prerequisites for ingest or accounting correctness.
-Time-local identifiers, BRIN/time-leading indexes, monthly payload partitions,
+Time-local identifiers, time-leading indexes, monthly payload partitions,
 sharded rollups, and bounded maintenance let PostgreSQL absorb a continuously
 growing event stream without relying on either external system.
 
 High-cardinality or opaque payloads are kept in bounded tables:
 
 - `credit_usage_charges` retains the compact accounting receipt and idempotency
-  evidence. PostgreSQL mode also stores dimensions/metadata in
-  `usage_charge_payloads` and maintains `usage_daily_rollups`; ClickHouse mode
-  carries those details in the transactional outbox instead.
+  evidence. Exports derive the pricing snapshot from that receipt. Reverse
+  imports check it against the same amounts. PostgreSQL mode stores dimensions
+  and metadata in `usage_charge_payloads` and maintains `usage_daily_rollups`.
+  ClickHouse mode carries those details in the transactional outbox.
 - `billing_event_payloads` stores raw provider webhook envelopes when
   PostgreSQL owns payload storage. S3 mode keeps the envelope in the
   transactional outbox until archival succeeds.
 - `event_outbox` provides asynchronous delivery to optional external sinks.
-- `usage_daily_rollups` serves exact built-in analytics without extra
-  infrastructure. Each logical aggregate is deterministically spread across
-  32 rows; readers sum those shards, avoiding a single hot row during
-  concurrent ingestion.
+- `usage_daily_rollups` groups charges by UTC day, account and model.
+  Each group uses up to 32 shards to reduce contention during concurrent
+  writes. Reports sum the shards. Operation and region stay in the detail
+  records so the index fits even when all three text fields are full of
+  four-byte characters.
 
 `bursar.storage_settings` contains retention and quota-lateness policy.
 `bursar.run_storage_maintenance()` performs one bounded row-cleanup pass:

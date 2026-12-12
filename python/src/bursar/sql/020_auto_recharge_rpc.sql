@@ -110,19 +110,13 @@ RETURNS SETOF bursar.billing_auto_recharge_attempts
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
     v_profile bursar.billing_auto_recharge_profiles;
-
     v_attempt bursar.billing_auto_recharge_attempts;
-
-    v_count integer;
-
-    v_balance numeric;
-
-    v_window_start timestamptz;
-
-    v_window_end timestamptz;
-    v_environment text:=bursar.current_provider_environment();
     v_policy bursar.catalog_auto_recharge_policies;
-
+    v_environment text := bursar.current_provider_environment();
+    v_balance numeric;
+    v_unit_price bigint;
+    v_currency text;
+    v_window record;
 BEGIN
     IF p_subject_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
@@ -139,134 +133,100 @@ BEGIN
         'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
     ));
 
-    -- Match credit-account rearm trigger lock order: balance before profile.
- SELECT balance INTO v_balance
- FROM bursar.credit_accounts
- WHERE subject_id=p_subject_id AND account_kind='personal'
- FOR UPDATE;
-
- v_balance:=COALESCE(v_balance,0);
-
+    -- Match the account rearm trigger's lock order: balance before profile.
+    SELECT balance INTO v_balance
+    FROM bursar.credit_accounts
+    WHERE subject_id = p_subject_id AND account_kind = 'personal'
+    FOR UPDATE;
 
     SELECT * INTO v_profile
     FROM bursar.billing_auto_recharge_profiles
-    WHERE subject_id=p_subject_id
-      AND provider_environment=v_environment
+    WHERE subject_id = p_subject_id AND provider_environment = v_environment
     FOR UPDATE;
+    IF NOT FOUND OR v_profile.quantity <> p_expected_quantity THEN
+        RETURN;
+    END IF;
 
- IF NOT FOUND THEN RETURN;
- END IF;
+    -- Read the quote from the same pinned product we verify for replay.
+    SELECT saved.amount_minor, saved.currency INTO v_unit_price, v_currency
+    FROM bursar.catalog_topups AS saved
+    JOIN bursar.catalog_provider_refs AS reference
+      ON reference.tenant_id = saved.tenant_id
+     AND reference.catalog_revision_id = saved.catalog_revision_id
+     AND reference.object_type = 'topup' AND reference.object_key = saved.topup_key
+     AND reference.provider = v_profile.provider
+     AND reference.provider_environment = v_environment
+     AND reference.lookup_value = p_expected_product_id
+    WHERE saved.tenant_id = v_profile.tenant_id AND saved.id = v_profile.topup_id
+      AND saved.topup_key = p_expected_topup_key;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
 
- -- Never return an attempt to a caller holding a different product or quantity.
- IF v_profile.quantity <> p_expected_quantity OR NOT EXISTS (
-     SELECT 1
-     FROM bursar.catalog_topups AS saved
-     JOIN bursar.catalog_provider_refs AS reference
-       ON reference.tenant_id = saved.tenant_id
-      AND reference.catalog_revision_id = saved.catalog_revision_id
-      AND reference.object_type = 'topup' AND reference.object_key = saved.topup_key
-      AND reference.provider = v_profile.provider
-      AND reference.provider_environment = v_environment
-      AND reference.lookup_value = p_expected_product_id
-     WHERE saved.tenant_id = v_profile.tenant_id AND saved.id = v_profile.topup_id
-       AND saved.topup_key = p_expected_topup_key
-       AND saved.catalog_revision_id = v_profile.catalog_revision_id
- ) THEN
-     RETURN;
- END IF;
-
- SELECT * INTO v_attempt
- FROM bursar.billing_auto_recharge_attempts
- WHERE subject_id=p_subject_id
-   AND provider_environment=v_environment
-   AND idempotency_key=p_idempotency_key;
-
- IF FOUND THEN
-     IF v_attempt.topup_id = v_profile.topup_id
-        AND v_attempt.provider = v_profile.provider
-        AND v_attempt.quantity = p_expected_quantity
-     THEN
-         RETURN NEXT v_attempt;
-     END IF;
-     RETURN;
- END IF;
-
- IF NOT v_profile.enabled
- OR v_profile.state<>'active' OR v_profile.topup_id IS NULL
- THEN
-  RETURN;
-
- END IF;
-
- IF v_balance>=v_profile.threshold THEN RETURN;
- END IF;
-
- -- An unattended charge has no trusted region. Evaluate the currently active
- -- version of the saved top-up before creating a fresh provider attempt.
- SELECT * INTO v_policy FROM bursar.auto_recharge_eligible_policy(v_profile);
- IF NOT FOUND THEN
-     RETURN;
- END IF;
-
+    -- An exact replay survives catalog changes. A different key can recover an
+    -- in-flight attempt only if the current policy still permits the charge.
     SELECT * INTO v_attempt
     FROM bursar.billing_auto_recharge_attempts
-    WHERE subject_id=p_subject_id
-      AND provider_environment=v_environment
-      AND state IN ('claimed','submitted','processing','unknown','action_required');
+    WHERE subject_id = p_subject_id AND provider_environment = v_environment
+      AND idempotency_key = p_idempotency_key;
 
-    IF FOUND THEN
-     IF v_attempt.topup_id = v_profile.topup_id
-        AND v_attempt.provider = v_profile.provider
-        AND v_attempt.quantity = p_expected_quantity
-     THEN
-         RETURN NEXT v_attempt;
-     END IF;
-     RETURN;
- END IF;
+    IF NOT FOUND THEN
+        IF v_profile.state <> 'active' OR COALESCE(v_balance, 0) >= v_profile.threshold THEN
+            RETURN;
+        END IF;
 
- -- Claiming disarms the profile. Allow an existing in-flight attempt to be
- -- returned before applying the armed fence, so an uncertain provider outcome
- -- can be retried with its original idempotency key.
- IF NOT v_profile.armed THEN RETURN; END IF;
+        SELECT * INTO v_policy FROM bursar.auto_recharge_eligible_policy(v_profile);
+        IF NOT FOUND THEN
+            RETURN;
+        END IF;
 
- IF v_profile.last_attempt_at IS NOT NULL
-    AND v_profile.last_attempt_at
-        + make_interval(secs=>v_policy.cooldown_seconds)>now()
- THEN
-  RETURN;
- END IF;
+        SELECT * INTO v_attempt
+        FROM bursar.billing_auto_recharge_attempts
+        WHERE subject_id = p_subject_id AND provider_environment = v_environment
+          AND state IN ('claimed', 'submitted', 'processing', 'unknown', 'action_required');
+    END IF;
 
-    SELECT window_start, window_end, attempt_count
-    INTO v_window_start, v_window_end, v_count
+    IF v_attempt.id IS NOT NULL THEN
+        IF v_attempt.topup_id = v_profile.topup_id
+           AND v_attempt.provider = v_profile.provider
+           AND v_attempt.quantity = p_expected_quantity
+        THEN
+            RETURN NEXT v_attempt;
+        END IF;
+        RETURN;
+    END IF;
+
+    -- The active attempt must be recoverable even while disarmed or cooling down.
+    IF NOT v_profile.armed
+       OR v_profile.last_attempt_at + make_interval(secs => v_policy.cooldown_seconds) > now()
+    THEN
+        RETURN;
+    END IF;
+
+    SELECT * INTO STRICT v_window
     FROM bursar.auto_recharge_policy_window(
         p_subject_id, v_policy.period_unit, v_policy.period_count, v_policy.period_anchor, v_policy.period_timezone
     );
-
-    IF v_policy.max_purchases IS NOT NULL
-       AND v_count>=v_policy.max_purchases
-    THEN
+    IF v_window.attempt_count >= v_policy.max_purchases THEN
         RETURN;
-
     END IF;
 
     INSERT INTO bursar.billing_auto_recharge_attempts(
-        subject_id,provider,provider_environment,idempotency_key,topup_id,
-        catalog_revision_id,quantity,window_start,window_end
+        subject_id, provider, provider_environment, idempotency_key, topup_id,
+        catalog_revision_id, quantity, window_start, window_end, quoted_amount_minor, currency
     )
     VALUES (
-        p_subject_id,v_profile.provider,v_profile.provider_environment,
-        p_idempotency_key,v_profile.topup_id,v_profile.catalog_revision_id,
-        v_profile.quantity,v_window_start,v_window_end
+        p_subject_id, v_profile.provider, v_environment, p_idempotency_key, v_profile.topup_id,
+        v_profile.catalog_revision_id, v_profile.quantity, v_window.window_start, v_window.window_end,
+        v_unit_price * v_profile.quantity, v_currency
     )
     RETURNING * INTO v_attempt;
 
     UPDATE bursar.billing_auto_recharge_profiles
-    SET armed=false,last_attempt_at=now()
-    WHERE subject_id=p_subject_id
-      AND provider_environment=v_environment;
+    SET armed = false, last_attempt_at = now()
+    WHERE subject_id = p_subject_id AND provider_environment = v_environment;
 
     RETURN NEXT v_attempt;
-
 END $$;
 
 -- Lock the attempt once, either by internal ID or by the provider's payment
@@ -397,7 +357,6 @@ BEGIN
         SET armed=true
         WHERE subject_id=v_subject
           AND provider_environment=v_environment
-          AND enabled
           AND state='active';
 
     ELSIF p_state='succeeded' THEN

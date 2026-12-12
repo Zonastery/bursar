@@ -925,6 +925,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
                 "policy_duration_seconds",
                 "current_tenant_id",
                 "usage_charge_export_json",
+                "usage_pricing_snapshot",
                 "digest_numeric_text",
                 "is_bounded_json_object",
                 "is_bounded_text",

@@ -10,10 +10,10 @@ Bursar records monetary state in one tenant-isolated PostgreSQL schema. This pag
 
 ## Accounts
 
-A subject (typically one user) has one personal `credit_accounts` row, and
-optionally one `account_kind = 'team'` row per team. Each account carries a
-single locked canonical balance and a `version` that every mutation checks —
-the hot path never re-derives balance from history.
+Each tenant can have at most one `credit_accounts` row per subject and
+account kind. A team has its own subject. Each account carries a locked
+balance and a `version` so posting a charge can update the balance without
+replaying the ledger.
 
 ## The append-only ledger
 
@@ -38,12 +38,13 @@ globally, so expiry semantics survive refunds.
 
 ## Leases
 
-`credit_leases` are the atomic admission gate for long-running work:
-`reserve` captures a worst-case hold, a policy snapshot, and the
-`minimum_balance` at reservation; `settle` charges the actual cost and
-finalizes; `release` returns the hold. Entitlement, quota, and
-`max_in_flight` checks all happen in the same transaction as the reserve, so
-nothing drifts between "can I afford this?" and "you are billed".
+For long-running work, `reserve` checks entitlement, quota and
+`max_in_flight` in the same transaction that creates a `credit_leases` row.
+The lease records a worst-case hold, a policy snapshot and the minimum
+balance. Use `settle` to charge the actual cost or `release` to return the hold.
+
+Settlement links the lease to a usage receipt for the same tenant and
+account. That receipt supplies the final cost and any ledger entry on retry.
 
 ## Plans as state
 
@@ -55,14 +56,16 @@ balance — `DeductionResult.allowance_consumed` tells you the split.
 
 ## Usage charges
 
-Each metered charge writes one compact `credit_usage_charges` row: operation,
-`requested`, `charged`, `allowance_requested`, `allowance_covered`, and the
-catalog revision, plan, and rate card in effect. The measures, model,
-dimensions, and the full pricing snapshot live in the joined
-`usage_charge_payloads` row — payload storage is separate so the charged
-amount never bloats with reconciliation receipts. The `charged + allowance_covered
-= requested` check is part of the schema. Zero-cost usage is still recorded,
-so quotas and analytics cannot be bypassed by a free rate.
+Each `credit_usage_charges` receipt records the operation, amounts, billing
+disposition and applicable catalog revision, plan and rate card. For billable
+usage the database enforces `charged + allowance_covered = requested`. A
+zero-debit billable receipt stores the balance at posting time because there
+is no ledger entry to replay. Record-only usage preserves the requested
+amount and consumes no credits, allowance or quota.
+
+In PostgreSQL mode, `usage_charge_payloads` holds the measures, model,
+region, dimensions and metadata. Exports reconstruct the pricing snapshot
+from the receipt. Daily reports aggregate charges by UTC day, account and model.
 
 ## Core tables
 
@@ -74,7 +77,7 @@ so quotas and analytics cannot be bypassed by a free rate.
 | `credit_lot_allocations`   | Which lots a debit consumed, in priority order                       |
 | `credit_leases`            | Temporary holds and policy snapshots for admission control           |
 | `credit_usage_charges`     | Metered charges: operation, amounts, allowance split, rate card      |
-| `usage_charge_payloads`    | Measures, model, dimensions, and pricing snapshot per charge         |
+| `usage_charge_payloads`    | Measures, model, region, dimensions and metadata per charge         |
 | `account_plan_assignments` | Current plan per account, pinned to a catalog revision               |
 
 ## The three money invariants

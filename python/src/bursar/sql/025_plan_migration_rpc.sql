@@ -94,7 +94,6 @@ BEGIN
             from_plan_id,
             to_plan_id,
             change_kind,
-            strategy,
             effective_at,
             reason
         )
@@ -103,14 +102,12 @@ BEGIN
             v_current.plan_id,
             p_plan_id,
             'manual',
-            'next_renewal',
             p_starts_at,
             p_reason
         )
         ON CONFLICT (account_id, change_kind) WHERE state = 'scheduled' DO UPDATE
         SET from_plan_id = EXCLUDED.from_plan_id,
             to_plan_id = EXCLUDED.to_plan_id,
-            strategy = EXCLUDED.strategy,
             effective_at = EXCLUDED.effective_at,
             reason = EXCLUDED.reason,
             error_message = NULL;
@@ -1004,8 +1001,10 @@ BEGIN
     END IF;
 
     FOR assignment_row IN
+        -- Expand pricing only for plans still referenced by an assignment.
         WITH plan_pairs AS MATERIALIZED (
             SELECT old_plan.id AS old_id, replacement.id AS new_id,
+                replacement.default_rollout,
                 bursar.effective_plan_configuration(old_plan.id)
                     IS NOT DISTINCT FROM
                 bursar.effective_plan_configuration(replacement.id) AS unchanged
@@ -1014,6 +1013,10 @@ BEGIN
               ON replacement.catalog_revision_id = p_catalog_revision_id
              AND replacement.plan_key = old_plan.plan_key
             WHERE old_plan.catalog_revision_id <> p_catalog_revision_id
+              AND EXISTS (
+                  SELECT 1 FROM bursar.account_plan_assignments AS current_plan
+                  WHERE current_plan.plan_id = old_plan.id
+              )
         )
         SELECT
             assignment.account_id,
@@ -1022,30 +1025,18 @@ BEGIN
             assignment.source_type,
             assignment.source_id,
             assignment.catalog_revision_pinned,
-            replacement.id AS to_plan_id,
-            replacement.catalog_revision_id,
-            replacement.plan_key,
+            plan_pairs.new_id AS to_plan_id,
             plan_pairs.unchanged,
             COALESCE(
-                p_rollout #>> ARRAY[
-                    'plans', assignment.plan_key, 'effective'
-                ],
-                replacement.default_rollout
+                p_rollout #>> ARRAY['plans', assignment.plan_key, 'effective'],
+                plan_pairs.default_rollout
             ) AS rollout_strategy,
             COALESCE(
-                (
-                    p_rollout #>> ARRAY[
-                        'plans', assignment.plan_key, 'include_pinned'
-                    ]
-                )::boolean,
+                (p_rollout #>> ARRAY['plans', assignment.plan_key, 'include_pinned'])::boolean,
                 false
             ) AS include_pinned
         FROM bursar.account_plan_assignments AS assignment
-        JOIN bursar.catalog_plans AS replacement
-          ON replacement.catalog_revision_id = p_catalog_revision_id
-         AND replacement.plan_key = assignment.plan_key
         JOIN plan_pairs ON plan_pairs.old_id = assignment.plan_id
-                       AND plan_pairs.new_id = replacement.id
         WHERE assignment.catalog_revision_id <> p_catalog_revision_id
           AND (NOT plan_pairs.unchanged OR EXISTS (
               SELECT 1 FROM bursar.plan_assignment_changes AS pending
@@ -1062,23 +1053,11 @@ BEGIN
             CONTINUE;
         END IF;
 
-        IF assignment_row.unchanged THEN
-            -- No effective plan/policy change: preserve the existing revision
-            -- and discard an obsolete pending catalog transition.
+        IF assignment_row.unchanged OR assignment_row.rollout_strategy = 'new_assignments_only' THEN
             UPDATE bursar.plan_assignment_changes
             SET state = 'canceled', error_message = NULL
             WHERE account_id = assignment_row.account_id
               AND change_kind = 'catalog_revision' AND state = 'scheduled';
-            CONTINUE;
-        END IF;
-
-        IF assignment_row.rollout_strategy = 'new_assignments_only' THEN
-            UPDATE bursar.plan_assignment_changes
-            SET state = 'canceled',
-                error_message = NULL
-            WHERE account_id = assignment_row.account_id
-              AND change_kind = 'catalog_revision'
-              AND state = 'scheduled';
             CONTINUE;
         END IF;
 
@@ -1098,8 +1077,7 @@ BEGIN
 
             UPDATE bursar.account_plan_assignments
             SET plan_id = assignment_row.to_plan_id,
-                catalog_revision_id = assignment_row.catalog_revision_id,
-                plan_key = assignment_row.plan_key
+                catalog_revision_id = p_catalog_revision_id
             WHERE account_id = assignment_row.account_id;
 
             UPDATE bursar.plan_assignment_changes
@@ -1155,7 +1133,6 @@ BEGIN
                 to_plan_id,
                 change_kind,
                 pin_overridden,
-                strategy,
                 effective_at,
                 reason
             )
@@ -1165,7 +1142,6 @@ BEGIN
                 assignment_row.to_plan_id,
                 'catalog_revision',
                 assignment_row.include_pinned,
-                'next_renewal',
                 v_effective_at,
                 'catalog_revision_next_renewal'
             )
@@ -1173,7 +1149,6 @@ BEGIN
                 WHERE state = 'scheduled' DO UPDATE
             SET from_plan_id = EXCLUDED.from_plan_id,
                 to_plan_id = EXCLUDED.to_plan_id,
-                strategy = EXCLUDED.strategy,
                 pin_overridden = EXCLUDED.pin_overridden,
                 effective_at = EXCLUDED.effective_at,
                 reason = EXCLUDED.reason,
@@ -1267,6 +1242,18 @@ BEGIN
         END IF;
 
         IF change_row.change_kind = 'catalog_revision' THEN
+            -- A rollback or a removed plan has no replacement pair during
+            -- rollout. Do not install its superseded target at renewal.
+            IF NOT EXISTS (
+                SELECT 1 FROM bursar.catalog_revisions
+                WHERE id = target_plan.catalog_revision_id AND status = 'active'
+            ) THEN
+                UPDATE bursar.plan_assignment_changes
+                SET state = 'canceled', error_message = NULL
+                WHERE id = change_row.id;
+                CONTINUE;
+            END IF;
+
             PERFORM bursar.carry_catalog_plan_revision_state(
                 change_row.account_id,
                 change_row.from_plan_id,
@@ -1294,7 +1281,7 @@ BEGIN
                 catalog_revision_id = target_plan.catalog_revision_id,
                 plan_key = target_plan.plan_key,
                 catalog_revision_pinned = false,
-                source_type = 'migration',
+                source_type = 'manual',
                 source_id = NULL,
                 starts_at = change_row.effective_at,
                 ends_at = NULL
@@ -1404,10 +1391,10 @@ BEGIN
     FOR assignment_row IN
         SELECT assignment.account_id
         FROM bursar.account_plan_assignments AS assignment
-        WHERE (
-            v_migration.from_plan_id IS NULL
-            OR assignment.plan_id = v_migration.from_plan_id
-        )
+        -- Migrating all plans must not detach subscriptions or reset dates
+        -- for accounts already on the target.
+        WHERE assignment.plan_id <> v_target.id
+          AND (v_migration.from_plan_id IS NULL OR assignment.plan_id = v_migration.from_plan_id)
           AND (
               v_migration.cursor_account_id IS NULL
               OR assignment.account_id > v_migration.cursor_account_id

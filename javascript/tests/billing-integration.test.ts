@@ -2816,7 +2816,11 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(
       (
         await pool.query(
-          "SELECT amount_minor, credit_amount FROM bursar.billing_refund_grants ORDER BY credit_amount",
+          `SELECT refund.amount_minor, allocation.credit_amount
+           FROM bursar.billing_refund_grants AS allocation
+           JOIN bursar.billing_refunds AS refund
+             ON refund.tenant_id = allocation.tenant_id AND refund.id = allocation.refund_id
+           ORDER BY allocation.credit_amount`,
         )
       ).rows,
     ).toEqual([

@@ -830,8 +830,9 @@ def test_optional_catalog_references_require_a_revision(pg_database_url: str) ->
             (
                 "credit_usage_charges",
                 "INSERT INTO bursar.credit_usage_charges "
-                "(account_id, operation, requested, charged, plan_id, idempotency_key, request_digest) "
-                "VALUES (%s, 'test', 0, 0, gen_random_uuid(), 'incomplete-plan', decode(repeat('00', 32), 'hex'))",
+                "(account_id, operation, requested, charged, zero_charge_balance, plan_id, "
+                "idempotency_key, request_digest) "
+                "VALUES (%s, 'test', 0, 0, 0, gen_random_uuid(), 'incomplete-plan', decode(repeat('00', 32), 'hex'))",
                 account_id,
             ),
             (

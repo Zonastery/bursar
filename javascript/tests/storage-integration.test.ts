@@ -758,7 +758,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
           await client.query("SELECT set_config('bursar.tenant_id', $1, true)", [TEST_TENANT_ID]);
           await client.query(
             `UPDATE bursar.event_outbox
-             SET claim_expires_at = now() - interval '1 second'
+             SET available_at = now() - interval '1 second'
              WHERE id = $1::bigint AND status = 'processing'`,
             [outboxEventId],
           );
