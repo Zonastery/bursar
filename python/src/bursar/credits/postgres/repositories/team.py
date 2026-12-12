@@ -102,7 +102,7 @@ class TeamRepository:
         """
         validate_non_empty(team_id, "team_id")
         validate_non_empty(user_id, "user_id")
-        rows = self._callproc("set_team_member", [team_id, user_id, role, spend_cap])
+        rows = self._callproc("change_team_member", [team_id, user_id, "set", role, spend_cap])
         result = require_row(rows, "TeamRepository.add_team_member")
         if type(result) is not bool:
             raise StoreError(
@@ -110,7 +110,7 @@ class TeamRepository:
                 indeterminate=True,
             )
         if not result:
-            raise StoreError("TeamRepository.add_team_member: set_team_member returned false")
+            raise StoreError("TeamRepository.add_team_member: change_team_member returned false")
         return validate_row(
             AddTeamMemberRow,
             {"team_id": team_id, "user_id": user_id, "role": role},
@@ -134,7 +134,7 @@ class TeamRepository:
         """Remove a member unless they are the team's final owner."""
         validate_non_empty(team_id, "team_id")
         validate_non_empty(user_id, "user_id")
-        rows = self._callproc("remove_team_member", [team_id, user_id]) or []
+        rows = self._callproc("change_team_member", [team_id, user_id, "remove"]) or []
         result = require_row(rows, "TeamRepository.remove_team_member")
         if type(result) is not bool:
             raise StoreError("TeamRepository.remove_team_member: expected a boolean result")

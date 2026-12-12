@@ -34,7 +34,8 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		subscriptionRows, callErr := tx.Call(ctx, "list_billing_subscriptions", typedAccountID)
+		const query = subscriptionSelect + `bursar.list_billing_subscriptions($1::uuid) AS s` + subscriptionOfferJoin
+		subscriptionRows, callErr := tx.Query(ctx, query, typedAccountID)
 		if callErr != nil {
 			return callErr
 		}
@@ -42,14 +43,14 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 		if subscriptionRow == nil {
 			return NewStoreError("mapper subscription row was not returned", ErrorOptions{})
 		}
-		mappedSubscription, mapErr := commerceStateSubscriptionFromRow(ctx, tx, subscriptionRow, "mapper_subscription")
+		mappedSubscription, mapErr := commerceStateSubscriptionFromRow(subscriptionRow, "mapper_subscription")
 		if mapErr != nil || mappedSubscription.TrialEnd == nil || mappedSubscription.CancelAt == nil {
 			return NewStoreError("mapper subscription row did not map optional timestamps", ErrorOptions{Cause: mapErr})
 		}
 		for _, key := range []string{"current_period_start", "current_period_end", "trial_end", "cancel_at", "ended_at", "grace_ends_at", "grace_expired_at", "provider_updated_at", "cancel_at_period_end", "metadata"} {
 			row := cloneAnyMap(subscriptionRow)
 			row[key] = "bad"
-			if _, mapErr := commerceStateSubscriptionFromRow(ctx, tx, row, "mapper_subscription"); mapErr == nil {
+			if _, mapErr := commerceStateSubscriptionFromRow(row, "mapper_subscription"); mapErr == nil {
 				return NewStoreError("malformed subscription row was accepted", ErrorOptions{Details: map[string]any{"field": key}})
 			}
 		}
@@ -62,18 +63,18 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 		if offerRow == nil {
 			return NewStoreError("mapper offer row was not returned", ErrorOptions{})
 		}
-		mappedOffer, mapErr := commerceStateBillingOfferFromRow(ctx, tx, offerRow, "alpha", "", "alpha-pro-month", "", "mapper")
+		mappedOffer, mapErr := commerceStateBillingOfferFromRow(offerRow, "alpha", "", "alpha-pro-month", "", "mapper")
 		if mapErr != nil || mappedOffer.OfferKey != offer.OfferKey || mappedOffer.Grant == nil {
 			return NewStoreError("mapper offer row did not map cycle grant", ErrorOptions{Cause: mapErr})
 		}
 		for _, mutate := range []func(map[string]any){
-			func(row map[string]any) { row["offer_key"] = "different" },
+			func(row map[string]any) { row["plan_id"] = nil },
 			func(row map[string]any) { row["cycle_grant_amount"] = "bad" },
 			func(row map[string]any) { row["cycle_grant_bucket_key"] = nil },
 		} {
 			row := cloneAnyMap(offerRow)
 			mutate(row)
-			if _, mapErr := commerceStateBillingOfferFromRow(ctx, tx, row, "alpha", "", "alpha-pro-month", "", "mapper"); mapErr == nil {
+			if _, mapErr := commerceStateBillingOfferFromRow(row, "alpha", "", "alpha-pro-month", "", "mapper"); mapErr == nil {
 				return NewStoreError("malformed offer row was accepted", ErrorOptions{})
 			}
 		}

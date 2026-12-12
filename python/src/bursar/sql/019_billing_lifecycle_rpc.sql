@@ -1,6 +1,6 @@
 -- Migration: 019_billing_lifecycle_rpc.sql
--- Purpose: Define provider-event leasing, entitlement conflict, credit, and refund RPCs.
--- Depends on: Billing events, subscriptions, grants, refunds, and credit ledger RPCs.
+-- Purpose: Define provider-event leasing and entitlement conflict RPCs.
+-- Depends on: Billing events, subscriptions, and provider identities.
 -- Security: SECURITY DEFINER workflows bind provider records to the current tenant
 --   and provider environment, fencing retries with claim tokens and idempotency keys.
 
@@ -72,14 +72,6 @@ BEGIN
     RETURN 'dodo:' || v_parts[1] || ':' || v_parts[3] || ':' ||
         to_char(v_instant AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
 END;
-$$;
-
-CREATE FUNCTION bursar.dodo_identity_bucket(p_identity text, p_digits integer)
-RETURNS text LANGUAGE sql IMMUTABLE SET search_path TO '' AS $$
-    SELECT CASE WHEN p_identity IS NULL THEN NULL ELSE
-        left(p_identity, length(p_identity) - length(substring(p_identity FROM '([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]+Z)$')))
-        || left(substring(p_identity FROM '([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]+Z)$'), 20 + p_digits)
-    END
 $$;
 
 CREATE FUNCTION bursar.claim_billing_event(
@@ -176,9 +168,11 @@ BEGIN
     IF v_input_identity IS NOT NULL THEN
         v_dodo_timestamp := substring(v_input_identity FROM '([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]+Z)$');
         v_dodo_prefix := left(v_input_identity, length(v_input_identity) - length(v_dodo_timestamp));
-        v_floor_text := to_char((left(v_dodo_timestamp, 26) || 'Z')::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US');
-        v_ms_bucket := bursar.dodo_identity_bucket(v_input_identity, 3);
-        v_micro_bucket := bursar.dodo_identity_bucket(v_input_identity, 6);
+        -- dodo_precise_identity already normalized the UTC timestamp to at least six digits.
+        v_floor_text := left(v_dodo_timestamp, 26);
+        v_ms_bucket := v_dodo_prefix || left(v_floor_text, 23);
+        v_micro_bucket := v_dodo_prefix || v_floor_text;
+        v_ceil_text := to_char(((v_floor_text || 'Z')::timestamptz + interval '0.000001 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US');
         v_previous_ms_bucket := v_dodo_prefix || left(to_char(((v_floor_text || 'Z')::timestamptz - interval '0.001 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), 23);
         v_previous_micro_bucket := v_dodo_prefix || to_char(((v_floor_text || 'Z')::timestamptz - interval '0.000001 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US');
         -- Serialize marked and unmarked writers in the same possible legacy
@@ -214,7 +208,6 @@ BEGIN
                 -- Old clients may truncate to milliseconds or microseconds,
                 -- or round to the adjacent microsecond. Check indexed raw IDs
                 -- as well as marked identities; exact stored keys won above.
-                v_ceil_text := to_char(((v_floor_text || 'Z')::timestamptz + interval '0.000001 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US');
                 SELECT existing.id INTO v_conflict_event FROM bursar.billing_events AS existing
                 WHERE existing.tenant_id = bursar.require_tenant_id() AND existing.provider = p_provider
                   AND existing.provider_environment = v_environment
@@ -258,9 +251,6 @@ BEGIN
            AND (v_dodo_marker = '1'::jsonb OR COALESCE(v_alias_version, 1) = 1) THEN
             v_alias_conflict := true;
         END IF;
-        IF v_dodo_marker = '2'::jsonb THEN
-            v_ceil_text := to_char(((left(v_dodo_timestamp, 26) || 'Z')::timestamptz + interval '0.000001 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US');
-        END IF;
         -- An unmarked historical millisecond ID might represent any instant
         -- within that millisecond. Unless the incoming ID is exactly that key,
         -- do not guess whether the two are the same event.
@@ -303,10 +293,10 @@ BEGIN
             RETURN;
         END IF;
     END IF;
-    v_digest:=extensions.digest(convert_to((CASE WHEN v_dodo_identity IS NULL
+    v_digest:=pg_catalog.sha256(convert_to((CASE WHEN v_dodo_identity IS NULL
         THEN bursar.canonical_billing_event_envelope(v_envelope)
         ELSE jsonb_set(bursar.canonical_billing_event_envelope(v_envelope), '{eventId}', to_jsonb(v_dodo_identity))
-    END)::text,'UTF8'),'sha256');
+    END)::text,'UTF8'));
 
     -- Pin provider-only purchase terms with the durable event claim. If the
     -- mapping does not exist yet, a later retry may resolve it after repair.
@@ -457,14 +447,14 @@ BEGIN
     -- that precise key without changing any other envelope field.
     IF v_event.dodo_precise_identity IS NOT NULL AND v_event.provider_event_id = p_event_id
        AND v_envelope ->> 'eventId' = p_event_id THEN
-        v_digest := extensions.digest(convert_to(jsonb_set(
+        v_digest := pg_catalog.sha256(convert_to(jsonb_set(
             bursar.canonical_billing_event_envelope(v_envelope), '{eventId}', to_jsonb(v_event.dodo_precise_identity)
-        )::text, 'UTF8'), 'sha256');
+        )::text, 'UTF8'));
     END IF;
 
     IF v_event.event_type = p_event_type AND (
        v_event.envelope_digest <> v_digest
-       AND v_event.envelope_digest <> extensions.digest(convert_to(v_envelope::text,'UTF8'),'sha256')) THEN
+       AND v_event.envelope_digest <> pg_catalog.sha256(convert_to(v_envelope::text,'UTF8'))) THEN
         -- Old claims hashed the original wire spelling. Compare their retained
         -- original payload without rewriting the archive or accepting changes
         -- to opaque fields. Missing/pruned archives remain fail-closed.
@@ -488,7 +478,7 @@ BEGIN
         IF p_event_type IN ('invoice.created', 'invoice.paid', 'invoice.payment_failed', 'payment.succeeded', 'payment.failed')
            AND v_previous_envelope #> '{subscription,cancelAtPeriodEnd}' = 'false'::jsonb
            AND v_envelope #> '{subscription,cancelAtPeriodEnd}' IS NULL
-           AND extensions.digest(convert_to(v_previous_envelope::text,'UTF8'),'sha256') = v_event.envelope_digest
+           AND pg_catalog.sha256(convert_to(v_previous_envelope::text,'UTF8')) = v_event.envelope_digest
         THEN
             v_historical_go_reference := bursar.canonical_billing_event_envelope(
                 v_previous_envelope #- '{subscription,cancelAtPeriodEnd}'
@@ -497,10 +487,10 @@ BEGIN
     END IF;
     IF v_event.event_type<>p_event_type OR (
         v_event.envelope_digest<>v_digest
-        AND v_event.envelope_digest<>extensions.digest(convert_to(v_envelope::text,'UTF8'),'sha256')
+        AND v_event.envelope_digest<>pg_catalog.sha256(convert_to(v_envelope::text,'UTF8'))
         AND NOT v_historical_go_reference
         AND (v_previous_envelope IS NULL OR
-             extensions.digest(convert_to(v_previous_envelope::text,'UTF8'),'sha256') <> v_event.envelope_digest OR
+             pg_catalog.sha256(convert_to(v_previous_envelope::text,'UTF8')) <> v_event.envelope_digest OR
              bursar.canonical_billing_event_envelope(v_previous_envelope)
              IS DISTINCT FROM bursar.canonical_billing_event_envelope(v_envelope))
     ) THEN
@@ -544,73 +534,45 @@ BEGIN
 
 END $$;
 
--- Complete exactly the event lease identified by its current claim token.
-CREATE FUNCTION bursar.complete_billing_event(
-    p_provider text,
-    p_event_id text,
-    p_claim_token uuid
-)
-RETURNS boolean
-LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$
-    UPDATE bursar.billing_events
-    SET status='completed',claim_token=NULL,claim_expires_at=NULL,
-        completed_at=clock_timestamp()
-    WHERE provider=p_provider
-      AND bursar.is_nonempty_bounded_text(p_provider, 100)
-      AND bursar.is_nonempty_bounded_text(p_event_id, 255)
-      AND p_claim_token IS NOT NULL
-      AND provider_environment=bursar.current_provider_environment()
-      AND (provider_event_id=p_event_id OR (
-          p_provider = 'dodo' AND dodo_precise_identity IS NOT NULL
-          AND dodo_precise_identity = bursar.dodo_precise_identity(p_event_id)
-      ))
-      AND status='processing'
-      AND claim_token=p_claim_token
-      AND claim_expires_at>clock_timestamp()
-    RETURNING true
-$$;
-
--- Release a claimed provider event into retryable failed state with bounded detail.
-CREATE FUNCTION bursar.fail_billing_event(
+-- Both outcomes require the same live lease. A failed attempt can lack a diagnostic.
+CREATE FUNCTION bursar.finish_billing_event(
     p_provider text,
     p_event_id text,
     p_claim_token uuid,
+    p_status bursar.billing_event_status,
     p_error text DEFAULT NULL
 )
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE
-    v_updated boolean;
 BEGIN
-    IF p_provider IS NULL
-       OR p_event_id IS NULL
+    IF p_status IS NULL OR p_status NOT IN ('completed', 'failed')
        OR p_claim_token IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_provider, 100)
        OR NOT bursar.is_nonempty_bounded_text(p_event_id, 255)
-       OR (p_error IS NOT NULL
-       AND NOT bursar.is_nonempty_bounded_text(p_error, 8192)
-       )
+       OR (p_error IS NOT NULL AND (
+           p_status <> 'failed' OR NOT bursar.is_nonempty_bounded_text(p_error, 8192)
+       ))
     THEN
         RETURN false;
     END IF;
 
     UPDATE bursar.billing_events
-    SET status='failed',
-        claim_token=NULL,
-        claim_expires_at=NULL,
-        last_error=p_error
-    WHERE provider=p_provider
-      AND provider_environment=bursar.current_provider_environment()
-      AND (provider_event_id=p_event_id OR (
+    SET status = p_status,
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        completed_at = CASE WHEN p_status = 'completed' THEN clock_timestamp() END,
+        last_error = CASE WHEN p_status = 'failed' THEN p_error ELSE last_error END
+    WHERE provider = p_provider
+      AND provider_environment = bursar.current_provider_environment()
+      AND (provider_event_id = p_event_id OR (
           p_provider = 'dodo' AND dodo_precise_identity IS NOT NULL
           AND dodo_precise_identity = bursar.dodo_precise_identity(p_event_id)
       ))
-      AND status='processing'
-      AND claim_token=p_claim_token
-      AND claim_expires_at>clock_timestamp()
-    RETURNING true INTO v_updated;
+      AND status = 'processing'
+      AND claim_token = p_claim_token
+      AND claim_expires_at > clock_timestamp();
 
-    RETURN COALESCE(v_updated, false);
+    RETURN FOUND;
 END
 $$;
 
@@ -623,9 +585,11 @@ CREATE FUNCTION bursar.attribute_billing_event_subject(
     p_subject_id uuid
 )
 RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE plpgsql SET search_path TO '' AS $$
 DECLARE
     v_pseudonymized boolean;
+    v_subject_id uuid;
+    v_received_at timestamptz;
 BEGIN
     IF p_event_id IS NULL OR p_subject_id IS NULL THEN
         RETURN false;
@@ -641,24 +605,19 @@ BEGIN
         RETURN false;
     END IF;
 
-    PERFORM 1
+    SELECT event.subject_id, event.payload_received_at
+    INTO v_subject_id, v_received_at
     FROM bursar.billing_events AS event
     WHERE event.id = p_event_id
     FOR UPDATE;
 
     IF NOT FOUND THEN
         RETURN false;
-    END IF;
-
-    UPDATE bursar.billing_events AS event
-    SET subject_id = p_subject_id
-    WHERE event.id = p_event_id
-      AND (
-          event.subject_id IS NULL
-          OR event.subject_id = p_subject_id
-      );
-
-    IF NOT FOUND THEN
+    ELSIF v_subject_id IS NULL THEN
+        UPDATE bursar.billing_events
+        SET subject_id = p_subject_id
+        WHERE id = p_event_id;
+    ELSIF v_subject_id <> p_subject_id THEN
         RAISE EXCEPTION 'billing event subject conflict'
             USING ERRCODE = '23505';
     END IF;
@@ -666,10 +625,8 @@ BEGIN
     IF v_pseudonymized THEN
         UPDATE bursar.billing_event_payloads AS payload
         SET envelope = jsonb_build_object('pseudonymized', true)
-        FROM bursar.billing_events AS event
-        WHERE event.id = p_event_id
-          AND payload.event_id = event.id
-          AND payload.received_at = event.payload_received_at;
+        WHERE payload.event_id = p_event_id
+          AND payload.received_at = v_received_at;
 
         UPDATE bursar.event_outbox AS outbox
         SET payload = jsonb_set(
@@ -852,391 +809,4 @@ BEGIN
     END IF;
 
     RETURN v_id;
-END $$;
-
--- === Credit grants and refunds ===
-
--- Post one billing grant into its subject account using caller-supplied ledger
--- idempotency, then persist the resulting linkage for later grant-ID replay.
-CREATE FUNCTION bursar.grant_billing_credit(
-    p_grant_id uuid,
-    p_idempotency_key text
-)
-RETURNS TABLE (
-    ledger_entry_id uuid,
-    balance_after numeric,
-    replayed boolean,
-    error_code text
-)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE
-    g bursar.billing_credit_grants;
-
-    v_result record;
-
-    v_bucket text;
-
-    v_kind bursar.ledger_entry_kind;
-    v_expiry_policy jsonb;
-    v_expires_at timestamptz;
-    v_subscription uuid;
-    v_lot_behavior text:='separate_lots';
-    v_new_lot uuid;
-    v_target_lot uuid;
-    v_lot_amount numeric;
-    v_grant_amount numeric;
-    v_account uuid;
-    v_cycle_renewal text;
-    v_prior_lot record;
-
-BEGIN
-    IF p_grant_id IS NULL
-       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
-    THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'invalid_request';
-
-        RETURN;
-
-    END IF;
-
-    SELECT * INTO g
-    FROM bursar.billing_credit_grants
-    WHERE id=p_grant_id
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'missing_grant';
-
-        RETURN;
-
-    END IF;
-
-    IF g.ledger_entry_id IS NOT NULL THEN
-        RETURN QUERY
-        SELECT g.ledger_entry_id,e.balance_after::numeric,true,NULL::text
-        FROM bursar.credit_ledger_entries e
-        WHERE e.id=g.ledger_entry_id;
-
-        RETURN;
-
-    END IF;
-
-    IF g.topup_id IS NOT NULL THEN
-        SELECT
-            topup.bucket_key,
-            COALESCE(topup.expiry_policy,bucket.expiry_policy),
-            topup.lot_behavior
-        INTO v_bucket,v_expiry_policy,v_lot_behavior
-        FROM bursar.catalog_topups AS topup
-        JOIN bursar.catalog_buckets AS bucket
-          ON bucket.catalog_revision_id=topup.catalog_revision_id
-         AND bucket.bucket_key=topup.bucket_key
-        WHERE topup.id=g.topup_id
-          AND topup.catalog_revision_id=g.catalog_revision_id;
-
-        v_kind:='purchase';
-
-    ELSE
-        SELECT
-            o.cycle_grant_bucket_key,
-            o.cycle_grant_expiry_policy,
-            s.id,
-            o.cycle_grant_renewal
-        INTO
-            v_bucket,
-            v_expiry_policy,
-            v_subscription,
-            v_cycle_renewal
-        FROM bursar.billing_subscriptions s
-        JOIN bursar.catalog_offers o ON o.id=s.offer_id
-        WHERE s.id=g.subscription_id;
-
-        v_kind:='grant';
-
-    END IF;
-
-    IF v_bucket IS NULL THEN
-        SELECT bucket_key,expiry_policy INTO v_bucket,v_expiry_policy
-        FROM bursar.catalog_buckets
-        WHERE catalog_revision_id=g.catalog_revision_id AND is_default;
-
-    END IF;
-
-    IF v_bucket IS NULL THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'missing_grant_bucket';
-
-        RETURN;
-
-    END IF;
-
-    IF v_expiry_policy IS NULL THEN
-        SELECT expiry_policy INTO v_expiry_policy
-        FROM bursar.catalog_buckets
-        WHERE catalog_revision_id=g.catalog_revision_id
-          AND bucket_key=v_bucket;
-    END IF;
-
-    v_expires_at:=bursar.expiry_policy_at(
-        g.subject_id,g.catalog_revision_id,v_expiry_policy,now(),v_subscription
-    );
-
-    v_grant_amount := round(g.configured_credits * g.quantity, 6);
-
-    IF NOT bursar.is_credit_numeric(v_grant_amount)
-       OR v_grant_amount <= 0
-    THEN
-        RETURN QUERY
-        SELECT NULL::uuid,NULL::numeric,false,'invalid_grant_amount';
-        RETURN;
-    END IF;
-
-    SELECT * INTO v_result
-    FROM bursar.post_credit(
-        g.subject_id,
-        v_kind,
-        v_grant_amount,
-        'billing_grant',
-        p_idempotency_key,jsonb_build_object('grant_id',p_grant_id),
-        v_bucket,g.catalog_revision_id,v_expires_at,NULL
-    );
-
-    IF v_result.error_code IS NULL THEN
-        PERFORM set_config('bursar.mutation_context','internal',true);
-
-        UPDATE bursar.billing_credit_grants
-        SET ledger_entry_id=v_result.entry_id,
-            expiry_policy_snapshot=v_expiry_policy
-        WHERE id=g.id;
-
-        SELECT lot.id,lot.account_id,lot.granted
-        INTO v_new_lot,v_account,v_lot_amount
-        FROM bursar.credit_lots AS lot
-        WHERE lot.source_entry_id=v_result.entry_id
-        FOR UPDATE;
-
-        IF v_new_lot IS NOT NULL THEN
-            UPDATE bursar.credit_lots
-            SET source_type=CASE
-                    WHEN g.topup_id IS NOT NULL THEN 'topup'
-                    ELSE 'subscription_cycle'
-                END,
-                source_id=g.id,
-                expiry_policy_snapshot=v_expiry_policy
-            WHERE id=v_new_lot;
-
-            UPDATE bursar.credit_lot_sources AS source
-            SET source_type=CASE
-                    WHEN g.topup_id IS NOT NULL THEN 'topup'
-                    ELSE 'subscription_cycle'
-                END,
-                source_id=g.id
-            WHERE source.ledger_entry_id=v_result.entry_id;
-        END IF;
-
-        IF v_new_lot IS NOT NULL AND v_lot_behavior='merge_and_refresh' THEN
-            SELECT id INTO v_target_lot
-            FROM bursar.credit_lots
-            WHERE account_id=v_account
-              AND catalog_revision_id=g.catalog_revision_id
-              AND bucket_key=v_bucket
-              AND id<>v_new_lot
-              AND consumed<granted
-              AND (expires_at IS NULL OR expires_at>now())
-            ORDER BY created_at DESC,id DESC
-            LIMIT 1
-            FOR UPDATE;
-
-            IF v_target_lot IS NOT NULL THEN
-                DELETE FROM bursar.credit_lots WHERE id=v_new_lot;
-
-                UPDATE bursar.credit_lots
-                SET granted=granted+v_lot_amount,
-                    expires_at=v_expires_at,
-                    expiry_policy_snapshot=v_expiry_policy
-                WHERE id=v_target_lot;
-
-                INSERT INTO bursar.credit_lot_sources(
-                    lot_id,ledger_entry_id,amount,source_type,source_id
-                )
-                VALUES(
-                    v_target_lot,v_result.entry_id,v_lot_amount,
-                    'topup',g.id
-                );
-            END IF;
-        END IF;
-
-        IF g.subscription_id IS NOT NULL
-           AND v_cycle_renewal = 'replace_previous'
-        THEN
-            FOR v_prior_lot IN
-                SELECT
-                    lot.id,
-                    lot.granted - lot.consumed AS amount
-                FROM bursar.billing_credit_grants AS prior_grant
-                JOIN bursar.credit_lots AS lot
-                  ON lot.source_type = 'subscription_cycle'
-                 AND lot.source_id = prior_grant.id
-                WHERE prior_grant.subscription_id = g.subscription_id
-                  AND prior_grant.id <> g.id
-                  AND prior_grant.ledger_entry_id IS NOT NULL
-                  AND lot.consumed < lot.granted
-                ORDER BY lot.created_at, lot.id
-                FOR UPDATE OF lot
-            LOOP
-                PERFORM bursar.targeted_lot_debit(
-                    v_prior_lot.id,
-                    'revocation',
-                    v_prior_lot.amount,
-                    'cycle_replace:' || g.id::text
-                        || ':' || v_prior_lot.id::text
-                );
-            END LOOP;
-        END IF;
-    END IF;
-
-    RETURN QUERY
-    SELECT v_result.entry_id,v_result.balance_after,v_result.replayed,v_result.error_code;
-
-END $$;
-
--- Reverse a bounded amount of a prior billing grant with refund-scoped
--- idempotency, source-lot clawback, and explicit debt for consumed credits.
-CREATE FUNCTION bursar.post_billing_refund(
-    p_refund_id uuid,
-    p_grant_id uuid,
-    p_amount_minor bigint,
-    p_idempotency_key text
-)
-RETURNS TABLE (
-    ledger_entry_id uuid,
-    balance_after numeric,
-    replayed boolean,
-    error_code text
-)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE
-    r bursar.billing_refunds;
-
-    g bursar.billing_credit_grants;
-
-    a bursar.billing_refund_grants;
-
-    v_entry uuid;
-
-    v_balance numeric;
-
-    v_result record;
-
-BEGIN
-    IF p_refund_id IS NULL
-       OR p_grant_id IS NULL
-       OR NOT bursar.is_positive_safe_integer(p_amount_minor)
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-    THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'invalid_request';
-
-        RETURN;
-
-    END IF;
-
-    SELECT * INTO r FROM bursar.billing_refunds WHERE id=p_refund_id FOR UPDATE;
-
-    SELECT * INTO g FROM bursar.billing_credit_grants WHERE id=p_grant_id FOR UPDATE;
-
-    IF r.id IS NULL OR g.id IS NULL THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'missing_refund_or_grant';
-
-        RETURN;
-
-    END IF;
-
-    IF r.status <> 'succeeded' THEN
-        RETURN QUERY
-        SELECT NULL::uuid,NULL::numeric,false,'refund_not_succeeded';
-        RETURN;
-    END IF;
-
-    IF g.ledger_entry_id IS NULL THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'grant_not_posted';
-        RETURN;
-    END IF;
-
-    SELECT * INTO a
-    FROM bursar.billing_refund_grants
-    WHERE refund_id=p_refund_id AND grant_id=p_grant_id
-    FOR UPDATE;
-
-    IF FOUND THEN
-        IF a.amount_minor<>p_amount_minor THEN
-            RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'idempotency_conflict';
-
-            RETURN;
-
-        END IF;
-
-        IF a.ledger_entry_id IS NOT NULL THEN
-            RETURN QUERY
-            SELECT a.ledger_entry_id,e.balance_after::numeric,true,NULL::text
-            FROM bursar.credit_ledger_entries e
-            WHERE e.id=a.ledger_entry_id;
-
-            RETURN;
-
-        END IF;
-
-    ELSE
-        INSERT INTO bursar.billing_refund_grants(refund_id,grant_id,amount_minor)
-        VALUES (p_refund_id,p_grant_id,p_amount_minor)
-        RETURNING * INTO a;
-
-    END IF;
-
-    -- Persist zero-rounded allocations so subsequent partial refunds include
-    -- their money in the cumulative rounding calculation.
-    IF a.credit_amount = 0 THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'refund_credit_rounds_to_zero';
-        RETURN;
-    END IF;
-
-    -- Claw back the refunded grant's own remaining credits. If those credits
-    -- were already consumed, the remainder becomes explicit refund debt
-    -- instead of silently taking credits purchased by a different grant.
-    SELECT * INTO v_result FROM bursar.clawback_credit_source(
-        g.ledger_entry_id,
-        a.credit_amount,
-        p_idempotency_key,
-        jsonb_build_object(
-            'refund_id', p_refund_id,
-            'grant_id', p_grant_id,
-            'amount_minor', p_amount_minor
-        )
-    );
-
-    IF v_result.error_code IS NOT NULL THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,v_result.error_code;
-
-        RETURN;
-
-    END IF;
-
-    v_entry := v_result.entry_id;
-
-    UPDATE bursar.billing_refund_grants
-    SET ledger_entry_id=v_entry
-    WHERE refund_id=p_refund_id AND grant_id=p_grant_id;
-
-    SELECT e.balance_after INTO v_balance
-    FROM bursar.credit_ledger_entries e
-    WHERE e.id=v_entry;
-
-    RETURN QUERY SELECT v_entry,v_balance,false,NULL::text;
-
-EXCEPTION
-    WHEN unique_violation THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'idempotency_conflict';
-
-    WHEN check_violation OR foreign_key_violation THEN
-        RETURN QUERY SELECT NULL::uuid,NULL::numeric,false,'invalid_refund_allocation';
-
 END $$;

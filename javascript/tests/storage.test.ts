@@ -172,6 +172,61 @@ describe("OutboxWorker", () => {
 });
 
 describe("PostgresStorageRepository", () => {
+  it("reads the tenant outbox and preserves microseconds and bigint cursor IDs", async () => {
+    const dead = {
+      event_id: "9007199254740993",
+      tenant_id: TEST_TENANT_ID,
+      topic: "usage.charge_recorded",
+      aggregate_type: "credit_usage_charge",
+      aggregate_id: "charge",
+      payload_version: 1,
+      attempt_count: 1,
+      last_error: null,
+      created_at: "2026-07-29 00:00:00.123456+00",
+      updated_at: "2026-07-29 00:01:00+00",
+    };
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { pending_count: "0", processing_count: "0", delivered_count: "0", dead_letter_count: "2" },
+      ])
+      .mockResolvedValueOnce([dead, { ...dead, event_id: "9007199254740994" }])
+      .mockResolvedValueOnce([]);
+    const repository = new PostgresStorageRepository(query, TEST_TENANT_ID);
+    await expect(repository.stats()).resolves.toMatchObject({ deadLetterCount: 2 });
+    const { nextCursor } = await repository.listDeadLetters({ limit: 1 });
+    await repository.listDeadLetters({ limit: 1, cursor: nextCursor });
+
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(query.mock.calls[0]?.[0]).toContain("FROM bursar.outbox_stats");
+    expect(query.mock.calls[1]?.[0]).toContain("FROM bursar.event_outbox AS dead");
+    expect(query.mock.calls[1]?.[0]).toContain("AND status = 'dead_letter'");
+    expect(query.mock.calls[1]?.[0]).toContain("ORDER BY dead.created_at, dead.id");
+    for (const [sql] of query.mock.calls) {
+      expect(sql).toContain("WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))");
+    }
+    expect(query.mock.calls[0]?.[1]).toEqual([TEST_TENANT_ID]);
+    expect(query.mock.calls[1]?.[1]).toEqual([TEST_TENANT_ID, "-infinity", 0, 1]);
+    expect(query.mock.calls[2]?.[1]).toEqual([
+      TEST_TENANT_ID,
+      "2026-07-29T00:00:00.123456Z",
+      dead.event_id,
+      1,
+    ]);
+  });
+
+  it("rejects invalid dead-letter cursors before reading the outbox", async () => {
+    const query = vi.fn();
+    const repository = new PostgresStorageRepository(query, TEST_TENANT_ID);
+    for (const cursor of [
+      { createdAt: "infinity", eventId: "1" },
+      { createdAt: "2026-07-29T00:00:00Z", eventId: "9223372036854775808" },
+    ]) {
+      await expect(repository.listDeadLetters({ cursor })).rejects.toThrow();
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it("keeps the raw billing envelope text returned by PostgreSQL", async () => {
     const query = vi.fn().mockResolvedValue([
       {
@@ -541,6 +596,14 @@ describe("ClickHouseUsageStore", () => {
 });
 
 describe("BursarRuntime", () => {
+  function startupPool(query: PostgresPool["query"]): PostgresPool {
+    return {
+      query: vi.fn(),
+      connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
+      end: vi.fn(),
+    };
+  }
+
   it("fails closed when the provider environment is not explicit", async () => {
     const pool: PostgresPool = {
       query: vi.fn().mockResolvedValue({ rows: [] }),
@@ -604,12 +667,9 @@ describe("BursarRuntime", () => {
     expect(pool.end).not.toHaveBeenCalled();
   });
 
-  it("requires operator access for slug verification and local delivery", async () => {
+  it("requires operator access for local delivery", async () => {
     const pool: PostgresPool = { query: vi.fn(), connect: vi.fn(), end: vi.fn() };
     const base = { postgres: pool, tenantId: TEST_TENANT_ID, providerEnvironment: "test" as const };
-    await expect(createRuntime({ ...base, tenantSlug: "tenant" })).rejects.toThrow(
-      /verify tenantSlug/,
-    );
     await expect(createRuntime({ ...base, s3: { archive: vi.fn() } })).rejects.toThrow(
       /local outbox delivery/,
     );
@@ -766,55 +826,77 @@ describe("BursarRuntime", () => {
     ).rejects.toThrow("operatorPostgres connection string must not be empty");
   });
 
-  it("verifies and normalizes a configured tenant slug during startup", async () => {
+  it("verifies the normalized slug with the usage backend on the tenant connection alone", async () => {
     const query = vi.fn(async (sql: string) => ({
-      rows: sql.includes("resolve_active_tenant_for_trigger")
-        ? [{ tenant_id: TEST_TENANT_ID }]
-        : [],
+      rows: sql.includes("tenant_slug_matches") ? [{ matches: true }] : [],
     }));
-    const client = { query, release: vi.fn() };
-    const pool: PostgresPool = {
-      query: vi.fn().mockResolvedValue({ rows: [] }),
-      connect: vi.fn().mockResolvedValue(client),
-      end: vi.fn().mockResolvedValue(undefined),
-    };
-    const runtime = await createBursarRuntime({
+    const pool = startupPool(query);
+    const runtime = await createRuntime({
       postgres: pool,
       tenantId: TEST_TENANT_ID,
       tenantSlug: " Zonastery ",
+      providerEnvironment: "test",
     });
 
     await runtime.start({ loadCatalog: false });
 
+    expect(pool.connect).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith("SET LOCAL ROLE bursar_client");
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining("resolve_active_tenant_for_trigger"),
-      ["zonastery"],
+      expect.stringMatching(/check_usage_backend.*tenant_slug_matches/),
+      ["postgres", "zonastery"],
     );
     await runtime.close();
   });
 
-  it("fails startup when a tenant slug resolves to another tenant", async () => {
-    const query = vi.fn(async (sql: string) => ({
-      rows: sql.includes("resolve_active_tenant_for_trigger")
-        ? [{ tenant_id: "00000000-0000-0000-0000-000000000002" }]
-        : [],
-    }));
-    const pool: PostgresPool = {
-      query: vi.fn().mockResolvedValue({ rows: [] }),
-      connect: vi.fn().mockResolvedValue({ query, release: vi.fn() }),
-      end: vi.fn().mockResolvedValue(undefined),
-    };
-    const runtime = await createBursarRuntime({
-      postgres: pool,
+  it.each([false, null, "true"])("rejects a tenant slug check returning %j", async (matches) => {
+    const runtime = await createRuntime({
+      postgres: startupPool(async () => ({ rows: [{ matches }] })),
       tenantId: TEST_TENANT_ID,
       tenantSlug: "zonastery",
+      providerEnvironment: "test",
     });
+    const loadCatalog = vi.spyOn(runtime.bursar, "loadCatalog");
 
-    await expect(runtime.start({ loadCatalog: false })).rejects.toThrow(
-      "resolves to a different tenant ID",
-    );
+    await expect(runtime.start()).rejects.toThrow("resolves to a different tenant ID");
+    expect(loadCatalog).not.toHaveBeenCalled();
     await runtime.close();
   });
+
+  it.each([TEST_TENANT_ID, "00000000-0000-0000-0000-000000000002"])(
+    "also verifies the slug when the operator connection resolves it to %s",
+    async (operatorTenantId) => {
+      const query = vi.fn(async (sql: string) => ({
+        rows: sql.includes("tenant_slug_matches") ? [{ matches: true }] : [],
+      }));
+      const operatorQuery = vi.fn(async (sql: string) => ({
+        rows: sql.includes("resolve_active_tenant_for_trigger")
+          ? [{ tenant_id: operatorTenantId }]
+          : [],
+      }));
+      const runtime = await createBursarRuntime({
+        postgres: startupPool(query),
+        operatorPostgres: startupPool(operatorQuery),
+        tenantId: TEST_TENANT_ID,
+        tenantSlug: " Zonastery ",
+      });
+
+      const start = runtime.start({ loadCatalog: false });
+      if (operatorTenantId === TEST_TENANT_ID) await start;
+      else await expect(start).rejects.toThrow("different tenant ID on the operator connection");
+
+      expect(query).toHaveBeenCalledWith(expect.stringContaining("tenant_slug_matches"), [
+        "postgres",
+        "zonastery",
+      ]);
+      expect(operatorQuery).toHaveBeenCalledWith("SET LOCAL ROLE bursar_operator");
+      expect(operatorQuery).toHaveBeenCalledWith(
+        expect.stringContaining("resolve_active_tenant_for_trigger"),
+        ["zonastery"],
+      );
+      await runtime.close();
+    },
+  );
 
   it("guards against reuse after close and double start", async () => {
     const pool: PostgresPool = {

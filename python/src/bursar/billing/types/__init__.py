@@ -201,7 +201,7 @@ class BillingInvoicePage(BaseModel):
 
 
 class BillingCreditPostingResult(BaseModel):
-    """Result of posting a billing grant or refund to the credit ledger."""
+    """Result of posting a billing grant to the credit ledger."""
 
     model_config = ConfigDict(extra="forbid")
 

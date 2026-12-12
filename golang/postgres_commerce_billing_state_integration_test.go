@@ -272,36 +272,35 @@ func TestPostgresCommerceAndBillingStateSurface(t *testing.T) {
 		t.Fatalf("payment = %+v, error = %v", payment, err)
 	}
 
-	grantID, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{PaymentID: paymentID, TopupID: topup.TopupID, Credits: topup.CreditsPerUnit, Quantity: 1})
-	if err != nil || grantID == "" {
-		t.Fatalf("create billing grant = %q, error = %v", grantID, err)
-	}
-	posting, err := store.GrantBillingCredit(ctx, grantID, "go-commerce-grant-"+uuid.NewString())
-	if err != nil || posting.LedgerEntryID == "" || posting.ErrorCode != "" {
+	grant := BillingCreditGrantCreate{PaymentID: paymentID, TopupID: topup.TopupID, Credits: topup.CreditsPerUnit, Quantity: 1}
+	posting, err := store.GrantBillingCredit(ctx, grant)
+	if err != nil || posting.LedgerEntryID == "" || posting.ErrorCode != "" || posting.Replayed {
 		t.Fatalf("grant billing credit = %+v, error = %v", posting, err)
 	}
-	grantReplay, err := store.GrantBillingCredit(ctx, grantID, "go-commerce-grant-replay-"+uuid.NewString())
+	grantReplay, err := store.GrantBillingCredit(ctx, grant)
 	if err != nil || grantReplay.LedgerEntryID != posting.LedgerEntryID || !grantReplay.Replayed {
 		t.Fatalf("grant replay = %+v, first = %+v, error = %v", grantReplay, posting, err)
 	}
-	if gotGrant, err := store.GetBillingCreditGrantByPayment(ctx, paymentID); err != nil || gotGrant != grantID {
-		t.Fatalf("grant lookup = %q, error = %v", gotGrant, err)
-	}
 
-	refundID, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{
+	refund := BillingRefundUpsert{
 		Provider: "alpha", ProviderRefundID: "refund-" + uuid.NewString(), ProviderPaymentID: providerPaymentID,
 		AccountID: accountID, AmountMinor: 100, Currency: "USD", Status: "succeeded", Reason: "requested", ProviderUpdatedAt: now,
-	})
-	if err != nil || refundID == "" {
-		t.Fatalf("upsert refund = %q, error = %v", refundID, err)
 	}
-	refundPosting, err := store.PostBillingRefund(ctx, refundID, grantID, 100, "go-commerce-refund-"+uuid.NewString())
-	if err != nil || refundPosting.LedgerEntryID == "" || refundPosting.ErrorCode != "" {
-		t.Fatalf("post refund = %+v, error = %v", refundPosting, err)
-	}
-	refundReplay, err := store.PostBillingRefund(ctx, refundID, grantID, 100, "go-commerce-refund-replay-"+uuid.NewString())
-	if err != nil || refundReplay.LedgerEntryID != refundPosting.LedgerEntryID || !refundReplay.Replayed {
-		t.Fatalf("refund replay = %+v, first = %+v, error = %v", refundReplay, refundPosting, err)
+	var firstBalance string
+	for attempt := 0; attempt < 2; attempt++ {
+		action, err := store.UpsertBillingRefundState(ctx, refund)
+		if err != nil || action != "refund_clawback" {
+			t.Fatalf("refund action = %q, error = %v", action, err)
+		}
+		after, err := store.GetBalance(ctx, accountID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 {
+			firstBalance = after.Balance.String()
+		} else if after.Balance.String() != firstBalance {
+			t.Fatalf("refund replay changed balance from %s to %s", firstBalance, after.Balance.String())
+		}
 	}
 
 	if err := store.UpsertBillingDisputeState(ctx, BillingDisputeUpsert{

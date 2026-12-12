@@ -8,6 +8,7 @@ from uuid import UUID
 
 import pytest
 
+from bursar.errors import ConfigError
 from bursar.storage.diagnostics import (
     CatalogRevisionSnapshot,
     OutboxStatusSnapshot,
@@ -374,13 +375,14 @@ def test_tenant_only_runtime_checks_tenant_pool_and_reports_operator_unsupported
     pool.closeall.assert_not_called()
 
 
-def test_tenant_only_runtime_rejects_local_operator_features() -> None:
-    with pytest.raises(ValueError, match="operator_postgres"):
-        create_bursar_runtime(
-            BursarRuntimeOptions(
-                postgres=_Pool(), tenant_id=TENANT_ID, provider_environment="test", tenant_slug="tenant"
-            )
-        )
+def test_tenant_only_runtime_rejects_missing_slug_check_result() -> None:
+    runtime = create_bursar_runtime(
+        BursarRuntimeOptions(postgres=_Pool(), tenant_id=TENANT_ID, provider_environment="test", tenant_slug="tenant")
+    )
+    with pytest.raises(ConfigError, match="tenant slug"):
+        runtime.start(BursarRuntimeStartOptions(load_catalog=False))
+    assert not runtime.health().started
+    runtime.close()
 
 
 def test_tenant_only_external_archive_requires_outbox_disabled() -> None:

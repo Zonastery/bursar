@@ -1,8 +1,8 @@
 -- Migration: 024_query_rpc.sql
 -- Purpose: Define tenant-scoped credit, billing, catalog, plan, quota, and report reads.
 -- Depends on: All credit, billing, catalog, plan, allowance, quota, and checkout tables.
--- Security: SECURITY DEFINER read contracts require tenant context and bind provider
---   lookups to the configured environment; subject reads remain owner-key scoped.
+-- Security: Tenant reads use caller privileges and forced RLS. Keep payloads,
+--   checkout sessions and provider proof resolution behind narrow entry points.
 --
 -- Contents
 --   1. Credit balances, entitlements, and usage reports
@@ -30,17 +30,15 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH active_buckets AS (
         SELECT
             bucket.bucket_key,
-            bucket.label,
             bucket.priority,
-            bucket.expires
+            bucket.expiry_policy->>'type' <> 'never' AS expires
         FROM bursar.catalog_buckets AS bucket
-        JOIN bursar.catalog_revisions AS revision
+        JOIN bursar.catalog_history AS revision
           ON revision.id = bucket.catalog_revision_id
          AND revision.status = 'active'
     ),
@@ -64,11 +62,7 @@ AS $$
     )
     SELECT
         all_keys.bucket_key,
-        COALESCE(
-            active_buckets.label,
-            historical_bucket.label,
-            initcap(replace(all_keys.bucket_key, '_', ' '))
-        ),
+        initcap(replace(all_keys.bucket_key, '_', ' ')),
         COALESCE(
             active_buckets.priority,
             historical_bucket.priority,
@@ -85,11 +79,10 @@ AS $$
     LEFT JOIN balances USING (bucket_key)
     LEFT JOIN LATERAL (
         SELECT
-            bucket.label,
             bucket.priority,
-            bucket.expires
+            bucket.expiry_policy->>'type' <> 'never' AS expires
         FROM bursar.catalog_buckets AS bucket
-        JOIN bursar.catalog_revisions AS revision
+        JOIN bursar.catalog_history AS revision
           ON revision.id = bucket.catalog_revision_id
         WHERE bucket.bucket_key = all_keys.bucket_key
         ORDER BY revision.revision_no DESC
@@ -116,7 +109,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH assigned AS (
@@ -144,7 +136,7 @@ AS $$
             assigned.plan_key
         FROM (
             SELECT id
-            FROM bursar.catalog_revisions
+            FROM bursar.catalog_history
             WHERE status = 'active'
         ) AS active_revision
         FULL JOIN assigned ON true
@@ -168,7 +160,7 @@ AS $$
      AND plan_feature.plan_key = context.plan_key
      AND plan_feature.feature_key = feature.feature_key
     WHERE p_subject_id IS NOT NULL
-      AND bursar.is_finite_timestamptz(p_at)
+      AND pg_catalog.isfinite(p_at) IS TRUE
     ORDER BY feature.feature_key
 $$;
 
@@ -180,11 +172,8 @@ CREATE FUNCTION bursar.usage_analytics_slice(
 RETURNS TABLE (
     usage_day date,
     account_id uuid,
-    operation text,
     model text,
-    region text,
     charged numeric,
-    allowance_covered numeric,
     charge_count bigint
 )
 LANGUAGE plpgsql
@@ -212,19 +201,16 @@ BEGIN
                 date_trunc('day', p_end AT TIME ZONE 'UTC')
                 AT TIME ZONE 'UTC'
             ) AS full_end
-        WHERE bursar.is_finite_timestamptz(p_start)
-          AND bursar.is_finite_timestamptz(p_end)
+        WHERE pg_catalog.isfinite(p_start) IS TRUE
+          AND pg_catalog.isfinite(p_end) IS TRUE
           AND p_end > p_start
     ),
     complete_days AS (
         SELECT
             rollup.usage_day,
             rollup.account_id,
-            rollup.operation,
             NULLIF(rollup.model_key, '') AS model,
-            NULLIF(rollup.region_key, '') AS region,
             sum(rollup.charged) AS charged,
-            sum(rollup.allowance_covered) AS allowance_covered,
             sum(rollup.charge_count)::bigint AS charge_count
         FROM bursar.usage_daily_rollups AS rollup
         CROSS JOIN bounds
@@ -236,39 +222,36 @@ BEGIN
         GROUP BY
             rollup.usage_day,
             rollup.account_id,
-            rollup.operation,
-            rollup.model_key,
-            rollup.region_key
+            rollup.model_key
+    ),
+    -- Keep the time range on the charge index bounded to the partial days.
+    -- When no full UTC day fits, read the original interval exactly once.
+    edges AS (
+        SELECT p_start AS starts_at, least(p_end, full_start) AS ends_at
+        FROM bounds WHERE p_start < full_start
+        UNION ALL
+        SELECT full_end, p_end
+        FROM bounds WHERE full_start <= full_end AND full_end < p_end
     ),
     edge_rows AS (
         SELECT
             (charge.event_at AT TIME ZONE 'UTC')::date AS usage_day,
             charge.account_id,
-            charge.operation,
             payload.model,
-            payload.region,
             sum(charge.charged) AS charged,
-            sum(charge.allowance_covered) AS allowance_covered,
             count(*) AS charge_count
-        FROM bursar.credit_usage_charges AS charge
+        FROM edges
+        JOIN bursar.credit_usage_charges AS charge
+          ON charge.event_at >= edges.starts_at
+         AND charge.event_at < edges.ends_at
+         AND charge.billing_disposition = 'billable'
         LEFT JOIN bursar.usage_charge_payloads AS payload
           ON payload.charge_id = charge.id
          AND payload.event_at = charge.event_at
-        CROSS JOIN bounds
-        WHERE charge.event_at >= p_start
-          AND charge.event_at < p_end
-          AND charge.billing_disposition = 'billable'
-          AND (
-              bounds.full_start >= bounds.full_end
-              OR charge.event_at < bounds.full_start
-              OR charge.event_at >= bounds.full_end
-          )
         GROUP BY
             (charge.event_at AT TIME ZONE 'UTC')::date,
             charge.account_id,
-            charge.operation,
-            payload.model,
-            payload.region
+            payload.model
     )
     SELECT * FROM complete_days
     UNION ALL
@@ -302,7 +285,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -352,18 +334,18 @@ AS $$
       AND (p_to_at IS NULL OR entry.created_at < p_to_at)
       AND (
           p_from_at IS NULL
-          OR bursar.is_finite_timestamptz(p_from_at)
+          OR pg_catalog.isfinite(p_from_at) IS TRUE
       )
       AND (
           p_to_at IS NULL
-          OR bursar.is_finite_timestamptz(p_to_at)
+          OR pg_catalog.isfinite(p_to_at) IS TRUE
       )
       AND (p_from_at IS NULL OR p_to_at IS NULL OR p_from_at < p_to_at)
       AND (
           (p_after_created_at IS NULL AND p_after_id IS NULL)
           OR (
               p_after_created_at IS NOT NULL AND p_after_id IS NOT NULL
-              AND bursar.is_finite_timestamptz(p_after_created_at)
+              AND pg_catalog.isfinite(p_after_created_at) IS TRUE
               AND (entry.created_at,entry.id)
                     < (p_after_created_at,p_after_id)
           )
@@ -391,7 +373,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -480,11 +461,11 @@ BEGIN
       AND (p_to_at IS NULL OR charge.event_at < p_to_at)
       AND (
           p_from_at IS NULL
-          OR bursar.is_finite_timestamptz(p_from_at)
+          OR pg_catalog.isfinite(p_from_at) IS TRUE
       )
       AND (
           p_to_at IS NULL
-          OR bursar.is_finite_timestamptz(p_to_at)
+          OR pg_catalog.isfinite(p_to_at) IS TRUE
       )
       AND (p_from_at IS NULL OR p_to_at IS NULL OR p_from_at < p_to_at)
       AND (p_include_record_only OR charge.billing_disposition = 'billable')
@@ -492,7 +473,7 @@ BEGIN
           (p_after_event_at IS NULL AND p_after_id IS NULL)
           OR (
               p_after_event_at IS NOT NULL AND p_after_id IS NOT NULL
-              AND bursar.is_finite_timestamptz(p_after_event_at)
+              AND pg_catalog.isfinite(p_after_event_at) IS TRUE
               AND (charge.event_at, charge.id)
                     < (p_after_event_at, p_after_id)
           )
@@ -506,10 +487,10 @@ $$;
 CREATE FUNCTION bursar.spend_by_user(
     p_start timestamptz,
     p_end timestamptz,
-    p_limit integer
+    p_limit integer DEFAULT NULL
 )
 RETURNS TABLE (subject_id uuid, total_spend numeric, charge_count bigint)
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE plpgsql STABLE SET search_path TO '' AS $$
 BEGIN
     IF p_limit IS NOT NULL AND (p_limit < 1 OR p_limit > 10000) THEN
         RAISE EXCEPTION 'limit must be between 1 and 10000' USING ERRCODE = '22023';
@@ -524,13 +505,6 @@ BEGIN
 END
 $$;
 
--- Preserve the unbounded two-argument RPC used by existing clients.
-CREATE FUNCTION bursar.spend_by_user(p_start timestamptz, p_end timestamptz)
-RETURNS TABLE (subject_id uuid, total_spend numeric, charge_count bigint)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
-    SELECT * FROM bursar.spend_by_user(p_start, p_end, NULL::integer)
-$$;
-
 -- Aggregate charged usage by model for the current tenant and half-open interval.
 CREATE FUNCTION bursar.spend_by_model(
     p_start timestamptz,
@@ -541,7 +515,7 @@ RETURNS TABLE (
     total_spend numeric,
     charge_count bigint
 )
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT
         COALESCE(model, 'unknown'),
         sum(charged),
@@ -561,7 +535,7 @@ RETURNS TABLE (
     total_spend numeric,
     charge_count bigint
 )
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT usage_day, sum(charged), sum(charge_count)::bigint
     FROM bursar.usage_analytics_slice(p_start, p_end)
     GROUP BY usage_day
@@ -582,7 +556,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH usage AS (
@@ -629,8 +602,8 @@ AS $$
         (SELECT model FROM model_rank),
         (SELECT subject_id FROM user_rank)
     FROM totals
-    WHERE bursar.is_finite_timestamptz(p_start)
-      AND bursar.is_finite_timestamptz(p_end)
+    WHERE pg_catalog.isfinite(p_start) IS TRUE
+      AND pg_catalog.isfinite(p_end) IS TRUE
       AND p_end > p_start
 $$;
 
@@ -638,70 +611,51 @@ $$;
 -- 2. Billing and catalog lookups
 -- ---------------------------------------------------------------------------
 
--- List a subject's billing customer identities, optionally narrowed to one provider.
+-- Two disjoint lookup paths let PostgreSQL use the subject and provider
+-- indexes independently, including with a cached generic plan. Mixed or
+-- incomplete identities return no rows. Keep customer metadata private.
 CREATE FUNCTION bursar.get_billing_customer(
     p_subject_id uuid,
-    p_provider text DEFAULT NULL
+    p_provider text DEFAULT NULL,
+    p_provider_customer_id text DEFAULT NULL
 )
-RETURNS SETOF bursar.billing_customers
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
-    FROM bursar.billing_customers
-    WHERE subject_id=p_subject_id
-    AND (
-        p_provider IS NULL
-        OR (
-            bursar.is_nonempty_bounded_text(p_provider, 100)
-            AND provider=p_provider
-        )
-    )
- AND provider_environment=bursar.current_provider_environment()
- ORDER BY provider
+RETURNS TABLE (subject_id uuid, provider text, provider_customer_id text, email text)
+LANGUAGE sql STABLE SET search_path TO '' AS $$
+    SELECT c.subject_id, c.provider, c.provider_customer_id, c.email
+    FROM bursar.billing_customers AS c
+    WHERE c.subject_id = p_subject_id AND p_provider_customer_id IS NULL
+      AND (p_provider IS NULL OR (bursar.is_nonempty_bounded_text(p_provider, 100) AND c.provider = p_provider))
+    UNION ALL
+    SELECT c.subject_id, c.provider, c.provider_customer_id, c.email
+    FROM bursar.billing_customers AS c
+    WHERE p_subject_id IS NULL AND c.provider = p_provider
+      AND bursar.is_nonempty_bounded_text(p_provider, 100)
+      AND bursar.is_nonempty_bounded_text(p_provider_customer_id, 255)
+      AND c.provider_customer_id = p_provider_customer_id
+    ORDER BY provider
 $$;
 
--- Resolve one provider customer inside the current tenant and provider environment.
-CREATE FUNCTION bursar.get_billing_customer_by_provider(
-    p_provider text,
-    p_provider_customer_id text
-)
-RETURNS SETOF bursar.billing_customers
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
-    FROM bursar.billing_customers
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-    AND bursar.is_nonempty_bounded_text(p_provider_customer_id, 255)
-    AND provider=p_provider
- AND provider_environment=bursar.current_provider_environment()
- AND provider_customer_id=p_provider_customer_id
-$$;
-
--- Resolve one environment-scoped provider subscription for the current tenant.
-CREATE FUNCTION bursar.get_billing_subscription_by_provider(
-    p_provider text,
-    p_provider_subscription_id text
-)
-RETURNS SETOF bursar.billing_subscriptions
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
-    FROM bursar.billing_subscriptions
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-    AND bursar.is_nonempty_bounded_text(p_provider_subscription_id, 255)
-    AND provider=p_provider
- AND provider_environment=bursar.current_provider_environment()
- AND provider_subscription_id=p_provider_subscription_id
-$$;
-
--- List all provider subscriptions owned by one tenant-scoped subject.
+-- Select a subject's subscriptions or one exact provider subscription.
 CREATE FUNCTION bursar.list_billing_subscriptions(
-    p_subject_id uuid
+    p_subject_id uuid,
+    p_provider text DEFAULT NULL,
+    p_provider_subscription_id text DEFAULT NULL
 )
-RETURNS SETOF bursar.billing_subscriptions
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
- FROM bursar.billing_subscriptions
- WHERE subject_id=p_subject_id
- AND provider_environment=bursar.current_provider_environment()
- ORDER BY created_at,id
+RETURNS SETOF bursar.subscription_details
+LANGUAGE sql STABLE SET search_path TO '' AS $$
+    (
+        SELECT s.*
+        FROM bursar.subscription_details AS s
+        WHERE s.subject_id = p_subject_id AND p_provider IS NULL AND p_provider_subscription_id IS NULL
+        ORDER BY s.created_at, s.id
+    )
+    UNION ALL
+    SELECT s.*
+    FROM bursar.subscription_details AS s
+    WHERE p_subject_id IS NULL AND s.provider = p_provider
+      AND bursar.is_nonempty_bounded_text(p_provider, 100)
+      AND bursar.is_nonempty_bounded_text(p_provider_subscription_id, 255)
+      AND s.provider_subscription_id = p_provider_subscription_id
 $$;
 
 -- Resolve one environment-scoped provider payment for the current tenant.
@@ -709,26 +663,19 @@ CREATE FUNCTION bursar.get_billing_payment_by_provider(
     p_provider text,
     p_provider_payment_id text
 )
-RETURNS SETOF bursar.billing_payments
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
-    FROM bursar.billing_payments
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-    AND bursar.is_nonempty_bounded_text(p_provider_payment_id, 255)
-    AND provider=p_provider
- AND provider_environment=bursar.current_provider_environment()
- AND provider_payment_id=p_provider_payment_id
-$$;
-
--- Read the billing preferences for one tenant-owned subject.
-CREATE FUNCTION bursar.get_billing_preferences(
-    p_subject_id uuid
+RETURNS TABLE (
+    id uuid, subject_id uuid, provider text, provider_payment_id text, provider_invoice_id text,
+    amount_minor bigint, tax_minor bigint, currency text, purpose text, status bursar.billing_payment_status,
+    provider_updated_at timestamptz, metadata jsonb
 )
-RETURNS SETOF bursar.billing_preferences
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
- FROM bursar.billing_preferences
- WHERE subject_id=p_subject_id
+LANGUAGE sql STABLE SET search_path TO '' AS $$
+    SELECT payment.id, payment.subject_id, payment.provider, payment.provider_payment_id, payment.provider_invoice_id,
+           payment.amount_minor, payment.tax_minor, payment.currency, payment.purpose, payment.status,
+           payment.provider_updated_at, payment.metadata
+    FROM bursar.billing_payments AS payment
+    WHERE payment.provider = p_provider AND payment.provider_payment_id = p_provider_payment_id
+      AND bursar.is_nonempty_bounded_text(p_provider, 100)
+      AND bursar.is_nonempty_bounded_text(p_provider_payment_id, 255)
 $$;
 
 -- Read the subject's recharge profile in the configured provider environment.
@@ -739,7 +686,7 @@ RETURNS TABLE (
     max_charges_per_window integer, window_unit text, window_count integer,
     window_anchor text, window_timezone text, updated_at timestamptz
 )
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
  SELECT profile.subject_id, profile.enabled, profile.armed, profile.state,
         profile.provider, profile.topup_id, topup.topup_key, profile.quantity,
         profile.threshold, policy.max_purchases, policy.period_unit,
@@ -754,18 +701,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
   AND topup.catalog_revision_id = profile.catalog_revision_id
   AND topup.tenant_id = profile.tenant_id
  WHERE profile.subject_id = p_subject_id
-   AND profile.provider_environment = bursar.current_provider_environment()
-$$;
-
--- Read one tenant-owned recharge attempt by internal identity.
-CREATE FUNCTION bursar.get_auto_recharge_attempt(
-    p_attempt_id uuid
-)
-RETURNS SETOF bursar.billing_auto_recharge_attempts
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT *
- FROM bursar.billing_auto_recharge_attempts
- WHERE id=p_attempt_id
 $$;
 
 -- Resolve an active offer through one environment-specific provider reference.
@@ -776,7 +711,11 @@ CREATE FUNCTION bursar.resolve_catalog_offer(
     p_account_id uuid DEFAULT NULL,
     p_intent_id uuid DEFAULT NULL
 )
-RETURNS SETOF bursar.catalog_offers
+RETURNS TABLE (
+    id uuid, catalog_revision_id uuid, offer_key text, plan_id uuid, plan_key text,
+    billing_unit text, billing_count integer, cycle_grant_amount numeric,
+    cycle_grant_bucket_key text, cycle_grant_renewal text
+)
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE v_revision uuid; v_key text;
 BEGIN
@@ -791,11 +730,15 @@ BEGIN
    END IF;
  END IF;
  RETURN QUERY
- SELECT o.*
+ SELECT o.id, o.catalog_revision_id, o.offer_key, plan.id, o.plan_key,
+        o.billing_unit, o.billing_count, o.cycle_grant_amount::numeric,
+        o.cycle_grant_bucket_key, o.cycle_grant_renewal
  FROM bursar.catalog_provider_refs r
  JOIN bursar.catalog_revisions cr ON cr.id = r.catalog_revision_id
  JOIN bursar.catalog_offers o ON o.catalog_revision_id = r.catalog_revision_id
    AND o.offer_key = r.object_key
+ JOIN bursar.catalog_plans AS plan
+   ON plan.catalog_revision_id = o.catalog_revision_id AND plan.plan_key = o.plan_key
  WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
    AND bursar.is_nonempty_bounded_text(p_lookup_type, 64)
    AND bursar.is_nonempty_bounded_text(p_lookup_value, 255)
@@ -804,56 +747,34 @@ BEGIN
    AND r.lookup_type = p_lookup_type AND r.lookup_value = p_lookup_value
    AND r.object_type = 'offer'
    AND CASE WHEN p_intent_id IS NULL THEN cr.status = 'active'
-     ELSE o.catalog_revision_id = v_revision AND o.offer_key = v_key END
- ORDER BY cr.revision_no DESC LIMIT 1;
+     ELSE o.catalog_revision_id = v_revision AND o.offer_key = v_key END;
  IF NOT FOUND AND p_intent_id IS NOT NULL THEN
    RAISE EXCEPTION 'checkout offer reference mismatch' USING ERRCODE = '22023';
  END IF;
 END $$;
 
--- Resolve an active top-up through one environment-specific provider reference.
+-- For a price lookup, use the active catalog. For a payment, first pin the
+-- terms to any verified checkout, attempt or previous observation.
 CREATE FUNCTION bursar.resolve_catalog_topup(
-    p_provider text,
-    p_lookup_type text,
-    p_lookup_value text
-)
-RETURNS SETOF bursar.catalog_topups
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT t.*
- FROM bursar.catalog_provider_refs r
- JOIN bursar.catalog_revisions cr
- ON cr.id=r.catalog_revision_id
- JOIN bursar.catalog_topups t
- ON t.catalog_revision_id=r.catalog_revision_id
- AND t.topup_key=r.object_key
- WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
- AND bursar.is_nonempty_bounded_text(p_lookup_type, 64)
- AND bursar.is_nonempty_bounded_text(p_lookup_value, 255)
- AND r.provider=p_provider
- AND cr.status='active'
- AND r.provider_environment=bursar.current_provider_environment()
- AND r.lookup_type=p_lookup_type
- AND r.lookup_value=p_lookup_value
- AND r.object_type='topup'
- ORDER BY cr.revision_no DESC
- LIMIT 1
-$$;
-
--- Resolve immutable purchase terms from an existing payment or checkout;
--- provider-only first observations use the current catalog.
-CREATE FUNCTION bursar.resolve_purchase_catalog_topup(
-    p_subject_id uuid, p_provider text, p_payment_id text,
-    p_lookup_type text, p_lookup_value text, p_intent_id uuid DEFAULT NULL,
-    p_attempt_id uuid DEFAULT NULL,
+    p_provider text, p_lookup_type text, p_lookup_value text,
+    p_subject_id uuid DEFAULT NULL, p_payment_id text DEFAULT NULL,
+    p_intent_id uuid DEFAULT NULL, p_attempt_id uuid DEFAULT NULL,
     p_billing_event_id uuid DEFAULT NULL
 ) RETURNS SETOF bursar.catalog_topups
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE v_topup uuid; v_intent_revision uuid; v_intent_key text; v_attempt_topup uuid;
 BEGIN
- SELECT payment.topup_id INTO v_topup FROM bursar.billing_payments AS payment
- WHERE payment.subject_id = p_subject_id AND payment.provider = p_provider
-   AND payment.provider_payment_id = p_payment_id
-   AND payment.provider_environment = bursar.current_provider_environment();
+ IF NOT bursar.is_nonempty_bounded_text(p_provider, 100)
+    OR NOT bursar.is_nonempty_bounded_text(p_lookup_type, 64)
+    OR NOT bursar.is_nonempty_bounded_text(p_lookup_value, 255) THEN
+   RETURN;
+ END IF;
+ IF p_payment_id IS NOT NULL THEN
+   SELECT payment.topup_id INTO v_topup FROM bursar.billing_payments AS payment
+   WHERE payment.subject_id = p_subject_id AND payment.provider = p_provider
+     AND payment.provider_payment_id = p_payment_id
+     AND payment.provider_environment = bursar.current_provider_environment();
+ END IF;
  IF p_attempt_id IS NOT NULL THEN
    SELECT attempt.topup_id INTO v_attempt_topup
    FROM bursar.billing_auto_recharge_attempts AS attempt
@@ -900,197 +821,17 @@ BEGIN
   AND ref.provider = p_provider
   AND ref.provider_environment = bursar.current_provider_environment()
  WHERE ref.lookup_type = p_lookup_type AND ref.lookup_value = p_lookup_value
-   AND CASE WHEN v_topup IS NOT NULL THEN topup.id = v_topup
-            WHEN p_intent_id IS NOT NULL THEN topup.catalog_revision_id = v_intent_revision
-              AND topup.topup_key = v_intent_key
-            ELSE revision.status = 'active' END
+   AND (v_topup IS NULL OR topup.id = v_topup)
+   AND (v_topup IS NOT NULL OR p_intent_id IS NOT NULL OR revision.status = 'active')
    AND (p_intent_id IS NULL OR (topup.catalog_revision_id = v_intent_revision
             AND topup.topup_key = v_intent_key));
  IF NOT FOUND AND (v_topup IS NOT NULL OR p_intent_id IS NOT NULL OR p_attempt_id IS NOT NULL)
  THEN RAISE EXCEPTION 'purchase top-up reference mismatch' USING ERRCODE='22023'; END IF;
 END $$;
 
--- Resolve the plan behind an active environment-specific provider offer reference.
-CREATE FUNCTION bursar.resolve_catalog_plan(
-    p_provider text,
-    p_lookup_type text,
-    p_lookup_value text
-)
-RETURNS bursar.catalog_plans
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT plan.*
-    FROM bursar.catalog_provider_refs AS provider_ref
-    JOIN bursar.catalog_revisions AS revision
-      ON revision.id = provider_ref.catalog_revision_id
-    JOIN bursar.catalog_offers AS offer
-      ON offer.catalog_revision_id = provider_ref.catalog_revision_id
-     AND offer.offer_key = provider_ref.object_key
-    JOIN bursar.catalog_plans AS plan
-      ON plan.catalog_revision_id = offer.catalog_revision_id
-     AND plan.plan_key = offer.plan_key
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-      AND bursar.is_nonempty_bounded_text(p_lookup_type, 64)
-      AND bursar.is_nonempty_bounded_text(p_lookup_value, 255)
-      AND provider_ref.provider = p_provider
-      AND revision.status = 'active'
-      AND provider_ref.provider_environment =
-          bursar.current_provider_environment()
-      AND provider_ref.lookup_type = p_lookup_type
-      AND provider_ref.lookup_value = p_lookup_value
-      AND provider_ref.object_type = 'offer'
-    ORDER BY revision.revision_no DESC
-    LIMIT 1
-$$;
-
 -- ---------------------------------------------------------------------------
 -- 3. Credit operation and lease detail
 -- ---------------------------------------------------------------------------
-
--- Return one subject's account balance, lot state, and active reservation totals.
-CREATE FUNCTION bursar.get_credit_state(
-    p_subject_id uuid
-)
-RETURNS TABLE (
-    balance numeric,
-    reserved numeric,
-    available numeric,
-    lifetime_purchased numeric
-)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    WITH account AS (
-        SELECT id, balance, lifetime_purchased
-        FROM bursar.credit_accounts
-        WHERE subject_id = p_subject_id
-          AND account_kind = 'personal'
-    ),
-    expired AS (
-        SELECT COALESCE(sum(lot.granted - lot.consumed), 0) AS amount
-        FROM account
-        JOIN bursar.credit_lots AS lot ON lot.account_id = account.id
-        WHERE lot.consumed < lot.granted
-          AND lot.expires_at <= now()
-    ),
-    holds AS (
-        SELECT COALESCE(
-            sum(lease.reserved_amount - lease.reserved_allowance),
-            0
-        ) AS amount
-        FROM account
-        JOIN bursar.credit_leases AS lease ON lease.account_id = account.id
-        WHERE lease.status = 'active'
-          AND lease.expires_at > now()
-    )
-    SELECT
-        account.balance - expired.amount,
-        holds.amount,
-        account.balance - expired.amount - holds.amount,
-        account.lifetime_purchased::numeric
-    FROM account
-    CROSS JOIN expired
-    CROSS JOIN holds
-$$;
-
--- Resolve the latest matching usage charge by ledger ID or key; an unmatched
--- lookup returns the account's current balance with empty allocation context.
-CREATE FUNCTION bursar.get_credit_operation_details(
-    p_subject_id uuid,
-    p_ledger_entry_id uuid DEFAULT NULL,
-    p_idempotency_key text DEFAULT NULL
-)
-RETURNS TABLE (
-    balance_after numeric,
-    allowance_covered numeric,
-    bucket_breakdown jsonb
-)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    WITH account AS (
-        SELECT id, balance
-        FROM bursar.credit_accounts
-        WHERE subject_id = p_subject_id
-          AND account_kind = 'personal'
-    ),
-    charge AS (
-        SELECT
-            usage_charge.ledger_entry_id,
-            usage_charge.allowance_covered
-        FROM bursar.credit_usage_charges AS usage_charge
-        JOIN account ON account.id = usage_charge.account_id
-        WHERE (
-            p_ledger_entry_id IS NOT NULL
-            AND usage_charge.ledger_entry_id = p_ledger_entry_id
-        ) OR (
-            bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
-            AND usage_charge.idempotency_key = p_idempotency_key
-        )
-        ORDER BY usage_charge.created_at DESC, usage_charge.id DESC
-        LIMIT 1
-    ),
-    allocation AS (
-        SELECT
-            bucket.account_id,
-            jsonb_object_agg(
-                bucket.bucket_key,
-                bucket.amount::text
-                ORDER BY bucket.bucket_key
-            ) AS bucket_breakdown
-        FROM (
-            SELECT
-                lot.account_id,
-                lot.bucket_key,
-                sum(lot_allocation.amount) AS amount
-            FROM bursar.credit_lot_allocations AS lot_allocation
-            JOIN charge
-              ON charge.ledger_entry_id = lot_allocation.debit_entry_id
-            JOIN bursar.credit_lots AS lot
-              ON lot.id = lot_allocation.lot_id
-            GROUP BY lot.account_id, lot.bucket_key
-        ) AS bucket
-        GROUP BY bucket.account_id
-    )
-    SELECT
-        COALESCE(entry.balance_after, account.balance),
-        COALESCE(charge.allowance_covered, 0),
-        COALESCE(allocation.bucket_breakdown, '{}'::jsonb)
-    FROM account
-    LEFT JOIN charge ON true
-    LEFT JOIN bursar.credit_ledger_entries AS entry
-      ON entry.id = charge.ledger_entry_id
-    LEFT JOIN allocation ON allocation.account_id = account.id
-$$;
-
--- Return the lot provenance created by one subject-owned credit ledger grant.
-CREATE FUNCTION bursar.get_credit_grant_details(
-    p_subject_id uuid,
-    p_ledger_entry_id uuid
-)
-RETURNS TABLE (
-    bucket_key text
-)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT lot.bucket_key
-    FROM bursar.credit_lots AS lot
-    JOIN bursar.credit_accounts AS account
-      ON account.id = lot.account_id
-    WHERE account.subject_id = p_subject_id
-      AND account.account_kind = 'personal'
-      AND lot.source_entry_id = p_ledger_entry_id
-$$;
 
 -- Reconcile an admission or charge without repricing or scanning history. The
 -- durable core journal remains available when optional usage payloads are external.
@@ -1100,7 +841,7 @@ RETURNS TABLE (
     allowance_amount numeric, status text, expires_at timestamptz, ledger_entry_id uuid,
     usage_charge_id uuid
 )
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT 'charge'::text, charge.id, charge.operation, charge.requested::numeric,
            charge.charged::numeric, charge.allowance_covered::numeric, 'recorded'::text,
            NULL::timestamptz, charge.ledger_entry_id, charge.id
@@ -1120,25 +861,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
       AND bursar.is_nonempty_bounded_text(p_key, 255)
 $$;
 
--- Fetch one exact lease only when it belongs to the supplied tenant-scoped subject.
-CREATE FUNCTION bursar.get_credit_lease(
-    p_subject_id uuid,
-    p_lease_id uuid
-)
-RETURNS SETOF bursar.credit_leases
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT lease.*
-    FROM bursar.credit_leases AS lease
-    JOIN bursar.credit_accounts AS account ON account.id = lease.account_id
-    WHERE account.subject_id = p_subject_id
-      AND account.account_kind = 'personal'
-      AND lease.id = p_lease_id
-$$;
-
 -- Read the immutable catalog/rate-card snapshot captured by a subject-owned lease.
 CREATE FUNCTION bursar.get_credit_lease_pricing_context(
     p_subject_id uuid,
@@ -1153,7 +875,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -1165,7 +886,7 @@ AS $$
     FROM bursar.credit_leases AS lease
     JOIN bursar.credit_accounts AS account
       ON account.id = lease.account_id
-    JOIN bursar.catalog_revisions AS revision
+    JOIN bursar.catalog_history AS revision
       ON revision.id = lease.catalog_revision_id
     LEFT JOIN bursar.catalog_plans AS plan
       ON plan.id = lease.plan_id
@@ -1178,30 +899,6 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 4. Plan, allowance, and quota state
 -- ---------------------------------------------------------------------------
-
--- Resolve one plan reference only from the current tenant's active catalog revision.
-CREATE FUNCTION bursar.resolve_active_plan(
-    p_plan_reference text
-)
-RETURNS SETOF bursar.catalog_plans
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT plan.*
-    FROM bursar.catalog_plans AS plan
-    JOIN bursar.catalog_revisions AS revision
-      ON revision.id = plan.catalog_revision_id
-     AND revision.status = 'active'
-    WHERE bursar.is_nonempty_bounded_text(p_plan_reference, 255)
-      AND (
-          plan.id::text = p_plan_reference
-          OR plan.plan_key = p_plan_reference
-      )
-    ORDER BY revision.revision_no DESC
-    LIMIT 1
-$$;
 
 -- Return the subject's effective plan assignment, revision pin, and transition context.
 CREATE FUNCTION bursar.get_subject_plan(
@@ -1235,7 +932,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -1266,7 +962,7 @@ AS $$
         credit_policy.policy_type,
         credit_policy.credit_limit,
         admission_policy.max_in_flight,
-        COALESCE(operation_policy.per_operation, '{}'::jsonb),
+        COALESCE(admission_policy.definition->'operations', '{}'::jsonb),
         revision.revision_no
     FROM bursar.account_plan_assignments AS assignment
     JOIN bursar.credit_accounts AS account
@@ -1274,7 +970,7 @@ AS $$
     JOIN bursar.catalog_plans AS plan
       ON plan.id = assignment.plan_id
      AND plan.catalog_revision_id = assignment.catalog_revision_id
-    JOIN bursar.catalog_revisions AS revision
+    JOIN bursar.catalog_history AS revision
       ON revision.id = plan.catalog_revision_id
     LEFT JOIN bursar.catalog_credit_policies AS credit_policy
       ON credit_policy.catalog_revision_id = plan.catalog_revision_id
@@ -1293,19 +989,6 @@ AS $$
             now()
         ) AS entitlement
     ) AS features ON true
-    LEFT JOIN LATERAL (
-        SELECT jsonb_object_agg(
-            policy.operation_key,
-            jsonb_build_object(
-                'max_in_flight',
-                policy.max_in_flight
-            )
-            ORDER BY policy.operation_key
-        ) AS per_operation
-        FROM bursar.catalog_admission_operation_policies AS policy
-        WHERE policy.catalog_revision_id = plan.catalog_revision_id
-          AND policy.admission_policy_key = plan.admission_policy_key
-    ) AS operation_policy ON true
     WHERE account.subject_id = p_subject_id
       AND account.account_kind = 'personal'
       AND assignment.starts_at <= now()
@@ -1329,7 +1012,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH assigned AS (
@@ -1369,67 +1051,34 @@ AS $$
             assigned.period_anchor,
             assigned.period_timezone
         ) AS period
-    ),
-    rolling_usage AS (
-        SELECT COALESCE(sum(charge.allowance_covered), 0) AS consumed
-        FROM current_window
-        JOIN bursar.credit_usage_charges AS charge
-          ON charge.account_id = current_window.account_id
-         AND charge.plan_id = current_window.plan_id
-         AND charge.catalog_revision_id =
-             current_window.catalog_revision_id
-         AND charge.event_at >= current_window.window_start
-         AND charge.event_at < current_window.window_end
-        WHERE current_window.period_anchor = 'rolling'
-    ),
-    rolling_holds AS (
-        SELECT COALESCE(sum(lease.reserved_allowance), 0) AS reserved
-        FROM current_window
-        JOIN bursar.credit_leases AS lease
-          ON lease.account_id = current_window.account_id
-         AND lease.plan_id = current_window.plan_id
-         AND lease.catalog_revision_id =
-             current_window.catalog_revision_id
-         AND lease.status = 'active'
-         AND lease.expires_at > now()
-        WHERE current_window.period_anchor = 'rolling'
     )
     SELECT
         current_window.plan_id,
-        greatest(
+        CASE WHEN current_window.period_anchor = 'rolling' THEN
+            bursar.rolling_allowance_remaining(
+                current_window.account_id, current_window.plan_id, current_window.catalog_revision_id,
+                current_window.allowance, current_window.window_start, current_window.window_end
+            )
+        ELSE greatest(
             current_window.allowance
-            - CASE
-                WHEN current_window.period_anchor = 'rolling'
-                    THEN COALESCE(
-                        (SELECT consumed FROM rolling_usage),
-                        0
-                    )
-                ELSE COALESCE(allowance_window.consumed, 0)
-              END
-            - CASE
-                WHEN current_window.period_anchor = 'rolling'
-                    THEN COALESCE(
-                        (SELECT reserved FROM rolling_holds),
-                        0
-                    )
-                ELSE COALESCE(allowance_window.reserved, 0)
-              END,
+            - COALESCE(allowance_window.consumed, 0)
+            - COALESCE(allowance_window.reserved, 0),
             0
-        ),
+        ) END,
         current_window.window_start,
         current_window.window_end
     FROM current_window
     LEFT JOIN bursar.allowance_windows AS allowance_window
-      ON allowance_window.account_id = current_window.account_id
+      ON current_window.period_anchor <> 'rolling'
+     AND allowance_window.account_id = current_window.account_id
      AND allowance_window.plan_id = current_window.plan_id
      AND allowance_window.catalog_revision_id =
          current_window.catalog_revision_id
-     AND allowance_window.allowance_key = '__included_credits__'
      AND allowance_window.window_start = current_window.window_start
      AND allowance_window.window_end = current_window.window_end
     WHERE p_window_start IS NULL
        OR (
-           bursar.is_finite_timestamptz(p_window_start)
+           pg_catalog.isfinite(p_window_start) IS TRUE
            AND current_window.window_start = p_window_start
        )
     LIMIT 1
@@ -1458,7 +1107,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     WITH assigned AS (
@@ -1481,71 +1129,32 @@ AS $$
           )
         LIMIT 1
     ),
-    policy AS (
+    state AS (
         SELECT
-            assigned.*,
-            quota.id AS catalog_quota_id,
-            quota.quota_key,
-            quota.operation_key,
-            quota.measure_key,
-            quota.quota_limit,
-            quota.enforcement,
-            quota.emit_at_percent,
-            period.window_start,
-            period.window_end,
-            period.is_rolling
+            assigned.subject_id, quota.quota_key, quota.operation_key, quota.measure_key,
+            quota.quota_limit, quota.enforcement, quota.emit_at_percent,
+            period.window_start, period.window_end,
+            COALESCE(rolling.consumed, fixed.consumed, 0) AS consumed,
+            COALESCE(rolling.reserved, fixed.reserved, 0) AS reserved
         FROM assigned
         JOIN bursar.catalog_plan_quotas AS quota
           ON quota.catalog_revision_id = assigned.catalog_revision_id
          AND quota.plan_key = assigned.plan_key
-        CROSS JOIN LATERAL bursar.quota_policy_window(
-            assigned.starts_at,
-            quota.window_policy
-        ) AS period
-        WHERE p_quota_key IS NULL
-           OR quota.quota_key = p_quota_key
-    ),
-    state AS (
-        SELECT
-            policy.*,
-            CASE
-                WHEN policy.is_rolling THEN
-                    bursar.quota_lineage_consumed(
-                        policy.account_id,
-                        policy.plan_key,
-                        policy.quota_key,
-                        policy.operation_key,
-                        policy.measure_key,
-                        policy.starts_at,
-                        policy.window_start,
-                        policy.window_end
-                    )
-                ELSE COALESCE(quota_window.consumed, 0)
-            END AS consumed,
-            CASE
-                WHEN policy.is_rolling THEN
-                    bursar.quota_lineage_reserved(
-                        policy.account_id,
-                        policy.plan_key,
-                        policy.quota_key,
-                        policy.operation_key,
-                        policy.measure_key,
-                        policy.starts_at,
-                        policy.window_start,
-                        policy.window_end
-                    )
-                ELSE COALESCE(quota_window.reserved, 0)
-            END AS reserved
-        FROM policy
-        LEFT JOIN bursar.quota_windows AS quota_window
-          ON NOT policy.is_rolling
-         AND quota_window.account_id = policy.account_id
-         AND quota_window.plan_id = policy.plan_id
-         AND quota_window.catalog_revision_id =
-             policy.catalog_revision_id
-         AND quota_window.quota_key = policy.quota_key
-         AND quota_window.window_start = policy.window_start
-         AND quota_window.window_end = policy.window_end
+        CROSS JOIN LATERAL bursar.quota_policy_window(assigned.starts_at, quota.window_policy) AS period
+        -- A NULL account skips the STRICT lineage query on fixed windows.
+        LEFT JOIN LATERAL bursar.rolling_quota_totals(
+            CASE WHEN period.is_rolling THEN assigned.account_id END,
+            quota.plan_key, quota.quota_key, quota.operation_key, quota.measure_key,
+            assigned.starts_at, period.window_start, period.window_end
+        ) AS rolling ON true
+        LEFT JOIN bursar.quota_windows AS fixed
+          ON NOT period.is_rolling
+         AND fixed.account_id = assigned.account_id
+         AND fixed.plan_id = assigned.plan_id
+         AND fixed.catalog_revision_id = assigned.catalog_revision_id
+         AND fixed.quota_key = quota.quota_key
+         AND fixed.window_start = period.window_start AND fixed.window_end = period.window_end
+        WHERE p_quota_key IS NULL OR quota.quota_key = p_quota_key
     )
     SELECT
         state.subject_id,
@@ -1593,7 +1202,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -1617,12 +1225,12 @@ AS $$
       AND (
           (p_after IS NULL AND p_after_id IS NULL)
           OR (
-              bursar.is_finite_timestamptz(p_after)
+              pg_catalog.isfinite(p_after) IS TRUE
               AND p_after_id IS NULL
               AND event.created_at < p_after
           )
           OR (
-              bursar.is_finite_timestamptz(p_after)
+              pg_catalog.isfinite(p_after) IS TRUE
               AND (event.created_at, event.id) < (p_after, p_after_id)
           )
       )
@@ -1641,187 +1249,77 @@ $$;
 -- 5. Checkout, subscription-change, invoice, and recharge lookups
 -- ---------------------------------------------------------------------------
 
--- Fetch one checkout intent only for its tenant-owned subject and environment.
+-- A checkout recovery needs both the original intent and its pinned catalog.
+-- ID lookups avoid the catalog join. Operation keys span providers.
 CREATE FUNCTION bursar.get_checkout_intent(
-    p_intent_id uuid,
-    p_subject_id uuid
+    p_intent_id uuid, p_subject_id uuid, p_operation_key text DEFAULT NULL
 )
-RETURNS SETOF bursar.billing_checkout_intents
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.billing_checkout_intents
-    WHERE id = p_intent_id
-      AND subject_id = p_subject_id
-      AND provider_environment = bursar.current_provider_environment()
+RETURNS TABLE (intent bursar.billing_checkout_intents, source_document jsonb)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+BEGIN
+    IF p_operation_key IS NULL THEN
+        RETURN QUERY
+        SELECT i, NULL::jsonb
+        FROM bursar.billing_checkout_intents AS i
+        WHERE i.id = p_intent_id AND i.subject_id = p_subject_id
+          AND i.provider_environment = bursar.current_provider_environment();
+    ELSIF p_intent_id IS NULL THEN
+        RETURN QUERY
+        SELECT i, revision.source_document
+        FROM bursar.billing_checkout_intents AS i
+        JOIN bursar.catalog_revisions AS revision ON revision.id = i.catalog_revision_id
+        WHERE i.subject_id = p_subject_id AND i.operation_key = p_operation_key
+          AND i.provider_environment = bursar.current_provider_environment();
+    END IF;
+END
 $$;
 
--- Recover a checkout with its immutable catalog document before resolving
--- current catalog availability. Operation keys are unique across providers
--- within a tenant, subject, and environment; p_provider is retained for callers.
-CREATE FUNCTION bursar.find_checkout_intent(
-    p_subject_id uuid, p_operation_key text, p_provider text DEFAULT NULL
-) RETURNS TABLE (intent_id uuid, source_document jsonb)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
- SELECT intent.id, revision.source_document
- FROM bursar.billing_checkout_intents AS intent
- JOIN bursar.catalog_revisions AS revision
-   ON revision.id = intent.catalog_revision_id AND revision.tenant_id = intent.tenant_id
- WHERE intent.subject_id = p_subject_id AND intent.operation_key = p_operation_key
-   AND intent.provider_environment = bursar.current_provider_environment()
-$$;
+-- Join the immutable terms pinned to a subscription or a change directly.
+CREATE VIEW bursar.catalog_offer_context AS
+SELECT
+    offer.id AS offer_id,
+    offer.catalog_revision_id,
+    offer.offer_key,
+    plan.id AS plan_id,
+    offer.plan_key,
+    offer.billing_unit,
+    offer.billing_count,
+    offer.cycle_grant_amount::numeric AS cycle_grant_amount
+FROM bursar.catalog_offers AS offer
+LEFT JOIN bursar.catalog_plans AS plan
+    ON
+        offer.catalog_revision_id = plan.catalog_revision_id
+        AND offer.plan_key = plan.plan_key;
 
--- Resolve one offer key from the current tenant's active catalog revision.
-CREATE FUNCTION bursar.resolve_active_catalog_offer(
-    p_offer_key text
-)
-RETURNS SETOF bursar.catalog_offers
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT offer.*
-    FROM bursar.catalog_offers AS offer
-    JOIN bursar.catalog_revisions AS revision
-      ON revision.id = offer.catalog_revision_id
-     AND revision.status = 'active'
-    WHERE offer.offer_key = p_offer_key
-    ORDER BY revision.revision_no DESC
-    LIMIT 1
-$$;
-
--- Read immutable plan and billing-cadence context for an exact offer and revision.
-CREATE FUNCTION bursar.get_catalog_offer_context(
-    p_offer_id uuid,
-    p_catalog_revision_id uuid
-)
-RETURNS TABLE (
-    offer_key text,
-    plan_id uuid,
-    plan_key text,
-    billing_unit text,
-    billing_count integer,
-    cycle_grant_amount numeric
-)
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT
-        offer.offer_key,
-        plan.id,
-        offer.plan_key,
-        offer.billing_unit,
-        offer.billing_count,
-        offer.cycle_grant_amount
-    FROM bursar.catalog_offers AS offer
-    LEFT JOIN bursar.catalog_plans AS plan
-      ON plan.catalog_revision_id = offer.catalog_revision_id
-     AND plan.plan_key = offer.plan_key
-    WHERE offer.id = p_offer_id
-      AND offer.catalog_revision_id = p_catalog_revision_id
-$$;
-
--- Return the open transition for one environment-scoped provider subscription.
-CREATE FUNCTION bursar.get_open_billing_subscription_change(
-    p_provider text,
-    p_provider_subscription_id text
-)
-RETURNS SETOF bursar.billing_subscription_changes
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT change.*
-    FROM bursar.billing_subscription_changes AS change
-    JOIN bursar.billing_subscriptions AS subscription
-      ON subscription.id = change.subscription_id
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-      AND bursar.is_nonempty_bounded_text(
-          p_provider_subscription_id,
-          255
-      )
-      AND subscription.provider = p_provider
-      AND subscription.provider_environment =
-          bursar.current_provider_environment()
-      AND subscription.provider_subscription_id =
-          p_provider_subscription_id
-      AND change.state IN ('awaiting_payment', 'scheduled')
-    ORDER BY change.created_at DESC
-    LIMIT 1
-$$;
-
--- Find a transition by provider subscription and operation key.
+-- A supplied key selects one exact transition. Without one, the partial
+-- unique index identifies the subscription's only open transition.
 CREATE FUNCTION bursar.find_billing_subscription_change(
-    p_provider text,
-    p_provider_subscription_id text,
-    p_idempotency_key text
+    p_provider text, p_provider_subscription_id text, p_idempotency_key text DEFAULT NULL
 )
 RETURNS SETOF bursar.billing_subscription_changes
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
+    WITH target AS (
+        SELECT id FROM bursar.subscription_details
+        WHERE provider = p_provider
+          AND provider_subscription_id = p_provider_subscription_id
+    )
     SELECT change.*
-    FROM bursar.billing_subscription_changes AS change
-    JOIN bursar.billing_subscriptions AS subscription
-      ON subscription.id = change.subscription_id
-    WHERE subscription.provider = p_provider
-      AND subscription.provider_subscription_id = p_provider_subscription_id
-      AND subscription.provider_environment = bursar.current_provider_environment()
-      AND change.idempotency_key = p_idempotency_key
-    ORDER BY change.created_at DESC
-    LIMIT 1
-$$;
-
--- Fetch one tenant-owned subscription transition by internal identity.
-CREATE FUNCTION bursar.get_billing_subscription_change(
-    p_change_id bigint
-)
-RETURNS SETOF bursar.billing_subscription_changes
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.billing_subscription_changes
-    WHERE id = p_change_id
-$$;
-
--- Return the oldest tenant-owned credit grant linked to one payment.
-CREATE FUNCTION bursar.get_billing_credit_grant_by_payment(
-    p_payment_id uuid
-)
-RETURNS SETOF bursar.billing_credit_grants
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.billing_credit_grants
-    WHERE payment_id = p_payment_id
-    ORDER BY created_at, id
-    LIMIT 1
+    FROM target JOIN bursar.billing_subscription_changes AS change ON change.subscription_id = target.id
+    WHERE p_idempotency_key IS NULL AND change.state IN ('awaiting_payment', 'scheduled')
+    UNION ALL
+    SELECT change.*
+    FROM target JOIN bursar.billing_subscription_changes AS change ON change.subscription_id = target.id
+    WHERE p_idempotency_key IS NOT NULL AND change.idempotency_key = p_idempotency_key
 $$;
 
 -- Test ownership without reading or exposing another subject's invoices.
 CREATE FUNCTION bursar.has_billing_invoice(
     p_subject_id uuid, p_provider text, p_provider_invoice_id text
 )
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+RETURNS boolean LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT EXISTS (
         SELECT 1 FROM bursar.billing_invoices AS invoice
         WHERE invoice.subject_id = p_subject_id
-          AND invoice.provider_environment = bursar.current_provider_environment()
           AND invoice.provider = p_provider
           AND invoice.provider_invoice_id = p_provider_invoice_id
     )
@@ -1854,7 +1352,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -1876,15 +1373,13 @@ AS $$
         invoice.updated_at
     FROM bursar.billing_invoices AS invoice
     WHERE invoice.subject_id = p_subject_id
-      AND invoice.provider_environment =
-          bursar.current_provider_environment()
       AND p_page_size BETWEEN 1 AND 500
       AND (
           (p_before_sort_at IS NULL AND p_before_id IS NULL)
           OR (
               p_before_sort_at IS NOT NULL
               AND p_before_id IS NOT NULL
-              AND bursar.is_finite_timestamptz(p_before_sort_at)
+              AND pg_catalog.isfinite(p_before_sort_at) IS TRUE
               AND (
                   COALESCE(invoice.period_end, invoice.created_at),
                   invoice.id
@@ -1897,26 +1392,6 @@ AS $$
     LIMIT p_page_size
 $$;
 
--- Resolve one recharge attempt by environment-specific provider attempt identity.
-CREATE FUNCTION bursar.get_auto_recharge_attempt_by_provider(
-    p_provider text,
-    p_provider_attempt_id text
-)
-RETURNS SETOF bursar.billing_auto_recharge_attempts
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.billing_auto_recharge_attempts
-    WHERE bursar.is_nonempty_bounded_text(p_provider, 100)
-      AND bursar.is_nonempty_bounded_text(p_provider_attempt_id, 255)
-      AND provider = p_provider
-      AND provider_environment = bursar.current_provider_environment()
-      AND provider_attempt_id = p_provider_attempt_id
-$$;
-
 -- Count a subject's environment-scoped recharge attempts since one timestamp.
 CREATE FUNCTION bursar.count_auto_recharge_attempts(
     p_subject_id uuid,
@@ -1925,18 +1400,17 @@ CREATE FUNCTION bursar.count_auto_recharge_attempts(
 RETURNS integer
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT count(*)::integer
     FROM bursar.billing_auto_recharge_attempts
     WHERE subject_id = p_subject_id
-      AND provider_environment = bursar.current_provider_environment()
-      AND bursar.is_finite_timestamptz(p_since)
+      AND pg_catalog.isfinite(p_since) IS TRUE
       AND created_at >= p_since
       AND state IN (
           'submitted',
           'processing',
+          'unknown',
           'succeeded',
           'action_required'
       )

@@ -6,60 +6,62 @@
 
 -- Provision credit accounts, execute grants, and post ledger credit.
 
--- Idempotently create or lock the tenant-scoped subject account. Financial
--- operations may need an account before the host sends its signup event.
+-- Serialize account and billing writes with pseudonymization. A first
+-- writer owns its inserted row. If another writer won the race, lock and
+-- recheck that row before using its privacy state.
+CREATE FUNCTION bursar.lock_subject(p_subject_id uuid, p_create boolean DEFAULT TRUE)
+RETURNS bursar.subjects
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_subject bursar.subjects;
+BEGIN
+    IF p_subject_id IS NULL OR p_create IS NULL THEN
+        RAISE EXCEPTION 'invalid subject or creation flag' USING ERRCODE = '22023';
+    END IF;
 
-CREATE FUNCTION bursar.account_for_subject(
-    p_subject_id uuid,
-    p_kind text DEFAULT 'personal'
-)
+    SELECT * INTO v_subject FROM bursar.subjects WHERE id = p_subject_id FOR UPDATE;
+    IF NOT FOUND AND p_create THEN
+        INSERT INTO bursar.subjects(id) VALUES (p_subject_id)
+        ON CONFLICT (tenant_id, id) DO NOTHING
+        RETURNING * INTO v_subject;
+        IF NOT FOUND THEN
+            SELECT * INTO STRICT v_subject FROM bursar.subjects WHERE id = p_subject_id FOR UPDATE;
+        END IF;
+    END IF;
+    RETURN v_subject;
+END
+$$;
+
+-- Financial operations can precede signup. Lease changes only lock an
+-- existing personal account and never provision a subject on a miss.
+CREATE FUNCTION bursar.account_for_subject(p_subject_id uuid, p_create boolean DEFAULT TRUE)
 RETURNS uuid
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
     v_id uuid;
-    v_pseudonymized_at timestamptz;
+    v_subject bursar.subjects := bursar.lock_subject(p_subject_id, p_create);
 BEGIN
-    IF p_subject_id IS NULL
-       OR p_kind IS NULL
-       OR p_kind NOT IN ('personal', 'team')
-    THEN
-        RAISE EXCEPTION 'invalid account subject or kind'
-            USING ERRCODE = '22023';
+    IF v_subject.id IS NULL THEN
+        RETURN NULL;
     END IF;
-
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    -- Serialize provisioning with pseudonymization. A plain visibility check can
-    -- race after it returns and create a fresh financial account for an erased
-    -- subject before the other transaction commits.
-    SELECT subject.pseudonymized_at
-    INTO v_pseudonymized_at
-    FROM bursar.subjects AS subject
-    WHERE subject.id = p_subject_id
-    FOR UPDATE;
-
-    IF v_pseudonymized_at IS NOT NULL THEN
+    IF v_subject.pseudonymized_at IS NOT NULL THEN
         RAISE EXCEPTION 'subject is pseudonymized'
             USING ERRCODE = '55000';
     END IF;
 
-    INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-    VALUES (p_subject_id, p_kind)
-    ON CONFLICT (tenant_id, subject_id, account_kind) DO NOTHING
-    RETURNING id INTO v_id;
+    SELECT id INTO v_id
+    FROM bursar.credit_accounts
+    WHERE subject_id = p_subject_id AND account_kind = 'personal'
+    FOR UPDATE;
 
-    IF NOT FOUND THEN
-        SELECT id
-        INTO v_id
-        FROM bursar.credit_accounts
-        WHERE subject_id = p_subject_id
-          AND account_kind = p_kind
-        FOR UPDATE;
+    IF NOT FOUND AND p_create THEN
+        INSERT INTO bursar.credit_accounts(subject_id, account_kind)
+        VALUES (p_subject_id, 'personal')
+        RETURNING id INTO v_id;
     END IF;
 
     RETURN v_id;
@@ -124,8 +126,8 @@ BEGIN
            'promo_code_redeemed',
            'manual'
        )
-       OR NOT bursar.is_nonempty_text(p_program_key)
-       OR NOT bursar.is_nonempty_text(p_event_key)
+       OR NOT bursar.is_nonempty_bounded_text(p_program_key)
+       OR NOT bursar.is_nonempty_bounded_text(p_event_key)
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
            16384
@@ -422,10 +424,7 @@ BEGIN
             -- a stable digest so the derived ledger operation stays bounded
             -- without conflating long keys that share a prefix.
             'grant_program:' || encode(
-                extensions.digest(
-                    convert_to(v_program.program_key, 'UTF8'),
-                    'sha256'
-                ),
+                pg_catalog.sha256(convert_to(v_program.program_key, 'UTF8')),
                 'hex'
             ),
             concat_ws(
@@ -457,14 +456,14 @@ BEGIN
         INSERT INTO bursar.grant_award_executions(
             grant_event_id,
             catalog_grant_award_id,
-            catalog_revision_id,
+            grant_program_id,
             recipient_subject_id,
             ledger_entry_id
         )
         VALUES (
             v_event.id,
             v_award.id,
-            v_revision,
+            v_program.id,
             v_recipient,
             v_post.entry_id
         );
@@ -507,16 +506,16 @@ DECLARE
     v_digest text;
     v_pseudonymized_at timestamptz;
 BEGIN
-    IF p_subject_id IS NULL OR NOT bursar.is_nonempty_text(p_event_key)
+    IF p_subject_id IS NULL OR NOT bursar.is_nonempty_bounded_text(p_event_key)
        OR NOT bursar.is_bounded_json_object(COALESCE(p_metadata, '{}'::jsonb), 16384)
        OR (p_region IS NOT NULL AND (octet_length(p_region) > 16
            OR upper(btrim(p_region)) !~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$')) THEN
         RAISE EXCEPTION 'invalid signup request' USING ERRCODE = '22023';
     END IF;
-    v_digest := encode(extensions.digest(convert_to(jsonb_build_object(
+    v_digest := encode(pg_catalog.sha256(convert_to(jsonb_build_object(
         'region', CASE WHEN p_region IS NULL THEN NULL ELSE upper(btrim(p_region)) END,
         'metadata', COALESCE(p_metadata, '{}'::jsonb)
-    )::text, 'UTF8'), 'sha256'), 'hex');
+    )::text, 'UTF8')), 'hex');
     PERFORM pg_advisory_xact_lock_shared(hashtextextended(
         'bursar.tenant:' || v_tenant::text || ':catalog.active', 0));
     -- Match grant execution's advisory -> subject -> account lock order. Locking
@@ -594,8 +593,8 @@ END
 $$;
 
 -- Resolve the host-configured tenant before the runtime trigger binds RLS
--- context. This narrowly scoped helper retains the migration owner in the
--- multitenancy security step; migration 029 allow-lists runtime and operator use.
+-- context. The operator runtime owns this lookup and grants it to the trigger
+-- runtime. Storage workers also use it to reject inactive or missing tenants.
 CREATE FUNCTION bursar.resolve_active_tenant_for_trigger(
     p_tenant_slug text
 )
@@ -645,6 +644,10 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
+    v_host_tenant text := current_setting('bursar.tenant_id', true);
+    v_host_environment text := current_setting('bursar.provider_environment', true);
+    v_host_mutation text := current_setting('bursar.mutation_context', true);
+    v_host_reason text := current_setting('bursar.assignment_reason', true);
     v_tenant_id uuid;
     v_error text;
 BEGIN
@@ -654,18 +657,10 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
-    v_tenant_id :=
-        bursar.resolve_active_tenant_for_trigger(TG_ARGV[0]);
-
-    PERFORM set_config(
-        'bursar.tenant_id',
-        v_tenant_id::text,
-        true
-    );
-
-    PERFORM set_config('bursar.provider_environment',
-        (SELECT provider_environment FROM bursar.tenants WHERE id = v_tenant_id), true);
-    PERFORM bursar.require_tenant_id();
+    v_tenant_id := bursar.resolve_active_tenant_for_trigger(TG_ARGV[0]);
+    PERFORM set_config('bursar.tenant_id', v_tenant_id::text, true);
+    PERFORM set_config('bursar.provider_environment', tenant.provider_environment, true)
+    FROM bursar.tenants AS tenant WHERE tenant.id = v_tenant_id;
 
     SELECT signup.error_code INTO v_error
     FROM bursar.provision_subject_account(NEW.id, NEW.id::text) AS signup;
@@ -673,6 +668,12 @@ BEGIN
         RAISE EXCEPTION 'Bursar signup failed: %', v_error USING ERRCODE = '55000';
     END IF;
 
+    -- A host insert can share a transaction with another tenant. Errors already
+    -- unwind local settings when PostgreSQL rolls back the failed statement.
+    PERFORM set_config('bursar.tenant_id', v_host_tenant, true);
+    PERFORM set_config('bursar.provider_environment', v_host_environment, true);
+    PERFORM set_config('bursar.mutation_context', v_host_mutation, true);
+    PERFORM set_config('bursar.assignment_reason', v_host_reason, true);
     RETURN NEW;
 END
 $$;
@@ -727,6 +728,79 @@ $$;
 
 -- 4. Exact ledger posting
 
+-- Personal spending, team spending, and targeted debits all consume sources
+-- in the same order under the account and lot locks. Aggregate allocations
+-- and restorations separately because one allocation can be restored in parts.
+CREATE FUNCTION bursar.allocate_lot_sources(
+    p_lot_id uuid,
+    p_allocation_id bigint,
+    p_amount numeric
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_source record;
+    v_source_remaining numeric := p_amount;
+    v_source_take numeric;
+BEGIN
+    FOR v_source IN
+        SELECT
+            source.id,
+            source.amount
+                - COALESCE(allocated.amount, 0)
+                + COALESCE(restored.amount, 0) AS available
+        FROM bursar.credit_lot_sources AS source
+        LEFT JOIN LATERAL (
+            SELECT sum(source_allocation.amount) AS amount
+            FROM bursar.credit_lot_source_allocations AS source_allocation
+            WHERE source_allocation.lot_source_id = source.id
+        ) AS allocated ON true
+        LEFT JOIN LATERAL (
+            SELECT sum(source_restoration.amount) AS amount
+            FROM bursar.credit_lot_source_restorations
+                AS source_restoration
+            JOIN bursar.credit_lot_source_allocations
+                AS source_allocation
+              ON source_allocation.id =
+                 source_restoration.source_allocation_id
+            WHERE source_allocation.lot_source_id = source.id
+        ) AS restored ON true
+        WHERE source.lot_id = p_lot_id
+          AND source.amount
+                - COALESCE(allocated.amount, 0)
+                + COALESCE(restored.amount, 0) > 0
+        ORDER BY source.created_at, source.id
+        FOR UPDATE OF source
+    LOOP
+        v_source_take := LEAST(
+            v_source_remaining,
+            v_source.available
+        );
+
+        INSERT INTO bursar.credit_lot_source_allocations(
+            lot_allocation_id,
+            lot_source_id,
+            amount
+        )
+        VALUES (
+            p_allocation_id,
+            v_source.id,
+            v_source_take
+        );
+
+        v_source_remaining := v_source_remaining - v_source_take;
+        EXIT WHEN v_source_remaining <= 0;
+    END LOOP;
+
+    IF v_source_remaining > 0 THEN
+        RAISE EXCEPTION 'credit lot source balance mismatch'
+            USING ERRCODE = '23514';
+    END IF;
+END
+$$;
+
 -- Lock the tenant account before replay detection and all lot mutations, hash
 -- canonical numeric text into the idempotency contract, and atomically append
 -- the ledger entry, cached balance, lot/source allocations, and debt state.
@@ -775,34 +849,23 @@ DECLARE
     v_bucket bursar.catalog_buckets;
     v_policy_minimum numeric := 0;
     v_lot_amount numeric;
-    v_debt_repayment numeric;
     v_lot_id uuid;
     v_source_type text;
     v_debit_bucket_key text;
     v_allocation_id bigint;
-    v_source record;
-    v_source_remaining numeric;
-    v_source_take numeric;
-    v_requested_minimum_balance numeric;
 BEGIN
     -- PostgreSQL numeric column assignment rounds implicitly. Normalize before
     -- validation and hashing so every SDK observes one explicit 6dp contract.
     p_amount := round(p_amount, 6);
-    p_minimum_balance := CASE
-        WHEN p_minimum_balance IS NULL THEN NULL
-        ELSE round(p_minimum_balance, 6)
-    END;
-    v_requested_minimum_balance := p_minimum_balance;
+    p_minimum_balance := round(p_minimum_balance, 6);
 
     IF p_subject_id IS NULL
        OR p_kind IS NULL
        OR p_amount IS NULL
        OR NOT bursar.is_credit_numeric(p_amount)
        OR p_amount = 0
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
        -- Bucket keys are canonical catalog identifiers. NULL retains the
        -- documented default/all-buckets behavior; non-NULL values must
        -- already be trimmed and fit the catalog key budget before hashing.
@@ -847,19 +910,10 @@ BEGIN
 
     v_account := bursar.account_for_subject(p_subject_id);
 
-    -- This lock serializes both the balance snapshot and the idempotency check.
-    -- Checking idempotency before this lock allows two first attempts to race
-    -- into the unique index.
-    SELECT balance, account.lifetime_purchased::numeric
-    INTO v_balance, v_lifetime_purchased
-    FROM bursar.credit_accounts AS account
-    WHERE account.id = v_account
-    FOR UPDATE;
-
     -- Idempotency is a property of caller input, not of the plan policy that
     -- happens to be active when a retry arrives. Check it before expiry or
     -- policy work so an exact retry has no new accounting side effects.
-    v_digest := extensions.digest(
+    v_digest := pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'amount', bursar.digest_numeric_text(p_amount),
@@ -869,12 +923,11 @@ BEGIN
                 'catalog_revision_id', p_catalog_revision_id,
                 'expires_at', extract(epoch FROM p_expires_at),
                 'minimum_balance',
-                    bursar.digest_numeric_text(v_requested_minimum_balance),
+                    bursar.digest_numeric_text(p_minimum_balance),
                 'request', COALESCE(p_request, '{}'::jsonb)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
     SELECT *
@@ -893,10 +946,6 @@ BEGIN
                    v_old.lifetime_purchased_after::numeric, v_old.resolved_bucket_key;
         END IF;
         RETURN;
-    END IF;
-
-    IF p_kind = 'purchase' THEN
-        v_lifetime_purchased := v_lifetime_purchased + p_amount;
     END IF;
 
     -- Expiry is an accounting event, not merely a read filter. Settle this
@@ -919,15 +968,31 @@ BEGIN
         );
     END LOOP;
 
-    SELECT balance
-    INTO v_balance
-    FROM bursar.credit_accounts
-    WHERE id = v_account;
+    -- account_for_subject holds the row lock. Read the balance once, after
+    -- any expiry debits have been applied.
+    SELECT account.balance, account.lifetime_purchased
+    INTO v_balance, v_lifetime_purchased
+    FROM bursar.credit_accounts AS account
+    WHERE account.id = v_account;
+    IF p_kind = 'purchase' THEN
+        v_lifetime_purchased := v_lifetime_purchased + p_amount;
+    END IF;
 
-    SELECT COALESCE((
-        SELECT minimum_balance
-        FROM bursar.effective_subject_policy(p_subject_id, p_operation)
-    ), 0) INTO v_policy_minimum;
+    -- Positive postings with no requested floor need no policy lookup.
+    IF p_amount < 0 OR p_minimum_balance IS NOT NULL THEN
+        SELECT COALESCE((
+            SELECT -policy.credit_limit
+            FROM bursar.account_plan_assignments AS assignment
+            JOIN bursar.catalog_plans AS plan
+              ON plan.id = assignment.plan_id
+             AND plan.catalog_revision_id = assignment.catalog_revision_id
+            JOIN bursar.catalog_credit_policies AS policy
+              ON policy.catalog_revision_id = plan.catalog_revision_id
+             AND policy.policy_key = plan.credit_policy_key
+            WHERE assignment.account_id = v_account AND policy.policy_type = 'credit_line'
+              AND assignment.starts_at <= now() AND (assignment.ends_at IS NULL OR assignment.ends_at > now())
+        ), 0) INTO v_policy_minimum;
+    END IF;
 
     IF p_minimum_balance IS NULL THEN
         p_minimum_balance := v_policy_minimum;
@@ -1174,101 +1239,15 @@ BEGIN
             )
             RETURNING id INTO v_allocation_id;
 
-            v_source_remaining := v_take;
-
-            FOR v_source IN
-                SELECT
-                    source.id,
-                    source.amount
-                        - COALESCE(allocated.amount, 0)
-                        + COALESCE(restored.amount, 0) AS available
-                FROM bursar.credit_lot_sources AS source
-                LEFT JOIN LATERAL (
-                    SELECT sum(source_allocation.amount) AS amount
-                    FROM bursar.credit_lot_source_allocations
-                        AS source_allocation
-                    WHERE source_allocation.lot_source_id = source.id
-                ) AS allocated ON true
-                LEFT JOIN LATERAL (
-                    SELECT sum(source_restoration.amount) AS amount
-                    FROM bursar.credit_lot_source_restorations
-                        AS source_restoration
-                    JOIN bursar.credit_lot_source_allocations
-                        AS source_allocation
-                      ON source_allocation.id =
-                         source_restoration.source_allocation_id
-                    WHERE source_allocation.lot_source_id = source.id
-                ) AS restored ON true
-                WHERE source.lot_id = v_lot.id
-                  AND source.amount
-                        - COALESCE(allocated.amount, 0)
-                        + COALESCE(restored.amount, 0) > 0
-                ORDER BY source.created_at, source.id
-                FOR UPDATE OF source
-            LOOP
-                v_source_take := LEAST(
-                    v_source_remaining,
-                    v_source.available
-                );
-
-                INSERT INTO bursar.credit_lot_source_allocations(
-                    lot_allocation_id,
-                    lot_source_id,
-                    amount
-                )
-                VALUES (
-                    v_allocation_id,
-                    v_source.id,
-                    v_source_take
-                );
-
-                v_source_remaining :=
-                    v_source_remaining - v_source_take;
-                EXIT WHEN v_source_remaining <= 0;
-            END LOOP;
-
-            IF v_source_remaining > 0 THEN
-                RAISE EXCEPTION 'credit lot source balance mismatch'
-                    USING ERRCODE = '23514';
-            END IF;
+            PERFORM bursar.allocate_lot_sources(v_lot.id, v_allocation_id, v_take);
 
             v_remaining := v_remaining - v_take;
             EXIT WHEN v_remaining <= 0;
         END LOOP;
-
-        IF v_remaining > 0 THEN
-            INSERT INTO bursar.credit_unallocated_debits(
-                ledger_entry_id,
-                account_id,
-                amount,
-                reason
-            )
-            VALUES (
-                v_entry,
-                v_account,
-                v_remaining,
-                CASE p_kind
-                    WHEN 'refund_clawback' THEN 'refund_debt'
-                    ELSE 'credit_line'
-                END
-            );
-        END IF;
     ELSE
         -- Positive credit first repays an existing negative balance. Only the
         -- portion that increases spendable balance becomes a new lot.
-        v_debt_repayment := LEAST(p_amount, GREATEST(-(
-            v_balance - p_amount
-        ), 0));
-        v_lot_amount := p_amount - v_debt_repayment;
-
-        IF v_debt_repayment > 0 THEN
-            INSERT INTO bursar.credit_debt_repayments(
-                ledger_entry_id,
-                account_id,
-                amount
-            )
-            VALUES (v_entry, v_account, v_debt_repayment);
-        END IF;
+        v_lot_amount := LEAST(p_amount, GREATEST(v_balance, 0));
 
         IF v_lot_amount > 0 THEN
             v_source_type := CASE p_kind

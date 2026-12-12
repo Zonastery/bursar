@@ -36,35 +36,34 @@ OPERATOR_FUNCTIONS = (
     "bursar.archive_billing_event_payload(uuid,text,text)",
     "bursar.begin_usage_backend_cutover(uuid,text,timestamp with time zone)",
     "bursar.bind_tenant_context(uuid,text)",
-    "bursar.claim_outbox_events(integer,integer,text[])",
-    "bursar.claim_outbox_events(uuid,integer,integer,text[])",
-    "bursar.complete_outbox_event(bigint,uuid)",
+    "bursar.claim_outbox_events(integer,integer,text[],uuid)",
+    "bursar.claim_tenant_outbox_events(uuid,integer,integer,text[])",
+    "bursar.complete_outbox_event(bigint,uuid,uuid)",
     "bursar.complete_tenant_outbox_event(uuid,bigint,uuid)",
     (
         "bursar.configure_storage(integer,integer,integer,integer,integer,"
         "integer,integer,integer,integer,integer,integer,integer,integer,integer)"
     ),
     "bursar.create_tenant(uuid,text,text,text)",
+    "bursar.current_provider_environment()",
+    "bursar.current_tenant_id()",
     "bursar.export_billing_event_payload(uuid)",
     "bursar.export_usage_charge(uuid)",
-    "bursar.fail_outbox_event(bigint,uuid,text,integer,integer)",
+    "bursar.fail_outbox_event(bigint,uuid,text,integer,integer,uuid)",
     "bursar.fail_tenant_outbox_event(uuid,bigint,uuid,text,integer,integer)",
-    "bursar.get_outbox_stats(uuid)",
     "bursar.finish_usage_backend_cutover(uuid,text,bigint)",
-    "bursar.get_storage_settings()",
-    "bursar.get_usage_backend_status(uuid)",
     "bursar.get_tenant_context_by_slug(text)",
     "bursar.import_usage_cutover_item(uuid,jsonb)",
-    "bursar.list_outbox_dead_letters(uuid,timestamp with time zone,bigint,integer)",
     "bursar.list_usage_cutover_postgres(uuid,timestamp with time zone,uuid,integer)",
     "bursar.maybe_run_storage_maintenance(timestamp with time zone)",
     "bursar.renew_tenant_outbox_claim(uuid,bigint,uuid,integer)",
     "bursar.requeue_outbox_dead_letter(uuid,bigint)",
+    "bursar.require_outbox_tenant(uuid)",
+    "bursar.require_tenant_id()",
     "bursar.resolve_active_tenant_for_trigger(text)",
-    "bursar.run_storage_maintenance(timestamp with time zone)",
+    "bursar.run_storage_maintenance(timestamp with time zone,boolean)",
     "bursar.run_storage_partition_maintenance(text,timestamp with time zone)",
     "bursar.set_tenant_status(uuid,text)",
-    "bursar.usage_cutover_projection(uuid,uuid)",
     "bursar.verify_usage_cutover_item(uuid,uuid,timestamp with time zone,text)",
 )
 OPERATOR_TABLE_PRIVILEGES = {
@@ -111,10 +110,9 @@ OPERATOR_TABLE_PRIVILEGES = {
     ("usage_rollup_contributions", "SELECT"),
     ("usage_rollup_contributions", "UPDATE"),
 }
-OPERATOR_RLS_COMMANDS = {
-    (table_name, {"SELECT": "r", "INSERT": "a", "UPDATE": "w", "DELETE": "d"}[privilege])
-    for table_name, privilege in OPERATOR_TABLE_PRIVILEGES
-}
+# Retention scans need an UPDATE grant for locking but may never rewrite rows.
+RETENTION_ONLY = {"billing_event_payloads", "quota_events", "quota_usage_events"}
+IMPORT_AND_RETENTION = {"credit_usage_charges", "usage_charge_payloads", "usage_rollup_contributions"}
 
 
 @dataclass(frozen=True)
@@ -181,7 +179,7 @@ def cli_database_urls() -> Iterator[CliDatabaseUrls]:
             password=passwords["migration"],
         )
         # pg_jsonschema is a superuser-only external extension. Bootstrap the
-        # three required extensions under the database owner, then remove that
+        # two required extensions under the database owner, then remove that
         # temporary provider authority before the Bursar CLI runs.
         with (
             closing(psycopg2.connect(migration_database_url)) as connection,
@@ -189,10 +187,11 @@ def cli_database_urls() -> Iterator[CliDatabaseUrls]:
             connection.cursor() as cursor,
         ):
             cursor.execute("CREATE SCHEMA extensions")
-            cursor.execute("CREATE EXTENSION pgcrypto WITH SCHEMA extensions")
             cursor.execute("CREATE EXTENSION pg_jsonschema WITH SCHEMA extensions")
             cursor.execute("CREATE SCHEMA partman")
             cursor.execute("CREATE EXTENSION pg_partman WITH SCHEMA partman")
+            cursor.execute("CREATE FUNCTION partman.host_only() RETURNS int LANGUAGE sql RETURN 1")
+            cursor.execute("REVOKE EXECUTE ON FUNCTION partman.host_only() FROM PUBLIC")
         with closing(psycopg2.connect(cluster_admin_url)) as connection:
             connection.autocommit = True
             with connection.cursor() as cursor:
@@ -509,7 +508,6 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             JOIN pg_roles AS owner_info
               ON owner_info.oid = extension_info.extowner
             WHERE extension_info.extname IN (
-                'pgcrypto',
                 'pg_jsonschema',
                 'pg_partman'
             )
@@ -519,7 +517,6 @@ def test_cli_manages_tenants_migrations_and_config_versions(
         assert cursor.fetchall() == [
             ("pg_jsonschema", cli_database_urls.migration_role),
             ("pg_partman", cli_database_urls.migration_role),
-            ("pgcrypto", cli_database_urls.migration_role),
         ]
 
     cli.main(["migrate"])
@@ -735,7 +732,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
                         'bursar.schema_migrations',
                         'SELECT'
                     ),
-                    has_table_privilege(%s, 'bursar.tenants', 'SELECT')
+                    has_column_privilege(%s, 'bursar.tenants', 'id', 'SELECT')
                 """,
                 (role, role, role, role),
             )
@@ -760,9 +757,34 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             ORDER BY 1
             """
         )
+        other_owners = {
+            "bursar.bind_tenant_context(uuid,text)": "bursar_runtime",
+            "bursar.current_provider_environment()": "bursar_runtime",
+            "bursar.current_tenant_id()": "bursar_runtime",
+            "bursar.require_tenant_id()": "bursar_runtime",
+            "bursar.run_storage_partition_maintenance(text,timestamp with time zone)": PARTITION_OWNER_ROLE,
+        }
         assert cursor.fetchall() == [
-            (signature, "bursar_runtime" if signature.startswith("bursar.bind_tenant_context") else OPERATOR_OWNER_ROLE)
-            for signature in sorted(OPERATOR_FUNCTIONS)
+            (signature, other_owners.get(signature, OPERATOR_OWNER_ROLE)) for signature in sorted(OPERATOR_FUNCTIONS)
+        ]
+
+        # Only the intended caller may read each projection, including the late storage view.
+        cursor.execute(
+            """
+            SELECT c.relname, c.relowner::regrole::text, has_any_column_privilege('public', c.oid, 'SELECT'),
+                   has_table_privilege('bursar_client', c.oid, 'SELECT'),
+                   has_table_privilege('bursar_operator', c.oid, 'SELECT')
+            FROM pg_class c
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind = 'v'
+            ORDER BY c.relname
+            """
+        )
+        assert cursor.fetchall() == [
+            ("bound_tenant", "bursar_runtime", False, True, True),
+            ("catalog_history", "bursar_runtime", False, True, False),
+            ("catalog_offer_context", "bursar_runtime", False, True, False),
+            ("outbox_stats", "bursar_runtime", False, False, True),
+            ("subscription_details", "bursar_runtime", False, True, False),
         ]
 
         cursor.execute(
@@ -779,13 +801,12 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             WHERE namespace_info.nspname = 'bursar'
               AND table_info.relkind IN ('r', 'p')
               AND NOT table_info.relispartition
-              AND has_table_privilege(
-                  %s,
-                  table_info.oid,
-                  privileges.privilege_type
-              )
+              AND CASE WHEN privileges.privilege_type = 'DELETE'
+                  THEN has_table_privilege(%s, table_info.oid, 'DELETE')
+                  ELSE has_any_column_privilege(%s, table_info.oid, privileges.privilege_type)
+              END
             """,
-            (OPERATOR_OWNER_ROLE,),
+            (OPERATOR_OWNER_ROLE, OPERATOR_OWNER_ROLE),
         )
         assert set(cursor.fetchall()) == OPERATOR_TABLE_PRIVILEGES
 
@@ -799,15 +820,33 @@ def test_cli_manages_tenants_migrations_and_config_versions(
               ON namespace_info.oid = table_info.relnamespace
             WHERE namespace_info.nspname = 'bursar'
               AND NOT table_info.relispartition
-              AND policy_info.polroles = ARRAY[
-                  %s::regrole::oid
-              ]::oid[]
+              AND %s::regrole::oid = ANY(policy_info.polroles)
             """,
             (OPERATOR_OWNER_ROLE,),
         )
-        assert set(cursor.fetchall()) == OPERATOR_RLS_COMMANDS
-
         operator_tables = sorted({table_name for table_name, _ in OPERATOR_TABLE_PRIVILEGES})
+        policies = cursor.fetchall()
+        assert sorted({table for table, _ in policies}) == operator_tables
+        assert {table for table, command in policies if command == "r"} == {
+            "catalog_plan_quotas",
+            "credit_accounts",
+            "storage_settings",
+        }
+        assert {table for table, command in policies if command == "a"} == IMPORT_AND_RETENTION
+
+        cursor.execute(
+            """
+            SELECT polrelid::regclass::text
+            FROM pg_policy
+            WHERE %s::regrole::oid = ANY(polroles) AND polcmd = '*'
+              AND pg_get_expr(polwithcheck, polrelid) = 'false'
+            """,
+            (OPERATOR_OWNER_ROLE,),
+        )
+        assert {table for (table,) in cursor.fetchall()} == {
+            f"bursar.{table}" for table in RETENTION_ONLY | IMPORT_AND_RETENTION
+        }
+
         cursor.execute(
             """
             SELECT
@@ -837,28 +876,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
                 has_schema_privilege(%s, 'partman', 'USAGE'),
                 has_schema_privilege(%s, 'partman', 'USAGE'),
                 has_schema_privilege(%s, 'partman', 'CREATE'),
-                has_function_privilege(
-                    'bursar_operator',
-                    'bursar.secure_tenant_partition(regclass)',
-                    'EXECUTE'
-                ),
-                has_function_privilege(
-                    %s,
-                    'bursar.secure_tenant_partition(regclass)',
-                    'EXECUTE'
-                ),
-                has_function_privilege(
-                    'bursar_operator',
-                    'bursar.run_storage_partition_maintenance_base('
-                    'text,timestamp with time zone)',
-                    'EXECUTE'
-                ),
-                has_function_privilege(
-                    %s,
-                    'bursar.run_storage_partition_maintenance_base('
-                    'text,timestamp with time zone)',
-                    'EXECUTE'
-                )
+                has_function_privilege(%s, 'partman.host_only()', 'EXECUTE')
             """,
             (
                 OPERATOR_OWNER_ROLE,
@@ -866,181 +884,69 @@ def test_cli_manages_tenants_migrations_and_config_versions(
                 OPERATOR_OWNER_ROLE,
                 PARTITION_OWNER_ROLE,
                 PARTITION_OWNER_ROLE,
-                OPERATOR_OWNER_ROLE,
-                OPERATOR_OWNER_ROLE,
+                PARTITION_OWNER_ROLE,
             ),
         )
-        assert cursor.fetchone() == (
-            True,
-            False,
-            False,
-            True,
-            False,
-            False,
-            False,
-            False,
-            True,
-        )
+        assert cursor.fetchone() == (True, False, False, True, False, False)
 
+        # Only the partition owner runs the hardener. The public maintenance
+        # RPC is callable by the operator, never by another function owner.
         cursor.execute(
             """
-            SELECT function_info.oid::regprocedure::text, owner_info.rolname
-            FROM pg_proc AS function_info
-            JOIN pg_namespace AS namespace_info
-              ON namespace_info.oid = function_info.pronamespace
-            JOIN pg_roles AS owner_info
-              ON owner_info.oid = function_info.proowner
-            WHERE function_info.oid IN (
-                'bursar.secure_tenant_partition(regclass)'::regprocedure,
-                'bursar.run_storage_partition_maintenance_base('
-                'text,timestamp with time zone)'::regprocedure
-            )
-            ORDER BY 1
+            SELECT r.rolname, p.proname, p.prosecdef, pg_get_userbyid(p.proowner)
+            FROM pg_proc p CROSS JOIN pg_roles r
+            WHERE p.pronamespace = 'bursar'::regnamespace
+              AND p.proname IN ('secure_tenant_partition', 'run_storage_partition_maintenance')
+              AND r.rolname IN ('bursar_client', 'bursar_operator', 'bursar_runtime',
+                                'bursar_operator_runtime', 'bursar_partition_runtime')
+              AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
             """
         )
         assert set(cursor.fetchall()) == {
-            (
-                "bursar.run_storage_partition_maintenance_base(text,timestamp with time zone)",
-                PARTITION_OWNER_ROLE,
-            ),
-            ("bursar.secure_tenant_partition(regclass)", PARTITION_OWNER_ROLE),
+            ("bursar_operator", "run_storage_partition_maintenance", True, PARTITION_OWNER_ROLE),
+            (PARTITION_OWNER_ROLE, "run_storage_partition_maintenance", True, PARTITION_OWNER_ROLE),
+            (PARTITION_OWNER_ROLE, "secure_tenant_partition", False, PARTITION_OWNER_ROLE),
         }
 
         cursor.execute(
             """
-            WITH checked_roles(role_name, role_oid) AS (
-                VALUES
-                    ('PUBLIC', 0::oid),
-                    ('bursar_client', 'bursar_client'::regrole::oid),
-                    ('bursar_runtime', 'bursar_runtime'::regrole::oid),
-                    ('bursar_operator', 'bursar_operator'::regrole::oid),
-                    (%s, %s::regrole::oid),
-                    (%s, %s::regrole::oid)
-            ),
-            checked_functions(function_oid) AS (
-                VALUES
-                    (
-                        'bursar.run_storage_partition_maintenance('
-                        'text,timestamp with time zone)'::regprocedure
-                    ),
-                    (
-                        'bursar.run_storage_partition_maintenance_base('
-                        'text,timestamp with time zone)'::regprocedure
-                    ),
-                    (
-                        'bursar.secure_tenant_partition('
-                        'regclass)'::regprocedure
-                    )
-            )
-            SELECT
-                checked_roles.role_name,
-                checked_functions.function_oid::regprocedure::text
-            FROM checked_roles
-            CROSS JOIN checked_functions
-            WHERE has_function_privilege(
-                checked_roles.role_oid,
-                checked_functions.function_oid,
-                'EXECUTE'
-            )
-            ORDER BY 1, 2
-            """,
-            (
-                OPERATOR_OWNER_ROLE,
-                OPERATOR_OWNER_ROLE,
-                PARTITION_OWNER_ROLE,
-                PARTITION_OWNER_ROLE,
-            ),
+            SELECT r.rolname, p.proname
+            FROM pg_proc p CROSS JOIN pg_roles r
+            WHERE p.pronamespace = 'bursar'::regnamespace AND p.proowner <> r.oid
+              AND r.rolname IN ('bursar_operator_runtime', 'bursar_partition_runtime')
+              AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+            """
         )
-        assert set(cursor.fetchall()) == {
-            (
-                "bursar_operator",
-                "bursar.run_storage_partition_maintenance(text,timestamp with time zone)",
-            ),
-            (
-                OPERATOR_OWNER_ROLE,
-                "bursar.run_storage_partition_maintenance(text,timestamp with time zone)",
-            ),
-            (
-                OPERATOR_OWNER_ROLE,
-                "bursar.run_storage_partition_maintenance_base(text,timestamp with time zone)",
-            ),
-            (
-                PARTITION_OWNER_ROLE,
-                "bursar.run_storage_partition_maintenance_base(text,timestamp with time zone)",
-            ),
-            (
-                PARTITION_OWNER_ROLE,
-                "bursar.secure_tenant_partition(regclass)",
-            ),
+        assert set(cursor.fetchall()) == {(PARTITION_OWNER_ROLE, "project_usage_charge")} | {
+            (OPERATOR_OWNER_ROLE, name)
+            for name in (
+                "catalog_document_shape_schema",
+                "matches_catalog_definitions",
+                "policy_duration_seconds",
+                "current_tenant_id",
+                "usage_charge_export_json",
+                "digest_numeric_text",
+                "is_bounded_json_object",
+                "is_bounded_text",
+                "is_nonempty_bounded_text",
+                "is_finite_numeric",
+                "is_credit_numeric",
+                "valid_dimension_object",
+                "valid_measure_object",
+                "uuid_v7",
+            )
         }
 
         cursor.execute(
             """
-            SELECT function_info.oid::regprocedure::text
-            FROM pg_proc AS function_info
-            JOIN pg_namespace AS namespace_info
-              ON namespace_info.oid = function_info.pronamespace
-            JOIN pg_roles AS owner_info
-              ON owner_info.oid = function_info.proowner
-            WHERE namespace_info.nspname = 'bursar'
-              AND function_info.prosecdef
-              AND owner_info.rolname <> %s
-              AND has_function_privilege(
-                  %s,
-                  function_info.oid,
-                  'EXECUTE'
-              )
-            ORDER BY 1
-            """,
-            (OPERATOR_OWNER_ROLE, OPERATOR_OWNER_ROLE),
-        )
-        assert cursor.fetchall() == [("bursar.run_storage_partition_maintenance_base(text,timestamp with time zone)",)]
-
-        cursor.execute(
-            """
-            SELECT function_info.oid::regprocedure::text
-            FROM pg_proc AS function_info
-            JOIN pg_namespace AS namespace_info
-              ON namespace_info.oid = function_info.pronamespace
-            WHERE namespace_info.nspname = 'bursar'
-              AND NOT function_info.prosecdef
-              AND NOT has_function_privilege(
-                  %s,
-                  function_info.oid,
-                  'EXECUTE'
-              )
-            ORDER BY 1
+            SELECT p.oid::regprocedure::text
+            FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) AS acl
+            WHERE p.pronamespace = 'extensions'::regnamespace AND acl.grantee = %s::regrole::oid
+              AND acl.privilege_type = 'EXECUTE'
             """,
             (OPERATOR_OWNER_ROLE,),
         )
-        assert cursor.fetchall() == []
-
-        cursor.execute(
-            """
-            SELECT function_info.oid::regprocedure::text
-            FROM pg_proc AS function_info
-            JOIN pg_namespace AS namespace_info
-              ON namespace_info.oid = function_info.pronamespace
-            CROSS JOIN LATERAL aclexplode(
-                coalesce(
-                    function_info.proacl,
-                    acldefault('f', function_info.proowner)
-                )
-            ) AS privilege_info
-            WHERE namespace_info.nspname = 'extensions'
-              AND privilege_info.grantee = %s::regrole::oid
-              AND privilege_info.privilege_type = 'EXECUTE'
-            ORDER BY 1
-            """,
-            (OPERATOR_OWNER_ROLE,),
-        )
-        assert cursor.fetchall() == [
-            ("extensions.digest(bytea,text)",),
-            ("extensions.gen_random_bytes(integer)",),
-            ("extensions.jsonb_matches_schema(json,jsonb)",),
-            ("extensions.jsonschema_is_valid(json)",),
-            ("extensions.jsonschema_validation_errors(json,json)",),
-        ]
+        assert cursor.fetchall() == [("extensions.jsonb_matches_schema(json,jsonb)",)]
 
         cursor.execute(
             """
@@ -1083,6 +989,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
               ON namespace_info.oid = function_info.pronamespace
             WHERE namespace_info.nspname = 'partman'
               AND function_info.prokind IN ('f', 'p')
+              AND function_info.proname <> 'host_only'
             """,
             (PARTITION_OWNER_ROLE,),
         )
@@ -1130,7 +1037,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             """,
             (PARTITION_OWNER_ROLE, PARTITION_OWNER_ROLE),
         )
-        assert cursor.fetchall() == [("storage_settings", "SELECT")]
+        assert cursor.fetchall() == []
 
         cursor.execute(
             """
@@ -1142,9 +1049,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
               ON namespace_info.oid = table_info.relnamespace
             WHERE namespace_info.nspname = 'bursar'
               AND NOT table_info.relispartition
-              AND policy_info.polroles = ARRAY[
-                  %s::regrole::oid
-              ]::oid[]
+              AND %s::regrole::oid = ANY(policy_info.polroles)
             ORDER BY 1, 2
             """,
             (PARTITION_OWNER_ROLE,),
@@ -1454,11 +1359,8 @@ def test_cli_manages_tenants_migrations_and_config_versions(
                 table_info.relrowsecurity,
                 table_info.relforcerowsecurity,
                 array_agg(DISTINCT role_info.rolname ORDER BY role_info.rolname),
-                has_table_privilege(
-                    'bursar_operator_runtime',
-                    table_info.oid,
-                    'SELECT, UPDATE, DELETE'
-                )
+                has_any_column_privilege('bursar_operator_runtime', table_info.oid, 'SELECT, INSERT, UPDATE'),
+                has_table_privilege('bursar_operator_runtime', table_info.oid, 'DELETE')
             FROM pg_class AS table_info
             JOIN pg_namespace AS namespace_info
               ON namespace_info.oid = table_info.relnamespace
@@ -1477,8 +1379,9 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             PARTITION_OWNER_ROLE,
             True,
             True,
-            [OPERATOR_OWNER_ROLE, PARTITION_OWNER_ROLE, "bursar_runtime"],
-            True,
+            [PARTITION_OWNER_ROLE],
+            False,
+            False,
         )
 
     first_config = tmp_path / "pricing-v1.json"

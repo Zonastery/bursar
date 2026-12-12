@@ -366,16 +366,17 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 			if err != nil {
 				return err
 			}
-			rows, err := tx.Call(ctx, "get_catalog_offer_context", offerID, revisionID)
+			rows, err := tx.Query(ctx, `SELECT cycle_grant_amount FROM bursar.catalog_offer_context
+				WHERE offer_id = $1::uuid AND catalog_revision_id = $2::uuid`, offerID, revisionID)
 			if err != nil {
 				return err
 			}
-			row, err := rowRequired(rows, "get_catalog_offer_context")
+			row, err := rowRequired(rows, "catalog_offer_context")
 			if err != nil {
 				return err
 			}
 			if rowValue(row, "cycle_grant_amount") != nil {
-				amount, err := rowAmount(row, "cycle_grant_amount", "get_catalog_offer_context")
+				amount, err := rowAmount(row, "cycle_grant_amount", "catalog_offer_context")
 				if err != nil {
 					return err
 				}
@@ -505,11 +506,10 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 				paymentID = payment.ID
 			}
 		}
-		grantID, grantErr := p.store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{PaymentID: paymentID, SubscriptionID: subscriptionID, Credits: offer.Grant.Credits, Quantity: 1, BillingEventID: event.BillingEventID})
-		if grantErr != nil {
-			return BillingEventResult{}, grantErr
-		}
-		posting, grantErr := p.store.GrantBillingCredit(ctx, grantID, "billing:"+event.canonicalEventID()+":subscription-cycle")
+		posting, grantErr := p.store.GrantBillingCredit(ctx, BillingCreditGrantCreate{
+			PaymentID: paymentID, SubscriptionID: subscriptionID,
+			Credits: offer.Grant.Credits, Quantity: 1, BillingEventID: event.BillingEventID,
+		})
 		if grantErr != nil {
 			return BillingEventResult{}, grantErr
 		}
@@ -634,11 +634,10 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		if quantity > int64(^uint(0)>>1) {
 			return BillingEventResult{}, NewStoreError("billing top-up quantity overflows this platform", ErrorOptions{})
 		}
-		grantID, grantErr := p.store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{PaymentID: paymentID, TopupID: topup.TopupID, Credits: topup.CreditsPerUnit, Quantity: int(quantity), BillingEventID: event.BillingEventID})
-		if grantErr != nil {
-			return BillingEventResult{}, grantErr
-		}
-		posting, grantErr := p.store.GrantBillingCredit(ctx, grantID, "billing:payment:"+paymentID+":topup")
+		posting, grantErr := p.store.GrantBillingCredit(ctx, BillingCreditGrantCreate{
+			PaymentID: paymentID, TopupID: topup.TopupID,
+			Credits: topup.CreditsPerUnit, Quantity: int(quantity), BillingEventID: event.BillingEventID,
+		})
 		if grantErr != nil {
 			return BillingEventResult{}, grantErr
 		}
@@ -710,40 +709,12 @@ func (p postgresBillingLifecycle) refund(ctx context.Context, event BillingEvent
 		return BillingEventResult{}, NewStoreError("billing refund account could not be resolved", ErrorOptions{Retryable: true})
 	}
 	refund := event.Refund
-	refundID, err := p.store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: event.Provider, ProviderRefundID: refund.canonicalProviderRefundID(), ProviderPaymentID: refund.canonicalProviderPaymentID(), AccountID: accountID, AmountMinor: refund.AmountMinor, Currency: refund.Currency, Reason: refund.Reason, Status: refund.Status, ProviderUpdatedAt: event.OccurredAt, Metadata: event.Metadata})
+	action, err := p.store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: event.Provider, ProviderRefundID: refund.canonicalProviderRefundID(), ProviderPaymentID: refund.canonicalProviderPaymentID(), AccountID: accountID, AmountMinor: refund.AmountMinor, Currency: refund.Currency, Reason: refund.Reason, Status: refund.Status, ProviderUpdatedAt: event.OccurredAt, Metadata: event.Metadata})
 	if err != nil {
 		return BillingEventResult{}, err
 	}
 	result := handledBilling(event.Type, accountID, "")
-	result.Action = "refund_recorded"
-	if refund.Status != "succeeded" {
-		return result, nil
-	}
-	payment, err := p.store.GetBillingPaymentByProvider(ctx, event.Provider, refund.canonicalProviderPaymentID())
-	if err != nil {
-		return BillingEventResult{}, err
-	}
-	if payment == nil || payment.Purpose != "credit_topup" {
-		return result, nil
-	}
-	grantID, err := p.store.GetBillingCreditGrantByPayment(ctx, payment.ID)
-	if err != nil {
-		return result, err
-	}
-	if grantID == "" {
-		return BillingEventResult{}, NewStoreError("refund grant not found", ErrorOptions{Retryable: true})
-	}
-	posting, err := p.store.PostBillingRefund(ctx, refundID, grantID, refund.AmountMinor, "billing:"+event.canonicalEventID()+":refund")
-	if err != nil {
-		return BillingEventResult{}, err
-	}
-	if posting.ErrorCode == "refund_not_succeeded" || posting.ErrorCode == "refund_credit_rounds_to_zero" {
-		return result, nil
-	}
-	if err := billingLifecyclePostingError("billing refund", posting); err != nil {
-		return BillingEventResult{}, err
-	}
-	result.Action = "refund_clawback"
+	result.Action = action
 	return result, nil
 }
 

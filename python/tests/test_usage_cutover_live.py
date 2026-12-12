@@ -128,23 +128,27 @@ def test_round_trip_retry_and_tenant_isolation(pg_database_url, clickhouse):
         assert cursor.fetchone()[0] == 1
 
 
-def test_driver_lock_blocks_concurrent_cutover(pg_database_url, clickhouse):
-    store = ClickHouseUsageStore(
-        ClickHouseUsageStoreOptions(
-            client=clickhouse,
-            tenant_id=UUID(TEST_TENANT_ID),
-            table="lock_test",
-            create_table=True,
-        )
-    )
-    store.initialize_schema()
-    with closing(_operator(pg_database_url)) as first, closing(_operator(pg_database_url)) as second:
+def test_cutover_preserves_session(pg_database_url, monkeypatch):
+    monkeypatch.setattr(ClickHouseUsageStore, "check_schema_compatibility", lambda self: None)
+    with closing(_operator(pg_database_url)) as first, closing(psycopg2.connect(pg_database_url)) as second:
         with first.cursor() as cursor:
             cursor.execute(
                 "SELECT pg_advisory_lock(hashtextextended('bursar.usage.cutover.driver:' || %s, 0))", (TEST_TENANT_ID,)
             )
+        with second.cursor() as cursor:
+            cursor.execute("SET ROLE bursar_client")
+            second.commit()
         with pytest.raises(RuntimeError, match="another cutover driver"):
-            run_cutover(second, clickhouse, TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+            run_cutover(second, object(), TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+        assert not second.autocommit
+        with second.cursor() as cursor:
+            cursor.execute("SELECT current_user, txid_current()")
+            role, transaction_id = cursor.fetchone()
+            assert role == "bursar_client"
+            with pytest.raises(RuntimeError, match="idle PostgreSQL connection"):
+                run_cutover(second, object(), TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+            cursor.execute("SELECT current_user, txid_current()")
+            assert cursor.fetchone() == (role, transaction_id)
 
 
 def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_database_url, clickhouse):
@@ -180,7 +184,8 @@ def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_dat
                 "INSERT INTO bursar.credit_accounts(subject_id, account_kind) VALUES (%s, 'personal')", (other_subject,)
             )
             cursor.execute(
-                "SELECT charge_id FROM bursar.record_usage(%s, 'completion', 5, 'record-only')", (other_subject,)
+                "SELECT charge_id FROM bursar.post_usage(%s, 'completion', 5, 'record-only', 'record_only')",
+                (other_subject,),
             )
             assert cursor.fetchone()[0] is not None
         runtime = create_bursar_runtime(
@@ -274,9 +279,12 @@ def test_wrong_provider_environment_does_not_pause_tenant(pg_database_url, click
                 "bursar_usage_events",
                 provider_environment="live",
             )
-        with operator.cursor() as cursor:
-            cursor.execute("SELECT bursar.get_usage_backend_status(%s::uuid)", (TEST_TENANT_ID,))
-            assert cursor.fetchone()[0] == {"backend": "postgres", "target": None, "cutoff": None}
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT usage_backend, usage_cutover_target, usage_cutover_cutoff FROM bursar.tenants WHERE id = %s",
+            (TEST_TENANT_ID,),
+        )
+        assert cursor.fetchone() == ("postgres", None, None)
 
 
 @pytest.mark.parametrize("required", [False, True])

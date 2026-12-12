@@ -227,7 +227,7 @@ func TestRuntimeStartHealthAndDiagnosticsBranches(t *testing.T) {
 	}
 
 	slugRuntime := &Runtime{Bursar: &bursar.Bursar{}, tenantID: id, tenantSlug: "tenant"}
-	if err := slugRuntime.Start(context.Background(), StartOptions{LoadCatalog: &load}); err == nil || !strings.Contains(err.Error(), "operator") {
+	if err := slugRuntime.Start(context.Background(), StartOptions{LoadCatalog: &load}); err == nil || !strings.Contains(err.Error(), "primary PostgreSQL store") {
 		t.Fatalf("slug verification error = %v", err)
 	}
 	closedDuringStart := &Runtime{Bursar: &bursar.Bursar{}, components: []runtimeComponent{{component: &runtimeCloseDuringStartComponent{}, owned: true}}}
@@ -239,14 +239,18 @@ func TestRuntimeStartHealthAndDiagnosticsBranches(t *testing.T) {
 	if err := ownedFailure.Start(context.Background(), StartOptions{LoadCatalog: &load}); err == nil || !strings.Contains(err.Error(), "owned start failed") {
 		t.Fatalf("owned start failure = %v", err)
 	}
-	operatorClient, err := bursar.NewPostgresClientFromPool(&pgxpool.Pool{}, bursar.PostgresClientOptions{TenantID: id, ProviderEnvironment: bursar.ProviderEnvironmentTest, AccessRole: bursar.PostgresAccessRoleOperator})
+	primary, err := bursar.NewPostgresStoreFromPool(&pgxpool.Pool{}, bursar.PostgresStoreOptions{TenantID: id, ProviderEnvironment: bursar.ProviderEnvironmentTest})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = operatorClient.Close()
-	queryErrorRuntime := &Runtime{Bursar: &bursar.Bursar{}, OperatorClient: operatorClient, tenantID: id, tenantSlug: "tenant"}
-	if err := queryErrorRuntime.verifyTenantIdentity(context.Background()); err == nil || !strings.Contains(err.Error(), "verify tenant slug") {
-		t.Fatalf("operator query error = %v", err)
+	wrongTenant := &Runtime{PrimaryStore: primary, tenantID: "00000000-0000-0000-0000-000000000002", tenantSlug: "tenant"}
+	if err := wrongTenant.verifyTenantIdentity(context.Background()); err == nil || !strings.Contains(err.Error(), "does not match the runtime") {
+		t.Fatalf("mismatched primary store error = %v", err)
+	}
+	_ = primary.Close()
+	queryErrorRuntime := &Runtime{Bursar: &bursar.Bursar{}, PrimaryStore: primary, tenantID: id, tenantSlug: "tenant"}
+	if err := queryErrorRuntime.verifyTenantIdentity(context.Background()); err == nil || !strings.Contains(err.Error(), "verify primary tenant") {
+		t.Fatalf("primary query error = %v", err)
 	}
 
 	if health := (&Runtime{Bursar: &bursar.Bursar{}, started: true}).Health(context.Background()); health.Ready || health.FinancialReady || !health.ProjectionReady || health.Degraded {
@@ -537,10 +541,6 @@ func TestRuntimeDependencyFallbackAndMaintenanceWithoutBilling(t *testing.T) {
 	}
 	if _, err := newMaintenance(&bursar.PostgresStore{}, &bursar.Bursar{}); err != nil {
 		t.Fatalf("newMaintenance(without billing) error = %v", err)
-	}
-	runtime := &Runtime{tenantSlug: "acme", tenantID: "00000000-0000-0000-0000-000000000001"}
-	if err := runtime.verifyTenantIdentity(context.Background()); err == nil || !strings.Contains(err.Error(), "operator PostgreSQL client") {
-		t.Fatalf("verifyTenantIdentity(without operator) error = %v", err)
 	}
 }
 

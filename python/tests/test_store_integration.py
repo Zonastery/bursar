@@ -355,7 +355,7 @@ def test_migrations_are_idempotent_and_detect_checksum_mismatch(
         cursor.execute("SELECT version, checksum FROM bursar.schema_migrations ORDER BY version LIMIT 1")
         version, checksum = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
         cursor.execute(
-            "UPDATE bursar.schema_migrations SET checksum = 'tampered' WHERE version = %s",
+            "UPDATE bursar.schema_migrations SET checksum = repeat('0', 64) WHERE version = %s",
             [version],
         )
 
@@ -374,7 +374,7 @@ def test_migrations_are_idempotent_and_detect_checksum_mismatch(
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
             "INSERT INTO bursar.schema_migrations(version, checksum) VALUES (%s, %s)",
-            ["999_obsolete.sql", "obsolete"],
+            ["999_obsolete.sql", "0" * 64],
         )
     try:
         with pytest.raises(StoreError, match="absent from this release"):
@@ -468,19 +468,21 @@ def test_concurrent_migrations_serialize_pristine_database(pg_database_url: str)
             admin.close()
 
 
-def test_charge_detail_read_failure_rolls_back_mutation(store: PostgresStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_invalid_charge_receipt_rolls_back_mutation(store: PostgresStore, monkeypatch: pytest.MonkeyPatch) -> None:
     service = CreditsService(store=store)
     service.publish_and_activate_catalog(deepcopy(CONFIG))
     service.add_credits(USER_ID, Decimal("5"), idempotency_key="rollback-funding")
     repository = store._deduction_repo
     callproc = repository._callproc
 
-    def fail_details(name: str, params: list[object]) -> list[object]:
-        if name == "get_credit_operation_details":
-            raise RuntimeError("simulated detail failure")
-        return callproc(name, params)
+    def invalidate_receipt(name: str, params: list[object]) -> list[object]:
+        rows = callproc(name, params)
+        if name == "post_usage":
+            assert rows and rows[0]["balance_after"] == Decimal("3")
+            rows[0]["balance_after"] = None
+        return rows
 
-    monkeypatch.setattr(repository, "_callproc", fail_details)
+    monkeypatch.setattr(repository, "_callproc", invalidate_receipt)
     with pytest.raises(StoreError):
         store.deduct_with_allowance(USER_ID, Decimal("2"), idempotency_key="rollback-charge")
     assert store.get_balance(USER_ID).balance == Decimal("5")
@@ -509,6 +511,95 @@ def test_quota_denial_commits_notification(store: PostgresStore) -> None:
     assert result.error == "quota_exceeded"
     assert any(event.event_type == "blocked" for event in store.list_quota_events(USER_ID))
     assert store.get_balance(USER_ID).balance == Decimal("5")
+
+
+def test_lease_reserves_the_assignment_quota_window_used_by_direct_charges(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
+    config["plans"]["pro"]["quotas"] = {
+        "tokens": {
+            "operation": "completion",
+            "measure": "input_tokens",
+            "limit": "2",
+            "window": {"type": "plan_assignment", "interval": {"unit": "month", "count": 1}, "timezone": "UTC"},
+            "enforcement": "block",
+        }
+    }
+    service = CreditsService(store=store)
+    service.publish_and_activate_catalog(config)
+    store.set_user_plan(USER_ID, "pro", datetime.now(UTC) - timedelta(days=1))
+    service.add_credits(USER_ID, Decimal("5"), idempotency_key="quota-fund")
+    lease = store.create_lease(
+        USER_ID,
+        Decimal("1"),
+        "completion",
+        CreateLeaseOptions(idempotency_key="quota-hold", measures={"input_tokens": 2}),
+    )
+    assert lease.lease_id is not None
+    assert (lease.available, lease.reserved_total) == (4, 1)
+    assert store.get_quota_state(USER_ID)[0].reserved == 2
+    blocked = store.deduct_with_allowance(
+        USER_ID, Decimal("1"), operation="completion", measures={"input_tokens": 1}, idempotency_key="quota-charge"
+    )
+    assert blocked.error == "quota_exceeded"
+
+    service.add_credits(USER_ID, Decimal("2"), idempotency_key="quota-more")
+    renewed = store.renew_lease(USER_ID, lease.lease_id, 600)
+    assert (renewed.available, renewed.reserved_total) == (6, 1)
+    assert renewed.minimum_balance == lease.minimum_balance
+    options = SettleLeaseOptions(idempotency_key="quota-settle", measures={"input_tokens": 1})
+    settled = store.settle_lease(USER_ID, lease.lease_id, Decimal("1"), options)
+    assert settled.balance_after == 6
+    assert settled.bucket_breakdown == {"purchased": Decimal("1")}
+    quota = store.get_quota_state(USER_ID)[0]
+    assert (quota.reserved, quota.consumed) == (0, 1)
+
+    # The second write changes the balance. A replay still describes the first debit.
+    charged = store.deduct_with_allowance(
+        USER_ID, Decimal("1"), operation="completion", measures={"input_tokens": 1}, idempotency_key="quota-next"
+    )
+    assert charged.balance_after == 5
+    replay = store.settle_lease(USER_ID, lease.lease_id, Decimal("1"), options)
+    assert replay.idempotent and replay.balance_after == 6
+    assert replay.bucket_breakdown == settled.bucket_breakdown
+    assert store.get_quota_state(USER_ID)[0].consumed == 2
+
+
+def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    window = {"type": "rolling", "duration": {"unit": "day", "count": 1}}
+    plan = config["plans"]["pro"]
+    plan["allowed_operations"] = ["completion"]
+    plan["credit_allowance"] = {"amount": "2", "priority": 5, "window": window}
+    plan["quotas"] = {
+        "tokens": {
+            "operation": "completion",
+            "measure": "input_tokens",
+            "limit": "2",
+            "window": window,
+            "enforcement": "block",
+        }
+    }
+    service = CreditsService(store=store)
+    service.publish_and_activate_catalog(config)
+    store.set_user_plan(USER_ID, "pro")
+    service.add_credits(USER_ID, Decimal("5"), idempotency_key="rolling-fund")
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+        cursor.execute("SET LOCAL bursar.provider_environment TO 'test'")
+        for key, expected in (("first", (2, 0, None)), ("second", (0, 2, None)), ("third", (0, 0, "quota_exceeded"))):
+            cursor.execute(
+                """
+                SELECT allowance_covered, charged, error_code
+                FROM bursar.post_usage(
+                    %s, 'completion', 2, %s, 'billable', p_measures => '{"input_tokens":1}'
+                )
+                """,
+                (USER_ID, key),
+            )
+            assert cursor.fetchone() == expected
+            cursor.execute("SELECT allowance_remaining FROM bursar.get_subject_allowance(%s)", (USER_ID,))
+            assert cursor.fetchone() == (0,)
 
 
 @pytest.mark.concurrency
@@ -825,11 +916,26 @@ def test_raw_settlement_replays_legacy_go_receipt_without_masking_changed_metada
             user_id,
             lease.lease_id,
             Decimal("2"),
-            SettleOptions(idempotency_key="final", metadata=CreditMetadata(note="changed")),
+            SettleOptions(idempotency_key="final", metadata=CreditMetadata.model_validate({"note": "changed"})),
         )
     with pytest.raises(StoreError, match="settlement_conflict"):
         service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="other"))
     assert _financial_snapshot(store.database_url, user_id)[:2] == (Decimal("3"), Decimal("3"))
+
+
+def test_lease_release_is_idempotent_and_prevents_renewal(store: PostgresStore) -> None:
+    service = CreditsService(store=store)
+    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.add_credits(USER_ID, Decimal("5"), idempotency_key="release-funding")
+    lease = service.reserve(USER_ID, Decimal("3"), ReserveOptions(idempotency_key="release-hold"))
+    assert lease.lease_id is not None
+    other_user = str(uuid4())
+    assert store.release_lease(other_user, lease.lease_id).reason == "missing_lease"
+    assert store.get_available(USER_ID).reserved == 3
+    assert store.release_lease(USER_ID, lease.lease_id).released
+    assert store.release_lease(USER_ID, lease.lease_id).released
+    assert store.renew_lease(USER_ID, lease.lease_id, 60).error == "released_lease"
+    assert store.get_available(USER_ID).reserved == 0
 
 
 def test_expired_lease_releases_reservation_and_cannot_settle(
@@ -968,6 +1074,72 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
         assert cursor.fetchone() == ("settled", Decimal("2.000000"), Decimal("4.000000"))
 
 
+def test_debt_is_reconstructible_from_ledger_and_lot_movements(store: PostgresStore) -> None:
+    service = CreditsService(store=store)
+    config = deepcopy(CONFIG)
+    config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
+    config["plans"]["pro"].update({"allowed_operations": ["completion"], "credit_policy": "line"})
+    service.publish_and_activate_catalog(config)
+    service.set_user_plan(USER_ID, "pro")
+    funding = service.add_credits(USER_ID, Decimal("2"), entry_type="purchase", idempotency_key="fund")
+    charge = service.deduct(
+        USER_ID,
+        UsageMetrics(
+            operation="completion", measures={"input_tokens": 5, "output_tokens": 0}, dimensions={"model": "standard"}
+        ),
+        idempotency_key="spend",
+    )
+    assert charge.entry_id is not None and charge.balance_after == Decimal("-3")
+
+    # The original contribution is fully spent, so its clawback is all debt.
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute(
+            "SELECT balance_after, error_code FROM bursar.clawback_credit_source(%s, 2, 'clawback')",
+            (funding.entry_id,),
+        )
+        assert cursor.fetchone() == (Decimal("-5"), None)
+
+    repayment = service.add_credits(USER_ID, Decimal("3"), entry_type="grant", idempotency_key="repay")
+    assert repayment.new_balance == Decimal("-2")
+    # The refund restores 2, repays 2 and creates a fresh lot of 1.
+    refund = service.refund_credits(charge.entry_id, idempotency_key="refund")
+    assert refund.new_balance == Decimal("3")
+
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT e.kind, e.balance_after,
+                CASE WHEN e.amount < 0 THEN
+                    -e.amount - COALESCE((
+                        SELECT sum(a.amount) FROM bursar.credit_lot_allocations a
+                        WHERE a.tenant_id = e.tenant_id AND a.debit_entry_id = e.id
+                    ), 0)
+                ELSE
+                    e.amount - COALESCE((
+                        SELECT s.amount FROM bursar.credit_lot_sources s
+                        WHERE s.tenant_id = e.tenant_id AND s.ledger_entry_id = e.id
+                    ), 0) - COALESCE((
+                        SELECT sum(r.amount) FROM bursar.credit_lot_restorations r
+                        WHERE r.tenant_id = e.tenant_id AND r.refund_entry_id = e.id
+                    ), 0)
+                END AS debt_amount
+            FROM bursar.credit_ledger_entries e
+            JOIN bursar.credit_accounts c ON c.tenant_id = e.tenant_id AND c.id = e.account_id
+            WHERE c.tenant_id = %s AND c.subject_id = %s
+            ORDER BY e.created_at, e.id
+            """,
+            (TEST_TENANT_ID, USER_ID),
+        )
+        assert cursor.fetchall() == [
+            ("purchase", 2, 0),
+            ("usage", -3, 3),
+            ("refund_clawback", -5, 2),
+            ("grant", -2, 3),
+            ("refund", 3, 2),
+        ]
+
+
 def test_refund_replays_original_balance_after_restored_credits_expire(store: PostgresStore) -> None:
     service = CreditsService(store=store)
     config = deepcopy(CONFIG)
@@ -1059,6 +1231,7 @@ def test_settlement_reports_net_debit_and_full_allowance_replay(store: PostgresS
         ReserveOptions(operation_type="completion", idempotency_key="settlement-allowance-reserve"),
     )
     assert lease.lease_id is not None
+    assert (lease.available, lease.reserved_total) == (12, 0)
     options = SettleOptions(idempotency_key="settlement-allowance-settle")
     result = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
     replay = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
@@ -1115,6 +1288,36 @@ def test_allowance_is_consumed_before_purchased_bucket_debit(
     assert usage_entries == 1
     assert usage_charges == 2
     assert usage_keys == 2
+
+
+def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    config["plans"]["pro"]["allowed_operations"] = ["completion"]
+    config["plans"]["pro"]["credit_allowance"] = {
+        "amount": "5",
+        "priority": 5,
+        "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
+    }
+    config["plans"]["plus"] = {**config["plans"]["pro"], "display_name": "Plus", "rank": 1}
+    service = CreditsService(store=store)
+    service.publish_and_activate_catalog(config)
+    store.set_user_plan(USER_ID, "pro")
+    service.add_credits(USER_ID, Decimal("3"), idempotency_key="fund")
+
+    def charge(key: str, amount: int) -> DeductionResult:
+        return store.deduct_with_allowance(USER_ID, Decimal(amount), operation="completion", idempotency_key=key)
+
+    assert charge("pro", 2).allowance_consumed == 2
+    store.set_user_plan(USER_ID, "plus")
+    assert charge("plus", 1).allowance_consumed == 1
+    store.set_user_plan(USER_ID, "pro")
+    assert charge("pro-rest", 3).allowance_consumed == 3
+    paid = charge("paid", 2)
+    assert paid.amount == 2 and paid.allowance_consumed == 0
+    replay = charge("paid", 2)
+    assert replay.idempotent and replay.usage_charge_id == paid.usage_charge_id
+    assert charge("paid", 1).error == "idempotency_conflict"
+    assert store.get_balance(USER_ID).balance == 1
 
 
 def test_add_credits_idempotent_replay_uses_one_ledger_entry(store: PostgresStore) -> None:
@@ -1802,4 +2005,5 @@ def test_team_rpc_rejects_tiny_negative_before_rounding(store: PostgresStore) ->
             (team.team_id, "team:negative:charge"),
         )
         assert cursor.fetchone() == (0,)
-    assert store.get_team_balance(team.team_id).balance == Decimal("0")
+    balance = store.get_team_balance(team.team_id)
+    assert balance is not None and balance.balance == Decimal("0")

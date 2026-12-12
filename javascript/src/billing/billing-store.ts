@@ -34,6 +34,8 @@ import type {
 import type { ProviderEnvironment } from "../providers/environment.js";
 import type { JsonObject } from "../shared/json.js";
 
+export type BillingRefundAction = "refund_recorded" | "refund_clawback" | "refund_grant_not_found";
+
 /**
  * Abstract billing store — provider-agnostic persistence layer for
  * subscription lifecycle state.
@@ -184,19 +186,7 @@ export abstract class BillingStore {
   ): Promise<BillingOfferResult | null>;
 
   abstract upsertBillingPayment(options: BillingPaymentUpsert): Promise<string>;
-  abstract createBillingCreditGrant(input: BillingCreditGrantCreate): Promise<string>;
-  abstract grantBillingCredit(
-    grantId: string,
-    idempotencyKey: string,
-  ): Promise<BillingCreditPostingResult>;
-  abstract getBillingCreditGrantByPayment(paymentId: string): Promise<string | null>;
-  abstract postBillingRefund(
-    refundId: string,
-    grantId: string,
-    amountMinor: number,
-    idempotencyKey: string,
-  ): Promise<BillingCreditPostingResult>;
-
+  abstract grantBillingCredit(input: BillingCreditGrantCreate): Promise<BillingCreditPostingResult>;
   abstract listBillingInvoices(
     userId: string,
     options?: ListBillingInvoicesOptions,
@@ -207,7 +197,7 @@ export abstract class BillingStore {
     providerInvoiceId: string,
   ): Promise<boolean>;
 
-  abstract upsertBillingRefund(options: BillingRefundUpsert): Promise<string>;
+  abstract upsertBillingRefund(options: BillingRefundUpsert): Promise<BillingRefundAction>;
 
   abstract upsertBillingInvoice(options: BillingInvoiceUpsert): Promise<void>;
 

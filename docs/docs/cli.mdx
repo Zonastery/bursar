@@ -47,11 +47,11 @@ CREATE ROLE bursar_ops
 GRANT bursar_operator TO bursar_ops WITH INHERIT FALSE, SET TRUE;
 ```
 
-Give each login exactly one Bursar caller role. The SDK enters
-`bursar_client` only for tenant-scoped transactions; the tenant commands enter
-`bursar_operator` only for their operator transaction. Do not use a superuser,
-`BYPASSRLS` role, Supabase `service_role`, or one dual-role login as the
-application runtime.
+Give each login exactly one Bursar caller role. The SDKs use
+`bursar_client` for tenant operations, including optional slug verification.
+Reserve `bursar_operator` for provisioning, storage maintenance and outbox
+work. The three internal owner roles belong to the database functions.
+Keep them, superusers and roles with `BYPASSRLS` out of both connection pools.
 
 ## Tenants
 

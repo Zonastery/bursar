@@ -257,7 +257,6 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
           status,
           providerUpdatedAt: "2026-08-05T00:00:00Z",
         }),
-        createBillingCreditGrant: vi.fn().mockResolvedValue("grant"),
         grantBillingCredit: vi.fn().mockResolvedValue({ errorCode: null }),
         updateAutoRechargeAttemptByProviderPayment: vi.fn().mockResolvedValue(false),
       };
@@ -285,6 +284,17 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
         handled: false,
         error: "recharge_payment_not_bound",
       });
+      if (status === "succeeded") {
+        expect(store.grantBillingCredit).toHaveBeenCalledWith({
+          paymentId: "payment",
+          topupId: "topup",
+          configuredCredits: new Decimal(10),
+          quantity: 1,
+          billingEventId: BILLING_EVENT_ID,
+        });
+      } else {
+        expect(store.grantBillingCredit).not.toHaveBeenCalled();
+      }
       expect(store.updateAutoRechargeAttemptByProviderPayment).toHaveBeenCalledWith(
         expect.objectContaining({
           expectedAttemptId: "attempt",
@@ -349,9 +359,7 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
   it("retries a refund while its top-up grant is not yet available", async () => {
     const store = {
       ...claimedStore(),
-      upsertBillingRefund: vi.fn().mockResolvedValue("refund"),
-      getBillingPayment: vi.fn().mockResolvedValue({ id: "payment", purpose: "credit_topup" }),
-      getBillingCreditGrantByPayment: vi.fn().mockResolvedValue(null),
+      upsertBillingRefund: vi.fn().mockResolvedValue("refund_grant_not_found"),
     };
     const processor = new BillingEventProcessor(testStore(store));
     const result = await processor.ingestBillingEvent({
@@ -537,12 +545,8 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
 
 describe("billing diagnostic and repository boundaries", () => {
   it("maps only the explicit atomic subscription conflict sentinel", async () => {
-    const repository = new BillingSubscriptionRepository(
-      vi
-        .fn()
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce([{ id: null }]),
-    );
+    const query = vi.fn().mockResolvedValueOnce([{ id: null }]);
+    const repository = new BillingSubscriptionRepository(query);
     await expect(
       repository.upsert({
         userId: "00000000-0000-0000-0000-000000000001",
@@ -554,6 +558,8 @@ describe("billing diagnostic and repository boundaries", () => {
         cancelAtPeriodEnd: false,
       }),
     ).rejects.toMatchObject({ details: { reason: "blocking_subscription_conflict" } });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).toContain("bursar.upsert_billing_subscription");
   });
   it("preserves absent diagnostics and removes NUL characters", () => {
     expect(optionalBoundedDiagnosticMessage(null)).toBeNull();
@@ -751,7 +757,7 @@ describe("subscription plan-change provisioning", () => {
   it("suppresses cycle grants and callbacks for a stale renewal", async () => {
     const store = claimedStore();
     const callback = vi.fn().mockResolvedValue(undefined);
-    const grant = vi.fn().mockResolvedValue("grant-1");
+    const grant = vi.fn();
     Object.assign(store, {
       getBillingSubscription: vi.fn().mockResolvedValue({
         userId: "user-1",
@@ -775,7 +781,7 @@ describe("subscription plan-change provisioning", () => {
       }),
       upsertBillingSubscription: vi.fn().mockResolvedValue(undefined),
       reconcileSubscriptionEntitlement: vi.fn().mockResolvedValue("stale"),
-      createBillingCreditGrant: grant,
+      grantBillingCredit: grant,
     });
     const processor = new BillingEventProcessor(testStore(store), {
       provisioning: {

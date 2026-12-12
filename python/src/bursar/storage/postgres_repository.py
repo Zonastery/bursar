@@ -139,7 +139,7 @@ class PostgresStorageRepository:
             SELECT event_id, tenant_id, topic, aggregate_type, aggregate_id,
                    payload_version, payload::text AS payload, claim_token,
                    attempt_count, created_at
-            FROM bursar.claim_outbox_events(
+            FROM bursar.claim_tenant_outbox_events(
                 %s::uuid,
                 %s::integer,
                 %s::integer,
@@ -150,7 +150,7 @@ class PostgresStorageRepository:
         )
         events: list[OutboxEvent] = []
         for raw in rows:
-            row = _as_row(raw, "claim_outbox_events")
+            row = _as_row(raw, "claim_tenant_outbox_events")
             payload = row.get("payload")
             if isinstance(payload, str):
                 # Only usage storage needs exact decimals; other topics retain
@@ -246,13 +246,17 @@ class PostgresStorageRepository:
 
     def stats(self) -> OutboxStats:
         rows = self._query(
-            "SELECT * FROM bursar.get_outbox_stats(%s::uuid)",
+            """
+            SELECT pending_count, processing_count, delivered_count, dead_letter_count, oldest_pending_at
+            FROM bursar.outbox_stats
+            WHERE tenant_id = (SELECT bursar.require_outbox_tenant(%s::uuid))
+            """,
             [self._tenant_id],
         )
         if len(rows) != 1:
-            msg = f"get_outbox_stats returned {len(rows)} rows; expected one"
+            msg = f"outbox_stats returned {len(rows)} rows; expected one"
             raise RuntimeError(msg)
-        row = _as_row(rows[0], "get_outbox_stats")
+        row = _as_row(rows[0], "outbox_stats")
         return OutboxStats(
             pending_count=_nonnegative_integer(row, "pending_count", "outbox stats"),
             processing_count=_nonnegative_integer(row, "processing_count", "outbox stats"),
@@ -268,23 +272,25 @@ class PostgresStorageRepository:
         effective = options or OutboxDeadLetterListOptions()
         rows = self._query(
             """
-            SELECT * FROM bursar.list_outbox_dead_letters(
-                %s::uuid,
-                %s::timestamptz,
-                %s::bigint,
-                %s::integer
-            )
+            SELECT id AS event_id, tenant_id, topic, aggregate_type, aggregate_id,
+                   payload_version, attempt_count, last_error, created_at, updated_at
+            FROM bursar.event_outbox AS dead
+            WHERE tenant_id = (SELECT bursar.require_outbox_tenant(%s::uuid))
+              AND status = 'dead_letter'
+              AND (dead.created_at, dead.id) > (%s::timestamptz, %s::bigint)
+            ORDER BY dead.created_at, dead.id
+            LIMIT %s::integer + 1
             """,
             [
                 self._tenant_id,
-                effective.cursor.created_at if effective.cursor is not None else None,
-                effective.cursor.event_id if effective.cursor is not None else None,
+                effective.cursor.created_at if effective.cursor is not None else "-infinity",
+                effective.cursor.event_id if effective.cursor is not None else 0,
                 effective.limit,
             ],
         )
         dead_letters: list[OutboxDeadLetter] = []
         for raw in rows:
-            row = _as_row(raw, "list_outbox_dead_letters")
+            row = _as_row(raw, "event_outbox")
             dead_letters.append(
                 OutboxDeadLetter(
                     event_id=_positive_event_id(_required_string(row, "event_id", "outbox dead letter")),

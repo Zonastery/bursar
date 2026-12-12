@@ -8,7 +8,7 @@
 --   1. Catalog activation and resolution
 --   2. Ledger, lots, usage, and outbox
 --   3. Plan, quota, and lease operations
---   4. Team, grant, migration, and identity lookups
+--   4. Team, grant, and migration lookups
 --   5. Billing lifecycle and worker lookups
 --   6. Referencing-side foreign-key support
 
@@ -26,19 +26,14 @@ ON bursar.catalog_activation_history (tenant_id)
 WHERE deactivated_at IS null;
 
 CREATE UNIQUE INDEX catalog_one_default_bucket_idx
-ON bursar.catalog_buckets (catalog_revision_id)
+ON bursar.catalog_buckets (tenant_id, catalog_revision_id)
 WHERE is_default;
 
 -- Resolve a revision's activation history in newest-first order.
 CREATE INDEX catalog_activation_revision_idx
 ON bursar.catalog_activation_history (tenant_id, catalog_revision_id, activated_at DESC);
 
--- Support revision-local reverse lookups from pricing/admission/allowance
--- projections to plans; nullable optional references stay out of the indexes.
-CREATE INDEX catalog_plans_rate_card_idx
-ON bursar.catalog_plans (tenant_id, catalog_revision_id, rate_card)
-WHERE rate_card IS NOT null;
-
+-- Reverse relationships from plan policies and allowance buckets.
 CREATE INDEX catalog_plans_credit_policy_idx
 ON bursar.catalog_plans (tenant_id, catalog_revision_id, credit_policy_key)
 WHERE credit_policy_key IS NOT null;
@@ -51,18 +46,8 @@ CREATE INDEX catalog_plans_allowance_bucket_idx
 ON bursar.catalog_plans (tenant_id, catalog_revision_id, credit_allowance_bucket)
 WHERE credit_allowance_bucket IS NOT null;
 
--- Resolve feature and quota consumers by the same revision-local keys used by
--- catalog validation and relationship checks.
 CREATE INDEX catalog_plan_features_feature_idx
 ON bursar.catalog_plan_features (tenant_id, catalog_revision_id, feature_key);
-
-CREATE INDEX catalog_plan_quotas_operation_idx
-ON bursar.catalog_plan_quotas (
-    tenant_id,
-    catalog_revision_id,
-    operation_key,
-    measure_key
-);
 
 -- Serve catalog discovery by trigger, plan, and bucket without scanning all
 -- projections; optional cycle-grant buckets are indexed only when configured.
@@ -119,7 +104,7 @@ ON bursar.credit_lots (
 WHERE consumed < granted;
 
 CREATE INDEX lots_expiry_worker_idx
-ON bursar.credit_lots (expires_at, id)
+ON bursar.credit_lots (tenant_id, expires_at, id)
 WHERE expires_at IS NOT null AND consumed < granted;
 
 -- Support bucket/source reconciliation and every reverse provenance traversal
@@ -127,22 +112,14 @@ WHERE expires_at IS NOT null AND consumed < granted;
 CREATE INDEX credit_lots_catalog_bucket_idx
 ON bursar.credit_lots (tenant_id, catalog_revision_id, bucket_key);
 
-CREATE INDEX credit_lots_source_idx
-ON bursar.credit_lots (source_type, source_id)
-WHERE source_id IS NOT null;
-
 CREATE INDEX credit_lot_sources_lot_idx
 ON bursar.credit_lot_sources (tenant_id, lot_id, created_at);
-
-CREATE INDEX credit_lot_sources_business_source_idx
-ON bursar.credit_lot_sources (source_type, source_id)
-WHERE source_id IS NOT null;
 
 CREATE INDEX lot_allocations_lot_idx
 ON bursar.credit_lot_allocations (tenant_id, lot_id);
 
 CREATE INDEX lot_source_allocations_source_idx
-ON bursar.credit_lot_source_allocations (tenant_id, lot_source_id, created_at);
+ON bursar.credit_lot_source_allocations (tenant_id, lot_source_id);
 
 CREATE INDEX lot_restorations_allocation_idx
 ON bursar.credit_lot_restorations (tenant_id, original_allocation_id);
@@ -153,31 +130,16 @@ ON bursar.credit_lot_restorations (tenant_id, lot_id);
 CREATE INDEX lot_source_restorations_source_idx
 ON bursar.credit_lot_source_restorations (
     tenant_id,
-    source_allocation_id,
-    created_at
+    source_allocation_id
 );
 
--- Reconstruct outstanding debt and repayments per account in creation order.
-CREATE INDEX credit_unallocated_debits_account_idx
-ON bursar.credit_unallocated_debits (tenant_id, account_id, created_at);
-
-CREATE INDEX credit_debt_repayments_account_idx
-ON bursar.credit_debt_repayments (tenant_id, account_id, created_at);
-
--- Serve account audit/history by ingestion or event time, operation reporting,
--- and a billable-only path that excludes record-only telemetry.
-CREATE INDEX usage_charge_account_created_idx
-ON bursar.credit_usage_charges (tenant_id, account_id, created_at DESC, id DESC);
-
+-- Account history pages by event time, optionally excluding record-only telemetry.
 CREATE INDEX usage_charge_account_event_idx
 ON bursar.credit_usage_charges (tenant_id, account_id, event_at DESC, id DESC);
 
 CREATE INDEX usage_charge_account_billable_event_idx
 ON bursar.credit_usage_charges (account_id, event_at DESC, id DESC)
 WHERE billing_disposition = 'billable';
-
-CREATE INDEX usage_charge_operation_event_idx
-ON bursar.credit_usage_charges (operation, event_at, id);
 
 -- Cover allowance reconciliation only for charges that consumed allowance,
 -- keeping the partial index small and allowing index-only plans when visible.
@@ -191,11 +153,7 @@ ON bursar.credit_usage_charges (
 INCLUDE (allowance_covered)
 WHERE allowance_covered > 0;
 
--- Use BRIN for broad time-range scans on naturally time-correlated usage, and a
--- narrow B-tree for retention of record-only facts selected by exact predicate.
-CREATE INDEX usage_charge_event_brin_idx
-ON bursar.credit_usage_charges USING brin (event_at);
-
+-- The retention worker processes record-only telemetry across all tenants.
 CREATE INDEX credit_usage_charges_record_only_retention_idx
 ON bursar.credit_usage_charges (event_at, id)
 WHERE billing_disposition = 'record_only';
@@ -205,10 +163,7 @@ WHERE billing_disposition = 'record_only';
 CREATE INDEX usage_charge_tenant_event_idx
 ON bursar.credit_usage_charges (tenant_id, event_at, id);
 
--- Join partitioned payloads to receipt facts and read rollups by account and UTC day.
-CREATE INDEX usage_charge_payload_charge_idx
-ON bursar.usage_charge_payloads (tenant_id, charge_id, event_at);
-
+-- The payload PK (event_at, charge_id) already pins a single row for each join.
 -- Analytics scans all accounts within a tenant and a half-open range of UTC days.
 CREATE INDEX usage_rollup_tenant_day_idx
 ON bursar.usage_daily_rollups (tenant_id, usage_day);
@@ -245,10 +200,10 @@ ON bursar.event_outbox (
 )
 WHERE status IN ('pending', 'processing');
 
--- Support aggregate tracing plus general and delivered-only retention scans; the
--- delivered predicate matches the cleanup job's terminal-state selection.
-CREATE INDEX event_outbox_aggregate_idx
-ON bursar.event_outbox (aggregate_type, aggregate_id);
+-- Webhook replay and pseudonymization are the only aggregate lookups.
+CREATE INDEX event_outbox_webhook_idx
+ON bursar.event_outbox (tenant_id, aggregate_id)
+WHERE topic = 'billing.webhook_received';
 
 CREATE INDEX event_outbox_retention_idx
 ON bursar.event_outbox (created_at, id);
@@ -282,33 +237,15 @@ WHERE status = 'dead_letter';
 
 -- A debit can back only one usage charge; zero-charge facts have no link.
 CREATE UNIQUE INDEX credit_usage_charges_ledger_entry_idx
-ON bursar.credit_usage_charges (ledger_entry_id)
+ON bursar.credit_usage_charges (tenant_id, ledger_entry_id)
 WHERE ledger_entry_id IS NOT null;
 
 -- 3. Plan, quota, and lease operations
 
--- Resolve current assignments by revision or business source and read archived
--- assignment intervals newest-first by account or plan.
-CREATE INDEX plan_assignments_revision_idx
-ON bursar.account_plan_assignments (catalog_revision_id, plan_id);
-
-CREATE INDEX plan_assignments_source_idx
-ON bursar.account_plan_assignments (source_type, source_id)
-WHERE source_id IS NOT null;
-
+-- Resolve historical quota checks for one account and pinned plan.
 CREATE INDEX plan_assignment_history_account_idx
 ON bursar.account_plan_assignment_history (
-    tenant_id,
-    account_id,
-    starts_at DESC,
-    ends_at DESC
-);
-
-CREATE INDEX plan_assignment_history_plan_idx
-ON bursar.account_plan_assignment_history (
-    catalog_revision_id,
-    plan_id,
-    starts_at
+    tenant_id, account_id, plan_id, catalog_revision_id, starts_at DESC
 );
 
 -- Permit one scheduled change per account/kind and feed the due worker directly
@@ -318,47 +255,17 @@ ON bursar.plan_assignment_changes (account_id, change_kind)
 WHERE state = 'scheduled';
 
 CREATE INDEX plan_assignment_changes_due_idx
-ON bursar.plan_assignment_changes (effective_at, id)
+ON bursar.plan_assignment_changes (tenant_id, effective_at, id)
 WHERE state = 'scheduled';
 
--- Locate exact allowance/quota windows by account, policy dimension, and bounds,
--- with companion plan keys for catalog or plan migration traversals.
-CREATE INDEX allowance_window_lookup_idx
-ON bursar.allowance_windows (
-    tenant_id,
-    account_id,
-    allowance_key,
-    window_start,
-    window_end
-);
-
+-- The unique window keys cover admission. Support reverse lookups during rollout.
 CREATE INDEX allowance_windows_plan_idx
 ON bursar.allowance_windows (tenant_id, plan_id, catalog_revision_id);
-
-CREATE INDEX quota_window_lookup_idx
-ON bursar.quota_windows (
-    tenant_id,
-    account_id,
-    operation_key,
-    measure_key,
-    window_start,
-    window_end
-);
 
 CREATE INDEX quota_windows_plan_idx
 ON bursar.quota_windows (tenant_id, plan_id, catalog_revision_id, quota_key);
 
--- Cover rolling-quota sums by account/quota/time and retain a broader lineage
--- path for correction, audit, and revision-aware measurements.
-CREATE INDEX quota_usage_events_rolling_idx
-ON bursar.quota_usage_events (
-    tenant_id,
-    account_id,
-    catalog_quota_id,
-    event_at DESC
-)
-INCLUDE (amount);
-
+-- Rolling sums span revisions with the same quota, operation and measure.
 CREATE INDEX quota_usage_events_lineage_idx
 ON bursar.quota_usage_events (
     tenant_id,
@@ -371,8 +278,7 @@ ON bursar.quota_usage_events (
 INCLUDE (
     plan_id,
     catalog_revision_id,
-    amount,
-    correction_of_event_id
+    amount
 );
 
 -- Drive event retention and reverse correction/charge lookups; optional lineage
@@ -395,13 +301,11 @@ WHERE usage_charge_id IS NOT null;
 CREATE INDEX quota_events_retention_idx
 ON bursar.quota_events (created_at, id);
 
--- Sum unreleased quota reservations over intersecting windows; released rows no
--- longer contribute to admission and are deliberately absent.
+-- Only unreleased quota reservations contribute to admission.
 CREATE INDEX credit_lease_quota_active_idx
 ON bursar.credit_lease_quota_reservations (
+    tenant_id,
     catalog_quota_id,
-    window_start,
-    window_end,
     lease_id
 )
 WHERE released_at IS null;
@@ -417,10 +321,6 @@ WHERE status = 'active';
 -- already-terminal leases.
 CREATE INDEX active_lease_expiry_worker_idx
 ON bursar.credit_leases (tenant_id, expires_at, id)
-WHERE status = 'active';
-
-CREATE INDEX active_operation_leases_idx
-ON bursar.credit_leases (account_id, operation, expires_at)
 WHERE status = 'active';
 
 -- Find terminal leases that still carry purgeable dimensions or metadata; empty
@@ -445,20 +345,15 @@ ON bursar.credit_leases (
 INCLUDE (reserved_allowance)
 WHERE status = 'active' AND reserved_allowance > 0;
 
--- Support lease reverse relationships to catalog, plan, and settlement ledger;
--- nullable links are indexed only on rows where a relationship exists.
-CREATE INDEX credit_leases_catalog_revision_idx
-ON bursar.credit_leases (tenant_id, catalog_revision_id);
-
-CREATE INDEX credit_leases_plan_idx
-ON bursar.credit_leases (tenant_id, plan_id, catalog_revision_id)
-WHERE plan_id IS NOT null;
+-- The revision prefix supports the revision FK and the longer key covers the plan FK.
+CREATE INDEX credit_leases_revision_plan_idx
+ON bursar.credit_leases (tenant_id, catalog_revision_id, plan_id);
 
 CREATE INDEX credit_leases_ledger_entry_idx
 ON bursar.credit_leases (tenant_id, ledger_entry_id)
 WHERE ledger_entry_id IS NOT null;
 
--- 4. Team, grant, migration, and identity lookups
+-- 4. Team, grant, and migration lookups
 
 -- Resolve team membership by subject and cover active role/spend-cap checks;
 -- departed members remain history but are omitted from authorization lookups.
@@ -470,15 +365,9 @@ ON bursar.credit_team_members (team_id, role, subject_id)
 INCLUDE (spend_cap, created_at)
 WHERE left_at IS null;
 
--- Read member-attributed team spend newest-first for cap audits and statements.
-CREATE INDEX credit_team_usage_member_created_idx
-ON bursar.credit_team_usage_charges (
-    tenant_id,
-    team_id,
-    subject_id,
-    created_at DESC,
-    id DESC
-);
+-- Spend caps and team statements both sum the amounts by member.
+CREATE INDEX credit_team_usage_member_idx
+ON bursar.credit_team_usage_charges (tenant_id, team_id, subject_id) INCLUDE (amount);
 
 -- Trace qualifying grant events by subject/referrer and omit absent referrers.
 CREATE INDEX grant_program_events_subject_idx
@@ -497,67 +386,50 @@ WHERE from_plan_id IS NOT null;
 CREATE INDEX credit_plan_migrations_to_plan_idx
 ON bursar.credit_plan_migrations (tenant_id, to_plan_id);
 
--- Reverse provider-neutral subject identity relationships for lifecycle cleanup.
-CREATE INDEX external_identities_subject_idx
-ON bursar.external_identities (tenant_id, subject_id);
-
 -- 5. Billing lifecycle and worker lookups
 
--- Serve subject history, offer reconciliation, renewable-period workers, and
--- overdue grace expiry; partial predicates include only actionable subscriptions.
+-- Match list_billing_subscriptions and the tenant's bounded grace-expiry scan.
 CREATE INDEX billing_subscriptions_subject_idx
-ON bursar.billing_subscriptions (tenant_id, subject_id, created_at DESC);
+ON bursar.billing_subscriptions (tenant_id, subject_id, provider_environment, created_at, id);
 
 CREATE INDEX billing_subscriptions_offer_idx
 ON bursar.billing_subscriptions (tenant_id, offer_id, catalog_revision_id);
 
-CREATE INDEX billing_subscriptions_period_end_idx
-ON bursar.billing_subscriptions (current_period_end, id)
-WHERE status IN ('trialing', 'active', 'past_due', 'paused');
+CREATE INDEX billing_subscriptions_entitlement_event_idx
+ON bursar.billing_subscriptions (tenant_id, entitlement_billing_event_id)
+WHERE entitlement_billing_event_id IS NOT null;
 
 CREATE INDEX billing_subscriptions_expired_grace_idx
-ON bursar.billing_subscriptions (grace_ends_at, id)
+ON bursar.billing_subscriptions (tenant_id, grace_ends_at, id)
 WHERE status = 'past_due'
 AND grace_ends_at IS NOT null
 AND grace_expired_at IS null;
 
--- Select at most one entitlement source per tenant subject/environment while
--- retaining a reverse subscription lookup for source handoff and reconciliation.
+-- Select at most one entitlement source per tenant subject/environment.
 CREATE UNIQUE INDEX one_selected_entitlement_idx
-ON bursar.billing_entitlement_sources (
-    tenant_id,
-    subject_id,
-    provider_environment
-)
-WHERE selected;
+ON bursar.billing_subscriptions (tenant_id, subject_id, provider_environment)
+WHERE entitlement_selected_at IS NOT null AND entitlement_deselected_at IS null;
 
-CREATE INDEX billing_entitlement_sources_subscription_idx
-ON bursar.billing_entitlement_sources (
-    tenant_id,
-    subscription_id,
-    subject_id,
-    provider_environment
-);
+CREATE INDEX billing_payments_tenant_topup_idx
+ON bursar.billing_payments (tenant_id, topup_id)
+WHERE topup_id IS NOT null;
 
--- Read subject payment history and reconcile optional provider invoice IDs using
--- provider/environment keys; uninvoiced payments stay out of the latter index.
-CREATE INDEX billing_payments_subject_idx
-ON bursar.billing_payments (tenant_id, subject_id, created_at DESC);
+CREATE INDEX billing_events_tenant_resolved_topup_idx
+ON bursar.billing_events (tenant_id, resolved_topup_id)
+WHERE resolved_topup_id IS NOT null;
 
-CREATE INDEX billing_payments_provider_invoice_idx
-ON bursar.billing_payments (provider, provider_environment, provider_invoice_id)
-WHERE provider_invoice_id IS NOT null;
+CREATE UNIQUE INDEX billing_events_dodo_precise_identity_idx
+ON bursar.billing_events (tenant_id, provider_environment, dodo_precise_identity text_pattern_ops)
+WHERE dodo_precise_identity IS NOT null;
 
--- Feed webhook workers processing rows or retryable failures by lease/creation
--- order, and join partitioned envelopes back to their durable event.
-CREATE INDEX billing_events_claimable_idx
-ON bursar.billing_events (claim_expires_at, created_at, id)
-WHERE status IN ('processing', 'failed');
+-- The same key serves exact webhook deduplication and legacy Dodo prefix ranges.
+CREATE UNIQUE INDEX billing_events_provider_event_idx
+ON bursar.billing_events (tenant_id, provider, provider_environment, provider_event_id text_pattern_ops);
 
 -- Keep durable webhook attribution queryable for subject privacy workflows;
 -- unattributed provider envelopes stay out of this index until reconciled.
 CREATE INDEX billing_events_subject_idx
-ON bursar.billing_events (tenant_id, subject_id, created_at DESC)
+ON bursar.billing_events (tenant_id, subject_id)
 WHERE subject_id IS NOT null;
 
 -- Reuse the first catalog pin across deliveries for one provider payment.
@@ -573,31 +445,34 @@ ON bursar.billing_event_payloads (tenant_id, event_id, received_at);
 -- Investigate subject-associated conflicts without bloating the index with
 -- provider conflicts that have not yet resolved to a subject.
 CREATE INDEX billing_subscription_conflicts_subject_idx
-ON bursar.billing_subscription_conflicts (tenant_id, subject_id, created_at DESC)
+ON bursar.billing_subscription_conflicts (tenant_id, subject_id)
 WHERE subject_id IS NOT null;
 
--- Traverse credit grants from subject, payment, subscription, topup, ledger, or
--- webhook provenance; optional-source indexes contain only populated links.
-CREATE INDEX billing_credit_grants_subject_idx
-ON bursar.billing_credit_grants (tenant_id, subject_id, created_at DESC);
-
-CREATE INDEX billing_credit_grants_payment_idx
-ON bursar.billing_credit_grants (tenant_id, payment_id, subject_id)
+-- A payment can fund one purchase or cycle. An invoice-funded cycle may have
+-- no payment, and multiple webhook deliveries can describe the same cycle.
+CREATE UNIQUE INDEX billing_credit_grants_payment_uidx
+ON bursar.billing_credit_grants (tenant_id, payment_id)
 WHERE payment_id IS NOT null;
 
-CREATE INDEX billing_credit_grants_subscription_idx
-ON bursar.billing_credit_grants (tenant_id, subscription_id, subject_id)
+CREATE UNIQUE INDEX billing_credit_grants_subscription_cycle_idx
+ON bursar.billing_credit_grants (tenant_id, subscription_id, cycle_reference)
 WHERE subscription_id IS NOT null;
+
+CREATE INDEX billing_credit_grants_offer_idx
+ON bursar.billing_credit_grants (tenant_id, offer_id, catalog_revision_id)
+WHERE offer_id IS NOT null;
+
+CREATE INDEX billing_credit_grants_subject_subscription_idx
+ON bursar.billing_credit_grants (tenant_id, subject_id, subscription_id);
 
 CREATE INDEX billing_credit_grants_topup_idx
 ON bursar.billing_credit_grants (tenant_id, topup_id, catalog_revision_id)
 WHERE topup_id IS NOT null;
 
-CREATE INDEX billing_credit_grants_ledger_entry_idx
-ON bursar.billing_credit_grants (tenant_id, ledger_entry_id)
-WHERE ledger_entry_id IS NOT null;
+CREATE UNIQUE INDEX billing_credit_grants_ledger_entry_idx
+ON bursar.billing_credit_grants (tenant_id, ledger_entry_id);
 
-CREATE INDEX billing_credit_grants_event_idx
+CREATE UNIQUE INDEX billing_credit_grants_event_idx
 ON bursar.billing_credit_grants (tenant_id, billing_event_id)
 WHERE billing_event_id IS NOT null;
 
@@ -608,14 +483,14 @@ ON bursar.billing_refunds (tenant_id, payment_id);
 CREATE INDEX billing_refund_grants_grant_idx
 ON bursar.billing_refund_grants (tenant_id, grant_id);
 
-CREATE INDEX billing_refund_grants_ledger_entry_idx
+CREATE UNIQUE INDEX billing_refund_grants_ledger_entry_idx
 ON bursar.billing_refund_grants (tenant_id, ledger_entry_id)
 WHERE ledger_entry_id IS NOT null;
 
 -- Permit one awaiting/scheduled change per subscription and support both old and
 -- new offer reverse lookups for revision-aware transition processing.
 CREATE UNIQUE INDEX open_subscription_changes_idx
-ON bursar.billing_subscription_changes (subscription_id)
+ON bursar.billing_subscription_changes (tenant_id, subscription_id)
 WHERE state IN ('awaiting_payment', 'scheduled');
 
 CREATE INDEX billing_subscription_changes_from_offer_idx
@@ -628,8 +503,30 @@ ON bursar.billing_subscription_changes (
 CREATE INDEX billing_subscription_changes_to_offer_idx
 ON bursar.billing_subscription_changes (tenant_id, to_offer_id, to_catalog_revision_id);
 
--- Resolve profile/attempt topups and count submitted, processing, succeeded, or
--- action-required attempts per subject window using the worker's exact predicate.
+-- Permit only one nonterminal/uncertain recharge per subject and environment,
+-- closing the concurrency gap before an attempt reaches provider settlement.
+CREATE UNIQUE INDEX billing_auto_recharge_one_active
+ON bursar.billing_auto_recharge_attempts (
+    tenant_id,
+    subject_id,
+    provider_environment
+)
+WHERE state IN (
+    'claimed', 'submitted', 'processing', 'unknown', 'action_required'
+);
+
+-- Deduplicate provider attempts once an external identifier is known, while
+-- excluding pre-submission rows that legitimately have no identifier yet.
+CREATE UNIQUE INDEX billing_auto_recharge_provider_attempt_unique
+ON bursar.billing_auto_recharge_attempts (
+    tenant_id,
+    provider,
+    provider_environment,
+    provider_attempt_id
+)
+WHERE provider_attempt_id IS NOT null;
+
+-- Use the same attempt states for the admission window and status count.
 CREATE INDEX billing_auto_recharge_profiles_topup_idx
 ON bursar.billing_auto_recharge_profiles (tenant_id, topup_id, catalog_revision_id)
 WHERE topup_id IS NOT null;
@@ -663,17 +560,13 @@ CREATE INDEX billing_invoices_subscription_idx
 ON bursar.billing_invoices (tenant_id, subscription_id, subject_id, provider, provider_environment)
 WHERE subscription_id IS NOT null;
 
-CREATE INDEX billing_disputes_subject_idx
-ON bursar.billing_disputes (tenant_id, subject_id);
-
-CREATE INDEX billing_disputes_payment_idx
-ON bursar.billing_disputes (tenant_id, payment_id, subject_id, provider, provider_environment);
+CREATE INDEX billing_disputes_subject_payment_idx
+ON bursar.billing_disputes (tenant_id, subject_id, payment_id, provider, provider_environment);
 
 -- 6. Referencing-side foreign-key support
 
--- Every foreign key needs a leading-column index on the referencing side.
--- PostgreSQL does not create these automatically, and parent deletes or key
--- updates otherwise require full scans of the child relation.
+-- Add reverse lookups where the existing keys cannot already locate
+-- referencing rows during a parent update or deletion.
 CREATE INDEX billing_checkout_intents_revision_fk_idx
 ON bursar.billing_checkout_intents (tenant_id, catalog_revision_id);
 
@@ -685,53 +578,26 @@ CREATE INDEX billing_subscription_conflicts_existing_fk_idx
 ON bursar.billing_subscription_conflicts (tenant_id, existing_subscription_id)
 WHERE existing_subscription_id IS NOT null;
 
-CREATE INDEX catalog_admission_operation_policy_fk_idx
-ON bursar.catalog_admission_operation_policies (
-    tenant_id,
-    catalog_revision_id,
-    operation_key
-);
-
-CREATE INDEX catalog_auto_recharge_default_topup_fk_idx
-ON bursar.catalog_auto_recharge_policies (
-    tenant_id,
-    catalog_revision_id,
-    default_topup_key
-);
-
 CREATE INDEX catalog_grant_awards_bucket_fk_idx
 ON bursar.catalog_grant_awards (tenant_id, catalog_revision_id, bucket_key);
 
-CREATE INDEX catalog_grant_awards_program_revision_fk_idx
-ON bursar.catalog_grant_awards (tenant_id, grant_program_id, catalog_revision_id);
-
-CREATE INDEX catalog_rate_cards_extends_fk_idx
-ON bursar.catalog_rate_cards (tenant_id, catalog_revision_id, extends_key)
-WHERE extends_key IS NOT null;
-
 CREATE INDEX credit_lease_quota_window_fk_idx
-ON bursar.credit_lease_quota_reservations (tenant_id, quota_window_id);
+ON bursar.credit_lease_quota_reservations (tenant_id, quota_window_id)
+WHERE quota_window_id IS NOT null;
 
 CREATE INDEX credit_leases_allowance_window_fk_idx
 ON bursar.credit_leases (tenant_id, allowance_window_id)
 WHERE allowance_window_id IS NOT null;
 
-CREATE INDEX credit_team_usage_subject_fk_idx
-ON bursar.credit_team_usage_charges (tenant_id, subject_id);
-
-CREATE INDEX credit_usage_charges_revision_fk_idx
-ON bursar.credit_usage_charges (tenant_id, catalog_revision_id)
+CREATE INDEX credit_usage_charges_revision_plan_idx
+ON bursar.credit_usage_charges (tenant_id, catalog_revision_id, plan_id)
 WHERE catalog_revision_id IS NOT null;
 
-CREATE INDEX credit_usage_charges_plan_revision_fk_idx
-ON bursar.credit_usage_charges (tenant_id, plan_id, catalog_revision_id)
-WHERE plan_id IS NOT null;
-
-CREATE INDEX grant_award_executions_award_revision_fk_idx
+CREATE INDEX grant_award_executions_award_idx
 ON bursar.grant_award_executions (
     tenant_id,
     catalog_grant_award_id,
-    catalog_revision_id
+    grant_program_id
 );
 
 CREATE INDEX grant_award_executions_recipient_fk_idx
@@ -752,95 +618,29 @@ ON bursar.quota_usage_events (tenant_id, catalog_quota_id);
 CREATE INDEX quota_usage_events_plan_revision_fk_idx
 ON bursar.quota_usage_events (tenant_id, plan_id, catalog_revision_id);
 
--- A provider payment purchases at most one top-up grant, regardless of
--- webhook delivery or the catalog revision used to resolve the product.
-CREATE UNIQUE INDEX billing_credit_grants_payment_key_uidx
-ON bursar.billing_credit_grants (tenant_id, payment_id, grant_key)
-WHERE topup_id IS NOT null;
-
--- Remaining foreign keys without a covering query or business-key index.
-
-CREATE INDEX account_plan_assignment_history_tenant_id_plan_id_cata_4e913942
+CREATE INDEX plan_assignment_history_plan_fk_idx
 ON bursar.account_plan_assignment_history (tenant_id, plan_id, catalog_revision_id, plan_key);
-CREATE INDEX account_plan_assignments_tenant_id_account_id_idx
-ON bursar.account_plan_assignments (tenant_id, account_id);
-CREATE INDEX account_plan_assignments_tenant_id_plan_id_catalog_rev_58b60adb
+
+CREATE INDEX plan_assignments_plan_fk_idx
 ON bursar.account_plan_assignments (tenant_id, plan_id, catalog_revision_id, plan_key);
 
-CREATE INDEX billing_events_tenant_resolved_topup_idx
-ON bursar.billing_events (tenant_id, resolved_topup_id);
-
-CREATE UNIQUE INDEX billing_events_dodo_precise_identity_idx
-ON bursar.billing_events (tenant_id, provider_environment, dodo_precise_identity text_pattern_ops)
-WHERE dodo_precise_identity IS NOT null;
-CREATE INDEX billing_events_dodo_legacy_id_idx
-ON bursar.billing_events (tenant_id, provider_environment, provider_event_id text_pattern_ops)
-WHERE provider = 'dodo';
-
-CREATE INDEX billing_refund_grants_tenant_id_refund_id_idx
-ON bursar.billing_refund_grants (tenant_id, refund_id);
-
-CREATE INDEX billing_subscription_changes_tenant_id_subscription_id_idx
-ON bursar.billing_subscription_changes (tenant_id, subscription_id);
-
-CREATE INDEX billing_subscriptions_tenant_id_entitlement_billing_ev_adea69a0
-ON bursar.billing_subscriptions (tenant_id, entitlement_billing_event_id);
-
-CREATE INDEX credit_debt_repayments_tenant_id_ledger_entry_id_idx
-ON bursar.credit_debt_repayments (tenant_id, ledger_entry_id);
-CREATE INDEX credit_lease_quota_reservations_tenant_id_catalog_quota_id_idx
+CREATE INDEX lease_reservations_quota_idx
 ON bursar.credit_lease_quota_reservations (tenant_id, catalog_quota_id);
-CREATE INDEX credit_lease_quota_reservations_tenant_id_lease_id_idx
-ON bursar.credit_lease_quota_reservations (tenant_id, lease_id);
 
-CREATE INDEX credit_leases_tenant_id_account_id_idx
-ON bursar.credit_leases (tenant_id, account_id);
+-- One usage receipt settles at most one lease.
+CREATE UNIQUE INDEX credit_leases_usage_charge_idx
+ON bursar.credit_leases (tenant_id, usage_charge_id)
+WHERE usage_charge_id IS NOT null;
 
-CREATE INDEX credit_leases_tenant_id_usage_charge_id_idx
-ON bursar.credit_leases (tenant_id, usage_charge_id);
-
-CREATE INDEX credit_lot_allocations_tenant_id_debit_entry_id_idx
-ON bursar.credit_lot_allocations (tenant_id, debit_entry_id);
-
-CREATE INDEX credit_lot_restorations_tenant_id_refund_entry_id_idx
-ON bursar.credit_lot_restorations (tenant_id, refund_entry_id);
-CREATE INDEX credit_lot_source_allocations_tenant_id_lot_allocation_id_idx
-ON bursar.credit_lot_source_allocations (tenant_id, lot_allocation_id);
-
-CREATE INDEX credit_lot_source_restorations_tenant_id_lot_restoration_id_idx
-ON bursar.credit_lot_source_restorations (tenant_id, lot_restoration_id);
-
-CREATE INDEX credit_lot_sources_tenant_id_ledger_entry_id_idx
-ON bursar.credit_lot_sources (tenant_id, ledger_entry_id);
-
-CREATE INDEX credit_lots_tenant_id_account_id_idx
+CREATE INDEX credit_lots_account_idx
 ON bursar.credit_lots (tenant_id, account_id);
 
-CREATE INDEX credit_lots_tenant_id_source_entry_id_idx
-ON bursar.credit_lots (tenant_id, source_entry_id);
+CREATE UNIQUE INDEX credit_team_usage_ledger_entry_idx
+ON bursar.credit_team_usage_charges (tenant_id, ledger_entry_id)
+WHERE ledger_entry_id IS NOT null;
 
-CREATE INDEX credit_team_usage_charges_tenant_id_ledger_entry_id_idx
-ON bursar.credit_team_usage_charges (tenant_id, ledger_entry_id);
-
-CREATE INDEX credit_unallocated_debits_tenant_id_ledger_entry_id_idx
-ON bursar.credit_unallocated_debits (tenant_id, ledger_entry_id);
-
-CREATE INDEX credit_usage_charges_tenant_id_ledger_entry_id_idx
-ON bursar.credit_usage_charges (tenant_id, ledger_entry_id);
-
-CREATE INDEX grant_award_executions_tenant_id_grant_event_id_idx
-ON bursar.grant_award_executions (tenant_id, grant_event_id);
-CREATE INDEX grant_award_executions_tenant_id_ledger_entry_id_idx
-ON bursar.grant_award_executions (tenant_id, ledger_entry_id);
-
-CREATE INDEX plan_assignment_changes_tenant_id_account_id_idx
+CREATE INDEX plan_assignment_changes_account_idx
 ON bursar.plan_assignment_changes (tenant_id, account_id);
-
-CREATE INDEX quota_events_tenant_id_quota_window_id_idx
-ON bursar.quota_events (tenant_id, quota_window_id);
-
-CREATE INDEX billing_payments_tenant_topup_idx
-ON bursar.billing_payments (tenant_id, topup_id);
 
 CREATE INDEX usage_rollup_contributions_event_at_idx
 ON bursar.usage_rollup_contributions (event_at, tenant_id, charge_id);

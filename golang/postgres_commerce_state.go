@@ -122,6 +122,13 @@ func commerceStateCustomerFromRow(row map[string]any, operation string) (*Billin
 	}, nil
 }
 
+// Pin the offer to the subscription's revision. The left join lets the
+// mapper report a missing offer without dropping the subscription.
+const subscriptionSelect = `SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count
+	FROM `
+const subscriptionOfferJoin = `
+	LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)`
+
 // GetBillingSubscription returns the most recently provider-updated account
 // subscription whose status is allowed. A nil status slice follows the
 // established self-service contract and selects the current lifecycle states
@@ -144,7 +151,14 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 		wanted = append(wanted, status)
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Query(ctx, `SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count FROM (SELECT * FROM bursar.list_billing_subscriptions($1::uuid) WHERE status::text = ANY($2::text[]) ORDER BY CASE WHEN status IN ('active', 'trialing', 'past_due', 'incomplete') THEN 0 ELSE 1 END, provider_updated_at DESC, id DESC LIMIT 1) s LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true`, typedAccountID, wanted)
+		const query = subscriptionSelect + `(
+			SELECT * FROM bursar.list_billing_subscriptions($1::uuid)
+			WHERE status::text = ANY($2::text[])
+			ORDER BY CASE WHEN status IN ('active', 'trialing', 'past_due', 'incomplete') THEN 0 ELSE 1 END,
+			         provider_updated_at DESC, id DESC
+			LIMIT 1
+		) AS s` + subscriptionOfferJoin
+		rows, callErr := tx.Query(ctx, query, typedAccountID, wanted)
 		if callErr != nil {
 			return callErr
 		}
@@ -155,7 +169,7 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 		if selectErr != nil {
 			return selectErr
 		}
-		mapped, mapErr := commerceStateSubscriptionFromRow(ctx, tx, selected, "get_billing_subscription")
+		mapped, mapErr := commerceStateSubscriptionFromRow(selected, "get_billing_subscription")
 		if mapErr != nil {
 			return mapErr
 		}
@@ -209,13 +223,15 @@ func (s *PostgresStore) ListBillingSubscriptions(ctx context.Context, accountID 
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Query(ctx, `SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count FROM bursar.list_billing_subscriptions($1::uuid) s LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true ORDER BY s.created_at, s.id`, typedAccountID)
+		const query = subscriptionSelect + `bursar.list_billing_subscriptions($1::uuid) AS s` +
+			subscriptionOfferJoin + ` ORDER BY s.created_at, s.id`
+		rows, callErr := tx.Query(ctx, query, typedAccountID)
 		if callErr != nil {
 			return callErr
 		}
 		result = make([]CommerceSubscription, 0, len(rows))
 		for _, row := range rows {
-			mapped, mapErr := commerceStateSubscriptionFromRow(ctx, tx, row, "list_billing_subscriptions")
+			mapped, mapErr := commerceStateSubscriptionFromRow(row, "list_billing_subscriptions")
 			if mapErr != nil {
 				return mapErr
 			}
@@ -253,7 +269,7 @@ func commerceStateSubscriptionStatus(status string) bool {
 	}
 }
 
-func commerceStateSubscriptionFromRow(ctx context.Context, tx *PostgresTransaction, row map[string]any, operation string) (*CommerceSubscription, error) {
+func commerceStateSubscriptionFromRow(row map[string]any, operation string) (*CommerceSubscription, error) {
 	id, err := requiredRowText(row, "id", operation)
 	if err != nil {
 		return nil, err
@@ -285,13 +301,7 @@ func commerceStateSubscriptionFromRow(ctx context.Context, tx *PostgresTransacti
 	if !commerceStateSubscriptionStatus(status) {
 		return nil, NewStoreError(operation+" returned an unsupported subscription status", ErrorOptions{Details: map[string]any{"status": status}})
 	}
-	var interval, offerKey, planID, planKey string
-	var intervalCount int
-	if _, joined := row["offer_key"]; joined {
-		interval, intervalCount, offerKey, planID, planKey, err = commerceStateOfferContextRow(row, operation)
-	} else {
-		interval, intervalCount, offerKey, planID, planKey, err = commerceStateOfferContext(ctx, tx, offerID, revisionID, operation)
-	}
+	interval, intervalCount, offerKey, planID, planKey, err := commerceStateOfferContextRow(row, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -373,12 +383,13 @@ func commerceStateOfferContext(ctx context.Context, tx *PostgresTransaction, off
 		err = parseErr
 		return
 	}
-	rows, callErr := tx.Call(ctx, "get_catalog_offer_context", typedOfferID, typedRevisionID)
+	rows, callErr := tx.Query(ctx, `SELECT offer_key, plan_id, plan_key, billing_unit, billing_count
+		FROM bursar.catalog_offer_context WHERE offer_id = $1::uuid AND catalog_revision_id = $2::uuid`, typedOfferID, typedRevisionID)
 	if callErr != nil {
 		err = callErr
 		return
 	}
-	row, rowErr := rowRequired(rows, operation+".get_catalog_offer_context")
+	row, rowErr := rowRequired(rows, operation+".catalog_offer_context")
 	if rowErr != nil {
 		err = rowErr
 		return
@@ -387,19 +398,20 @@ func commerceStateOfferContext(ctx context.Context, tx *PostgresTransaction, off
 }
 
 func commerceStateOfferContextRow(row map[string]any, operation string) (interval string, intervalCount int, offerKey, planID, planKey string, err error) {
-	offerKey, err = requiredRowText(row, "offer_key", operation+".get_catalog_offer_context")
+	operation += ".catalog_offer_context"
+	offerKey, err = requiredRowText(row, "offer_key", operation)
 	if err != nil {
 		return
 	}
-	planKey, err = requiredRowText(row, "plan_key", operation+".get_catalog_offer_context")
+	planKey, err = requiredRowText(row, "plan_key", operation)
 	if err != nil {
 		return
 	}
-	planID, err = requiredRowText(row, "plan_id", operation+".get_catalog_offer_context")
+	planID, err = requiredRowText(row, "plan_id", operation)
 	if err != nil {
 		return
 	}
-	interval, err = requiredRowText(row, "billing_unit", operation+".get_catalog_offer_context")
+	interval, err = requiredRowText(row, "billing_unit", operation)
 	if err != nil {
 		return
 	}
@@ -407,7 +419,7 @@ func commerceStateOfferContextRow(row map[string]any, operation string) (interva
 		err = NewStoreError(operation+" returned an invalid billing interval", ErrorOptions{Details: map[string]any{"interval": interval}})
 		return
 	}
-	intervalCount, err = rowInt(row, "billing_count", operation+".get_catalog_offer_context")
+	intervalCount, err = rowInt(row, "billing_count", operation)
 	if err != nil {
 		return
 	}
@@ -454,7 +466,7 @@ func (s *PostgresStore) resolveBillingOfferForCheckout(ctx context.Context, prov
 		if row == nil {
 			return nil
 		}
-		mapped, mapErr := commerceStateBillingOfferFromRow(ctx, tx, row, provider, productID, priceID, lookupKey, "resolve_catalog_offer")
+		mapped, mapErr := commerceStateBillingOfferFromRow(row, provider, productID, priceID, lookupKey, "resolve_catalog_offer")
 		if mapErr != nil {
 			return mapErr
 		}
@@ -485,29 +497,17 @@ func commerceStateTopupLookup(productID, priceID, lookupKey string) (string, str
 	return kind, value
 }
 
-func commerceStateBillingOfferFromRow(ctx context.Context, tx *PostgresTransaction, row map[string]any, provider, productID, priceID, lookupKey, operation string) (*BillingOffer, error) {
+func commerceStateBillingOfferFromRow(row map[string]any, provider, productID, priceID, lookupKey, operation string) (*BillingOffer, error) {
 	id, err := requiredRowText(row, "id", operation)
 	if err != nil {
 		return nil, err
 	}
-	revisionID, err := requiredRowText(row, "catalog_revision_id", operation)
-	if err != nil {
+	if _, err := requiredRowText(row, "catalog_revision_id", operation); err != nil {
 		return nil, err
 	}
-	offerKey, err := requiredRowText(row, "offer_key", operation)
+	interval, intervalCount, offerKey, planID, planKey, err := commerceStateOfferContextRow(row, operation)
 	if err != nil {
 		return nil, err
-	}
-	planKey, err := requiredRowText(row, "plan_key", operation)
-	if err != nil {
-		return nil, err
-	}
-	interval, intervalCount, contextOfferKey, planID, contextPlanKey, err := commerceStateOfferContext(ctx, tx, id, revisionID, operation)
-	if err != nil {
-		return nil, err
-	}
-	if offerKey != contextOfferKey || planKey != contextPlanKey {
-		return nil, NewStoreError("resolved catalog offer context does not match offer", ErrorOptions{Details: map[string]any{"offer_id": id, "catalog_revision_id": revisionID}})
 	}
 	var grant *BillingGrantResult
 	if rowValue(row, "cycle_grant_amount") != nil {
@@ -570,7 +570,7 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		subscriptionRows, callErr := tx.Call(ctx, "get_billing_subscription_by_provider", input.Provider, input.ProviderSubscriptionID)
+		subscriptionRows, callErr := tx.Call(ctx, "list_billing_subscriptions", nil, input.Provider, input.ProviderSubscriptionID)
 		if callErr != nil {
 			return callErr
 		}
@@ -578,7 +578,7 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 		if subscriptionRow == nil {
 			return NewStoreError("subscription change requires a persisted subscription", ErrorOptions{Retryable: true, Details: map[string]any{"provider": input.Provider, "provider_subscription_id": input.ProviderSubscriptionID}})
 		}
-		subscriptionID, valueErr := requiredRowText(subscriptionRow, "id", "get_billing_subscription_by_provider")
+		subscriptionID, valueErr := requiredRowText(subscriptionRow, "id", "list_billing_subscriptions")
 		if valueErr != nil {
 			return valueErr
 		}
@@ -586,7 +586,9 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 		if valueErr != nil {
 			return valueErr
 		}
-		rows, openErr := tx.Call(ctx, "open_subscription_change", typedSubscriptionID, typedOfferID, input.EffectiveAt.UTC(), input.Effective, input.OperationKey, input.ProrationBehavior, input.Region, nullableText(input.QuoteFingerprint))
+		rows, openErr := tx.Query(ctx, `SELECT (change_record).*, error_code, created
+			FROM bursar.open_subscription_change($1, $2, $3, $4, $5, $6, $7, $8)`,
+			typedSubscriptionID, typedOfferID, input.EffectiveAt.UTC(), input.Effective, input.OperationKey, input.ProrationBehavior, input.Region, nullableText(input.QuoteFingerprint))
 		if openErr != nil {
 			return openErr
 		}
@@ -597,22 +599,14 @@ func (s *PostgresStore) CreateBillingSubscriptionChange(ctx context.Context, inp
 		if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
 			return commerceStateSubscriptionChangeRejected(errorCode)
 		}
-		changeID, valueErr := commerceStateRowInt64(row, "change_id", "open_subscription_change")
+		changeID, valueErr := commerceStateRowInt64(row, "id", "open_subscription_change")
 		if valueErr != nil {
 			return valueErr
 		}
 		if changeID < 1 {
 			return NewStoreError("open_subscription_change returned an invalid change identifier", ErrorOptions{})
 		}
-		changeRows, getErr := tx.Call(ctx, "get_billing_subscription_change", changeID)
-		if getErr != nil {
-			return getErr
-		}
-		changeRow := rowOptional(changeRows)
-		if changeRow == nil {
-			return NewStoreError("subscription change could not be read after creation", ErrorOptions{Indeterminate: true, Details: map[string]any{"subscription_change_id": strconv.FormatInt(changeID, 10)}})
-		}
-		mapped, mapErr := commerceStateSubscriptionChangeFromRow(ctx, tx, changeRow, input.Provider, input.ProviderSubscriptionID, "create_billing_subscription_change")
+		mapped, mapErr := commerceStateSubscriptionChangeFromRow(ctx, tx, row, input.Provider, input.ProviderSubscriptionID, "open_subscription_change")
 		if mapErr != nil {
 			return mapErr
 		}
@@ -685,7 +679,7 @@ func (s *PostgresStore) GetOpenBillingSubscriptionChange(ctx context.Context, pr
 }
 
 func getOpenBillingSubscriptionChangeTx(ctx context.Context, tx *PostgresTransaction, provider, providerSubscriptionID string) (*BillingSubscriptionChange, error) {
-	rows, err := tx.Call(ctx, "get_open_billing_subscription_change", provider, providerSubscriptionID)
+	rows, err := tx.Call(ctx, "find_billing_subscription_change", provider, providerSubscriptionID)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +687,7 @@ func getOpenBillingSubscriptionChangeTx(ctx context.Context, tx *PostgresTransac
 	if row == nil {
 		return nil, nil
 	}
-	return commerceStateSubscriptionChangeFromRow(ctx, tx, row, provider, providerSubscriptionID, "get_open_billing_subscription_change")
+	return commerceStateSubscriptionChangeFromRow(ctx, tx, row, provider, providerSubscriptionID, "find_billing_subscription_change")
 }
 
 // UpdateBillingSubscriptionChange uses the current state for same-state
@@ -901,7 +895,8 @@ func (s *PostgresStore) GetBillingPreferences(ctx context.Context, accountID str
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_preferences", typedAccountID)
+		rows, callErr := tx.Query(ctx, `SELECT subject_id, auto_recharge, overage_protection, email_notifications, usage_alerts, invoice_reminders
+			FROM bursar.billing_preferences WHERE subject_id = $1::uuid`, typedAccountID)
 		if callErr != nil {
 			return callErr
 		}
@@ -909,7 +904,7 @@ func (s *PostgresStore) GetBillingPreferences(ctx context.Context, accountID str
 		if row == nil {
 			return nil
 		}
-		mapped, mapErr := commerceStateBillingPreferencesFromRow(row, "get_billing_preferences")
+		mapped, mapErr := commerceStateBillingPreferencesFromRow(row, "billing_preferences")
 		if mapErr != nil {
 			return mapErr
 		}
@@ -1632,14 +1627,17 @@ func commerceStateAutoRechargeAttemptState(state AutoRechargeAttemptState) bool 
 	}
 }
 
-// UpdateAutoRechargeAttempt follows the same legal multi-step transition
-// path as the Python repository. The SQL RPC intentionally allows only
-// adjacent state changes, so a claimed attempt progressing to processing is
-// persisted as claimed -> submitted -> processing within one transaction.
+// UpdateAutoRechargeAttempt advances a known attempt by UUID.
 func (s *PostgresStore) UpdateAutoRechargeAttempt(ctx context.Context, update AutoRechargeAttemptUpdate) (err error) {
 	if update.ID, err = requireText(update.ID, "auto-recharge attempt ID"); err != nil {
 		return err
 	}
+	return s.advanceAutoRechargeAttempt(ctx, update, "")
+}
+
+// PostgreSQL resolves the UUID or provider payment and applies the transition
+// under one row lock, including any changes to the recharge profile.
+func (s *PostgresStore) advanceAutoRechargeAttempt(ctx context.Context, update AutoRechargeAttemptUpdate, provider string) error {
 	if !commerceStateAutoRechargeAttemptState(update.State) {
 		return NewError("auto-recharge attempt state is invalid", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
@@ -1660,86 +1658,42 @@ func (s *PostgresStore) UpdateAutoRechargeAttempt(ctx context.Context, update Au
 	if err != nil {
 		return err
 	}
-	typedAttemptID, err := postgresUUID(update.ID, "auto-recharge attempt ID")
+	typedAttemptID, err := nullablePostgresUUID(update.ID, "auto-recharge attempt ID")
 	if err != nil {
 		return err
 	}
+	args := []any{typedAttemptID, string(update.State), nullableText(update.ProviderAttemptID),
+		nullableText(update.FailureCode), nullableText(update.FailureMessage), metadata}
+	if provider != "" {
+		args = append(args, provider)
+	}
 	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_auto_recharge_attempt", typedAttemptID)
-		if callErr != nil {
-			return callErr
+		rows, err := tx.Call(ctx, "advance_auto_recharge_attempt", args...)
+		if err != nil {
+			return err
 		}
-		row := rowOptional(rows)
-		if row == nil {
-			return NewStoreError("auto-recharge attempt was not found", ErrorOptions{Details: map[string]any{"attempt_id": update.ID}})
-		}
-		current, mapErr := commerceStateAutoRechargeAttemptFromRow(row, "get_auto_recharge_attempt")
-		if mapErr != nil {
-			return mapErr
-		}
-		path, pathErr := commerceStateAutoRechargeTransitionPath(current.State, update.State)
-		if pathErr != nil {
-			return pathErr
-		}
-		for _, next := range path {
-			advancedRows, advanceErr := tx.Call(ctx, "advance_auto_recharge_attempt", typedAttemptID, string(next), nullableText(update.ProviderAttemptID), nullableText(update.FailureCode), nullableText(update.FailureMessage), metadata)
-			if advanceErr != nil {
-				return advanceErr
-			}
-			advanced, valueErr := commerceStateRequiredBoolResult(advancedRows, "advance_auto_recharge_attempt")
-			if valueErr != nil {
-				return valueErr
-			}
-			if !advanced {
-				return NewStoreError("auto-recharge attempt transition was rejected", ErrorOptions{Details: map[string]any{"attempt_id": update.ID, "state": next}})
-			}
-		}
-		return nil
+		return autoRechargeAdvanceResult(rows, update)
 	})
 }
 
-func commerceStateAutoRechargeTransitionPath(current, target AutoRechargeAttemptState) ([]AutoRechargeAttemptState, error) {
-	if current == target {
-		return nil, nil
+func autoRechargeAdvanceResult(rows []map[string]any, update AutoRechargeAttemptUpdate) error {
+	if len(rows) != 1 || len(rows[0]) != 1 {
+		return NewStoreError("advance_auto_recharge_attempt returned an invalid result", ErrorOptions{})
 	}
-	paths := map[AutoRechargeAttemptState]map[AutoRechargeAttemptState][]AutoRechargeAttemptState{
-		AutoRechargeAttemptClaimed: {
-			AutoRechargeAttemptSubmitted:      {AutoRechargeAttemptSubmitted},
-			AutoRechargeAttemptProcessing:     {AutoRechargeAttemptSubmitted, AutoRechargeAttemptProcessing},
-			AutoRechargeAttemptSucceeded:      {AutoRechargeAttemptSubmitted, AutoRechargeAttemptProcessing, AutoRechargeAttemptSucceeded},
-			AutoRechargeAttemptFailed:         {AutoRechargeAttemptSubmitted, AutoRechargeAttemptProcessing, AutoRechargeAttemptFailed},
-			AutoRechargeAttemptUnknown:        {AutoRechargeAttemptSubmitted, AutoRechargeAttemptProcessing, AutoRechargeAttemptUnknown},
-			AutoRechargeAttemptActionRequired: {AutoRechargeAttemptSubmitted, AutoRechargeAttemptActionRequired},
-		},
-		AutoRechargeAttemptSubmitted: {
-			AutoRechargeAttemptProcessing:     {AutoRechargeAttemptProcessing},
-			AutoRechargeAttemptSucceeded:      {AutoRechargeAttemptProcessing, AutoRechargeAttemptSucceeded},
-			AutoRechargeAttemptFailed:         {AutoRechargeAttemptProcessing, AutoRechargeAttemptFailed},
-			AutoRechargeAttemptUnknown:        {AutoRechargeAttemptProcessing, AutoRechargeAttemptUnknown},
-			AutoRechargeAttemptActionRequired: {AutoRechargeAttemptActionRequired},
-		},
-		AutoRechargeAttemptProcessing: {
-			AutoRechargeAttemptSucceeded:      {AutoRechargeAttemptSucceeded},
-			AutoRechargeAttemptFailed:         {AutoRechargeAttemptFailed},
-			AutoRechargeAttemptUnknown:        {AutoRechargeAttemptUnknown},
-			AutoRechargeAttemptActionRequired: {AutoRechargeAttemptActionRequired},
-		},
-		AutoRechargeAttemptUnknown: {
-			AutoRechargeAttemptProcessing:     {AutoRechargeAttemptProcessing},
-			AutoRechargeAttemptSucceeded:      {AutoRechargeAttemptSucceeded},
-			AutoRechargeAttemptFailed:         {AutoRechargeAttemptFailed},
-			AutoRechargeAttemptActionRequired: {AutoRechargeAttemptActionRequired},
-		},
-		AutoRechargeAttemptActionRequired: {
-			AutoRechargeAttemptProcessing: {AutoRechargeAttemptProcessing},
-			AutoRechargeAttemptSucceeded:  {AutoRechargeAttemptSucceeded},
-			AutoRechargeAttemptFailed:     {AutoRechargeAttemptFailed},
-		},
+	switch rows[0]["advance_auto_recharge_attempt"] {
+	case "advanced":
+		return nil
+	case "not_found":
+		// Provider webhooks can refer to payments unrelated to auto-recharge.
+		if update.ID == "" {
+			return nil
+		}
+		return NewStoreError("auto-recharge attempt was not found", ErrorOptions{Details: map[string]any{"attempt_id": update.ID}})
+	case "rejected":
+		return NewStoreError("auto-recharge attempt transition was rejected", ErrorOptions{Details: map[string]any{"attempt_id": update.ID, "state": update.State}})
+	default:
+		return NewStoreError("advance_auto_recharge_attempt returned an invalid outcome", ErrorOptions{})
 	}
-	if path, ok := paths[current][target]; ok {
-		return path, nil
-	}
-	return nil, NewStoreError("auto-recharge attempt transition was rejected", ErrorOptions{Details: map[string]any{"current_state": current, "requested_state": target}})
 }
 
 func (s *PostgresStore) GetAutoRechargeOperationalWindow(ctx context.Context, userID string) (result *AutoRechargeOperationalWindow, err error) {

@@ -92,7 +92,8 @@ import {
   type GrantProgramAwardRow,
 } from "./repositories/balance.js";
 import { DeductionRepository, type DeductionRow } from "./repositories/deduction.js";
-import { LeaseRepository } from "./repositories/lease.js";
+import { LeaseRepository, type LeaseRow } from "./repositories/lease.js";
+import type { CallProc } from "../../shared/postgres-types.js";
 import { CatalogRepository } from "./repositories/catalog.js";
 import { PlanRepository } from "./repositories/plan.js";
 import { AnalyticsRepository } from "./repositories/analytics.js";
@@ -126,6 +127,28 @@ function requireText(value: PostgresValue | undefined, context: string): string 
   return parsed.data;
 }
 
+function usageParams(
+  userId: string,
+  operation: string,
+  amount: Decimal,
+  options: DeductWithAllowanceOptions,
+) {
+  return {
+    userId,
+    operation,
+    idempotencyKey: requireStableKey(options?.idempotencyKey),
+    amount: decParam(amount),
+    feature: options.feature ?? null,
+    model: options.model ?? null,
+    region: options.region ?? null,
+    measures: JSON.stringify(options.measures ?? {}),
+    dimensions: JSON.stringify(options.dimensions ?? {}),
+    metadata: JSON.stringify(options.metadata ?? {}),
+    expectedPlanId: options.expectedPricing?.planId ?? null,
+    expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
+  };
+}
+
 function mapDeduction(row: DeductionRow, userId: string, procedure: string): DeductionResult {
   if (row.error !== null) {
     return {
@@ -150,6 +173,45 @@ function mapDeduction(row: DeductionRow, userId: string, procedure: string): Ded
     idempotent: row.idempotent,
     error: null,
     bucketBreakdown: decRecord(row.bucket_breakdown),
+  };
+}
+
+async function mapLease(
+  row: LeaseRow,
+  callproc: CallProc,
+  procedure: string,
+  requestedMode: LeaseResult["billingMode"] = "strict",
+): Promise<LeaseResult> {
+  const userId = row.user_id;
+  // Rejected mutations may return before the account is locked.
+  const availability =
+    row.available === null
+      ? mapAvailable(userId, await new BalanceRepository(callproc).getAvailable(userId))
+      : { available: dec(row.available), reserved: dec(row.reserved_total) };
+  if (row.error !== null) {
+    return {
+      leaseId: null,
+      userId,
+      amount: null,
+      available: availability.available,
+      reservedTotal: availability.reserved,
+      minimumBalance: null,
+      billingMode: requestedMode,
+      expiresAt: null,
+      error: row.error,
+    };
+  }
+  const minimumBalance = dec(row.minimum_balance);
+  return {
+    leaseId: requireText(row.lease_id, procedure),
+    userId,
+    amount: dec(row.amount),
+    available: availability.available,
+    reservedTotal: availability.reserved,
+    minimumBalance,
+    billingMode: minimumBalance.lt(0) ? "overdraft" : "strict",
+    expiresAt: requireText(row.expires_at, procedure),
+    error: null,
   };
 }
 
@@ -269,7 +331,7 @@ export class PostgresStore extends CreditStore {
     this.balanceRepo = new BalanceRepository(callproc);
     this.deductionRepo = new DeductionRepository(callproc);
     this.leaseRepo = new LeaseRepository(callproc);
-    this.catalogRepo = new CatalogRepository(callproc);
+    this.catalogRepo = new CatalogRepository(callproc, this.postgres.query);
     this.planRepo = new PlanRepository(callproc);
     this.analyticsRepo = new AnalyticsRepository(callproc);
     this.teamRepo = new TeamRepository(callproc);
@@ -285,6 +347,24 @@ export class PostgresStore extends CreditStore {
     const rows = await this.query("SELECT 1 AS bursar_reachable");
     if (rows.length !== 1 || rows[0]?.bursar_reachable !== 1) {
       throw new Error("PostgreSQL reachability check returned an invalid result");
+    }
+  }
+
+  /** Check startup settings in one tenant-bound statement. */
+  async checkRuntimeConfiguration(
+    expected: "postgres" | "clickhouse",
+    tenantSlug: string | null,
+  ): Promise<void> {
+    if (tenantSlug === null) {
+      await this.query("SELECT bursar.check_usage_backend($1::text)", [expected]);
+      return;
+    }
+    const rows = await this.query(
+      "SELECT bursar.check_usage_backend($1::text), bursar.tenant_slug_matches($2) AS matches",
+      [expected, tenantSlug],
+    );
+    if (rows.length !== 1 || rows[0]?.matches !== true) {
+      throw new ConfigError(`Bursar tenant slug '${tenantSlug}' resolves to a different tenant ID`);
     }
   }
 
@@ -318,10 +398,8 @@ export class PostgresStore extends CreditStore {
   ]);
   private static readonly SCALAR_RPC_NAMES = new Set([
     "apply_due_plan_assignment_changes",
-    "release_lease",
-    "remove_team_member",
+    "change_team_member",
     "set_plan_revision_pin",
-    "set_team_member",
     "start_plan_migration",
     "unassign_plan",
   ]);
@@ -405,40 +483,15 @@ export class PostgresStore extends CreditStore {
     amount: Decimal,
     options: DeductWithAllowanceOptions,
   ): Promise<DeductionResult> {
-    const idempotencyKey = requireStableKey(options?.idempotencyKey);
     const operation =
       options?.operation ??
       z.string().min(1).safeParse(options?.metadata?.operation).data ??
       "usage";
-    const model = options?.model ?? null;
-    const region = options?.region ?? null;
-    const metadata = options?.metadata ?? {};
-    const feature = options?.feature ?? null;
-    const measures = options?.measures ?? {};
-    const dimensions = options?.dimensions ?? {};
-
+    const params = usageParams(userId, operation, amount, options);
     return this.postgres.withTransaction(async (query) => {
-      const repository = new DeductionRepository((name, params) =>
-        this.callproc(name, params, query),
-      );
-      const row = await repository
-        .deductWithAllowance({
-          userId,
-          operation,
-          amount: decParam(amount),
-          idempotencyKey,
-          feature,
-          model,
-          region,
-          measures: JSON.stringify(measures),
-          dimensions: JSON.stringify(dimensions),
-          metadata: JSON.stringify(metadata ?? {}),
-          expectedPlanId: options.expectedPricing?.planId ?? null,
-          expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
-        })
-        .catch(mapStaleQuote);
-
-      return mapDeduction(row, userId, "charge_usage_for_operation");
+      const repository = new DeductionRepository((name, args) => this.callproc(name, args, query));
+      const row = await repository.deductWithAllowance(params).catch(mapStaleQuote);
+      return mapDeduction(row, userId, "post_usage");
     });
   }
 
@@ -448,39 +501,22 @@ export class PostgresStore extends CreditStore {
     amount: Decimal,
     options: DeductWithAllowanceOptions,
   ): Promise<UsageRecordResult> {
-    const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    const row = await this.deductionRepo
-      .recordUsage({
-        userId,
-        operation,
-        amount: decParam(amount),
-        idempotencyKey,
-        feature: options?.feature ?? null,
-        model: options?.model ?? null,
-        region: options?.region ?? null,
-        measures: JSON.stringify(options?.measures ?? {}),
-        dimensions: JSON.stringify(options?.dimensions ?? {}),
-        metadata: JSON.stringify(options?.metadata ?? {}),
-        expectedPlanId: options.expectedPricing?.planId ?? null,
-        expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
-      })
-      .catch(mapStaleQuote);
-    if (row.error_code !== null) {
+    const params = usageParams(userId, operation, amount, options);
+    return this.postgres.withTransaction<UsageRecordResult>(async (query) => {
+      const repository = new DeductionRepository((name, args) => this.callproc(name, args, query));
+      const row = await repository.recordUsage(params).catch(mapStaleQuote);
+      const requested = dec(row.requested);
+      if (row.error_code !== null) {
+        return { usageId: null, userId, requested, idempotent: false, error: row.error_code };
+      }
       return {
-        usageId: null,
+        usageId: requireText(row.charge_id, "post_usage"),
         userId,
-        requested: dec(row.requested),
-        idempotent: false,
-        error: row.error_code,
+        requested,
+        idempotent: row.replayed,
+        error: null,
       };
-    }
-    return {
-      usageId: requireText(row.charge_id, "record_usage"),
-      userId,
-      requested: dec(row.requested),
-      idempotent: row.replayed,
-      error: null,
-    };
+    });
   }
 
   async createLease(
@@ -511,34 +547,7 @@ export class PostgresStore extends CreditStore {
         })
         .catch(mapStaleQuote);
 
-      const availability = mapAvailable(
-        userId,
-        await new BalanceRepository(callproc).getAvailable(userId),
-      );
-      if (row.error !== null) {
-        return {
-          leaseId: null,
-          userId,
-          amount: row.amount == null ? null : dec(row.amount),
-          available: availability.available,
-          reservedTotal: availability.reserved,
-          minimumBalance: row.minimum_balance == null ? null : dec(row.minimum_balance),
-          billingMode: options?.billingMode ?? "strict",
-          expiresAt: null,
-          error: row.error,
-        };
-      }
-      return {
-        leaseId: requireText(row.lease_id, "create_lease_for_operation"),
-        userId: row.user_id,
-        amount: dec(row.amount),
-        available: availability.available,
-        reservedTotal: availability.reserved,
-        minimumBalance: dec(row.minimum_balance),
-        billingMode: dec(row.minimum_balance).lt(0) ? "overdraft" : "strict",
-        expiresAt: requireText(row.expires_at, "create_lease_for_operation"),
-        error: null,
-      };
+      return mapLease(row, callproc, "create_lease_for_operation", options.billingMode);
     });
   }
 
@@ -603,36 +612,7 @@ export class PostgresStore extends CreditStore {
     return this.postgres.withTransaction(async (query) => {
       const callproc = (name: string, params: PostgresParams) => this.callproc(name, params, query);
       const row = await new LeaseRepository(callproc).renewLease(userId, leaseId, ttlSeconds);
-      const availability = mapAvailable(
-        userId,
-        await new BalanceRepository(callproc).getAvailable(userId),
-      );
-      if (row.error !== null) {
-        return {
-          leaseId: null,
-          userId,
-          amount: row.amount == null ? null : dec(row.amount),
-          available: availability.available,
-          reservedTotal: availability.reserved,
-          minimumBalance: row.minimum_balance == null ? null : dec(row.minimum_balance),
-          billingMode:
-            row.minimum_balance != null && dec(row.minimum_balance).lt(0) ? "overdraft" : "strict",
-          expiresAt: null,
-          error: row.error,
-        };
-      }
-      const minimumBalance = dec(row.minimum_balance);
-      return {
-        leaseId: requireText(row.lease_id, "renew_lease"),
-        userId,
-        amount: dec(row.amount),
-        available: availability.available,
-        reservedTotal: availability.reserved,
-        minimumBalance,
-        billingMode: minimumBalance.lt(0) ? "overdraft" : "strict",
-        expiresAt: requireText(row.expires_at, "renew_lease"),
-        error: null,
-      };
+      return mapLease(row, callproc, "change_lease");
     });
   }
 

@@ -145,7 +145,7 @@ function subscriptionWithOfferSql(source: string): string {
   return `SELECT s.*, to_char(s.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at,
     offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count, offer.cycle_grant_amount
     FROM ${source} s
-    LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true`;
+    LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)`;
 }
 
 export class BillingSubscriptionRepository {
@@ -155,52 +155,10 @@ export class BillingSubscriptionRepository {
     const provider = state.provider;
     const providerSubscriptionId = state.providerSubscriptionId;
     const userId = state.userId;
-    let providerCustomerId = state.providerCustomerId ?? null;
-    let offerId = state.offerId ?? null;
-
-    if (!provider || !providerSubscriptionId) {
-      throw new TypeError(
-        "subscription.upsert: subject, provider, subscription, and offer are required",
-      );
+    if (!userId || !provider || !providerSubscriptionId) {
+      throw new TypeError("subscription.upsert: subject, provider and subscription are required");
     }
 
-    const existing = await this.query(
-      `SELECT s.*, to_char(s.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at FROM bursar.get_billing_subscription_by_provider($1, $2) s`,
-      [provider, providerSubscriptionId],
-    );
-    const rawExisting = optionalRecordRow(
-      existing,
-      "BillingSubscriptionRepository.upsert.existing",
-    );
-    const existingRow =
-      rawExisting === null
-        ? null
-        : persistedSubscription(rawExisting, "BillingSubscriptionRepository.upsert.existing");
-    if (providerCustomerId === null && existingRow !== null) {
-      providerCustomerId = existingRow.provider_customer_id;
-    }
-    if (offerId === null && existingRow !== null) offerId = existingRow.offer_id;
-
-    const offerKey = state.offerKey ?? null;
-    if (offerId === null && offerKey !== null) {
-      const offerRows = await this.query(`SELECT * FROM bursar.resolve_active_catalog_offer($1)`, [
-        offerKey,
-      ]);
-      const offerRow = optionalRecordRow(offerRows, "BillingSubscriptionRepository.upsert.offer");
-      if (offerRow !== null) {
-        offerId = safeParse(
-          postgresUuid,
-          offerRow.id,
-          "BillingSubscriptionRepository.upsert.offer.id",
-        );
-      }
-    }
-
-    if (!userId || !offerId) {
-      throw new TypeError(
-        "subscription.upsert: subject, provider, subscription, and offer are required",
-      );
-    }
     const providerUpdatedAt = safeParse(
       timestamp,
       state.providerUpdatedAt,
@@ -208,13 +166,13 @@ export class BillingSubscriptionRepository {
     );
 
     const rows = await this.query(
-      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::uuid) AS id",
+      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::uuid,$17) AS id",
       [
         userId,
         provider,
         providerSubscriptionId,
-        providerCustomerId,
-        offerId,
+        state.providerCustomerId ?? null,
+        state.offerId ?? null,
         state.status,
         state.currentPeriodStart ?? null,
         state.currentPeriodEnd ?? null,
@@ -226,6 +184,7 @@ export class BillingSubscriptionRepository {
         providerUpdatedAt,
         state.graceEndsAt ?? null,
         state.billingEventId ?? null,
+        state.offerKey ?? null,
       ],
     );
     if (rows.length === 1 && rows[0]?.id === null) {
@@ -302,7 +261,7 @@ export class BillingSubscriptionRepository {
 
   async get(provider: string, providerSubscriptionId: string): Promise<SubscriptionRow | null> {
     const rows = await this.query(
-      `${subscriptionWithOfferSql("bursar.get_billing_subscription_by_provider($1, $2)")}`,
+      subscriptionWithOfferSql("bursar.list_billing_subscriptions(NULL::uuid, $1, $2)"),
       [provider, providerSubscriptionId],
     );
     const row = optionalRecordRow(rows, "BillingSubscriptionRepository.get");

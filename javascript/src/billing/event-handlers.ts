@@ -832,17 +832,13 @@ export class BillingEventHandlers {
       event.payment?.providerPaymentId != null
         ? await this.store.getBillingPayment(event.provider, event.payment.providerPaymentId)
         : null;
-    const grantId = await this.store.createBillingCreditGrant({
+    const posting = await this.store.grantBillingCredit({
       paymentId: payment?.id == null ? null : String(payment.id),
       subscriptionId: subscription.subscriptionId,
       configuredCredits: credits,
       quantity: 1,
       billingEventId: event.billingEventId,
     });
-    const posting = await this.store.grantBillingCredit(
-      grantId,
-      `billing:${event.eventId}:subscription-cycle`,
-    );
     if (posting.errorCode)
       throw new StoreError(`subscription cycle grant failed: ${posting.errorCode}`);
   }

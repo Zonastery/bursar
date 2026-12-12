@@ -243,13 +243,17 @@ import { createBursarRuntime } from "@zonastery/bursar/node";
 
 const runtime = await createBursarRuntime({
   postgres: process.env.DATABASE_URL!,
-  operatorPostgres: process.env.BURSAR_OPERATOR_DATABASE_URL!,
   tenantId: process.env.BURSAR_TENANT_ID!,
   providerEnvironment: "test",
 });
 await runtime.start();
 const bursar = runtime.bursar;
 ```
+
+Supply a separate `operatorPostgres` connection for local outbox delivery,
+outbox recovery, or operator maintenance. If you set `tenantSlug`, startup
+checks it against `tenantId` on the tenant connection and on the operator
+connection when present.
 
 With no S3/ClickHouse configuration the runtime creates no background worker
 and analytics query PostgreSQL directly. See the

@@ -6,10 +6,9 @@
 
 -- === Billing grants and refunds ===
 
--- Create or return a credit grant after validating settled top-up money or
--- subscription eligibility; replay lookup uses payment/top-up or billing-event identity.
-
-CREATE FUNCTION bursar.create_billing_credit_grant(
+-- A payment funds one purchase. A subscription cycle can instead be identified
+-- by an invoice or renewal event. Serialize on the relevant parent in either case.
+CREATE FUNCTION bursar.grant_billing_credit(
     p_payment_id uuid,
     p_subscription_id uuid,
     p_topup_id uuid,
@@ -17,252 +16,299 @@ CREATE FUNCTION bursar.create_billing_credit_grant(
     p_quantity integer,
     p_billing_event_id uuid DEFAULT NULL
 )
-RETURNS uuid
+RETURNS TABLE (
+    ledger_entry_id uuid,
+    balance_after numeric,
+    replayed boolean,
+    error_code text
+)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
     v_id uuid;
-
     v_subject uuid;
-
     v_revision uuid;
-
+    v_offer uuid;
+    v_payment bursar.billing_payments;
     v_existing bursar.billing_credit_grants;
     v_expected_credits numeric;
-    v_quantity_min integer;
-    v_quantity_max integer;
-    v_configured_credits numeric;
-    v_provider text;
-    v_provider_environment text;
+    v_configured_credits numeric := round(p_configured_credits, 6);
     v_cycle_reference text;
-
+    v_result record;
+    v_bucket text;
+    v_kind bursar.ledger_entry_kind;
+    v_expiry_policy jsonb;
+    v_expires_at timestamptz;
+    v_lot_behavior text := 'separate_lots';
+    v_new_lot uuid;
+    v_target_lot uuid;
+    v_lot_amount numeric;
+    v_source_type text := CASE WHEN p_topup_id IS NULL THEN 'subscription_cycle' ELSE 'topup' END;
+    v_account uuid;
+    v_cycle_renewal text;
+    v_prior_lot record;
 BEGIN
-    v_configured_credits := round(p_configured_credits, 6);
-
-    IF (
-           p_topup_id IS NOT NULL
-           AND (
-               p_payment_id IS NULL
-               OR p_subscription_id IS NOT NULL
-           )
-       )
-       OR (
-           p_topup_id IS NULL
-           AND p_subscription_id IS NULL
-       )
+    IF (p_topup_id IS NULL) = (p_subscription_id IS NULL)
+       OR (p_topup_id IS NOT NULL AND p_payment_id IS NULL)
        OR NOT bursar.is_credit_numeric(v_configured_credits)
        OR v_configured_credits <= 0
-       OR p_quantity <= 0
-       OR NOT bursar.is_credit_numeric(
-           v_configured_credits * p_quantity
-       )
+       OR p_quantity IS NULL OR p_quantity <= 0
+       OR NOT bursar.is_credit_numeric(v_configured_credits * p_quantity)
     THEN
         RAISE EXCEPTION 'invalid billing credit grant' USING ERRCODE='22023';
-
     END IF;
 
-    IF p_topup_id IS NOT NULL THEN
-        -- Serialize all deliveries for the same payment before checking its
-        -- durable purchase identity, including across catalog revisions.
-        PERFORM 1 FROM bursar.billing_payments
-        WHERE id = p_payment_id FOR UPDATE;
+    -- Match the subject-first order of the parent upserts and the ledger.
+    -- A concurrent refund or pseudonymization must never hold the opposite lock.
+    PERFORM 1 FROM bursar.subjects
+    WHERE id = CASE WHEN p_topup_id IS NOT NULL THEN
+        (SELECT subject_id FROM bursar.billing_payments WHERE id = p_payment_id)
+    ELSE
+        (SELECT subject_id FROM bursar.billing_subscriptions WHERE id = p_subscription_id)
+    END
+    FOR UPDATE;
 
-        SELECT grant_row.* INTO v_existing
-        FROM bursar.billing_credit_grants AS grant_row
-        WHERE grant_row.payment_id = p_payment_id
-          AND grant_row.grant_key = 'default'
+    IF p_topup_id IS NOT NULL THEN
+        SELECT * INTO v_payment
+        FROM bursar.billing_payments
+        WHERE id = p_payment_id
+          AND provider_environment = bursar.current_provider_environment()
+          AND purpose = 'credit_topup'
         FOR UPDATE;
 
-        IF FOUND THEN
-            IF p_billing_event_id IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM bursar.billing_events AS event
-                JOIN bursar.billing_payments AS payment
-                  ON payment.id = p_payment_id
-                 AND payment.provider = event.provider
-                 AND payment.provider_environment = event.provider_environment
-                WHERE event.id = p_billing_event_id AND event.status = 'processing'
-            ) THEN
-                RAISE EXCEPTION 'invalid top-up billing event' USING ERRCODE='22023';
-            END IF;
-            IF v_existing.configured_credits <> v_configured_credits
-               OR v_existing.quantity <> p_quantity
-               OR v_existing.topup_id <> p_topup_id
-            THEN
-                RAISE EXCEPTION 'billing grant identity conflict' USING ERRCODE='23505';
-            END IF;
-            IF p_billing_event_id IS NOT NULL
-               AND NOT bursar.attribute_billing_event_subject(p_billing_event_id, v_existing.subject_id)
-            THEN
-                RAISE EXCEPTION 'billing event missing for grant' USING ERRCODE='23503';
-            END IF;
-            RETURN v_existing.id;
-        END IF;
-
-        SELECT
-            p.subject_id,
-            p.provider,
-            p.provider_environment,
-            t.catalog_revision_id,
-            t.credits_per_unit,
-            t.min_quantity,
-            t.max_quantity
-        INTO
-            v_subject,
-            v_provider,
-            v_provider_environment,
-            v_revision,
-            v_expected_credits,
-            v_quantity_min,
-            v_quantity_max
-        FROM bursar.billing_payments p
-        JOIN bursar.catalog_topups t ON t.id=p_topup_id
-        WHERE p.id = p_payment_id
-          AND p.purpose = 'credit_topup'
-          AND p.status = 'succeeded'
-          AND p.currency = t.currency
-          AND (p.amount_minor::numeric + CASE WHEN t.tax_behavior = 'inclusive' THEN p.tax_minor::numeric ELSE 0 END) =
-              t.amount_minor::numeric * p_quantity;
-
-        IF NOT FOUND
-           OR v_configured_credits <> v_expected_credits
-           OR p_quantity NOT BETWEEN v_quantity_min AND v_quantity_max
-        THEN
+        IF NOT FOUND THEN
             RAISE EXCEPTION 'invalid payment grant' USING ERRCODE='22023';
         END IF;
+        v_subject := v_payment.subject_id;
+        v_kind := 'purchase';
 
-        UPDATE bursar.billing_payments SET topup_id = p_topup_id
-        WHERE id = p_payment_id AND (topup_id IS NULL OR topup_id = p_topup_id);
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'payment top-up identity conflict' USING ERRCODE='23505';
+        IF p_billing_event_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM bursar.billing_events AS event
+            WHERE event.id = p_billing_event_id
+              AND event.provider = v_payment.provider
+              AND event.provider_environment = v_payment.provider_environment
+              AND event.event_type = 'payment.succeeded'
+              AND event.settlement_reference = 'payment:' || v_payment.provider_payment_id
+              AND event.status = 'processing'
+              AND event.claim_expires_at > clock_timestamp()
+        ) THEN
+            RAISE EXCEPTION 'invalid top-up billing event' USING ERRCODE='22023';
         END IF;
 
-        IF p_billing_event_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1
-               FROM bursar.billing_events AS billing_event
-               WHERE billing_event.id = p_billing_event_id
-                 AND billing_event.provider = v_provider
-                 AND billing_event.provider_environment =
-                     v_provider_environment
-                 AND billing_event.status = 'processing'
-           )
-        THEN
-            RAISE EXCEPTION 'invalid top-up billing event'
-                USING ERRCODE = '22023';
-        END IF;
-
+        -- A later refund must not obscure the original purchase on replay.
         SELECT * INTO v_existing
         FROM bursar.billing_credit_grants
-        WHERE payment_id=p_payment_id AND topup_id=p_topup_id
-        FOR UPDATE;
+        WHERE payment_id = p_payment_id;
 
+        IF NOT FOUND THEN
+            SELECT t.catalog_revision_id, t.bucket_key, t.expiry_policy, t.lot_behavior
+            INTO v_revision, v_bucket, v_expiry_policy, v_lot_behavior
+            FROM bursar.catalog_topups AS t
+            WHERE t.id = p_topup_id
+              AND v_payment.status = 'succeeded'
+              AND v_payment.currency = t.currency
+              AND t.credits_per_unit = v_configured_credits
+              AND p_quantity BETWEEN t.min_quantity AND t.max_quantity
+              AND v_payment.amount_minor::numeric
+                  + CASE WHEN t.tax_behavior = 'inclusive' THEN v_payment.tax_minor ELSE 0 END
+                  = t.amount_minor::numeric * p_quantity;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'invalid payment grant' USING ERRCODE='22023';
+            END IF;
+
+            IF v_payment.topup_id IS NULL THEN
+                UPDATE bursar.billing_payments SET topup_id = p_topup_id WHERE id = p_payment_id;
+            ELSIF v_payment.topup_id <> p_topup_id THEN
+                RAISE EXCEPTION 'payment top-up identity conflict' USING ERRCODE='23505';
+            END IF;
+        END IF;
     ELSE
-        -- Serialize grants per subscription and identify a paid cycle by its
-        -- immutable payment or invoice, never the mutable subscription period.
-        PERFORM 1 FROM bursar.billing_subscriptions
-        WHERE id = p_subscription_id FOR UPDATE;
-        SELECT
-            subscription.subject_id,
-            subscription.catalog_revision_id,
-            offer.cycle_grant_amount,
-            billing_event.cycle_reference
-        INTO v_subject, v_revision, v_expected_credits, v_cycle_reference
+        SELECT subscription.subject_id, subscription.catalog_revision_id,
+               subscription.offer_id, offer.cycle_grant_amount, billing_event.cycle_reference,
+               offer.cycle_grant_bucket_key, offer.cycle_grant_expiry_policy, offer.cycle_grant_renewal
+        INTO v_subject, v_revision, v_offer, v_expected_credits, v_cycle_reference,
+             v_bucket, v_expiry_policy, v_cycle_renewal
         FROM bursar.billing_subscriptions AS subscription
         JOIN bursar.catalog_offers AS offer
           ON offer.id = subscription.offer_id
-         AND offer.catalog_revision_id =
-             subscription.catalog_revision_id
         JOIN bursar.billing_events AS billing_event
           ON billing_event.id = p_billing_event_id
          AND billing_event.provider = subscription.provider
-         AND billing_event.provider_environment =
-             subscription.provider_environment
+         AND billing_event.provider_environment = subscription.provider_environment
          AND billing_event.status = 'processing'
+         AND billing_event.claim_expires_at > clock_timestamp()
         WHERE subscription.id = p_subscription_id
-          AND subscription.status IN (
-              'trialing', 'active', 'past_due'
-          );
+          AND subscription.provider_environment = bursar.current_provider_environment()
+          AND subscription.status IN ('trialing', 'active', 'past_due')
+        FOR UPDATE OF subscription;
 
         IF NOT FOUND
-           OR p_topup_id IS NOT NULL
-           OR p_billing_event_id IS NULL
-           OR v_expected_credits IS NULL
            OR v_cycle_reference IS NULL
            OR (v_cycle_reference LIKE 'payment:%') <> (p_payment_id IS NOT NULL)
-           OR v_configured_credits <> v_expected_credits
            OR p_quantity <> 1
         THEN
             RAISE EXCEPTION 'invalid subscription grant' USING ERRCODE='22023';
-
         END IF;
 
-        IF p_payment_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1
-               FROM bursar.billing_payments AS payment
-               JOIN bursar.billing_subscriptions AS subscription
-                 ON subscription.id = p_subscription_id
-                AND subscription.subject_id = payment.subject_id
-                AND subscription.provider = payment.provider
-                AND subscription.provider_environment =
-                    payment.provider_environment
-               WHERE payment.id = p_payment_id
-                 AND payment.purpose = 'subscription'
-                 AND payment.status = 'succeeded'
-                 AND v_cycle_reference = 'payment:' || payment.provider_payment_id
-           )
-        THEN
-            RAISE EXCEPTION 'invalid subscription payment grant'
-                USING ERRCODE='22023';
+        IF p_payment_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1
+            FROM bursar.billing_payments AS payment
+            JOIN bursar.billing_subscriptions AS subscription
+              ON subscription.id = p_subscription_id
+             AND subscription.subject_id = payment.subject_id
+             AND subscription.provider = payment.provider
+             AND subscription.provider_environment = payment.provider_environment
+            WHERE payment.id = p_payment_id
+              AND payment.purpose = 'subscription'
+              AND payment.status = 'succeeded'
+              AND v_cycle_reference = 'payment:' || payment.provider_payment_id
+        ) THEN
+            RAISE EXCEPTION 'invalid subscription payment grant' USING ERRCODE='22023';
         END IF;
 
         SELECT * INTO v_existing
         FROM bursar.billing_credit_grants
-        WHERE subscription_id=p_subscription_id AND cycle_reference=v_cycle_reference
-        FOR UPDATE;
+        WHERE subscription_id = p_subscription_id AND cycle_reference = v_cycle_reference;
 
+        -- A replay uses the original cycle even after an offer change.
+        IF NOT FOUND AND v_configured_credits IS DISTINCT FROM v_expected_credits THEN
+            RAISE EXCEPTION 'invalid subscription grant' USING ERRCODE='22023';
+        END IF;
+        v_kind := 'grant';
     END IF;
 
     IF p_billing_event_id IS NOT NULL
-       AND NOT bursar.attribute_billing_event_subject(
-           p_billing_event_id,
-           v_subject
-       )
+       AND NOT bursar.attribute_billing_event_subject(p_billing_event_id, v_subject)
     THEN
-        RAISE EXCEPTION 'billing event missing for grant'
-            USING ERRCODE = '23503';
+        RAISE EXCEPTION 'billing event missing for grant' USING ERRCODE = '23503';
     END IF;
 
     IF v_existing.id IS NOT NULL THEN
-        IF v_existing.configured_credits<>v_configured_credits
-           OR v_existing.quantity<>p_quantity
-           OR v_existing.subject_id<>v_subject
+        IF ROW(v_existing.subject_id, v_existing.payment_id, v_existing.topup_id,
+               v_existing.configured_credits, v_existing.quantity)
+           IS DISTINCT FROM ROW(v_subject, p_payment_id, p_topup_id, v_configured_credits, p_quantity)
         THEN
             RAISE EXCEPTION 'billing grant identity conflict' USING ERRCODE='23505';
-
         END IF;
+        RETURN QUERY
+        SELECT e.id, e.balance_after::numeric, TRUE, NULL::text
+        FROM bursar.credit_ledger_entries AS e
+        WHERE e.id = v_existing.ledger_entry_id;
+        RETURN;
+    END IF;
 
-        RETURN v_existing.id;
+    IF v_bucket IS NULL OR v_expiry_policy IS NULL THEN
+        SELECT b.bucket_key, COALESCE(v_expiry_policy, b.expiry_policy)
+        INTO v_bucket, v_expiry_policy
+        FROM bursar.catalog_buckets AS b
+        WHERE b.catalog_revision_id = v_revision
+          AND CASE WHEN v_bucket IS NULL THEN b.is_default ELSE b.bucket_key = v_bucket END;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'missing billing grant bucket' USING ERRCODE = '23514';
+        END IF;
+    END IF;
 
+    -- The locked payment or subscription identifies the replay. Use a bounded
+    -- internal key for the ledger, then insert the complete immutable receipt.
+    v_id := bursar.uuid_v7();
+    v_expires_at := bursar.expiry_policy_at(v_subject, v_revision, v_expiry_policy, now(), p_subscription_id);
+    SELECT * INTO STRICT v_result
+    FROM bursar.post_credit(
+        v_subject, v_kind, v_configured_credits * p_quantity, 'billing_grant',
+        'billing:grant:' || v_id::text, jsonb_build_object('grant_id', v_id),
+        v_bucket, v_revision, v_expires_at, NULL
+    );
+    IF v_result.error_code IS NOT NULL THEN
+        RAISE EXCEPTION 'billing grant posting failed: %', v_result.error_code USING ERRCODE = '23514';
     END IF;
 
     INSERT INTO bursar.billing_credit_grants(
-        payment_id,subject_id,topup_id,subscription_id,catalog_revision_id,
-        configured_credits,quantity,billing_event_id,cycle_reference
+        id, payment_id, subject_id, topup_id, subscription_id, offer_id, catalog_revision_id,
+        configured_credits, quantity, billing_event_id, cycle_reference, expiry_policy_snapshot, ledger_entry_id
     )
     VALUES (
-        p_payment_id,v_subject,p_topup_id,p_subscription_id,v_revision,
-        v_configured_credits,p_quantity,p_billing_event_id,v_cycle_reference
-    )
-    RETURNING id INTO v_id;
+        v_id, p_payment_id, v_subject, p_topup_id, p_subscription_id, v_offer, v_revision,
+        v_configured_credits, p_quantity, p_billing_event_id, v_cycle_reference, v_expiry_policy, v_result.entry_id
+    );
 
-    RETURN v_id;
+    UPDATE bursar.credit_lots
+    SET source_type = v_source_type, expiry_policy_snapshot = v_expiry_policy
+    WHERE source_entry_id = v_result.entry_id
+    RETURNING id, account_id, granted INTO v_new_lot, v_account, v_lot_amount;
 
+    IF FOUND THEN
+        UPDATE bursar.credit_lot_sources AS source
+        SET source_type = v_source_type
+        WHERE source.ledger_entry_id = v_result.entry_id;
+    END IF;
+
+    IF v_new_lot IS NOT NULL AND v_lot_behavior = 'merge_and_refresh' THEN
+        SELECT id INTO v_target_lot
+        FROM bursar.credit_lots
+        WHERE account_id=v_account
+          AND catalog_revision_id=v_revision
+          AND bucket_key=v_bucket
+          -- Renewal and cancellation can revoke an entire cycle lot.
+          AND source_type <> 'subscription_cycle'
+          AND id<>v_new_lot
+          AND consumed<granted
+          AND (expires_at IS NULL OR expires_at>now())
+        ORDER BY created_at DESC,id DESC
+        LIMIT 1
+        FOR UPDATE;
+
+        IF v_target_lot IS NOT NULL THEN
+            DELETE FROM bursar.credit_lots WHERE id=v_new_lot;
+
+            UPDATE bursar.credit_lots
+            SET granted=granted+v_lot_amount,
+                expires_at=v_expires_at,
+                expiry_policy_snapshot=v_expiry_policy
+            WHERE id=v_target_lot;
+
+            INSERT INTO bursar.credit_lot_sources(
+                lot_id,ledger_entry_id,amount,source_type
+            )
+            VALUES(
+                v_target_lot,v_result.entry_id,v_lot_amount,
+                'topup'
+            );
+        END IF;
+    END IF;
+
+    IF v_cycle_renewal = 'replace_previous' THEN
+        FOR v_prior_lot IN
+            SELECT
+                lot.id,
+                lot.granted - lot.consumed AS amount
+            FROM bursar.billing_credit_grants AS prior_grant
+            JOIN bursar.credit_lots AS lot
+              ON lot.source_type = 'subscription_cycle'
+             AND lot.source_entry_id = prior_grant.ledger_entry_id
+            WHERE prior_grant.subscription_id = p_subscription_id
+              AND prior_grant.id <> v_id
+              AND lot.consumed < lot.granted
+            ORDER BY lot.created_at, lot.id
+            FOR UPDATE OF lot
+        LOOP
+            PERFORM bursar.targeted_lot_debit(
+                v_prior_lot.id,
+                'revocation',
+                v_prior_lot.amount,
+                'cycle_replace:' || v_id::text
+                    || ':' || v_prior_lot.id::text
+            );
+        END LOOP;
+    END IF;
+
+    RETURN QUERY SELECT v_result.entry_id, v_result.balance_after, FALSE, NULL::text;
 END $$;
 
 -- Reconcile a provider refund only when payment subject and currency match,
 -- preserving monotonic provider state and bounded refundable amount.
 CREATE FUNCTION bursar.upsert_billing_refund(
-    p_payment_id uuid,
+    p_provider text,
+    p_provider_payment_id text,
     p_provider_refund_id text,
     p_amount_minor bigint,
     p_status text,
@@ -272,13 +318,17 @@ CREATE FUNCTION bursar.upsert_billing_refund(
     p_expected_currency text,
     p_metadata jsonb
 )
-RETURNS uuid
+RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_id uuid;
-
-    v_provider text;
-
+    v_payment_id uuid;
+    v_purpose text;
+    v_grant_id uuid;
+    v_source_entry uuid;
+    v_credit_amount numeric;
+    v_result record;
     v_currency text;
     v_subject_id uuid;
     v_environment text;
@@ -287,12 +337,15 @@ DECLARE
     v_reason text;
 
 BEGIN
-    IF p_payment_id IS NULL
+    IF NOT bursar.is_nonempty_bounded_text(p_provider, 100)
+       OR NOT bursar.is_nonempty_bounded_text(p_provider_payment_id, 255)
        OR NOT bursar.is_nonempty_bounded_text(p_provider_refund_id, 255)
+       OR p_expected_subject_id IS NULL
+       OR p_expected_currency IS NULL OR p_expected_currency !~ '^[A-Z]{3}$'
        OR NOT bursar.is_positive_safe_integer(p_amount_minor)
        OR p_status IS NULL
        OR p_status NOT IN ('pending', 'succeeded', 'failed', 'canceled')
-       OR NOT bursar.is_finite_timestamptz(p_provider_updated_at)
+       OR pg_catalog.isfinite(p_provider_updated_at) IS NOT TRUE
        OR NOT bursar.is_bounded_json_object(p_metadata, 16384)
        OR (
            p_reason IS NOT NULL
@@ -302,55 +355,51 @@ BEGIN
         RAISE EXCEPTION 'invalid refund state' USING ERRCODE='22023';
     END IF;
 
-    SELECT provider,provider_environment,currency,subject_id
-    INTO v_provider,v_environment,v_currency,v_subject_id
+    SELECT id, provider_environment, currency, subject_id, purpose
+    INTO v_payment_id, v_environment, v_currency, v_subject_id, v_purpose
     FROM bursar.billing_payments
-    WHERE id=p_payment_id;
-
-    IF NOT FOUND THEN RAISE EXCEPTION 'payment missing' USING ERRCODE='23503';
+    WHERE provider = p_provider
+      AND provider_environment = bursar.current_provider_environment()
+      AND provider_payment_id = p_provider_payment_id;
+    IF NOT FOUND THEN
+        RETURN 'refund_payment_not_found';
     END IF;
 
-    PERFORM 1
+    IF p_expected_subject_id <> v_subject_id THEN
+        RAISE EXCEPTION 'refund subject does not match payment' USING ERRCODE = '23514';
+    END IF;
+    IF p_expected_currency <> v_currency THEN
+        RAISE EXCEPTION 'refund currency does not match payment' USING ERRCODE = '23514';
+    END IF;
+
+    SELECT pseudonymized_at IS NOT NULL INTO STRICT v_pseudonymized
     FROM bursar.subjects
     WHERE id = v_subject_id
     FOR UPDATE;
 
-    IF p_expected_subject_id IS NOT NULL
-       AND p_expected_subject_id <> v_subject_id
-    THEN
-        RAISE EXCEPTION 'refund subject does not match payment'
-            USING ERRCODE='23514';
-    END IF;
-
-    IF p_expected_currency IS NOT NULL
-       AND upper(p_expected_currency) <> v_currency
-    THEN
-        RAISE EXCEPTION 'refund currency does not match payment'
-            USING ERRCODE='23514';
-    END IF;
-
-    IF p_expected_currency IS NOT NULL
-       AND p_expected_currency !~ '^[A-Z]{3}$'
-    THEN
-        RAISE EXCEPTION 'invalid refund currency'
-            USING ERRCODE='22023';
+    -- A top-up refund may arrive before its payment event has posted.
+    -- Leave no partial refund behind when the worker needs to retry.
+    IF p_status = 'succeeded' AND v_purpose = 'credit_topup' THEN
+        SELECT id, ledger_entry_id INTO v_grant_id, v_source_entry
+        FROM bursar.billing_credit_grants
+        WHERE payment_id = v_payment_id;
+        IF NOT FOUND THEN
+            RETURN 'refund_grant_not_found';
+        END IF;
     END IF;
 
     v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject_id) THEN '{}'::jsonb
+        WHEN v_pseudonymized THEN '{}'::jsonb
         ELSE p_metadata
     END;
-    v_reason := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject_id) THEN NULL
-        ELSE p_reason
-    END;
+    v_reason := CASE WHEN v_pseudonymized THEN NULL ELSE p_reason END;
 
     INSERT INTO bursar.billing_refunds(
         payment_id,provider,provider_environment,provider_refund_id,
         amount_minor,currency,status,reason,metadata,provider_updated_at
     )
     VALUES (
-        p_payment_id,v_provider,v_environment,p_provider_refund_id,
+        v_payment_id,p_provider,v_environment,p_provider_refund_id,
         p_amount_minor,v_currency,p_status,v_reason,v_metadata,p_provider_updated_at
     )
     ON CONFLICT (
@@ -374,7 +423,7 @@ BEGIN
         SELECT *
         INTO v_existing
         FROM bursar.billing_refunds
-        WHERE provider = v_provider
+        WHERE provider = p_provider
           AND provider_environment = v_environment
           AND provider_refund_id = p_provider_refund_id;
 
@@ -384,7 +433,7 @@ BEGIN
                v_existing.amount_minor,
                v_existing.currency
            ) IS DISTINCT FROM ROW(
-               p_payment_id,
+               v_payment_id,
                p_amount_minor,
                v_currency
            )
@@ -405,7 +454,38 @@ BEGIN
         v_id := v_existing.id;
     END IF;
 
-    RETURN v_id;
+    -- The payment and refund are locked by the upsert and its bounds trigger.
+    -- A stale success that lost to a newer non-success cannot debit credits.
+    IF v_grant_id IS NULL OR (v_existing.id IS NOT NULL AND v_existing.status <> 'succeeded') THEN
+        RETURN 'refund_recorded';
+    END IF;
+
+    SELECT credit_amount INTO v_credit_amount
+    FROM bursar.billing_refund_grants
+    WHERE refund_id = v_id;
+    IF FOUND THEN
+        RETURN CASE WHEN v_credit_amount = 0 THEN 'refund_recorded' ELSE 'refund_clawback' END;
+    END IF;
+
+    -- Keep zero-rounded allocations in the cumulative basis for the next refund.
+    INSERT INTO bursar.billing_refund_grants(refund_id, grant_id, amount_minor)
+    VALUES (v_id, v_grant_id, p_amount_minor)
+    RETURNING credit_amount INTO v_credit_amount;
+    IF v_credit_amount = 0 THEN
+        RETURN 'refund_recorded';
+    END IF;
+
+    SELECT * INTO STRICT v_result FROM bursar.clawback_credit_source(
+        v_source_entry, v_credit_amount, 'billing:refund:' || v_id::text,
+        jsonb_build_object('refund_id', v_id, 'grant_id', v_grant_id, 'amount_minor', p_amount_minor)
+    );
+    IF v_result.error_code IS NOT NULL THEN
+        RAISE EXCEPTION 'billing refund posting failed: %', v_result.error_code USING ERRCODE = '23514';
+    END IF;
+    UPDATE bursar.billing_refund_grants
+    SET ledger_entry_id = v_result.entry_id
+    WHERE refund_id = v_id;
+    RETURN 'refund_clawback';
 
 END $$;
 
@@ -431,6 +511,7 @@ CREATE FUNCTION bursar.upsert_auto_recharge_profile(
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_revision uuid;
 
     v_topup_key text;
@@ -446,9 +527,6 @@ BEGIN
     END IF;
 
     -- Disabling an existing profile must not depend on the active catalog.
-    -- The previous implementation dereferenced the policy record below even
-    -- for this branch, which PostgreSQL reports as "record v_policy is not
-    -- assigned yet" when the profile is toggled off.
     IF NOT p_enabled THEN
         UPDATE bursar.billing_auto_recharge_profiles
         SET enabled = false,
@@ -457,11 +535,6 @@ BEGIN
         WHERE subject_id = p_subject_id
           AND provider_environment = v_environment;
         RETURN true;
-    END IF;
-
-    IF bursar.is_subject_pseudonymized(p_subject_id) THEN
-        RAISE EXCEPTION 'pseudonymized subject cannot enable auto-recharge'
-            USING ERRCODE = '55000';
     END IF;
 
     IF p_armed IS NULL
@@ -487,8 +560,6 @@ BEGIN
             USING ERRCODE='22023';
     END IF;
 
-    -- Retry is a state transition, not a new enrollment. Keep the original
-    -- catalog identity and all financial/failure history for pending attempts.
     SELECT t.catalog_revision_id,t.topup_key,t.amount_minor
     INTO v_revision,v_topup_key,v_amount_minor
     FROM bursar.catalog_topups t
@@ -533,16 +604,9 @@ BEGIN
 
     END IF;
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
-    FOR UPDATE;
-
-    IF bursar.is_subject_pseudonymized(p_subject_id) THEN
+    IF v_pseudonymized THEN
         RAISE EXCEPTION 'pseudonymized subject cannot enable auto-recharge'
             USING ERRCODE = '55000';
     END IF;
@@ -617,6 +681,8 @@ CREATE FUNCTION bursar.upsert_billing_preferences(
 )
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+DECLARE
+    v_pseudonymized boolean;
 BEGIN
     IF p_subject_id IS NULL
        OR p_auto_recharge IS NULL
@@ -628,14 +694,7 @@ BEGIN
         RAISE EXCEPTION 'invalid billing preferences' USING ERRCODE='22023';
     END IF;
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
-    FOR UPDATE;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
     INSERT INTO bursar.billing_preferences(
         subject_id,auto_recharge,overage_protection,email_notifications,
@@ -643,23 +702,11 @@ BEGIN
     )
     VALUES (
         p_subject_id,
-        CASE
-            WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN false
-            ELSE p_auto_recharge
-        END,
+        p_auto_recharge AND v_pseudonymized IS NOT TRUE,
         p_overage_protection,
-        CASE
-            WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN false
-            ELSE p_email_notifications
-        END,
-        CASE
-            WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN false
-            ELSE p_usage_alerts
-        END,
-        CASE
-            WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN false
-            ELSE p_invoice_reminders
-        END
+        p_email_notifications AND v_pseudonymized IS NOT TRUE,
+        p_usage_alerts AND v_pseudonymized IS NOT TRUE,
+        p_invoice_reminders AND v_pseudonymized IS NOT TRUE
     )
     ON CONFLICT (tenant_id, subject_id) DO UPDATE
     SET auto_recharge=EXCLUDED.auto_recharge,

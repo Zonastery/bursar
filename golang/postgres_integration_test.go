@@ -483,12 +483,12 @@ func TestPostgresUsageOutboxRetainsExactJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	rows, err := client.Query(ctx, `SELECT charge_id FROM bursar.record_usage($1::uuid,'precision',0,'precision-event',
+	rows, err := client.Query(ctx, `SELECT charge_id FROM bursar.post_usage($1::uuid,'precision',0,'precision-event','record_only',
        p_metadata => '{"fraction":0.123456789012345678901234567890123456789}'::jsonb)`, subject)
 	if err != nil {
 		t.Fatal(err)
 	}
-	chargeID, err := requiredRowText(rows[0], "charge_id", "record_usage")
+	chargeID, err := requiredRowText(rows[0], "charge_id", "post_usage")
 	if err != nil {
 		t.Fatal(err)
 	}

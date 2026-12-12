@@ -1,4 +1,4 @@
-"""Database security coverage for the configuration catalog RPC boundary."""
+"""Database security coverage for the configuration catalog."""
 
 import psycopg2
 import pytest
@@ -25,9 +25,7 @@ def test_catalog_rpc_exposes_tenant_state_without_table_access(pg_database_url: 
         assert active_catalog.config["catalog"]["default_plan"] == "pro"
         assert active_catalog.config["plans"]["pro"]["display_name"] == "Pro"
 
-    # The public store works through the restricted role and its SECURITY
-    # DEFINER RPCs. Verify that boundary exposes the exact tenant state while
-    # the same role remains unable to read the private catalog table directly.
+    # The invoker reads the same RLS-filtered projection as the SDK.
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SET LOCAL ROLE bursar_client")
         cursor.execute(
@@ -55,6 +53,15 @@ def test_catalog_rpc_exposes_tenant_state_without_table_access(pg_database_url: 
             "active",
             "security-rpc-smoke",
         )
+
+        cursor.execute("SELECT id::text, label FROM bursar.catalog_history")
+        assert cursor.fetchall() == [(revision_id, "security-rpc-smoke")]
+        cursor.execute("SAVEPOINT wrong_environment")
+        cursor.execute("SELECT set_config('bursar.provider_environment', 'live', true)")
+        with pytest.raises(psycopg2.Error) as mismatch:
+            cursor.execute("SELECT source_document FROM bursar.catalog_history")
+        assert mismatch.value.pgcode == "PZ001"
+        cursor.execute("ROLLBACK TO SAVEPOINT wrong_environment")
 
         with pytest.raises(psycopg2.errors.InsufficientPrivilege) as exc_info:
             cursor.execute("SELECT count(*) FROM bursar.catalog_revisions")

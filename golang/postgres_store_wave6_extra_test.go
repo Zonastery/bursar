@@ -344,14 +344,14 @@ func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
 	if _, err := NewPostgresStore(ctx, "postgres://unused", poolAndURL); err == nil {
 		t.Fatal("NewPostgresStore accepted both a URL and a pool")
 	}
-	invalidRole := validOptions
-	invalidRole.Pool = &pgxpool.Pool{}
-	invalidRole.AccessRole = PostgresAccessRole("invalid")
-	if _, err := NewPostgresStore(ctx, "", invalidRole); err == nil {
-		t.Fatal("NewPostgresStore accepted an invalid access role")
+	invalidBackend := validOptions
+	invalidBackend.Pool = &pgxpool.Pool{}
+	invalidBackend.UsageBackend = "invalid"
+	if _, err := NewPostgresStore(ctx, "", invalidBackend); err == nil {
+		t.Fatal("NewPostgresStore accepted an invalid usage backend")
 	}
-	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidRole); err == nil {
-		t.Fatal("NewPostgresStoreFromPool accepted an invalid access role")
+	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidBackend); err == nil {
+		t.Fatal("NewPostgresStoreFromPool accepted an invalid usage backend")
 	}
 	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: storageTestTenant, ProviderEnvironment: ProviderEnvironment("invalid")}); err == nil {
 		t.Fatal("postgresStoreClientOptions accepted an invalid provider environment")
@@ -388,6 +388,9 @@ func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
 	}
 	if store.TenantID() != storageTestTenant || store.ProviderEnvironment() != ProviderEnvironmentTest {
 		t.Fatalf("store identity = %q/%q", store.TenantID(), store.ProviderEnvironment())
+	}
+	if store.client.options.AccessRole != PostgresAccessRoleClient {
+		t.Fatalf("tenant store role = %q, want bursar_client", store.client.options.AccessRole)
 	}
 	if _, err := store.DatabaseURL(); err == nil {
 		t.Fatal("borrowed store exposed database URL")

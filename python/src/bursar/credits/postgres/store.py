@@ -294,7 +294,7 @@ class PostgresStore(CreditStore):
 
     @cached_property
     def _catalog_repo(self) -> CatalogRepository:
-        return CatalogRepository(self._callproc)
+        return CatalogRepository(self._callproc, self._client.query)
 
     @cached_property
     def _plan_repo(self) -> PlanRepository:
@@ -536,10 +536,8 @@ class PostgresStore(CreditStore):
             )
 
         return DeductionResult(
-            entry_id=(
-                _require_text(result.entry_id, "charge_usage_for_operation") if result.entry_id is not None else None
-            ),
-            usage_charge_id=_require_text(result.charge_id, "charge_usage_for_operation"),
+            entry_id=(_require_text(result.entry_id, "post_usage") if result.entry_id is not None else None),
+            usage_charge_id=_require_text(result.charge_id, "post_usage"),
             user_id=user_id,
             amount=_dec(result.amount),
             allowance_consumed=_dec(result.allowance_consumed),
@@ -595,7 +593,7 @@ class PostgresStore(CreditStore):
                 error=result.error_code,
             )
         return UsageRecordResult(
-            usage_id=_require_text(result.charge_id, "record_usage"),
+            usage_id=_require_text(result.charge_id, "post_usage"),
             user_id=user_id,
             requested=_dec(result.requested),
             idempotent=bool(result.replayed),
@@ -674,14 +672,13 @@ class PostgresStore(CreditStore):
                 expires_at=None,
                 error=str(result.error),
             )
-        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
             lease_id=_require_text(result.lease_id, "create_lease_for_operation"),
             user_id=user_id,
             amount=_dec(result.amount),
-            available=availability.available,
-            reserved_total=availability.reserved,
+            available=_dec(result.available),
+            reserved_total=_dec(result.reserved_total),
             minimum_balance=minimum_balance,
             billing_mode="overdraft" if minimum_balance < 0 else "strict",
             expires_at=_require_text(result.expires_at, "create_lease_for_operation"),
@@ -791,7 +788,7 @@ class PostgresStore(CreditStore):
 
     @_credit_transaction
     def renew_lease(self, user_id: str, lease_id: str, ttl_seconds: int) -> LeaseResult:
-        """Extend an active lease's expiry without changing its policy snapshot."""
+        """Extend an active lease's expiry without changing its reservation or minimum balance."""
         result = self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds)
         if result.error is not None:
             return LeaseResult(
@@ -807,17 +804,16 @@ class PostgresStore(CreditStore):
                 expires_at=None,
                 error=result.error,
             )
-        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
-            lease_id=_require_text(result.lease_id, "renew_lease"),
+            lease_id=_require_text(result.lease_id, "change_lease"),
             user_id=user_id,
             amount=_dec(result.amount),
-            available=availability.available,
-            reserved_total=availability.reserved,
+            available=_dec(result.available),
+            reserved_total=_dec(result.reserved_total),
             minimum_balance=minimum_balance,
             billing_mode="overdraft" if minimum_balance < 0 else "strict",
-            expires_at=_require_text(result.expires_at, "renew_lease"),
+            expires_at=_require_text(result.expires_at, "change_lease"),
             error=None,
         )
 

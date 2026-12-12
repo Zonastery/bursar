@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _StorageModel(BaseModel):
@@ -52,8 +53,22 @@ class OutboxStats(_StorageModel):
 
 
 class OutboxDeadLetterCursor(_StorageModel):
-    created_at: str = Field(min_length=1)
-    event_id: str = Field(pattern=r"^[1-9]\d*$")
+    created_at: str
+    event_id: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+
+    @field_validator("created_at")
+    @classmethod
+    def _validate_timestamp(cls, value: str) -> str:
+        if datetime.fromisoformat(value).tzinfo is None:
+            raise ValueError("dead-letter cursor timestamp must include a timezone")
+        return value
+
+    @field_validator("event_id")
+    @classmethod
+    def _validate_event_id(cls, value: str) -> str:
+        if int(value) > 2**63 - 1:
+            raise ValueError("dead-letter cursor event ID must fit PostgreSQL bigint")
+        return value
 
 
 class OutboxDeadLetter(_StorageModel):

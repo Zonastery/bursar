@@ -61,7 +61,7 @@ export interface BursarRuntimeBursarOptions {
 export interface BursarRuntimeOptions {
   /** Tenant-scoped caller with SET-only membership in bursar_client. */
   postgres: string | PostgresPool;
-  /** Operator caller; required for local outbox delivery, recovery, maintenance and slug verification. */
+  /** Operator caller; required for local outbox delivery, recovery and operator maintenance. */
   operatorPostgres?: string | PostgresPool;
   /** Explicit financial namespace shared by persistence and provider factories. */
   providerEnvironment: ProviderEnvironment;
@@ -70,7 +70,7 @@ export interface BursarRuntimeOptions {
   tenantId: string;
   /**
    * Optional provisioned tenant slug. When supplied, startup verifies that it
-   * resolves to `tenantId` before any worker or catalog lifecycle begins.
+   * matches `tenantId` on the tenant and any configured operator connection.
    */
   tenantSlug?: string;
   s3?: BillingPayloadArchive | S3BillingArchiveOptions;
@@ -216,8 +216,6 @@ export class BursarRuntime {
   /** Construct a runtime while keeping pool ownership inside the SDK. */
   static async create(options: BursarRuntimeOptions): Promise<BursarRuntime> {
     if (options.operatorPostgres === null) throw new TypeError("operatorPostgres must not be null");
-    if (options.operatorPostgres === undefined && options.tenantSlug !== undefined)
-      throw new TypeError("operatorPostgres is required to verify tenantSlug");
     if (
       options.operatorPostgres === undefined &&
       (options.clickhouse || options.s3) &&
@@ -484,11 +482,21 @@ export class BursarRuntime {
 
   private async startRuntime(options: BursarRuntimeStartOptions): Promise<void> {
     const startOptions = runtimeStartOptionsSchema.parse(options);
-    if (this.tenantSlug) await this.verifyTenantIdentity();
-    await this.creditStore.withUsageBackend(
+    await this.creditStore.checkRuntimeConfiguration(
       this.clickhouse ? "clickhouse" : "postgres",
-      async () => {},
+      this.tenantSlug,
     );
+    if (this.tenantSlug && this.query) {
+      const rows = await this.query(
+        "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id",
+        [this.tenantSlug],
+      );
+      if (rows.length !== 1 || rows[0]?.tenant_id !== this.tenantId) {
+        throw new ConfigError(
+          `Bursar tenant slug '${this.tenantSlug}' resolves to a different tenant ID on the operator connection`,
+        );
+      }
+    }
     if (startOptions.loadCatalog) {
       const shouldRetry =
         startOptions.shouldRetry ??
@@ -667,22 +675,6 @@ export class BursarRuntime {
       });
     }
     return handlers;
-  }
-
-  private async verifyTenantIdentity(): Promise<void> {
-    if (!this.tenantSlug) return;
-    if (!this.query) throw new ConfigError("operatorPostgres is required to verify tenantSlug");
-    const rows = await this.query(
-      "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id",
-      [this.tenantSlug],
-    );
-    const resolved = rows[0];
-    const tenantId = z.string().safeParse(resolved?.tenant_id);
-    if (!tenantId.success || tenantId.data !== this.tenantId) {
-      throw new ConfigError(
-        `Bursar tenant slug '${this.tenantSlug}' resolves to a different tenant ID`,
-      );
-    }
   }
 }
 

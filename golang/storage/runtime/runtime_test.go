@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,8 @@ import (
 
 	bursar "github.com/Zonastery/bursar/golang/v3"
 	"github.com/Zonastery/bursar/golang/v3/storage/s3"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type componentStub struct {
@@ -132,15 +135,15 @@ func TestNewBursarRuntimeRejectsInvalidTenantAndConnections(t *testing.T) {
 	}
 }
 
-func TestOperatorIsRequiredOnlyForSlugOrLocalOutbox(t *testing.T) {
+func TestOperatorIsRequiredOnlyForLocalOutbox(t *testing.T) {
 	base := Options{TenantID: "00000000-0000-0000-0000-000000000001", DatabaseURL: "postgres://primary"}
 	if _, _, _, err := normalizeOptions(&base); err != nil {
 		t.Fatal(err)
 	}
 	withSlug := base
 	withSlug.TenantSlug = "tenant"
-	if _, _, _, err := normalizeOptions(&withSlug); err == nil {
-		t.Fatal("slug accepted without operator")
+	if _, _, _, err := normalizeOptions(&withSlug); err != nil {
+		t.Fatalf("tenant slug should work without an operator: %v", err)
 	}
 	withProjection := base
 	withProjection.S3 = &s3.Options{Bucket: "bucket"}
@@ -150,6 +153,66 @@ func TestOperatorIsRequiredOnlyForSlugOrLocalOutbox(t *testing.T) {
 	withProjection.DisableOutbox = true
 	if _, _, _, err := normalizeOptions(&withProjection); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRuntimeTenantSlugPostgres(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("disposable PostgreSQL is not configured")
+	}
+	ctx := context.Background()
+	operatorPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer operatorPool.Close()
+	operator, err := bursar.NewPostgresClientFromPool(operatorPool, bursar.PostgresClientOptions{AccessRole: bursar.PostgresAccessRoleOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer operator.Close()
+	id := uuid.NewString()
+	slug := "runtime-" + id
+	if _, err := operator.Query(ctx, "SELECT bursar.create_tenant($1::uuid, $2::text, 'Runtime', 'test')", id, slug); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		tenantID  string
+		slug      string
+		pool      *pgxpool.Pool
+		wantError string
+	}{
+		{"tenant only", id, slug, nil, ""},
+		{"unknown slug", id, "other-" + id, nil, "does not match"},
+		{"another tenant's slug", os.Getenv("BURSAR_TENANT_ID"), slug, nil, "does not match"},
+		{"both connections", id, slug, operatorPool, ""},
+		{"operator unavailable", id, slug, operatorPool, "verify operator tenant slug"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime, err := NewBursarRuntime(ctx, Options{
+				TenantID: tc.tenantID, TenantSlug: tc.slug, ProviderEnvironment: bursar.ProviderEnvironmentTest,
+				DatabaseURL: dsn, OperatorPool: tc.pool,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runtime.Close(ctx)
+			if tc.name == "operator unavailable" {
+				_ = runtime.OperatorClient.Close()
+			}
+			load := false
+			err = runtime.Start(ctx, StartOptions{LoadCatalog: &load})
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) || runtime.State().Started {
+				t.Fatalf("startup should fail with %q, got %v", tc.wantError, err)
+			}
+		})
 	}
 }
 

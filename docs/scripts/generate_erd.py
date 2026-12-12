@@ -44,7 +44,14 @@ def render(dsn: str) -> str:
                                JOIN pg_attribute a ON a.attrelid=child.oid AND a.attnum=k.attnum
                                WHERE NOT a.attnotnull),
                    EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=child.oid AND i.indisunique
-                           AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL
+                           AND i.indisvalid AND i.indexprs IS NULL
+                           -- Only non-null references form an edge. A unique index
+                           -- excluding null FK values still covers every such edge.
+                           AND (i.indpred IS NULL OR EXISTS (
+                               SELECT 1 FROM pg_attribute a
+                               WHERE a.attrelid = child.oid AND a.attnum = ANY(fk.conkey)
+                                 AND pg_get_expr(i.indpred, i.indrelid) = format('(%I IS NOT NULL)', a.attname)
+                           ))
                            AND NOT EXISTS (
                                SELECT 1 FROM unnest(i.indkey::smallint[]) WITH ORDINALITY k(attnum, ord)
                                WHERE k.ord <= i.indnkeyatts AND NOT (k.attnum = ANY(fk.conkey))
@@ -105,10 +112,20 @@ description: Generated ERD for Bursar's PostgreSQL schema.
 
 # Database schema
 
-This diagram is generated from the migrated PostgreSQL catalog. Each line is a
-single foreign-key constraint; its label groups the child and parent columns in
-key order. The symbols show optionality and whether the child key is unique.
-Partition children are omitted because their parent defines the logical table.
+Each line represents one foreign key. Its label lists the child and parent
+columns in key order. The symbols show optionality and uniqueness. Partitioned
+tables appear once, under the parent name.
+
+When joining tenant data, match `tenant_id` along with the record ID.
+For example, a lot belongs to a tenant through its required account. The
+foreign key from `credit_lots(tenant_id, account_id)` to
+`credit_accounts(tenant_id, id)` enforces that relationship.
+
+The catalog revision's `source_document` holds the full pricing configuration.
+For credit audits, subtract lot allocations from the magnitude of a debit to
+find the unfunded amount. For a credit, subtract lot contributions and refund
+restorations to find the amount that repaid debt.
+
 Regenerate it with `BURSAR_ERD_DATABASE_URL` pointing to a disposable database
 migrated with `bursar migrate`, then run `bun run generate:erd` in `docs/`.
 

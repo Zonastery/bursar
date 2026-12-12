@@ -210,48 +210,6 @@ def _attempt_from_row(row: dict[str, Any]) -> BillingAutoRechargeAttempt:
     )
 
 
-_TRANSITIONS: dict[str, dict[str, list[str]]] = {
-    "claimed": {
-        "submitted": ["submitted"],
-        "processing": ["submitted", "processing"],
-        "succeeded": ["submitted", "processing", "succeeded"],
-        "failed": ["submitted", "processing", "failed"],
-        "unknown": ["submitted", "processing", "unknown"],
-        "action_required": ["submitted", "action_required"],
-    },
-    "submitted": {
-        "submitted": ["submitted"],
-        "processing": ["processing"],
-        "succeeded": ["processing", "succeeded"],
-        "failed": ["processing", "failed"],
-        "unknown": ["processing", "unknown"],
-        "action_required": ["action_required"],
-    },
-    "processing": {
-        "processing": ["processing"],
-        "succeeded": ["succeeded"],
-        "failed": ["failed"],
-        "unknown": ["unknown"],
-        "action_required": ["action_required"],
-    },
-    "unknown": {
-        "unknown": ["unknown"],
-        "processing": ["processing"],
-        "succeeded": ["succeeded"],
-        "failed": ["failed"],
-        "action_required": ["action_required"],
-    },
-    "action_required": {
-        "action_required": ["action_required"],
-        "processing": ["processing"],
-        "succeeded": ["succeeded"],
-        "failed": ["failed"],
-    },
-    "succeeded": {"succeeded": ["succeeded"]},
-    "failed": {"failed": ["failed"]},
-}
-
-
 class BillingAutoRechargeRepository:
     def __init__(self, execute: DbQuery) -> None:
         self._execute = execute
@@ -311,60 +269,41 @@ class BillingAutoRechargeRepository:
         row = optional_mapping_row(rows, "BillingAutoRechargeRepository.claim_attempt")
         return None if row is None else _attempt_from_row(row)
 
-    def _advance_attempt(self, input: AutoRechargeAttemptUpdate) -> None:
-        current_rows = self._execute("SELECT * FROM bursar.get_auto_recharge_attempt(%s::uuid)", [input.id])
-        current_row = optional_mapping_row(current_rows, "BillingAutoRechargeRepository.advance_attempt.current")
-        if current_row is None:
-            raise StoreError(f"auto-recharge attempt not found: {input.id}", details={"attempt_id": input.id})
-        current = _attempt_from_row(current_row).state
-        path = _TRANSITIONS.get(current, {}).get(input.state)
-        if path is None:
-            raise StoreError(
-                f"auto-recharge attempt transition rejected: {input.id}",
-                details={"attempt_id": input.id, "current_state": current, "requested_state": input.state},
-            )
-        failure_message = optional_bounded_diagnostic_message(input.failure_message)
-        for next_state in path:
-            rows = self._execute(
-                """SELECT bursar.advance_auto_recharge_attempt(
-                       %s::uuid,%s::bursar.recharge_attempt_status,%s,%s,%s,%s::jsonb
-                   ) AS advanced""",
-                [
-                    input.id,
-                    next_state,
-                    input.provider_attempt_id,
-                    input.failure_code,
-                    failure_message,
-                    json.dumps(input.metadata or {}),
-                ],
-            )
-            if not require_boolean_result(rows, "advanced", "BillingAutoRechargeRepository.advance_attempt"):
-                raise StoreError(
-                    f"auto-recharge attempt transition rejected: {input.id}",
-                    details={"attempt_id": input.id, "requested_state": next_state},
-                )
+    def update_attempt(self, input: AutoRechargeAttemptUpdate | AutoRechargeProviderPaymentUpdate) -> None:
+        if isinstance(input, AutoRechargeAttemptUpdate):
+            attempt_id, provider, payment_id = input.id, None, input.provider_attempt_id
+            metadata = input.metadata
+        else:
+            attempt_id, provider, payment_id = None, input.provider, input.provider_payment_id
+            metadata = None
 
-    def update_attempt(self, input: AutoRechargeAttemptUpdate) -> None:
-        self._advance_attempt(input)
-
-    def update_attempt_by_provider_payment(self, input: AutoRechargeProviderPaymentUpdate) -> None:
         rows = self._execute(
-            "SELECT * FROM bursar.get_auto_recharge_attempt_by_provider(%s,%s)",
-            [input.provider, input.provider_payment_id],
+            """SELECT bursar.advance_auto_recharge_attempt(
+                   %s::uuid,%s::bursar.recharge_attempt_status,%s,%s,%s,%s::jsonb,%s
+               ) AS outcome""",
+            [
+                attempt_id,
+                input.state,
+                payment_id,
+                input.failure_code,
+                optional_bounded_diagnostic_message(input.failure_message),
+                json.dumps(metadata or {}),
+                provider,
+            ],
         )
-        row = optional_mapping_row(rows, "BillingAutoRechargeRepository.update_attempt_by_provider_payment")
-        if row is None:
+        outcome = require_mapping_row(rows, "BillingAutoRechargeRepository.update_attempt").get("outcome")
+        if outcome == "advanced":
             return
-        attempt = _attempt_from_row(row)
-        self._advance_attempt(
-            AutoRechargeAttemptUpdate(
-                id=attempt.id,
-                state=input.state,
-                provider_attempt_id=input.provider_payment_id,
-                failure_code=input.failure_code,
-                failure_message=input.failure_message,
+        if outcome == "not_found":
+            if provider is not None:
+                return  # Provider webhooks also cover ordinary, non-recharge payments.
+            raise StoreError(f"auto-recharge attempt not found: {attempt_id}", details={"attempt_id": attempt_id})
+        if outcome == "rejected":
+            raise StoreError(
+                "auto-recharge attempt transition rejected",
+                details={"attempt_id": attempt_id, "requested_state": input.state},
             )
-        )
+        raise StoreError("auto-recharge attempt returned an invalid outcome", indeterminate=True)
 
     def count_attempts(self, user_id: str, since: str | datetime) -> int:
         since_date = since if isinstance(since, datetime) else datetime.fromisoformat(since)

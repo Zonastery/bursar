@@ -69,7 +69,10 @@ class AnalyticsRepository:
 
     def top_users(self, limit: int, start: str, end: str) -> list[TopUserRow]:
         validate_non_negative(limit, "limit")
-        rows = self._callproc("spend_by_user", [start, end]) or []
+        if limit == 0:
+            return []
+        # Preserve larger SDK requests beyond the database's bounded top-N limit.
+        rows = self._callproc("spend_by_user", [start, end, limit if limit <= 10_000 else None]) or []
         normalized = []
         for row in rows[:limit]:
             data = _to_dict(

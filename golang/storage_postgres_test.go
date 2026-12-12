@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,12 +45,26 @@ func (s *storageCallerStub) Call(ctx context.Context, name string, args ...any) 
 	return s.call(ctx, name, args...)
 }
 
-func TestPostgresStorageRepositoryMapsRecoveryRPCs(t *testing.T) {
-	now := time.Date(2026, 8, 13, 1, 2, 3, 0, time.UTC)
+func (s *storageCallerStub) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	if strings.Contains(query, "WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))") {
+		switch {
+		case strings.Contains(query, "FROM bursar.outbox_stats"):
+			return s.Call(ctx, "outbox_stats", args...)
+		case strings.Contains(query, "FROM bursar.event_outbox AS dead") &&
+			strings.Contains(query, "AND status = 'dead_letter'") &&
+			strings.Contains(query, "ORDER BY dead.created_at, dead.id"):
+			return s.Call(ctx, "event_outbox", args...)
+		}
+	}
+	return nil, errors.New("unexpected storage query: " + query)
+}
+
+func TestPostgresStorageRepositoryMapsRecoveryQueries(t *testing.T) {
+	now := time.Date(2026, 8, 13, 1, 2, 3, 123456000, time.UTC)
 	caller := &storageCallerStub{tenantID: storageTestTenant}
 	caller.call = func(_ context.Context, name string, _ ...any) ([]map[string]any, error) {
 		switch name {
-		case "claim_outbox_events":
+		case "claim_tenant_outbox_events":
 			return []map[string]any{{
 				"event_id": int64(7), "tenant_id": storageTestTenant, "topic": "usage.charge_recorded",
 				"aggregate_type": "usage_charge", "aggregate_id": storageTestCharge,
@@ -58,12 +73,12 @@ func TestPostgresStorageRepositoryMapsRecoveryRPCs(t *testing.T) {
 			}}, nil
 		case "complete_tenant_outbox_event", "renew_tenant_outbox_claim", "fail_tenant_outbox_event", "requeue_outbox_dead_letter":
 			return []map[string]any{{"result": true}}, nil
-		case "get_outbox_stats":
+		case "outbox_stats":
 			return []map[string]any{{
 				"pending_count": int64(2), "processing_count": int64(1), "delivered_count": int64(9),
 				"dead_letter_count": int64(3), "oldest_pending_at": now,
 			}}, nil
-		case "list_outbox_dead_letters":
+		case "event_outbox":
 			return []map[string]any{
 				deadLetterRow("8", now),
 				deadLetterRow("9", now.Add(time.Second)),
@@ -108,14 +123,14 @@ func TestPostgresStorageRepositoryMapsRecoveryRPCs(t *testing.T) {
 		t.Fatalf("page = %#v", page)
 	}
 	if _, err := repository.ListDeadLetters(context.Background(), OutboxDeadLetterListOptions{
-		Limit: 1, Cursor: &OutboxDeadLetterCursor{CreatedAt: now, EventID: "8"},
+		Limit: 1, Cursor: page.NextCursor,
 	}); err != nil {
 		t.Fatalf("ListDeadLetters(cursor) error = %v", err)
 	}
 	if requeued, err := repository.Requeue(context.Background(), "8"); err != nil || !requeued {
 		t.Fatalf("requeue=%v err=%v", requeued, err)
 	}
-	claimArgs := storageCallArguments(t, caller, "claim_outbox_events", 0)
+	claimArgs := storageCallArguments(t, caller, "claim_tenant_outbox_events", 0)
 	requireStorageUUIDArgument(t, claimArgs[0], storageTestTenant)
 	if claimArgs[1] != 10 || claimArgs[2] != 60 {
 		t.Fatalf("claim scalar args = %#v", claimArgs)
@@ -138,21 +153,21 @@ func TestPostgresStorageRepositoryMapsRecoveryRPCs(t *testing.T) {
 		t.Fatalf("fail event ID arg = %#v (%T)", failArgs[1], failArgs[1])
 	}
 	requireStorageUUIDArgument(t, failArgs[2], storageTestClaim)
-	statsArgs := storageCallArguments(t, caller, "get_outbox_stats", 0)
+	statsArgs := storageCallArguments(t, caller, "outbox_stats", 0)
 	requireStorageUUIDArgument(t, statsArgs[0], storageTestTenant)
-	listArgs := storageCallArguments(t, caller, "list_outbox_dead_letters", 0)
+	listArgs := storageCallArguments(t, caller, "event_outbox", 0)
 	requireStorageUUIDArgument(t, listArgs[0], storageTestTenant)
-	if cursorAt, ok := listArgs[1].(pgtype.Timestamptz); !ok || cursorAt.Valid {
-		t.Fatalf("null cursor timestamp arg = %#v (%T)", listArgs[1], listArgs[1])
+	if cursorAt, ok := listArgs[1].(pgtype.Timestamptz); !ok || !cursorAt.Valid || cursorAt.InfinityModifier != pgtype.NegativeInfinity {
+		t.Fatalf("first-page cursor timestamp arg = %#v (%T)", listArgs[1], listArgs[1])
 	}
-	if cursorID, ok := listArgs[2].(pgtype.Int8); !ok || cursorID.Valid {
-		t.Fatalf("null cursor event ID arg = %#v (%T)", listArgs[2], listArgs[2])
+	if listArgs[2] != int64(0) {
+		t.Fatalf("first-page cursor event ID arg = %#v (%T)", listArgs[2], listArgs[2])
 	}
-	cursorArgs := storageCallArguments(t, caller, "list_outbox_dead_letters", 1)
+	cursorArgs := storageCallArguments(t, caller, "event_outbox", 1)
 	if cursorAt, ok := cursorArgs[1].(pgtype.Timestamptz); !ok || !cursorAt.Valid || !cursorAt.Time.Equal(now) {
 		t.Fatalf("cursor timestamp arg = %#v (%T)", cursorArgs[1], cursorArgs[1])
 	}
-	if cursorID, ok := cursorArgs[2].(pgtype.Int8); !ok || !cursorID.Valid || cursorID.Int64 != 8 {
+	if cursorArgs[2] != int64(8) {
 		t.Fatalf("cursor event ID arg = %#v (%T)", cursorArgs[2], cursorArgs[2])
 	}
 	requeueArgs := storageCallArguments(t, caller, "requeue_outbox_dead_letter", 0)

@@ -62,7 +62,7 @@ BEGIN
     END IF;
 
     v_name := trim(p_name);
-    v_request_digest := extensions.digest(
+    v_request_digest := pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'owner_subject_id', p_owner_subject_id::text,
@@ -71,8 +71,7 @@ BEGIN
                     bursar.digest_numeric_text(p_initial_credits)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
     -- Reject a known pseudonymized owner before claiming the operation key.
@@ -225,158 +224,83 @@ $$;
 
 -- Membership lifecycle
 
--- Add, reactivate, or update one member while preserving tenant identity and
--- historical join time, validating spend caps, and retaining one active owner.
-CREATE FUNCTION bursar.set_team_member(
+-- Serialize role changes and removals on the team. An invalid role must
+-- never be interpreted as a request to remove a member.
+CREATE FUNCTION bursar.change_team_member(
     p_team_id uuid,
     p_subject_id uuid,
-    p_role text,
+    p_action text,
+    p_role text DEFAULT NULL,
     p_spend_cap numeric DEFAULT NULL
 )
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
-    v_existing_role text;
-    v_existing_left_at timestamptz;
+    v_active_role text;
     v_pseudonymized_at timestamptz;
-    v_negative_spend_cap boolean := p_spend_cap < 0;
-BEGIN
-    p_spend_cap := CASE
-        WHEN p_spend_cap IS NULL THEN NULL
-        ELSE round(p_spend_cap, 6)
-    END;
-
-    IF p_team_id IS NULL
-       OR p_subject_id IS NULL
-       OR p_role IS NULL
-       OR p_role NOT IN ('owner','admin','member')
-       OR (
-           p_spend_cap IS NOT NULL
-           AND (
-               NOT bursar.is_credit_numeric(p_spend_cap)
-               OR v_negative_spend_cap
-           )
-       )
-    THEN
-        RETURN false;
-
-    END IF;
-
-    -- Serialize membership mutations on the team so two concurrent owner
-    -- demotions/removals cannot both observe another owner and leave none.
-    PERFORM 1
-    FROM bursar.credit_teams
-    WHERE id = p_team_id
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RETURN false;
-    END IF;
-
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    SELECT subject.pseudonymized_at
-    INTO v_pseudonymized_at
-    FROM bursar.subjects AS subject
-    WHERE subject.id = p_subject_id
-    FOR UPDATE;
-
-    IF v_pseudonymized_at IS NOT NULL THEN
-        RETURN false;
-    END IF;
-
-    SELECT role, left_at
-    INTO v_existing_role, v_existing_left_at
-    FROM bursar.credit_team_members
-    WHERE team_id = p_team_id
-      AND subject_id = p_subject_id
-    FOR UPDATE;
-
-    IF v_existing_left_at IS NULL
-       AND v_existing_role = 'owner'
-       AND p_role <> 'owner'
-       AND (
-           SELECT count(*)
-           FROM bursar.credit_team_members
-           WHERE team_id = p_team_id
-             AND role = 'owner'
-             AND left_at IS NULL
-       ) <= 1
-    THEN
-        RETURN false;
-    END IF;
-
-    INSERT INTO bursar.credit_team_members(
-        team_id,
-        subject_id,
-        role,
-        spend_cap
-    )
-    VALUES (p_team_id,p_subject_id,p_role,p_spend_cap)
-    ON CONFLICT (team_id,subject_id) DO UPDATE
-    SET role=EXCLUDED.role,
-        spend_cap=EXCLUDED.spend_cap,
-        left_at=NULL;
-
-    RETURN true;
-
-END $$;
-
--- Deactivate an active membership except the last owner, retaining history and spend.
-CREATE FUNCTION bursar.remove_team_member(
-    p_team_id uuid,
-    p_subject_id uuid
-)
-RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE
-    v_role text;
-
+    v_spend_cap numeric := round(p_spend_cap, 6);
 BEGIN
     IF p_team_id IS NULL OR p_subject_id IS NULL THEN
         RETURN false;
     END IF;
 
-    PERFORM 1
-    FROM bursar.credit_teams
-    WHERE id = p_team_id
-    FOR UPDATE;
+    IF p_action = 'set' THEN
+        IF p_role IS NULL OR p_role NOT IN ('owner', 'admin', 'member')
+           OR (p_spend_cap IS NOT NULL AND (
+               p_spend_cap < 0 OR NOT bursar.is_credit_numeric(v_spend_cap)
+           ))
+        THEN
+            RETURN false;
+        END IF;
+    ELSIF p_action IS DISTINCT FROM 'remove' OR p_role IS NOT NULL OR p_spend_cap IS NOT NULL THEN
+        RETURN false;
+    END IF;
 
+    PERFORM 1 FROM bursar.credit_teams WHERE id = p_team_id FOR UPDATE;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
 
-    SELECT role INTO v_role
-    FROM bursar.credit_team_members
-    WHERE team_id=p_team_id
-      AND subject_id=p_subject_id
-      AND left_at IS NULL
-    FOR UPDATE;
+    -- Removal must not create a subject or require an active identity.
+    IF p_action = 'set' THEN
+        INSERT INTO bursar.subjects(id) VALUES (p_subject_id)
+        ON CONFLICT (tenant_id, id) DO NOTHING;
 
-    IF NOT FOUND THEN RETURN false;
- END IF;
-
-    IF v_role='owner' AND (
-        SELECT count(*) FROM bursar.credit_team_members
-        WHERE team_id=p_team_id
-          AND role='owner'
-          AND left_at IS NULL
-    )<=1 THEN
-        RETURN false;
-
+        SELECT pseudonymized_at INTO v_pseudonymized_at
+        FROM bursar.subjects WHERE id = p_subject_id FOR UPDATE;
+        IF v_pseudonymized_at IS NOT NULL THEN
+            RETURN false;
+        END IF;
     END IF;
 
-    UPDATE bursar.credit_team_members
-    SET left_at=now()
-    WHERE team_id=p_team_id
-      AND subject_id=p_subject_id
-      AND left_at IS NULL;
+    SELECT role INTO v_active_role
+    FROM bursar.credit_team_members
+    WHERE team_id = p_team_id AND subject_id = p_subject_id AND left_at IS NULL
+    FOR UPDATE;
 
+    IF v_active_role = 'owner' AND p_role IS DISTINCT FROM 'owner'
+       AND NOT EXISTS (
+           SELECT 1 FROM bursar.credit_team_members
+           WHERE team_id = p_team_id AND role = 'owner' AND left_at IS NULL
+             AND subject_id <> p_subject_id
+       )
+    THEN
+        RETURN false;
+    END IF;
+
+    IF p_action = 'remove' THEN
+        UPDATE bursar.credit_team_members SET left_at = now()
+        WHERE team_id = p_team_id AND subject_id = p_subject_id AND left_at IS NULL;
+        RETURN FOUND;
+    END IF;
+
+    INSERT INTO bursar.credit_team_members(team_id, subject_id, role, spend_cap)
+    VALUES (p_team_id, p_subject_id, p_role, v_spend_cap)
+    ON CONFLICT (tenant_id, team_id, subject_id) DO UPDATE
+    SET role = EXCLUDED.role, spend_cap = EXCLUDED.spend_cap, left_at = NULL;
     RETURN true;
-
-END $$;
+END
+$$;
 
 -- Team reads
 
@@ -392,7 +316,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT
@@ -426,7 +349,6 @@ RETURNS TABLE (
 )
 LANGUAGE sql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
     SELECT

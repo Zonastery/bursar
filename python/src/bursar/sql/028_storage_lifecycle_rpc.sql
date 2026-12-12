@@ -2,32 +2,18 @@
 -- Purpose: Define retention settings, outbox leasing, exports, and storage maintenance.
 -- Depends on: Storage settings, outbox, usage/billing payload partitions, and pg_partman.
 -- Security: Operator-owned SECURITY DEFINER RPCs expose bounded cross-tenant work;
---   tenant overloads require matching context and outbox claims use lease tokens.
+--   tenant operations require matching context and outbox claims use lease tokens.
 --
 -- Contents
 --   1. Retention settings
 --   2. Outbox claim and dead-letter lifecycle
 --   3. Optional export projections and archive pointers
 --   4. Bounded row and partition maintenance
---   5. pg_partman registration, catalog comments, and PUBLIC revocation
+--   5. pg_partman registration and catalog comments
 
 -- ---------------------------------------------------------------------------
 -- 1. Retention settings
 -- ---------------------------------------------------------------------------
-
--- Read the singleton hot-storage and maintenance policy through its reviewed RPC.
-
-CREATE FUNCTION bursar.get_storage_settings()
-RETURNS bursar.storage_settings
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT settings
-    FROM bursar.storage_settings AS settings
-    WHERE settings.singleton
-$$;
 
 -- Atomically revise retention and work budgets while proving quota-event
 -- retention still covers every published rolling window and correction horizon.
@@ -53,13 +39,9 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_current bursar.storage_settings;
     v_result bursar.storage_settings;
     v_required_quota_seconds bigint;
     v_retention_seconds bigint;
-    v_lateness_seconds integer;
-    v_correction_days integer;
-    v_safety_days integer;
 BEGIN
     IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
         RAISE EXCEPTION 'storage configuration requires read committed isolation'
@@ -70,44 +52,38 @@ BEGIN
     PERFORM pg_advisory_xact_lock(
         hashtextextended('bursar.quota.retention', 0)
     );
-    SELECT *
-    INTO v_current
-    FROM bursar.storage_settings
+    UPDATE bursar.storage_settings
+    SET updated_at = now(),
+        usage_payload_retention_days = COALESCE(p_usage_payload_retention_days, usage_payload_retention_days),
+        quota_event_retention_days = COALESCE(p_quota_event_retention_days, quota_event_retention_days),
+        quota_max_lateness_seconds = COALESCE(p_quota_max_lateness_seconds, quota_max_lateness_seconds),
+        quota_correction_window_days = COALESCE(p_quota_correction_window_days, quota_correction_window_days),
+        quota_retention_safety_days = COALESCE(p_quota_retention_safety_days, quota_retention_safety_days),
+        billing_payload_retention_days = COALESCE(p_billing_payload_retention_days, billing_payload_retention_days),
+        quota_notification_retention_days = COALESCE(
+            p_quota_notification_retention_days, quota_notification_retention_days
+        ),
+        terminal_lease_payload_retention_days = COALESCE(
+            p_terminal_lease_payload_retention_days, terminal_lease_payload_retention_days
+        ),
+        usage_rollup_retention_days = COALESCE(p_usage_rollup_retention_days, usage_rollup_retention_days),
+        outbox_delivered_retention_days = COALESCE(p_outbox_delivered_retention_days, outbox_delivered_retention_days),
+        outbox_max_retention_days = COALESCE(p_outbox_max_retention_days, outbox_max_retention_days),
+        maintenance_interval_seconds = COALESCE(p_maintenance_interval_seconds, maintenance_interval_seconds),
+        maintenance_batch_size = COALESCE(p_maintenance_batch_size, maintenance_batch_size),
+        maintenance_lock_timeout_ms = COALESCE(p_maintenance_lock_timeout_ms, maintenance_lock_timeout_ms)
     WHERE singleton
-    FOR UPDATE;
+    RETURNING * INTO v_result;
 
-    v_retention_seconds :=
-        COALESCE(
-            p_quota_event_retention_days,
-            v_current.quota_event_retention_days
-        ) * 86400::bigint;
-    v_lateness_seconds :=
-        COALESCE(
-            p_quota_max_lateness_seconds,
-            v_current.quota_max_lateness_seconds
-        );
-    v_correction_days :=
-        COALESCE(
-            p_quota_correction_window_days,
-            v_current.quota_correction_window_days
-        );
-    v_safety_days :=
-        COALESCE(
-            p_quota_retention_safety_days,
-            v_current.quota_retention_safety_days
-        );
-
-    SELECT COALESCE(max(
-        bursar.policy_duration_seconds(quota.window_policy)
-    ), 0)
+    -- Validate the exact row written under the publication lock. A failure
+    -- rolls back the update as well as any other effects of this call.
+    v_retention_seconds := v_result.quota_event_retention_days * 86400::bigint;
+    SELECT COALESCE(max(bursar.policy_duration_seconds(quota.window_policy)), 0)
+        + v_result.quota_max_lateness_seconds
+        + v_result.quota_correction_window_days * 86400::bigint
+        + v_result.quota_retention_safety_days * 86400::bigint
     INTO v_required_quota_seconds
     FROM bursar.catalog_plan_quotas AS quota;
-
-    v_required_quota_seconds :=
-        v_required_quota_seconds
-        + v_lateness_seconds
-        + v_correction_days * 86400::bigint
-        + v_safety_days * 86400::bigint;
 
     IF v_required_quota_seconds > v_retention_seconds THEN
         RAISE EXCEPTION
@@ -120,66 +96,6 @@ BEGIN
                   );
     END IF;
 
-    UPDATE bursar.storage_settings
-    SET usage_payload_retention_days = COALESCE(
-            p_usage_payload_retention_days,
-            usage_payload_retention_days
-        ),
-        quota_event_retention_days = COALESCE(
-            p_quota_event_retention_days,
-            quota_event_retention_days
-        ),
-        quota_max_lateness_seconds = COALESCE(
-            p_quota_max_lateness_seconds,
-            quota_max_lateness_seconds
-        ),
-        quota_correction_window_days = COALESCE(
-            p_quota_correction_window_days,
-            quota_correction_window_days
-        ),
-        quota_retention_safety_days = COALESCE(
-            p_quota_retention_safety_days,
-            quota_retention_safety_days
-        ),
-        billing_payload_retention_days = COALESCE(
-            p_billing_payload_retention_days,
-            billing_payload_retention_days
-        ),
-        quota_notification_retention_days = COALESCE(
-            p_quota_notification_retention_days,
-            quota_notification_retention_days
-        ),
-        terminal_lease_payload_retention_days = COALESCE(
-            p_terminal_lease_payload_retention_days,
-            terminal_lease_payload_retention_days
-        ),
-        usage_rollup_retention_days = COALESCE(
-            p_usage_rollup_retention_days,
-            usage_rollup_retention_days
-        ),
-        outbox_delivered_retention_days = COALESCE(
-            p_outbox_delivered_retention_days,
-            outbox_delivered_retention_days
-        ),
-        outbox_max_retention_days = COALESCE(
-            p_outbox_max_retention_days,
-            outbox_max_retention_days
-        ),
-        maintenance_interval_seconds = COALESCE(
-            p_maintenance_interval_seconds,
-            maintenance_interval_seconds
-        ),
-        maintenance_batch_size = COALESCE(
-            p_maintenance_batch_size,
-            maintenance_batch_size
-        ),
-        maintenance_lock_timeout_ms = COALESCE(
-            p_maintenance_lock_timeout_ms,
-            maintenance_lock_timeout_ms
-        )
-    WHERE singleton
-    RETURNING * INTO v_result;
-
     RETURN v_result;
 END
 $$;
@@ -188,14 +104,23 @@ $$;
 -- 2. Outbox claim and dead-letter lifecycle
 -- ---------------------------------------------------------------------------
 
--- Claim a bounded cross-tenant SKIP LOCKED batch with one lease token per call;
--- this overload is reserved for the operator boundary.
-CREATE FUNCTION bursar.claim_outbox_events(
-    p_limit integer DEFAULT 100,
-    p_lease_seconds integer DEFAULT 60,
-    p_topics text [] DEFAULT NULL
-)
-RETURNS TABLE (
+-- Reject a missing or mismatched tenant before invoking any outbox operation.
+-- Only the global operator entry points accept a NULL scope.
+CREATE FUNCTION bursar.require_outbox_tenant(p_tenant_id uuid)
+RETURNS uuid
+LANGUAGE plpgsql
+STABLE
+SET search_path TO ''
+AS $$
+BEGIN
+    IF p_tenant_id IS NULL OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id() THEN
+        RAISE EXCEPTION 'outbox tenant context does not match request' USING ERRCODE = '42501';
+    END IF;
+    RETURN p_tenant_id;
+END
+$$;
+
+CREATE TYPE bursar.outbox_claim AS (
     event_id bigint,
     tenant_id uuid,
     topic text,
@@ -206,14 +131,30 @@ RETURNS TABLE (
     claim_token uuid,
     attempt_count integer,
     created_at timestamptz
+);
+
+-- Keep the global and tenant queues on their respective indexes even after
+-- repeated calls with different tenants and optional topic filters.
+CREATE FUNCTION bursar.claim_outbox_events(
+    p_limit integer DEFAULT 100,
+    p_lease_seconds integer DEFAULT 60,
+    p_topics text [] DEFAULT NULL,
+    p_scope_tenant uuid DEFAULT NULL
 )
+RETURNS SETOF bursar.outbox_claim
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
+SET plan_cache_mode TO 'force_custom_plan'
 AS $$
 DECLARE
     v_token uuid := gen_random_uuid();
 BEGIN
+    -- Global workers can drain events even after tenant deactivation.
+    IF p_scope_tenant IS NOT NULL THEN
+        PERFORM bursar.require_outbox_tenant(p_scope_tenant);
+    END IF;
+
     IF p_limit IS NULL
        OR p_lease_seconds IS NULL
        OR p_limit NOT BETWEEN 1 AND 1000
@@ -242,7 +183,11 @@ BEGIN
     WITH claimed AS (
         SELECT outbox.id
         FROM bursar.event_outbox AS outbox
-        WHERE outbox.status IN ('pending', 'processing')
+        WHERE (p_scope_tenant IS NULL OR outbox.tenant_id = p_scope_tenant)
+          AND (p_scope_tenant IS NULL OR EXISTS (
+              SELECT 1 FROM bursar.tenants WHERE id = p_scope_tenant AND status = 'active'
+          ))
+          AND outbox.status IN ('pending', 'processing')
           AND CASE outbox.status
               WHEN 'pending' THEN outbox.available_at
               WHEN 'processing' THEN outbox.claim_expires_at
@@ -280,109 +225,21 @@ BEGIN
 END
 $$;
 
--- Claim a bounded batch for one active tenant, rejecting context/argument mismatch
--- and returning tenant identity with every leased event.
-CREATE FUNCTION bursar.claim_outbox_events(
+-- SDK workers can only claim for one active, context-bound tenant.
+CREATE FUNCTION bursar.claim_tenant_outbox_events(
     p_tenant_id uuid,
     p_limit integer DEFAULT 100,
     p_lease_seconds integer DEFAULT 60,
     p_topics text [] DEFAULT NULL
 )
-RETURNS TABLE (
-    event_id bigint,
-    tenant_id uuid,
-    topic text,
-    aggregate_type text,
-    aggregate_id uuid,
-    payload_version smallint,
-    payload jsonb,
-    claim_token uuid,
-    attempt_count integer,
-    created_at timestamptz
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
+RETURNS SETOF bursar.outbox_claim
+LANGUAGE sql
+SECURITY INVOKER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_token uuid := gen_random_uuid();
-BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match claim request'
-            USING ERRCODE = '42501';
-    END IF;
-
-    IF p_limit IS NULL
-       OR p_lease_seconds IS NULL
-       OR p_limit NOT BETWEEN 1 AND 1000
-       OR p_lease_seconds NOT BETWEEN 1 AND 3600
-       OR (
-           p_topics IS NOT NULL
-           AND (
-               array_ndims(p_topics) IS DISTINCT FROM 1
-               OR cardinality(p_topics) NOT BETWEEN 1 AND 64
-               OR EXISTS (
-                   SELECT 1
-                   FROM unnest(p_topics) AS requested(topic)
-                   WHERE NOT bursar.is_nonempty_bounded_text(
-                       requested.topic,
-                       255
-                   )
-               )
-           )
-       )
-    THEN
-        RAISE EXCEPTION 'invalid tenant outbox claim request'
-            USING ERRCODE = '22023';
-    END IF;
-
-    RETURN QUERY
-    WITH claimed AS (
-        SELECT outbox.id
-        FROM bursar.event_outbox AS outbox
-        JOIN bursar.tenants AS tenant
-          ON tenant.id = outbox.tenant_id
-         AND tenant.status = 'active'
-        WHERE outbox.tenant_id = p_tenant_id
-          AND outbox.status IN ('pending', 'processing')
-          AND CASE outbox.status
-              WHEN 'pending' THEN outbox.available_at
-              WHEN 'processing' THEN outbox.claim_expires_at
-          END <= now()
-          AND (p_topics IS NULL OR outbox.topic = ANY(p_topics))
-        ORDER BY
-            CASE outbox.status
-                WHEN 'pending' THEN outbox.available_at
-                WHEN 'processing' THEN outbox.claim_expires_at
-            END,
-            outbox.created_at,
-            outbox.id
-        FOR UPDATE OF outbox SKIP LOCKED
-        LIMIT p_limit
+    SELECT * FROM bursar.claim_outbox_events(
+        p_limit, p_lease_seconds, p_topics, bursar.require_outbox_tenant(p_tenant_id)
     )
-    UPDATE bursar.event_outbox AS outbox
-    SET status = 'processing',
-        claim_token = v_token,
-        claim_expires_at = now() + make_interval(secs => p_lease_seconds),
-        attempt_count = outbox.attempt_count + 1,
-        last_error = NULL
-    FROM claimed
-    WHERE outbox.id = claimed.id
-      AND outbox.tenant_id = p_tenant_id
-    RETURNING
-        outbox.id,
-        outbox.tenant_id,
-        outbox.topic,
-        outbox.aggregate_type,
-        outbox.aggregate_id,
-        outbox.payload_version,
-        outbox.payload,
-        outbox.claim_token,
-        outbox.attempt_count,
-        outbox.created_at;
-END
 $$;
 
 -- Extend one tenant-bound live claim only when its token still owns the event.
@@ -397,15 +254,8 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_updated boolean;
 BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match renewal request'
-            USING ERRCODE = '42501';
-    END IF;
+    PERFORM bursar.require_outbox_tenant(p_tenant_id);
 
     IF p_event_id IS NULL
        OR p_event_id <= 0
@@ -426,32 +276,26 @@ BEGIN
       AND id = p_event_id
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now()
-    RETURNING true INTO v_updated;
+      AND claim_expires_at > now();
 
-    RETURN COALESCE(v_updated, false);
+    RETURN FOUND;
 END
 $$;
 
--- Mark one tenant-bound claimed event delivered and clear its lease state.
-CREATE FUNCTION bursar.complete_tenant_outbox_event(
-    p_tenant_id uuid,
+-- Delivery requires the exact unexpired claim, including for global workers.
+CREATE FUNCTION bursar.complete_outbox_event(
     p_event_id bigint,
-    p_claim_token uuid
+    p_claim_token uuid,
+    p_scope_tenant uuid DEFAULT NULL
 )
 RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_updated boolean;
 BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match completion request'
-            USING ERRCODE = '42501';
+    IF p_scope_tenant IS NOT NULL THEN
+        PERFORM bursar.require_outbox_tenant(p_scope_tenant);
     END IF;
 
     IF p_event_id IS NULL OR p_event_id <= 0 OR p_claim_token IS NULL THEN
@@ -464,40 +308,49 @@ BEGIN
         claim_token = NULL,
         claim_expires_at = NULL,
         delivered_at = now()
-    WHERE tenant_id = p_tenant_id
-      AND id = p_event_id
+    WHERE id = p_event_id
+      AND (p_scope_tenant IS NULL OR tenant_id = p_scope_tenant)
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now()
-    RETURNING true INTO v_updated;
+      AND claim_expires_at > now();
 
-    RETURN COALESCE(v_updated, false);
+    RETURN FOUND;
 END
 $$;
 
--- Release a tenant-bound claim for delayed retry or dead-letter it at the
--- attempt ceiling, retaining bounded diagnostic detail.
-CREATE FUNCTION bursar.fail_tenant_outbox_event(
+-- Mark one tenant-bound claimed event delivered and clear its lease state.
+CREATE FUNCTION bursar.complete_tenant_outbox_event(
     p_tenant_id uuid,
+    p_event_id bigint,
+    p_claim_token uuid
+)
+RETURNS boolean
+LANGUAGE sql
+SECURITY INVOKER
+SET search_path TO ''
+AS $$
+    SELECT bursar.complete_outbox_event(
+        p_event_id, p_claim_token, bursar.require_outbox_tenant(p_tenant_id)
+    )
+$$;
+
+-- Store only bounded diagnostic codes, since dead-letter readers see last_error.
+CREATE FUNCTION bursar.fail_outbox_event(
     p_event_id bigint,
     p_claim_token uuid,
     p_error text,
     p_retry_delay_seconds integer DEFAULT 30,
-    p_attempt_limit integer DEFAULT 10
+    p_attempt_limit integer DEFAULT 10,
+    p_scope_tenant uuid DEFAULT NULL
 )
 RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_updated boolean;
 BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match failure request'
-            USING ERRCODE = '42501';
+    IF p_scope_tenant IS NOT NULL THEN
+        PERFORM bursar.require_outbox_tenant(p_scope_tenant);
     END IF;
 
     IF p_event_id IS NULL
@@ -523,122 +376,48 @@ BEGIN
         claim_expires_at = NULL,
         available_at = now() + make_interval(secs => p_retry_delay_seconds),
         last_error = p_error
-    WHERE tenant_id = p_tenant_id
-      AND id = p_event_id
+    WHERE id = p_event_id
+      AND (p_scope_tenant IS NULL OR tenant_id = p_scope_tenant)
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now()
-    RETURNING true INTO v_updated;
+      AND claim_expires_at > now();
 
-    RETURN COALESCE(v_updated, false);
+    RETURN FOUND;
 END
 $$;
 
--- Return status counts only when the explicit tenant matches transaction context.
-CREATE FUNCTION bursar.get_outbox_stats(p_tenant_id uuid)
-RETURNS TABLE (
-    pending_count bigint,
-    processing_count bigint,
-    delivered_count bigint,
-    dead_letter_count bigint,
-    oldest_pending_at timestamptz
-)
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match stats request'
-            USING ERRCODE = '42501';
-    END IF;
-
-    RETURN QUERY
-    SELECT
-        count(*) FILTER (WHERE outbox.status = 'pending'),
-        count(*) FILTER (WHERE outbox.status = 'processing'),
-        count(*) FILTER (WHERE outbox.status = 'delivered'),
-        count(*) FILTER (WHERE outbox.status = 'dead_letter'),
-        min(outbox.available_at) FILTER (WHERE outbox.status = 'pending')
-    FROM bursar.event_outbox AS outbox
-    WHERE outbox.tenant_id = p_tenant_id;
-END
-$$;
-
--- Page one tenant's dead letters by stable creation-time/event-ID cursor.
-CREATE FUNCTION bursar.list_outbox_dead_letters(
+-- Release a tenant-bound claim for delayed retry or dead-letter it at the
+-- attempt ceiling, retaining bounded diagnostic detail.
+CREATE FUNCTION bursar.fail_tenant_outbox_event(
     p_tenant_id uuid,
-    p_cursor_created_at timestamptz DEFAULT NULL,
-    p_cursor_event_id bigint DEFAULT NULL,
-    p_limit integer DEFAULT 100
+    p_event_id bigint,
+    p_claim_token uuid,
+    p_error text,
+    p_retry_delay_seconds integer DEFAULT 30,
+    p_attempt_limit integer DEFAULT 10
 )
-RETURNS TABLE (
-    event_id bigint,
-    tenant_id uuid,
-    topic text,
-    aggregate_type text,
-    aggregate_id uuid,
-    payload_version smallint,
-    attempt_count integer,
-    last_error text,
-    created_at timestamptz,
-    updated_at timestamptz
-)
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
+RETURNS boolean
+LANGUAGE sql
+SECURITY INVOKER
 SET search_path TO ''
 AS $$
-BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match dead-letter request'
-            USING ERRCODE = '42501';
-    END IF;
-
-    IF p_limit IS NULL
-       OR p_limit NOT BETWEEN 1 AND 100
-       OR (p_cursor_created_at IS NULL) <> (p_cursor_event_id IS NULL)
-       OR (
-           p_cursor_created_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_cursor_created_at)
-       )
-       OR (p_cursor_event_id IS NOT NULL AND p_cursor_event_id <= 0)
-    THEN
-        RAISE EXCEPTION 'invalid outbox dead-letter list request'
-            USING ERRCODE = '22023';
-    END IF;
-
-    RETURN QUERY
-    SELECT
-        outbox.id,
-        outbox.tenant_id,
-        outbox.topic,
-        outbox.aggregate_type,
-        outbox.aggregate_id,
-        outbox.payload_version,
-        outbox.attempt_count,
-        outbox.last_error,
-        outbox.created_at,
-        outbox.updated_at
-    FROM bursar.event_outbox AS outbox
-    WHERE outbox.tenant_id = p_tenant_id
-      AND outbox.status = 'dead_letter'
-      AND (
-          p_cursor_created_at IS NULL
-          OR (outbox.created_at, outbox.id) > (
-              p_cursor_created_at,
-              p_cursor_event_id
-          )
-      )
-    ORDER BY outbox.created_at, outbox.id
-    LIMIT p_limit + 1;
-END
+    SELECT bursar.fail_outbox_event(
+        p_event_id, p_claim_token, p_error, p_retry_delay_seconds, p_attempt_limit,
+        bursar.require_outbox_tenant(p_tenant_id)
+    )
 $$;
+
+-- The tenant runtime owns this view, so its forced RLS policy scopes the
+-- input before aggregation. A queue without events still returns one row.
+CREATE VIEW bursar.outbox_stats WITH (security_barrier = TRUE) AS
+SELECT
+    (SELECT bursar.require_tenant_id()) AS tenant_id,
+    count(*) FILTER (WHERE status = 'pending') AS pending_count,
+    count(*) FILTER (WHERE status = 'processing') AS processing_count,
+    count(*) FILTER (WHERE status = 'delivered') AS delivered_count,
+    count(*) FILTER (WHERE status = 'dead_letter') AS dead_letter_count,
+    min(available_at) FILTER (WHERE status = 'pending') AS oldest_pending_at
+FROM bursar.event_outbox;
 
 -- Reset one tenant-bound dead letter for a fresh bounded delivery lifecycle.
 CREATE FUNCTION bursar.requeue_outbox_dead_letter(
@@ -650,15 +429,8 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_updated boolean;
 BEGIN
-    IF p_tenant_id IS NULL
-       OR p_tenant_id IS DISTINCT FROM bursar.current_tenant_id()
-    THEN
-        RAISE EXCEPTION 'outbox tenant context does not match requeue request'
-            USING ERRCODE = '42501';
-    END IF;
+    PERFORM bursar.require_outbox_tenant(p_tenant_id);
 
     IF p_event_id IS NULL OR p_event_id <= 0 THEN
         RAISE EXCEPTION 'invalid outbox requeue request'
@@ -675,38 +447,29 @@ BEGIN
         delivered_at = NULL
     WHERE tenant_id = p_tenant_id
       AND id = p_event_id
-      AND status = 'dead_letter'
-    RETURNING true INTO v_updated;
+      AND status = 'dead_letter';
 
-    RETURN COALESCE(v_updated, false);
+    RETURN FOUND;
 END
 $$;
 
 -- Tenant-specific usage routing is changed only through a paused cutover.
-CREATE FUNCTION bursar.get_usage_backend_status(p_tenant uuid)
-RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
-    SELECT jsonb_build_object(
-        'backend', usage_backend,
-        'target', usage_cutover_target,
-        'cutoff', usage_cutover_cutoff
-    ) FROM bursar.tenants WHERE id = p_tenant AND status = 'active'
-$$;
-
 CREATE FUNCTION bursar.begin_usage_backend_cutover(
     p_tenant uuid, p_target text, p_cutoff timestamptz
 )
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' SET TimeZone TO 'UTC'
 AS $$
 DECLARE
-    v_tenant bursar.tenants;
+    v_tenant record;
 BEGIN
     IF p_tenant IS NULL OR p_target IS NULL OR p_target NOT IN ('postgres', 'clickhouse')
-       OR p_cutoff IS NULL OR NOT bursar.is_finite_timestamptz(p_cutoff) OR p_cutoff > now() THEN
+       OR p_cutoff IS NULL OR pg_catalog.isfinite(p_cutoff) IS NOT TRUE OR p_cutoff > now() THEN
         RAISE EXCEPTION 'invalid usage cutover request' USING ERRCODE = '22023';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('bursar.usage.cutover.retention', 0));
     PERFORM pg_advisory_xact_lock(hashtextextended('bursar.usage.backend:' || p_tenant::text, 0));
-    SELECT * INTO v_tenant FROM bursar.tenants WHERE id = p_tenant AND status = 'active' FOR UPDATE;
+    SELECT usage_backend, usage_cutover_target, usage_cutover_cutoff INTO v_tenant
+    FROM bursar.tenants WHERE id = p_tenant AND status = 'active' FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'active tenant not found' USING ERRCODE = '22023';
     END IF;
@@ -763,7 +526,12 @@ BEGIN
         UPDATE bursar.tenants SET usage_cutover_target = p_target, usage_cutover_cutoff = p_cutoff
         WHERE id = p_tenant;
     END IF;
-    RETURN bursar.get_usage_backend_status(p_tenant);
+    -- A resumed cutover keeps its original cutoff, even if the caller supplies a new one.
+    RETURN jsonb_build_object(
+        'backend', v_tenant.usage_backend,
+        'target', p_target,
+        'cutoff', COALESCE(v_tenant.usage_cutover_cutoff, p_cutoff)
+    );
 END
 $$;
 
@@ -778,36 +546,39 @@ BEGIN
 END
 $$;
 
--- Canonical full-detail record used only by the operator cutover boundary.
-CREATE FUNCTION bursar.usage_cutover_projection(p_tenant uuid, p_charge uuid)
-RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+-- Build a record from already joined rows. Exports keep fixed-scale amounts,
+-- while cutover comparisons use canonical decimal strings.
+CREATE FUNCTION bursar.usage_charge_export_json(
+    charge bursar.credit_usage_charges,
+    p_subject_id uuid,
+    payload bursar.usage_charge_payloads,
+    p_fixed_scale boolean
+)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT jsonb_build_object(
-        'tenant_id', charge.tenant_id, 'charge_id', charge.id,
-        'account_id', charge.account_id, 'subject_id', account.subject_id,
-        'operation', charge.operation, 'feature', payload.feature,
-        'model', payload.model, 'region', payload.region,
-        'measures', payload.measures, 'dimensions', payload.dimensions,
-        'metadata', payload.metadata,
-        'requested', bursar.digest_numeric_text(charge.requested),
-        'charged', bursar.digest_numeric_text(charge.charged),
-        'allowance_requested', bursar.digest_numeric_text(charge.allowance_requested),
-        'allowance_covered', bursar.digest_numeric_text(charge.allowance_covered),
-        'billing_disposition', charge.billing_disposition,
-        'catalog_revision_id', charge.catalog_revision_id, 'plan_id', charge.plan_id,
-        'rate_card_key', charge.rate_card_key, 'pricing_snapshot', payload.pricing_snapshot,
-        'ledger_entry_id', charge.ledger_entry_id, 'correction_of_charge_id', charge.correction_of_charge_id,
-        'idempotency_key', charge.idempotency_key,
-        'request_digest', encode(charge.request_digest, 'hex'),
-        'event_at', charge.event_at, 'created_at', charge.created_at,
-        'payload_available', payload.charge_id IS NOT NULL
+        'tenant_id', (charge).tenant_id, 'charge_id', (charge).id,
+        'account_id', (charge).account_id, 'subject_id', p_subject_id,
+        'operation', (charge).operation, 'feature', (payload).feature,
+        'model', (payload).model, 'region', (payload).region,
+        'measures', (payload).measures, 'dimensions', (payload).dimensions,
+        'metadata', (payload).metadata,
+        'requested', CASE WHEN p_fixed_scale THEN (charge).requested::text
+            ELSE bursar.digest_numeric_text((charge).requested) END,
+        'charged', CASE WHEN p_fixed_scale THEN (charge).charged::text
+            ELSE bursar.digest_numeric_text((charge).charged) END,
+        'allowance_requested', CASE WHEN p_fixed_scale THEN (charge).allowance_requested::text
+            ELSE bursar.digest_numeric_text((charge).allowance_requested) END,
+        'allowance_covered', CASE WHEN p_fixed_scale THEN (charge).allowance_covered::text
+            ELSE bursar.digest_numeric_text((charge).allowance_covered) END,
+        'billing_disposition', (charge).billing_disposition,
+        'catalog_revision_id', (charge).catalog_revision_id, 'plan_id', (charge).plan_id,
+        'rate_card_key', (charge).rate_card_key, 'pricing_snapshot', (payload).pricing_snapshot,
+        'ledger_entry_id', (charge).ledger_entry_id, 'correction_of_charge_id', (charge).correction_of_charge_id,
+        'idempotency_key', (charge).idempotency_key,
+        'request_digest', encode((charge).request_digest, 'hex'),
+        'event_at', (charge).event_at, 'created_at', (charge).created_at,
+        'payload_available', (payload).charge_id IS NOT NULL
     )
-    FROM bursar.credit_usage_charges AS charge
-    JOIN bursar.credit_accounts AS account
-      ON account.tenant_id = charge.tenant_id AND account.id = charge.account_id
-    LEFT JOIN bursar.usage_charge_payloads AS payload
-      ON payload.tenant_id = charge.tenant_id AND payload.charge_id = charge.id
-     AND payload.event_at = charge.event_at
-    WHERE charge.tenant_id = p_tenant AND charge.id = p_charge
 $$;
 
 CREATE FUNCTION bursar.list_usage_cutover_postgres(
@@ -828,8 +599,13 @@ BEGIN
         RAISE EXCEPTION 'postgres to clickhouse cutover is not active' USING ERRCODE = '55000';
     END IF;
     RETURN QUERY
-    SELECT bursar.usage_cutover_projection(p_tenant, charge.id)
+    SELECT bursar.usage_charge_export_json(charge, account.subject_id, payload, false)
     FROM bursar.credit_usage_charges AS charge
+    JOIN bursar.credit_accounts AS account
+      ON account.tenant_id = charge.tenant_id AND account.id = charge.account_id
+    LEFT JOIN bursar.usage_charge_payloads AS payload
+      ON payload.tenant_id = charge.tenant_id AND payload.charge_id = charge.id
+     AND payload.event_at = charge.event_at
     WHERE charge.tenant_id = p_tenant AND charge.event_at >= v_cutoff
       AND (p_after_event IS NULL OR (charge.event_at, charge.id) > (p_after_event, p_after_charge))
     ORDER BY charge.event_at, charge.id LIMIT p_limit;
@@ -892,7 +668,15 @@ BEGIN
         p_item->>'model', p_item->>'region', p_item->'dimensions', p_item->'metadata',
         p_item->'pricing_snapshot'
     ) ON CONFLICT (event_at, charge_id) DO NOTHING;
-    v_result := bursar.usage_cutover_projection(p_tenant, v_id);
+    SELECT bursar.usage_charge_export_json(charge, account.subject_id, payload, false)
+    INTO v_result
+    FROM bursar.credit_usage_charges AS charge
+    JOIN bursar.credit_accounts AS account
+      ON account.tenant_id = charge.tenant_id AND account.id = charge.account_id
+    LEFT JOIN bursar.usage_charge_payloads AS payload
+      ON payload.tenant_id = charge.tenant_id AND payload.charge_id = charge.id
+     AND payload.event_at = charge.event_at
+    WHERE charge.tenant_id = p_tenant AND charge.id = v_id AND charge.event_at = v_event;
     v_expected := jsonb_build_object(
         'tenant_id', p_tenant, 'charge_id', v_id, 'account_id', v_account,
         'subject_id', (p_item->>'subject_id')::uuid, 'operation', p_item->>'operation',
@@ -918,7 +702,6 @@ BEGIN
     RETURN v_result;
 END
 $$;
-REVOKE ALL ON FUNCTION bursar.import_usage_cutover_item(uuid, jsonb) FROM PUBLIC;
 
 -- Record only a digest and identity after the driver independently compares the
 -- source and destination. Replays must agree; no payload is retained here.
@@ -928,7 +711,6 @@ CREATE FUNCTION bursar.verify_usage_cutover_item(
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
     v_cutoff timestamptz;
-    v_existing text;
 BEGIN
     -- Finish and abort hold the exclusive tenant backend lock.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('bursar.usage.backend:' || p_tenant::text, 0));
@@ -938,21 +720,21 @@ BEGIN
        OR p_digest IS NULL OR p_digest !~ '^[0-9a-f]{64}$' THEN
         RAISE EXCEPTION 'invalid usage cutover verification' USING ERRCODE = '22023';
     END IF;
+    -- The payload's composite foreign key also proves the receipt exists.
     IF NOT EXISTS (
-        SELECT 1 FROM bursar.credit_usage_charges AS charge
-        JOIN bursar.usage_charge_payloads AS payload
-          ON payload.tenant_id = charge.tenant_id AND payload.charge_id = charge.id
-         AND payload.event_at = charge.event_at
-        WHERE charge.tenant_id = p_tenant AND charge.id = p_charge AND charge.event_at = p_event_at
+        SELECT 1 FROM bursar.usage_charge_payloads
+        WHERE tenant_id = p_tenant AND charge_id = p_charge AND event_at = p_event_at
     ) THEN
         RAISE EXCEPTION 'verified usage record is not present in PostgreSQL' USING ERRCODE = '55000';
     END IF;
     INSERT INTO bursar.usage_backend_cutover_items(tenant_id, charge_id, event_at, digest)
     VALUES (p_tenant, p_charge, p_event_at, p_digest)
     ON CONFLICT (tenant_id, charge_id, event_at) DO NOTHING;
-    SELECT digest INTO v_existing FROM bursar.usage_backend_cutover_items
-    WHERE tenant_id = p_tenant AND charge_id = p_charge AND event_at = p_event_at;
-    IF v_existing IS DISTINCT FROM p_digest THEN
+    IF NOT FOUND AND NOT EXISTS (
+        SELECT 1 FROM bursar.usage_backend_cutover_items
+        WHERE tenant_id = p_tenant AND charge_id = p_charge AND event_at = p_event_at
+          AND digest = p_digest
+    ) THEN
         RAISE EXCEPTION 'cutover verification digest changed' USING ERRCODE = '55000';
     END IF;
 END
@@ -993,15 +775,6 @@ BEGIN
     DELETE FROM bursar.usage_backend_cutover_items WHERE tenant_id = p_tenant;
 END
 $$;
-REVOKE ALL ON FUNCTION bursar.verify_usage_cutover_item(uuid, uuid, timestamptz, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.finish_usage_backend_cutover(uuid, text, bigint) FROM PUBLIC;
-
-REVOKE ALL ON FUNCTION bursar.usage_cutover_projection(uuid, uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.list_usage_cutover_postgres(uuid, timestamptz, uuid, integer) FROM PUBLIC;
-
-REVOKE ALL ON FUNCTION bursar.get_usage_backend_status(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.begin_usage_backend_cutover(uuid, text, timestamptz) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.abort_usage_backend_cutover(uuid) FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- 3. Optional export projections and archive pointers
@@ -1015,40 +788,13 @@ STABLE
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
-    SELECT
-        (
-            to_jsonb(charge)
-            - 'requested'
-            - 'charged'
-            - 'allowance_requested'
-            - 'allowance_covered'
-        )
-        || jsonb_build_object(
-            'tenant_id', charge.tenant_id,
-            'charge_id', charge.id,
-            'subject_id', account.subject_id,
-            'request_digest', encode(charge.request_digest, 'hex'),
-            'requested', charge.requested::text,
-            'charged', charge.charged::text,
-            'allowance_requested', charge.allowance_requested::text,
-            'allowance_covered', charge.allowance_covered::text,
-            'payload_available', payload.charge_id IS NOT NULL,
-            'measures', payload.measures,
-            'feature', payload.feature,
-            'model', payload.model,
-            'region', payload.region,
-            'dimensions', payload.dimensions,
-            'metadata', payload.metadata,
-            'pricing_snapshot', payload.pricing_snapshot
-        )
+    SELECT bursar.usage_charge_export_json(charge, account.subject_id, payload, true)
     FROM bursar.credit_usage_charges AS charge
     JOIN bursar.credit_accounts AS account
-      ON account.id = charge.account_id
-     AND account.tenant_id = charge.tenant_id
+      ON account.tenant_id = charge.tenant_id AND account.id = charge.account_id
     LEFT JOIN bursar.usage_charge_payloads AS payload
-      ON payload.charge_id = charge.id
+      ON payload.tenant_id = charge.tenant_id AND payload.charge_id = charge.id
      AND payload.event_at = charge.event_at
-     AND payload.tenant_id = charge.tenant_id
     WHERE charge.id = p_charge_id
 $$;
 
@@ -1084,28 +830,6 @@ AS $$
     WHERE event.id = p_event_id
 $$;
 
--- Complete a cross-tenant operator claim using its exact event/token fence.
-CREATE FUNCTION bursar.complete_outbox_event(
-    p_event_id bigint,
-    p_claim_token uuid
-)
-RETURNS boolean
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    UPDATE bursar.event_outbox
-    SET status = 'delivered',
-        claim_token = NULL,
-        claim_expires_at = NULL,
-        delivered_at = now()
-    WHERE id = p_event_id
-      AND status = 'processing'
-      AND claim_token = p_claim_token
-      AND claim_expires_at > now()
-    RETURNING true
-$$;
-
 -- Record one immutable durable object identity before deleting the retained
 -- PostgreSQL payload; retries must name the exact same object and version.
 CREATE FUNCTION bursar.archive_billing_event_payload(
@@ -1119,7 +843,7 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_event bursar.billing_events;
+    v_event record;
 BEGIN
     IF p_event_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_object_key, 2048)
@@ -1132,7 +856,7 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
-    SELECT *
+    SELECT payload_archived_at, payload_object_key, payload_object_version, payload_received_at
     INTO v_event
     FROM bursar.billing_events
     WHERE id = p_event_id
@@ -1168,71 +892,21 @@ BEGIN
 END
 $$;
 
--- Retry or dead-letter one cross-tenant operator claim with bounded backoff and attempts.
-CREATE FUNCTION bursar.fail_outbox_event(
-    p_event_id bigint,
-    p_claim_token uuid,
-    p_error text,
-    p_retry_delay_seconds integer DEFAULT 30,
-    p_attempt_limit integer DEFAULT 10
-)
-RETURNS boolean
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_updated boolean;
-BEGIN
-    IF p_event_id IS NULL
-       OR p_claim_token IS NULL
-       OR p_retry_delay_seconds IS NULL
-       OR p_attempt_limit IS NULL
-       OR p_retry_delay_seconds NOT BETWEEN 0 AND 86400
-       OR p_attempt_limit NOT BETWEEN 1 AND 100
-       OR NOT bursar.is_nonempty_bounded_text(p_error, 8192)
-    THEN
-        RAISE EXCEPTION 'invalid outbox failure request'
-            USING ERRCODE = '22023';
-    END IF;
-
-    UPDATE bursar.event_outbox
-    SET status = CASE
-            WHEN attempt_count >= p_attempt_limit THEN 'dead_letter'
-            ELSE 'pending'
-        END,
-        claim_token = NULL,
-        claim_expires_at = NULL,
-        available_at = now() + make_interval(secs => p_retry_delay_seconds),
-        last_error = p_error
-    WHERE id = p_event_id
-      AND status = 'processing'
-      AND claim_token = p_claim_token
-      AND claim_expires_at > now()
-    RETURNING true INTO v_updated;
-
-    RETURN COALESCE(v_updated, false);
-END
-$$;
-
 -- ---------------------------------------------------------------------------
 -- 4. Bounded row and partition maintenance
 -- ---------------------------------------------------------------------------
 
--- Harden one verified pg_partman child for tenant access, operator retention,
--- and the private partition owner's FORCE-RLS probes. This is deliberately
--- defined before maintenance so a missing hardener can never be ignored.
+-- Tenant and operator DML uses the parent policies. The partition owner
+-- also reads monthly children for pg_partman's premake horizon and checks
+-- the default child for rows outside the managed range.
 CREATE FUNCTION bursar.secure_tenant_partition(p_partition regclass)
 RETURNS void
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
     v_partition name;
     v_parent name;
-    v_policy name;
-    v_command name;
 BEGIN
     SELECT child.relname, parent.relname
     INTO v_partition, v_parent
@@ -1261,7 +935,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', p_partition);
     EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', p_partition);
     EXECUTE format(
-        'REVOKE ALL ON TABLE %s FROM PUBLIC, bursar_runtime',
+        'REVOKE ALL ON TABLE %s FROM PUBLIC, bursar_runtime, bursar_operator_runtime, bursar_client, bursar_operator',
         p_partition
     );
     EXECUTE format(
@@ -1273,74 +947,9 @@ BEGIN
         )
     );
 
-    v_policy := left('tenant_isolation_' || v_partition, 63);
+    EXECUTE format('DROP POLICY IF EXISTS partition_owner_read ON %s', p_partition);
     EXECUTE format(
-        'DROP POLICY IF EXISTS %I ON %s',
-        v_policy,
-        p_partition
-    );
-    EXECUTE format(
-        'CREATE POLICY %I ON %s '
-        'FOR ALL TO bursar_runtime '
-        'USING ('
-        'tenant_id = (SELECT bursar.current_tenant_id()) '
-        'AND (SELECT bursar.current_tenant_is_active())'
-        ') '
-        'WITH CHECK ('
-        'tenant_id = (SELECT bursar.current_tenant_id()) '
-        'AND (SELECT bursar.current_tenant_is_active())'
-        ')',
-        v_policy,
-        p_partition
-    );
-
-    EXECUTE format(
-        'GRANT SELECT, UPDATE, DELETE ON TABLE %s '
-        'TO bursar_operator_runtime',
-        p_partition
-    );
-    FOREACH v_command IN ARRAY ARRAY[
-        'select',
-        'update',
-        'delete'
-    ]::name[]
-    LOOP
-        v_policy := left(
-            'operator_runtime_' || v_command || '_' || v_partition,
-            63
-        );
-        EXECUTE format(
-            'DROP POLICY IF EXISTS %I ON %s',
-            v_policy,
-            p_partition
-        );
-        EXECUTE format(
-            'CREATE POLICY %I ON %s FOR %s '
-            'TO bursar_operator_runtime USING (TRUE)%s',
-            v_policy,
-            p_partition,
-            upper(v_command),
-            CASE
-                WHEN v_command = 'update' THEN ' WITH CHECK (TRUE)'
-                ELSE ''
-            END
-        );
-    END LOOP;
-
-    EXECUTE format(
-        'GRANT SELECT ON TABLE %s TO bursar_partition_runtime',
-        p_partition
-    );
-    v_policy := left('partition_runtime_select_' || v_partition, 63);
-    EXECUTE format(
-        'DROP POLICY IF EXISTS %I ON %s',
-        v_policy,
-        p_partition
-    );
-    EXECUTE format(
-        'CREATE POLICY %I ON %s '
-        'FOR SELECT TO bursar_partition_runtime USING (TRUE)',
-        v_policy,
+        'CREATE POLICY partition_owner_read ON %s FOR SELECT TO bursar_partition_runtime USING (TRUE)',
         p_partition
     );
 END
@@ -1348,7 +957,7 @@ $$;
 
 -- Run pg_partman creation and retention for one allow-listed payload parent
 -- under an advisory lock and operator-configured lock timeout.
-CREATE FUNCTION bursar.run_storage_partition_maintenance_base(
+CREATE FUNCTION bursar.run_storage_partition_maintenance(
     p_parent_table text,
     p_now timestamptz DEFAULT now()
 )
@@ -1359,7 +968,7 @@ SET search_path TO ''
 SET timezone TO 'UTC'
 AS $$
 DECLARE
-    v_settings bursar.storage_settings;
+    v_settings record;
     v_parent regclass;
     v_parent_name text;
     v_retention interval;
@@ -1378,7 +987,7 @@ BEGIN
         'usage_charge_payloads',
         'billing_event_payloads'
     )
-       OR NOT bursar.is_finite_timestamptz(p_now)
+       OR pg_catalog.isfinite(p_now) IS NOT TRUE
     THEN
         RAISE EXCEPTION 'invalid storage partition maintenance request'
             USING ERRCODE = '22023';
@@ -1423,8 +1032,8 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
-    SELECT *
-    INTO v_settings
+    SELECT usage_payload_retention_days, billing_payload_retention_days, maintenance_lock_timeout_ms
+    INTO STRICT v_settings
     FROM bursar.storage_settings
     WHERE singleton;
 
@@ -1521,7 +1130,7 @@ BEGIN
             END IF;
     END;
 
-    -- pg_partman deliberately does not know Bursar's tenant policy. Never
+    -- pg_partman does not set up Bursar's private read policy. Never
     -- commit a newly visible child unless the hardener succeeds.
     FOR v_partition IN
         SELECT child.oid::regclass
@@ -1536,7 +1145,8 @@ BEGIN
                   SELECT 1
                   FROM pg_policy AS policy
                   WHERE policy.polrelid = child.oid
-                    AND policy.polname LIKE 'tenant_isolation_%'
+                    AND policy.polname = 'partition_owner_read'
+                    AND policy.polroles = ARRAY['bursar_partition_runtime'::regrole::oid]
               )
           )
         ORDER BY child.oid
@@ -1587,7 +1197,8 @@ $$;
 -- Perform one bounded retention/compaction pass across hot payloads, quota state,
 -- terminal leases, rollups, and retention-eligible outbox rows without partition DDL.
 CREATE FUNCTION bursar.run_storage_maintenance(
-    p_now timestamptz DEFAULT now()
+    p_now timestamptz DEFAULT now(),
+    p_only_if_due boolean DEFAULT FALSE
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1597,6 +1208,8 @@ SET TimeZone TO 'UTC'
 AS $$
 DECLARE
     v_settings bursar.storage_settings;
+    v_last_run timestamptz;
+    v_next_run timestamptz;
     v_usage_cutoff timestamptz;
     v_billing_cutoff timestamptz;
     v_usage_payloads integer := 0;
@@ -1612,15 +1225,37 @@ DECLARE
     v_outbox_remaining integer := 0;
     v_has_more boolean := false;
 BEGIN
-    IF NOT bursar.is_finite_timestamptz(p_now) THEN
+    IF pg_catalog.isfinite(p_now) IS NOT TRUE THEN
         RAISE EXCEPTION 'maintenance timestamp is required'
             USING ERRCODE = '22023';
+    END IF;
+
+    IF p_only_if_due IS NULL THEN
+        RAISE EXCEPTION 'maintenance mode is required' USING ERRCODE = '22023';
     END IF;
 
     IF NOT pg_try_advisory_xact_lock(
         hashtextextended('bursar.storage.maintenance', 0)
     ) THEN
         RETURN jsonb_build_object('status', 'busy');
+    END IF;
+
+    -- Only this lock holder can advance last_maintenance_at. Skip early before
+    -- taking the cutover lock or locking the settings row for a retention pass.
+    IF p_only_if_due THEN
+        SELECT last_maintenance_at,
+               last_maintenance_at + make_interval(secs => maintenance_interval_seconds)
+        INTO v_last_run, v_next_run
+        FROM bursar.storage_settings
+        WHERE singleton;
+
+        IF p_now < v_next_run THEN
+            RETURN jsonb_build_object(
+                'status', 'not_due',
+                'last_maintenance_at', v_last_run,
+                'next_maintenance_at', v_next_run
+            );
+        END IF;
     END IF;
 
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('bursar.usage.cutover.retention', 0));
@@ -1652,15 +1287,12 @@ BEGIN
         ORDER BY payload.event_at, payload.charge_id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.usage_charge_payloads AS payload
-        USING candidates
-        WHERE payload.event_at = candidates.event_at
-          AND payload.charge_id = candidates.charge_id
-        RETURNING payload.charge_id
     )
-    SELECT count(*)::integer INTO v_usage_payloads FROM deleted;
+    DELETE FROM bursar.usage_charge_payloads AS payload
+    USING candidates
+    WHERE payload.event_at = candidates.event_at
+      AND payload.charge_id = candidates.charge_id;
+    GET DIAGNOSTICS v_usage_payloads = ROW_COUNT;
 
     -- Billable receipts are permanent accounting evidence. Record-only
     -- workflow telemetry uses the same retention horizon as its detail
@@ -1675,15 +1307,12 @@ BEGIN
         ORDER BY charge.event_at, charge.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.credit_usage_charges AS charge
-        USING candidates
-        WHERE charge.event_at = candidates.event_at
-          AND charge.id = candidates.id
-        RETURNING charge.id
     )
-    SELECT count(*)::integer INTO v_record_only_usage FROM deleted;
+    DELETE FROM bursar.credit_usage_charges AS charge
+    USING candidates
+    WHERE charge.event_at = candidates.event_at
+      AND charge.id = candidates.id;
+    GET DIAGNOSTICS v_record_only_usage = ROW_COUNT;
 
     WITH candidates AS MATERIALIZED (
         SELECT payload.received_at, payload.event_id
@@ -1692,15 +1321,12 @@ BEGIN
         ORDER BY payload.received_at, payload.event_id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.billing_event_payloads AS payload
-        USING candidates
-        WHERE payload.received_at = candidates.received_at
-          AND payload.event_id = candidates.event_id
-        RETURNING payload.event_id
     )
-    SELECT count(*)::integer INTO v_billing_payloads FROM deleted;
+    DELETE FROM bursar.billing_event_payloads AS payload
+    USING candidates
+    WHERE payload.received_at = candidates.received_at
+      AND payload.event_id = candidates.event_id;
+    GET DIAGNOSTICS v_billing_payloads = ROW_COUNT;
 
     WITH candidates AS MATERIALIZED (
         SELECT event.id
@@ -1712,19 +1338,16 @@ BEGIN
         ORDER BY event.created_at, event.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.quota_events AS event
-        USING candidates
-        WHERE event.id = candidates.id
-        RETURNING event.id
     )
-    SELECT count(*)::integer INTO v_quota_notifications FROM deleted;
+    DELETE FROM bursar.quota_events AS event
+    USING candidates
+    WHERE event.id = candidates.id;
+    GET DIAGNOSTICS v_quota_notifications = ROW_COUNT;
 
     -- Corrections are selected before originals. An original still referenced
     -- by a correction becomes eligible on a later bounded pass.
     WITH candidates AS MATERIALIZED (
-        SELECT event.id
+        SELECT event.tenant_id, event.id
         FROM bursar.quota_usage_events AS event
         WHERE event.event_at
               < p_now - make_interval(
@@ -1745,17 +1368,14 @@ BEGIN
             event.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.quota_usage_events AS event
-        USING candidates
-        WHERE event.id = candidates.id
-        RETURNING event.id
     )
-    SELECT count(*)::integer INTO v_quota_events FROM deleted;
+    DELETE FROM bursar.quota_usage_events AS event
+    USING candidates
+    WHERE event.tenant_id = candidates.tenant_id AND event.id = candidates.id;
+    GET DIAGNOSTICS v_quota_events = ROW_COUNT;
 
     WITH candidates AS MATERIALIZED (
-        SELECT lease.id
+        SELECT lease.tenant_id, lease.id
         FROM bursar.credit_leases AS lease
         WHERE lease.status IN ('settled', 'released', 'expired')
           AND lease.updated_at
@@ -1770,16 +1390,13 @@ BEGIN
         ORDER BY lease.updated_at, lease.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    compacted AS (
-        UPDATE bursar.credit_leases AS lease
-        SET dimensions = '{}'::jsonb,
-            metadata = '{}'::jsonb
-        FROM candidates
-        WHERE lease.id = candidates.id
-        RETURNING lease.id
     )
-    SELECT count(*)::integer INTO v_terminal_leases FROM compacted;
+    UPDATE bursar.credit_leases AS lease
+    SET dimensions = '{}'::jsonb,
+        metadata = '{}'::jsonb
+    FROM candidates
+    WHERE lease.tenant_id = candidates.tenant_id AND lease.id = candidates.id;
+    GET DIAGNOSTICS v_terminal_leases = ROW_COUNT;
 
     WITH candidates AS MATERIALIZED (
         SELECT
@@ -1807,19 +1424,16 @@ BEGIN
             rollup.rollup_shard
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.usage_daily_rollups AS rollup
-        USING candidates
-        WHERE rollup.usage_day = candidates.usage_day
-          AND rollup.account_id = candidates.account_id
-          AND rollup.operation = candidates.operation
-          AND rollup.model_key = candidates.model_key
-          AND rollup.region_key = candidates.region_key
-          AND rollup.rollup_shard = candidates.rollup_shard
-        RETURNING rollup.usage_day
     )
-    SELECT count(*)::integer INTO v_rollups FROM deleted;
+    DELETE FROM bursar.usage_daily_rollups AS rollup
+    USING candidates
+    WHERE rollup.usage_day = candidates.usage_day
+      AND rollup.account_id = candidates.account_id
+      AND rollup.operation = candidates.operation
+      AND rollup.model_key = candidates.model_key
+      AND rollup.region_key = candidates.region_key
+      AND rollup.rollup_shard = candidates.rollup_shard;
+    GET DIAGNOSTICS v_rollups = ROW_COUNT;
 
     WITH candidates AS MATERIALIZED (
         SELECT tenant_id, charge_id, event_at
@@ -1832,14 +1446,12 @@ BEGIN
         ORDER BY event_at, tenant_id, charge_id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ), deleted AS (
-        DELETE FROM bursar.usage_rollup_contributions AS marker
-        USING candidates
-        WHERE marker.tenant_id = candidates.tenant_id AND marker.charge_id = candidates.charge_id
-          AND marker.event_at = candidates.event_at
-        RETURNING marker.charge_id
     )
-    SELECT count(*)::integer INTO v_rollup_contributions FROM deleted;
+    DELETE FROM bursar.usage_rollup_contributions AS marker
+    USING candidates
+    WHERE marker.tenant_id = candidates.tenant_id AND marker.charge_id = candidates.charge_id
+      AND marker.event_at = candidates.event_at;
+    GET DIAGNOSTICS v_rollup_contributions = ROW_COUNT;
 
     -- Undelivered payloads are retained for replay. Operators explicitly
     -- abandon dead letters after confirming the external archive is complete;
@@ -1858,14 +1470,11 @@ BEGIN
         ORDER BY outbox.created_at, outbox.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.event_outbox AS outbox
-        USING candidates
-        WHERE outbox.id = candidates.id
-        RETURNING outbox.id
     )
-    SELECT count(*)::integer INTO v_outbox_hard_limit FROM deleted;
+    DELETE FROM bursar.event_outbox AS outbox
+    USING candidates
+    WHERE outbox.id = candidates.id;
+    GET DIAGNOSTICS v_outbox_hard_limit = ROW_COUNT;
 
     v_outbox_remaining :=
         v_settings.maintenance_batch_size - v_outbox_hard_limit;
@@ -1881,32 +1490,23 @@ BEGIN
         ORDER BY outbox.delivered_at, outbox.id
         LIMIT v_outbox_remaining
         FOR UPDATE SKIP LOCKED
-    ),
-    deleted AS (
-        DELETE FROM bursar.event_outbox AS outbox
-        USING candidates
-        WHERE outbox.id = candidates.id
-        RETURNING outbox.id
     )
-    SELECT v_outbox_hard_limit + count(*)::integer
-    INTO v_outbox
-    FROM deleted;
+    DELETE FROM bursar.event_outbox AS outbox
+    USING candidates
+    WHERE outbox.id = candidates.id;
+    GET DIAGNOSTICS v_outbox = ROW_COUNT;
+    v_outbox := v_outbox + v_outbox_hard_limit;
 
     -- Equality is a conservative backlog signal. It can cause one harmless
     -- extra pass when a table had exactly one full batch.
-    v_has_more :=
-        v_usage_payloads = v_settings.maintenance_batch_size
-        OR v_record_only_usage = v_settings.maintenance_batch_size
-        OR v_billing_payloads = v_settings.maintenance_batch_size
-        OR v_quota_events = v_settings.maintenance_batch_size
-        OR v_quota_notifications = v_settings.maintenance_batch_size
-        OR v_terminal_leases = v_settings.maintenance_batch_size
-        OR v_rollups = v_settings.maintenance_batch_size
-        OR v_rollup_contributions = v_settings.maintenance_batch_size
-        OR v_outbox = v_settings.maintenance_batch_size;
+    v_has_more := v_settings.maintenance_batch_size IN (
+        v_usage_payloads, v_record_only_usage, v_billing_payloads,
+        v_quota_events, v_quota_notifications, v_terminal_leases,
+        v_rollups, v_rollup_contributions, v_outbox
+    );
 
     UPDATE bursar.storage_settings
-    SET last_maintenance_at = p_now
+    SET last_maintenance_at = p_now, updated_at = now()
     WHERE singleton;
 
     RETURN jsonb_build_object(
@@ -1925,52 +1525,20 @@ BEGIN
 END
 $$;
 
--- Run the bounded maintenance pass only after the configured interval has elapsed.
+-- Preserve the scheduled entry point used by host jobs and the SDKs.
 CREATE FUNCTION bursar.maybe_run_storage_maintenance(
     p_now timestamptz DEFAULT now()
 )
 RETURNS jsonb
-LANGUAGE plpgsql
-SECURITY DEFINER
+LANGUAGE sql
+SECURITY INVOKER
 SET search_path TO ''
 AS $$
-DECLARE
-    v_settings bursar.storage_settings;
-BEGIN
-    IF NOT bursar.is_finite_timestamptz(p_now) THEN
-        RAISE EXCEPTION 'maintenance timestamp is required'
-            USING ERRCODE = '22023';
-    END IF;
-
-    SELECT *
-    INTO v_settings
-    FROM bursar.storage_settings
-    WHERE singleton;
-
-    IF v_settings.last_maintenance_at IS NOT NULL
-       AND p_now
-           < v_settings.last_maintenance_at
-             + make_interval(
-                 secs => v_settings.maintenance_interval_seconds
-             )
-    THEN
-        RETURN jsonb_build_object(
-            'status', 'not_due',
-            'last_maintenance_at', v_settings.last_maintenance_at,
-            'next_maintenance_at',
-                v_settings.last_maintenance_at
-                + make_interval(
-                    secs => v_settings.maintenance_interval_seconds
-                )
-        );
-    END IF;
-
-    RETURN bursar.run_storage_maintenance(p_now);
-END
+    SELECT bursar.run_storage_maintenance(p_now, TRUE)
 $$;
 
 -- ---------------------------------------------------------------------------
--- 5. pg_partman registration, catalog comments, and PUBLIC revocation
+-- 5. pg_partman registration and catalog comments
 -- ---------------------------------------------------------------------------
 
 -- Register the two native partitioned parents with pg_partman. Version 5.4
@@ -2131,17 +1699,15 @@ END
 $$;
 
 -- Catalog the retention, lease, export, and maintenance surface for operators.
-COMMENT ON FUNCTION bursar.get_storage_settings()
-IS 'Return PostgreSQL hot-storage retention and maintenance settings.';
 COMMENT ON FUNCTION bursar.configure_storage(
     integer, integer, integer, integer, integer, integer,
     integer, integer, integer, integer, integer, integer,
     integer, integer
 )
 IS 'Configure bounded PostgreSQL event retention and maintenance work budgets while preserving quota correctness.';
-COMMENT ON FUNCTION bursar.claim_outbox_events(integer, integer, text [])
-IS 'Claim a bounded cross-tenant batch and return each event tenant UUID.';
-COMMENT ON FUNCTION bursar.claim_outbox_events(
+COMMENT ON FUNCTION bursar.claim_outbox_events(integer, integer, text [], uuid)
+IS 'Claim a bounded global batch or restrict it to the active, bound tenant.';
+COMMENT ON FUNCTION bursar.claim_tenant_outbox_events(
     uuid, integer, integer, text []
 )
 IS 'Claim a bounded outbox batch for one active tenant.';
@@ -2155,85 +1721,37 @@ COMMENT ON FUNCTION bursar.fail_tenant_outbox_event(
     uuid, bigint, uuid, text, integer, integer
 )
 IS 'Retries or dead-letters one claimed event within the caller tenant context.';
-COMMENT ON FUNCTION bursar.get_outbox_stats(uuid)
-IS 'Returns aggregate outbox status counts for the caller tenant context.';
-COMMENT ON FUNCTION bursar.list_outbox_dead_letters(
-    uuid, timestamptz, bigint, integer
-)
-IS 'Lists one bounded keyset page of dead letters for the caller tenant context.';
+COMMENT ON FUNCTION bursar.require_outbox_tenant(uuid) IS
+'Assert that an explicit outbox tenant matches the transaction or raise 42501.';
+COMMENT ON VIEW bursar.outbox_stats IS
+'One row of delivery counts for the bound tenant, including an empty queue.';
 COMMENT ON FUNCTION bursar.requeue_outbox_dead_letter(uuid, bigint)
 IS 'Resets one dead letter for bounded redelivery within the caller tenant context.';
 COMMENT ON FUNCTION bursar.export_usage_charge(uuid)
 IS 'Return one usage charge projection for an external analytics sink.';
 COMMENT ON FUNCTION bursar.export_billing_event_payload(uuid)
 IS 'Return one billing event envelope and its current archive pointer.';
-COMMENT ON FUNCTION bursar.complete_outbox_event(bigint, uuid)
+COMMENT ON FUNCTION bursar.complete_outbox_event(bigint, uuid, uuid)
 IS 'Acknowledge one claimed outbox event as delivered.';
 COMMENT ON FUNCTION bursar.archive_billing_event_payload(
     uuid, text, text
 )
 IS 'Record an external webhook-envelope object and purge its PostgreSQL payload.';
-COMMENT ON FUNCTION bursar.fail_outbox_event(bigint, uuid, text, integer, integer)
-IS 'Release or dead-letter one claimed outbox event after delivery failure.';
+COMMENT ON FUNCTION bursar.fail_outbox_event(bigint, uuid, text, integer, integer, uuid)
+IS 'Release or dead-letter a live claim using only an Operation:Code diagnostic.';
 COMMENT ON FUNCTION bursar.secure_tenant_partition(regclass)
-IS 'Hardens a pg_partman child for tenant runtime and operator maintenance.';
-COMMENT ON FUNCTION bursar.run_storage_partition_maintenance_base(
+IS 'Deny direct child access except for the partition owner read probe.';
+COMMENT ON FUNCTION bursar.run_storage_partition_maintenance(
     text, timestamptz
 )
 IS 'Run pg_partman creation and retention for one Bursar payload partition set.';
-COMMENT ON FUNCTION bursar.run_storage_maintenance(timestamptz)
+COMMENT ON FUNCTION bursar.run_storage_maintenance(timestamptz, boolean)
 IS 'Perform one bounded row-retention pass, including record-only usage telemetry, without partition DDL.';
 COMMENT ON FUNCTION bursar.maybe_run_storage_maintenance(timestamptz)
 IS 'Run one bounded retention pass only when the configured interval has elapsed.';
 
--- Keep every storage/operator RPC closed to PostgreSQL's implicit PUBLIC role;
--- migrations 029 and 030 grant only the reviewed caller surfaces.
-REVOKE ALL ON FUNCTION bursar.get_storage_settings() FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.configure_storage(
-    integer, integer, integer, integer, integer, integer,
-    integer, integer, integer, integer, integer, integer,
-    integer, integer
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.claim_outbox_events(integer, integer, text []) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.claim_outbox_events(
-    uuid, integer, integer, text []
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.renew_tenant_outbox_claim(
-    uuid, bigint, uuid, integer
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.complete_tenant_outbox_event(
-    uuid, bigint, uuid
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.fail_tenant_outbox_event(
-    uuid, bigint, uuid, text, integer, integer
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.get_outbox_stats(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.list_outbox_dead_letters(
-    uuid, timestamptz, bigint, integer
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.requeue_outbox_dead_letter(uuid, bigint)
-FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.export_usage_charge(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.export_billing_event_payload(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.complete_outbox_event(bigint, uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.archive_billing_event_payload(
-    uuid, text, text
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.fail_outbox_event(
-    bigint, uuid, text, integer, integer
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.secure_tenant_partition(regclass) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.run_storage_partition_maintenance_base(
-    text, timestamptz
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.run_storage_maintenance(timestamptz) FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.maybe_run_storage_maintenance(timestamptz)
-FROM PUBLIC;
-
-COMMENT ON FUNCTION bursar.get_usage_backend_status(uuid) IS
-'Returns the selected usage backend and any in-progress tenant cutover.';
 COMMENT ON FUNCTION bursar.begin_usage_backend_cutover(uuid, text, timestamptz) IS
-'Pauses tenant usage routing and starts or resumes the requested cutover.';
+'Starts or resumes a paused cutover and returns its source backend, target, and original cutoff.';
 COMMENT ON FUNCTION bursar.abort_usage_backend_cutover(uuid) IS
 'Aborts a tenant usage cutover and retains its original backend.';
 
@@ -2247,6 +1765,3 @@ COMMENT ON FUNCTION bursar.verify_usage_cutover_item(uuid, uuid, timestamptz, te
 'Records a verified usage identity and digest during a tenant cutover.';
 COMMENT ON FUNCTION bursar.finish_usage_backend_cutover(uuid, text, bigint) IS
 'Completes a verified, fully drained tenant usage backend cutover.';
-
-COMMENT ON FUNCTION bursar.usage_cutover_projection(uuid, uuid) IS
-'Returns one canonical usage record for an operator cutover.';

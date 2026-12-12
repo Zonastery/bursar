@@ -28,11 +28,11 @@ func (s *PostgresStore) GetBillingCustomerByProvider(ctx context.Context, provid
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_customer_by_provider", provider, providerCustomerID)
+		rows, callErr := tx.Call(ctx, "get_billing_customer", nil, provider, providerCustomerID)
 		if callErr != nil {
 			return callErr
 		}
-		row, callErr := billingOptionalSingleRow(rows, "get_billing_customer_by_provider", "customers")
+		row, callErr := billingOptionalSingleRow(rows, "get_billing_customer", "customers")
 		if callErr != nil {
 			return callErr
 		}
@@ -53,7 +53,7 @@ func billingOptionalSingleRow(rows []map[string]any, operation, resource string)
 }
 
 func billingCustomerByProviderFromRow(row map[string]any, provider, providerCustomerID string) (*BillingCustomerRecord, error) {
-	mapped, err := commerceStateCustomerFromRow(row, "get_billing_customer_by_provider")
+	mapped, err := commerceStateCustomerFromRow(row, "get_billing_customer")
 	if err != nil {
 		return nil, err
 	}
@@ -71,18 +71,19 @@ func (s *PostgresStore) GetBillingSubscriptionByProvider(ctx context.Context, pr
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_subscription_by_provider", provider, providerSubscriptionID)
+		const query = subscriptionSelect + `bursar.list_billing_subscriptions(NULL::uuid, $1::text, $2::text) AS s` + subscriptionOfferJoin
+		rows, callErr := tx.Query(ctx, query, provider, providerSubscriptionID)
 		if callErr != nil {
 			return callErr
 		}
-		row, callErr := billingOptionalSingleRow(rows, "get_billing_subscription_by_provider", "subscriptions")
+		row, callErr := billingOptionalSingleRow(rows, "list_billing_subscriptions", "subscriptions")
 		if callErr != nil {
 			return callErr
 		}
 		if row == nil {
 			return nil
 		}
-		mapped, mapErr := commerceStateSubscriptionFromRow(ctx, tx, row, "get_billing_subscription_by_provider")
+		mapped, mapErr := commerceStateSubscriptionFromRow(row, "list_billing_subscriptions")
 		if mapErr != nil {
 			return mapErr
 		}
@@ -377,11 +378,11 @@ func (s *PostgresStore) ResolveCheckoutBillingTopup(ctx context.Context, intentI
 		if claimErr != nil {
 			return claimErr
 		}
-		rows, callErr := tx.Call(ctx, "resolve_purchase_catalog_topup", typedSubject, provider, paymentID, lookupType, lookupValue, typedIntent, typedAttempt, typedClaimID)
+		rows, callErr := tx.Call(ctx, "resolve_catalog_topup", provider, lookupType, lookupValue, typedSubject, paymentID, typedIntent, typedAttempt, typedClaimID)
 		if callErr != nil {
 			return callErr
 		}
-		result, callErr = billingTopupResultFromRows(rows, "resolve_purchase_catalog_topup")
+		result, callErr = billingTopupResultFromRows(rows, "resolve_catalog_topup")
 		return callErr
 	})
 	return result, err
@@ -442,53 +443,31 @@ func billingTopupResultFromRows(rows []map[string]any, operation string) (*Billi
 	}, nil
 }
 
-func (s *PostgresStore) CreateBillingCreditGrant(ctx context.Context, input BillingCreditGrantCreate) (result string, err error) {
+func (s *PostgresStore) GrantBillingCredit(ctx context.Context, input BillingCreditGrantCreate) (result BillingCreditPostingResult, err error) {
 	if !input.Credits.IsPositive() || input.Quantity < 1 {
-		return "", NewError("billing credit grant is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
+		return result, NewError("billing credit grant is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
 	if (input.TopupID != "" && (input.PaymentID == "" || input.SubscriptionID != "")) || (input.TopupID == "" && input.SubscriptionID == "") {
-		return "", NewError("billing credit grant source is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
+		return result, NewError("billing credit grant source is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
 	typedPaymentID, err := nullablePostgresUUID(input.PaymentID, "billing payment ID")
 	if err != nil {
-		return "", err
+		return result, err
 	}
 	typedSubscriptionID, err := nullablePostgresUUID(input.SubscriptionID, "billing subscription ID")
 	if err != nil {
-		return "", err
+		return result, err
 	}
 	typedTopupID, err := nullablePostgresUUID(input.TopupID, "billing top-up ID")
 	if err != nil {
-		return "", err
+		return result, err
 	}
 	typedBillingEventID, err := nullablePostgresUUID(input.BillingEventID, "billing event ID")
 	if err != nil {
-		return "", err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "create_billing_credit_grant", typedPaymentID, typedSubscriptionID, typedTopupID, amountArgument(input.Credits), input.Quantity, typedBillingEventID)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = billingRequiredTextResult(rows, "create_billing_credit_grant")
-		return callErr
-	})
-	return result, err
-}
-
-func (s *PostgresStore) GrantBillingCredit(ctx context.Context, grantID, idempotencyKey string) (result BillingCreditPostingResult, err error) {
-	if grantID, err = requireText(grantID, "billing credit grant ID"); err != nil {
-		return result, err
-	}
-	if idempotencyKey, err = requireStableKey(idempotencyKey, "billing credit grant idempotency key"); err != nil {
-		return result, err
-	}
-	typedGrantID, err := postgresUUID(grantID, "billing credit grant ID")
-	if err != nil {
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "grant_billing_credit", typedGrantID, idempotencyKey)
+		rows, callErr := tx.Call(ctx, "grant_billing_credit", typedPaymentID, typedSubscriptionID, typedTopupID, amountArgument(input.Credits), input.Quantity, typedBillingEventID)
 		if callErr != nil {
 			return callErr
 		}
@@ -519,33 +498,7 @@ func billingCreditPostingResultFromRows(rows []map[string]any, operation string)
 	}, nil
 }
 
-func (s *PostgresStore) GetBillingCreditGrantByPayment(ctx context.Context, paymentID string) (result string, err error) {
-	if paymentID, err = requireText(paymentID, "billing payment ID"); err != nil {
-		return "", err
-	}
-	typedPaymentID, err := postgresUUID(paymentID, "billing payment ID")
-	if err != nil {
-		return "", err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_billing_credit_grant_by_payment", typedPaymentID)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = billingOptionalIDResult(rows, "get_billing_credit_grant_by_payment")
-		return callErr
-	})
-	return result, err
-}
-
-func billingOptionalIDResult(rows []map[string]any, operation string) (string, error) {
-	row := rowOptional(rows)
-	if row == nil {
-		return "", nil
-	}
-	return requiredRowText(row, "id", operation)
-}
-
+// UpsertBillingRefundState returns the settled action, including on replay.
 func (s *PostgresStore) UpsertBillingRefundState(ctx context.Context, input BillingRefundUpsert) (result string, err error) {
 	if input.Provider, err = requireText(input.Provider, "billing refund provider"); err != nil {
 		return "", err
@@ -562,17 +515,6 @@ func (s *PostgresStore) UpsertBillingRefundState(ctx context.Context, input Bill
 	if input.AmountMinor <= 0 || !billingCurrency(input.Currency) || !billingPaymentStatus(input.Status) || input.ProviderUpdatedAt.IsZero() {
 		return "", NewError("billing refund input is invalid", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
 	}
-	payment, err := s.GetBillingPaymentByProvider(ctx, input.Provider, input.ProviderPaymentID)
-	if err != nil {
-		return "", err
-	}
-	if payment == nil {
-		return "", NewError("billing refund payment was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
-	}
-	typedPaymentID, err := postgresUUID(payment.ID, "billing payment ID")
-	if err != nil {
-		return "", err
-	}
 	typedAccountID, err := postgresUUID(input.AccountID, "billing refund account ID")
 	if err != nil {
 		return "", err
@@ -582,44 +524,25 @@ func (s *PostgresStore) UpsertBillingRefundState(ctx context.Context, input Bill
 		return "", err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "upsert_billing_refund", typedPaymentID, input.ProviderRefundID, input.AmountMinor, input.Status, nullableText(input.Reason), input.ProviderUpdatedAt.UTC(), typedAccountID, input.Currency, metadata)
+		rows, callErr := tx.Call(ctx, "upsert_billing_refund", input.Provider, input.ProviderPaymentID, input.ProviderRefundID, input.AmountMinor, input.Status, nullableText(input.Reason), input.ProviderUpdatedAt.UTC(), typedAccountID, input.Currency, metadata)
 		if callErr != nil {
 			return callErr
 		}
-		result, callErr = billingRequiredTextResult(rows, "upsert_billing_refund")
-		return callErr
-	})
-	return result, err
-}
-
-func (s *PostgresStore) PostBillingRefund(ctx context.Context, refundID, grantID string, amountMinor int64, idempotencyKey string) (result BillingCreditPostingResult, err error) {
-	if refundID, err = requireText(refundID, "billing refund ID"); err != nil {
-		return result, err
-	}
-	if grantID, err = requireText(grantID, "billing credit grant ID"); err != nil {
-		return result, err
-	}
-	if amountMinor <= 0 {
-		return result, NewError("billing refund amount must be positive", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest})
-	}
-	if idempotencyKey, err = requireStableKey(idempotencyKey, "billing refund idempotency key"); err != nil {
-		return result, err
-	}
-	typedRefundID, err := postgresUUID(refundID, "billing refund ID")
-	if err != nil {
-		return result, err
-	}
-	typedGrantID, err := postgresUUID(grantID, "billing credit grant ID")
-	if err != nil {
-		return result, err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "post_billing_refund", typedRefundID, typedGrantID, amountMinor, idempotencyKey)
+		action, callErr := billingRequiredTextResult(rows, "upsert_billing_refund")
 		if callErr != nil {
 			return callErr
 		}
-		result, callErr = billingCreditPostingResultFromRows(rows, "post_billing_refund")
-		return callErr
+		switch action {
+		case "refund_recorded", "refund_clawback":
+			result = action
+			return nil
+		case "refund_payment_not_found":
+			return NewError("billing refund payment was not found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound, Retryable: true})
+		case "refund_grant_not_found":
+			return NewStoreError("refund grant not found", ErrorOptions{Retryable: true})
+		default:
+			return NewStoreError("unexpected billing refund result", ErrorOptions{Indeterminate: true})
+		}
 	})
 	return result, err
 }
@@ -842,23 +765,12 @@ func (s *PostgresStore) UpdateAutoRechargeAttemptByProviderPayment(ctx context.C
 	if err != nil {
 		return err
 	}
-	var attempt *AutoRechargeAttempt
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "get_auto_recharge_attempt_by_provider", provider, providerPaymentID)
-		if callErr != nil {
-			return callErr
-		}
-		row := rowOptional(rows)
-		if row == nil {
-			return nil
-		}
-		attempt, callErr = commerceStateAutoRechargeAttemptFromRow(row, "get_auto_recharge_attempt_by_provider")
-		return callErr
-	})
-	if err != nil || attempt == nil {
-		return err
-	}
-	return s.UpdateAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{ID: attempt.ID, State: update.State, ProviderAttemptID: providerPaymentID, FailureCode: update.FailureCode, FailureMessage: update.FailureMessage})
+	return s.advanceAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{
+		State:             update.State,
+		ProviderAttemptID: providerPaymentID,
+		FailureCode:       update.FailureCode,
+		FailureMessage:    update.FailureMessage,
+	}, provider)
 }
 
 func (s *PostgresStore) ExpirePastDueGracePeriods(ctx context.Context, asOf time.Time, limit int) (expired int, err error) {
@@ -922,13 +834,15 @@ func (s *PostgresStore) ListExpiredGraceSubscriptions(ctx context.Context, asOf 
 		return nil, NewError("billing grace-period limit must be between 1 and 1000", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "list_expired_grace_subscriptions", asOf.UTC(), limit)
+		const query = subscriptionSelect + `bursar.list_expired_grace_subscriptions($1::timestamptz, $2::integer) AS s` +
+			subscriptionOfferJoin + ` ORDER BY s.grace_ends_at, s.id`
+		rows, callErr := tx.Query(ctx, query, asOf.UTC(), limit)
 		if callErr != nil {
 			return callErr
 		}
 		candidates = make([]CommerceSubscription, 0, len(rows))
 		for _, row := range rows {
-			mapped, mapErr := commerceStateSubscriptionFromRow(ctx, tx, row, "list_expired_grace_subscriptions")
+			mapped, mapErr := commerceStateSubscriptionFromRow(row, "list_expired_grace_subscriptions")
 			if mapErr != nil {
 				return mapErr
 			}

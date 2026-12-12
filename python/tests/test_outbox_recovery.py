@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from bursar.storage import (
+    OutboxDeadLetterCursor,
     OutboxDeadLetterListOptions,
     OutboxEvent,
     OutboxEventOutcome,
@@ -268,7 +269,7 @@ def test_repository_maps_stats_and_dead_letter_cursor_page() -> None:
                     "payload_version": 1,
                     "attempt_count": 10,
                     "last_error": "outbox_delivery_failed:RuntimeError",
-                    "created_at": "2026-08-10T00:00:00.000Z",
+                    "created_at": "2026-08-10T00:00:00.123456Z",
                     "updated_at": "2026-08-10T00:01:00.000Z",
                 },
                 {
@@ -284,6 +285,7 @@ def test_repository_maps_stats_and_dead_letter_cursor_page() -> None:
                     "updated_at": "2026-08-10T00:03:00.000Z",
                 },
             ],
+            [],
         ]
     )
     repository = PostgresStorageRepository(query, TENANT_ID)
@@ -295,6 +297,25 @@ def test_repository_maps_stats_and_dead_letter_cursor_page() -> None:
     assert [item.event_id for item in page.items] == ["10"]
     assert page.next_cursor is not None
     assert page.next_cursor.event_id == "10"
+    assert not repository.list_dead_letters(OutboxDeadLetterListOptions(limit=1, cursor=page.next_cursor)).items
+
+    stats_call, first, second = query.call_args_list
+    assert "FROM bursar.outbox_stats" in stats_call.args[0]
+    assert "FROM bursar.event_outbox AS dead" in first.args[0]
+    assert "AND status = 'dead_letter'" in first.args[0]
+    assert "ORDER BY dead.created_at, dead.id" in first.args[0]
+    for call in (stats_call, first, second):
+        assert "WHERE tenant_id = (SELECT bursar.require_outbox_tenant(%s::uuid))" in call.args[0]
+    assert stats_call.args[1] == [TENANT_ID]
+    assert first.args[1] == [TENANT_ID, "-infinity", 0, 1]
+    assert second.args[1] == [TENANT_ID, "2026-08-10T00:00:00.123456Z", "10", 1]
+
+
+def test_dead_letter_cursor_rejects_invalid_timestamp_and_bigint() -> None:
+    with pytest.raises(ValueError, match="created_at"):
+        OutboxDeadLetterCursor(created_at="infinity", event_id="1")
+    with pytest.raises(ValueError, match="event_id"):
+        OutboxDeadLetterCursor(created_at="2026-08-10T00:00:00Z", event_id="9223372036854775808")
 
 
 def test_repository_rejects_cross_tenant_event_capability() -> None:

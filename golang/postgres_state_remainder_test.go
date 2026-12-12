@@ -109,12 +109,36 @@ func TestPostgresCommerceStateAutoRechargeAndEmptyLookups(t *testing.T) {
 		t.Fatal("invalid resume topup was accepted")
 	}
 
-	attempt, err := store.ClaimAutoRechargeAttempt(ctx, AutoRechargeAttemptClaim{UserID: accountID, IdempotencyKey: "state-attempt-" + uuid.NewString(), ExpectedProductID: priceID, ExpectedQuantity: 1, ExpectedTopupKey: "credit_pack"})
+	claim := AutoRechargeAttemptClaim{UserID: accountID, IdempotencyKey: "state-attempt-" + uuid.NewString(), ExpectedProductID: priceID, ExpectedQuantity: 1, ExpectedTopupKey: "credit_pack"}
+	attempt, err := store.ClaimAutoRechargeAttempt(ctx, claim)
 	if err != nil || attempt == nil || attempt.State != AutoRechargeAttemptClaimed {
 		t.Fatalf("claimed auto-recharge attempt = %+v, error = %v", attempt, err)
 	}
-	if err := store.UpdateAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{ID: attempt.ID, State: AutoRechargeAttemptSucceeded, ProviderAttemptID: "provider-attempt-" + uuid.NewString()}); err != nil {
-		t.Fatalf("advance auto-recharge attempt: %v", err)
+	paymentID := "provider-attempt-" + uuid.NewString()
+	failure := AutoRechargeAttemptUpdate{ID: attempt.ID, State: AutoRechargeAttemptFailed, ProviderAttemptID: paymentID}
+	if err := store.UpdateAutoRechargeAttempt(ctx, failure); err != nil {
+		t.Fatalf("record immediate failure: %v", err)
+	}
+	webhook := AutoRechargeProviderPaymentUpdate{Provider: "alpha", ProviderPaymentID: paymentID, State: AutoRechargeAttemptSucceeded}
+	if err := store.UpdateAutoRechargeAttemptByProviderPayment(ctx, webhook); err != nil {
+		t.Fatalf("reconcile failure with successful payment: %v", err)
+	}
+	webhook.State = AutoRechargeAttemptFailed
+	if err := store.UpdateAutoRechargeAttemptByProviderPayment(ctx, webhook); err != nil {
+		t.Fatalf("ignore stale failure notification: %v", err)
+	}
+	if err := store.UpdateAutoRechargeAttempt(ctx, failure); err == nil {
+		t.Fatal("direct update reversed a settled payment")
+	}
+	if err := store.UpdateAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{ID: attempt.ID, State: AutoRechargeAttemptSucceeded, Metadata: map[string]any{"receipt": "verified"}}); err != nil {
+		t.Fatalf("enrich settled attempt: %v", err)
+	}
+	replay, err := store.ClaimAutoRechargeAttempt(ctx, claim)
+	if err != nil || replay == nil || replay.State != AutoRechargeAttemptSucceeded || replay.ProviderAttemptID != paymentID || replay.Metadata["receipt"] != "verified" {
+		t.Fatalf("reconciled attempt = %+v, error = %v", replay, err)
+	}
+	if err := store.UpdateAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{ID: uuid.NewString(), State: AutoRechargeAttemptSucceeded}); err == nil {
+		t.Fatal("missing attempt accepted by UUID")
 	}
 	if count, err := store.CountAutoRechargeAttempts(ctx, accountID, time.Now().UTC().Add(-time.Hour)); err != nil || count != 1 {
 		t.Fatalf("auto-recharge attempt count = %d, error = %v", count, err)
@@ -214,7 +238,7 @@ func TestPostgresBillingStateRejectsInvalidDurableReferences(t *testing.T) {
 			return err
 		}},
 		{"credit grant payment", func() error {
-			_, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{PaymentID: uuid.NewString(), Credits: MustAmount("1"), Quantity: 1})
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{PaymentID: uuid.NewString(), Credits: MustAmount("1"), Quantity: 1})
 			return err
 		}},
 	}

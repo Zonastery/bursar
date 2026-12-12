@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
-    optional_mapping_row,
     require_mapping_row,
     validate_amount,
     validate_non_empty,
@@ -16,7 +17,6 @@ from bursar.credits.postgres.repositories.schemas import (
     RefundRpcRow,
     RevokeRow,
     UsageRecordRow,
-    UsageRecordRpcRow,
 )
 
 
@@ -24,47 +24,34 @@ class DeductionRepository:
     def __init__(self, callproc: DbQuery) -> None:
         self._callproc = callproc
 
-    def deduct_with_allowance(self, params: DeductParams) -> DeductionRow:
+    def _post_usage(self, params: DeductParams, disposition: Literal["billable", "record_only"]) -> dict[str, Any]:
         validate_non_empty(params.user_id, "user_id")
         validate_amount(params.amount, "amount")
-        rows = (
-            self._callproc(
-                "charge_usage_for_operation",
-                [
-                    params.user_id,
-                    params.operation,
-                    params.amount,
-                    params.idempotency_key,
-                    params.feature,
-                    params.model,
-                    params.region,
-                    params.metadata,
-                    params.measures,
-                    params.dimensions,
-                    *(
-                        [params.expected_plan_id, params.expected_revision_no]
-                        if params.expected_revision_no is not None
-                        else []
-                    ),
-                ],
-            )
-            or []
+        rows = self._callproc(
+            "post_usage",
+            [
+                params.user_id,
+                params.operation,
+                params.amount,
+                params.idempotency_key,
+                disposition,
+                params.feature,
+                params.model,
+                params.region,
+                params.metadata,
+                params.measures,
+                params.dimensions,
+                params.expected_plan_id,
+                params.expected_revision_no,
+            ],
         )
+        return require_mapping_row(rows, "DeductionRepository.post_usage")
+
+    def deduct_with_allowance(self, params: DeductParams) -> DeductionRow:
         row = validate_row(
             ChargeRpcRow,
-            optional_mapping_row(rows, "DeductionRepository.deduct_with_allowance"),
+            self._post_usage(params, "billable"),
             "DeductionRepository.deduct_with_allowance",
-        )
-        details = (
-            optional_mapping_row(
-                self._callproc(
-                    "get_credit_operation_details",
-                    [params.user_id, row.ledger_entry_id, params.idempotency_key],
-                ),
-                "DeductionRepository.deduct_with_allowance.details",
-            )
-            if row.error_code is None
-            else None
         )
         return validate_row(
             DeductionRow,
@@ -74,8 +61,8 @@ class DeductionRepository:
                 "entry_id": row.ledger_entry_id,
                 "amount": row.charged,
                 "allowance_consumed": row.allowance_covered,
-                "balance_after": details.get("balance_after") if details is not None else None,
-                "bucket_breakdown": details.get("bucket_breakdown") if details is not None else None,
+                "balance_after": row.balance_after,
+                "bucket_breakdown": row.bucket_breakdown,
                 "idempotent": row.replayed,
                 "error": row.error_code,
             },
@@ -83,45 +70,9 @@ class DeductionRepository:
         )
 
     def record_usage(self, params: DeductParams) -> UsageRecordRow:
-        validate_non_empty(params.user_id, "user_id")
-        validate_amount(params.amount, "amount")
-        rows = (
-            self._callproc(
-                "record_usage",
-                [
-                    params.user_id,
-                    params.operation,
-                    params.amount,
-                    params.idempotency_key,
-                    params.feature,
-                    params.model,
-                    params.region,
-                    params.metadata,
-                    params.measures,
-                    params.dimensions,
-                    *(
-                        [params.expected_plan_id, params.expected_revision_no]
-                        if params.expected_revision_no is not None
-                        else []
-                    ),
-                ],
-            )
-            or []
-        )
-        row = validate_row(
-            UsageRecordRpcRow,
-            require_mapping_row(rows, "DeductionRepository.record_usage"),
-            "DeductionRepository.record_usage",
-            indeterminate=True,
-        )
         return validate_row(
             UsageRecordRow,
-            {
-                "charge_id": row.charge_id,
-                "requested": row.requested,
-                "replayed": row.replayed,
-                "error_code": row.error_code,
-            },
+            self._post_usage(params, "record_only"),
             "DeductionRepository.record_usage",
         )
 

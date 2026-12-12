@@ -274,8 +274,6 @@ class BursarRuntime:
         ):
             msg = "postgres and operator_postgres must use distinct connections"
             raise ValueError(msg)
-        if options.operator_postgres is None and options.tenant_slug is not None:
-            raise ValueError("operator_postgres is required when tenant_slug is configured")
         if options.operator_postgres is None and options.outbox is not False and (options.s3 or options.clickhouse):
             raise ValueError("operator_postgres is required for local outbox delivery")
 
@@ -493,11 +491,7 @@ class BursarRuntime:
             if self._started:
                 return
             start_options = options or BursarRuntimeStartOptions()
-            self._verify_tenant_identity()
-            self.credit_store._client.query(
-                "SELECT bursar.check_usage_backend(%s)",
-                ("clickhouse" if self.clickhouse is not None else "postgres",),
-            )
+            self._verify_runtime_context()
             if start_options.load_catalog:
                 retry_bursar_operation(
                     self.bursar.load_catalog,
@@ -629,16 +623,25 @@ class BursarRuntime:
     def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def _verify_tenant_identity(self) -> None:
-        if self._tenant_slug is None:
+    def _verify_runtime_context(self) -> None:
+        backend = "clickhouse" if self.clickhouse is not None else "postgres"
+        slug = self._tenant_slug
+        if slug is None:
+            self.credit_store._client.query("SELECT bursar.check_usage_backend(%s)", (backend,))
             return
-        rows = self._query(
-            "SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id",
-            [self._tenant_slug],
+
+        rows = self.credit_store._client.query(
+            "SELECT bursar.check_usage_backend(%s), bursar.tenant_slug_matches(%s) AS matches",
+            (backend, slug),
         )
-        resolved = rows[0].get("tenant_id") if rows else None
-        if resolved != self._tenant_id:
-            raise ConfigError(f"Bursar tenant slug '{self._tenant_slug}' resolves to a different tenant ID")
+        mismatch = f"Bursar tenant slug '{slug}' resolves to a different tenant ID"
+        if len(rows) != 1 or rows[0].get("matches") is not True:
+            raise ConfigError(mismatch)
+        # A separately configured operator pool could point at another database.
+        if self._postgres is not None:
+            rows = self._query("SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id", [slug])
+            if len(rows) != 1 or rows[0].get("tenant_id") != self._tenant_id:
+                raise ConfigError(mismatch)
 
     def _check_postgres(self) -> None:
         rows = self.credit_store._client.query("SELECT 1 AS bursar_reachable")

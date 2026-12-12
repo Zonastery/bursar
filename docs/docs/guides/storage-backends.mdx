@@ -223,15 +223,15 @@ On startup, the built-in ClickHouse adapter performs a non-mutating schema
 compatibility check before the outbox worker starts, including after optional
 SDK-owned table creation.
 
-An operator connection is optional for tenant-only runtimes: omit
+Tenant-only runtimes can verify the configured slug on the primary
+connection. Omit
 `operatorPostgres` in TypeScript, `operator_postgres` in Python, or both
 `OperatorDatabaseURL` and `OperatorPool` in Go. When an external process
 delivers the outbox, configure `outbox: false`, `outbox=False`, or
 `DisableOutbox: true`, respectively, to use S3 or ClickHouse without the
-operator connection. Local outbox delivery and tenant slug verification require
-an operator connection. Operator maintenance and outbox recovery report a
-configuration error without it; outbox diagnostics report `unsupported` while
-financial checks use the tenant pool.
+operator connection. Local outbox delivery, operator maintenance and outbox
+recovery require a separate operator connection. Without it, outbox diagnostics
+report `unsupported` while financial checks use the tenant pool.
 
 ## Invoke maintenance and inspect dependencies
 

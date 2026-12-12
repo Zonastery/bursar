@@ -168,14 +168,14 @@ export class TeamRepository {
     role: string,
     spendCap: string | null,
   ): Promise<AddTeamMemberRow> {
-    const rows = await this.callproc("set_team_member", [teamId, userId, role, spendCap]);
+    const rows = await this.callproc("change_team_member", [teamId, userId, "set", role, spendCap]);
     const added = safeParse(
       z.boolean(),
       requireRow(rows, "TeamRepository.addTeamMember"),
       "TeamRepository.addTeamMember",
     );
     if (!added) {
-      throw new StoreError("TeamRepository.addTeamMember: set_team_member returned false");
+      throw new StoreError("TeamRepository.addTeamMember: change_team_member returned false");
     }
     return safeParse(
       AddTeamMemberRowSchema,
@@ -194,7 +194,7 @@ export class TeamRepository {
 
   /** Remove a team member, returning false when absent or the final owner. */
   async removeTeamMember(teamId: string, userId: string): Promise<boolean> {
-    const rows = await this.callproc("remove_team_member", [teamId, userId]);
+    const rows = await this.callproc("change_team_member", [teamId, userId, "remove"]);
     return safeParse(
       z.boolean(),
       requireRow(rows, "TeamRepository.removeTeamMember"),

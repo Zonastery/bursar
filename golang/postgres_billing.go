@@ -81,48 +81,21 @@ func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEven
 
 // CompleteBillingEvent marks one claimed provider event completed. A false
 // result is intentional when a claim lease has expired or been replaced.
-func (s *PostgresStore) CompleteBillingEvent(ctx context.Context, provider, eventID, claimToken string) (completed bool, err error) {
-	if s == nil || s.client == nil {
-		return false, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
-	}
-	provider, err = requireText(provider, "billing provider")
-	if err != nil {
-		return false, err
-	}
-	eventID, err = requireText(eventID, "billing event ID")
-	if err != nil {
-		return false, err
-	}
-	claimToken, err = requireText(claimToken, "billing claim token")
-	if err != nil {
-		return false, err
-	}
-	typedClaimToken, err := postgresUUID(claimToken, "billing claim token")
-	if err != nil {
-		return false, err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "complete_billing_event", provider, eventID, typedClaimToken)
-		if callErr != nil {
-			return callErr
-		}
-		row, rowErr := rowRequired(rows, "complete_billing_event")
-		if rowErr != nil {
-			return rowErr
-		}
-		value, valueErr := firstScalar(row, "complete_billing_event")
-		if valueErr != nil {
-			return valueErr
-		}
-		completed, valueErr = scalarBool(value, "complete_billing_event")
-		return valueErr
-	})
-	return completed, err
+func (s *PostgresStore) CompleteBillingEvent(ctx context.Context, provider, eventID, claimToken string) (bool, error) {
+	return s.finishBillingEvent(ctx, provider, eventID, claimToken, "completed", "")
 }
 
 // FailBillingEvent records a bounded diagnostic and releases the active claim
 // for provider retry. It never masks a lost/expired claim as a completed event.
-func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID, claimToken, diagnostic string) (failed bool, err error) {
+func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID, claimToken, diagnostic string) (bool, error) {
+	diagnostic = strings.TrimSpace(diagnostic)
+	if len(diagnostic) > 8_192 {
+		diagnostic = diagnostic[:8_192]
+	}
+	return s.finishBillingEvent(ctx, provider, eventID, claimToken, "failed", diagnostic)
+}
+
+func (s *PostgresStore) finishBillingEvent(ctx context.Context, provider, eventID, claimToken, status, diagnostic string) (finished bool, err error) {
 	if s == nil || s.client == nil {
 		return false, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
 	}
@@ -142,27 +115,15 @@ func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID,
 	if err != nil {
 		return false, err
 	}
-	diagnostic = strings.TrimSpace(diagnostic)
-	if len(diagnostic) > 8_192 {
-		diagnostic = diagnostic[:8_192]
-	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "fail_billing_event", provider, eventID, typedClaimToken, nullableText(diagnostic))
+		rows, callErr := tx.Call(ctx, "finish_billing_event", provider, eventID, typedClaimToken, status, nullableText(diagnostic))
 		if callErr != nil {
 			return callErr
 		}
-		row, rowErr := rowRequired(rows, "fail_billing_event")
-		if rowErr != nil {
-			return rowErr
-		}
-		value, valueErr := firstScalar(row, "fail_billing_event")
-		if valueErr != nil {
-			return valueErr
-		}
-		failed, valueErr = scalarBool(value, "fail_billing_event")
-		return valueErr
+		finished, callErr = billingRequiredBoolResult(rows, "finish_billing_event")
+		return callErr
 	})
-	return failed, err
+	return finished, err
 }
 
 func postgresUUID(value, label string) (pgtype.UUID, error) {

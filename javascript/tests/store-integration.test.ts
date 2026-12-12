@@ -368,10 +368,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       await client.query("BEGIN");
       await client.query("SELECT bursar.bind_tenant_context($1::uuid, 'test')", [TEST_TENANT_ID]);
       const statements = [
-        "SELECT error_code FROM bursar.create_lease($1::uuid, 'chat', -0.0000001, 'negative-lease')",
+        "SELECT error_code FROM bursar.create_lease_for_operation($1::uuid, 'chat', -0.0000001, 'negative-lease')",
         "SELECT error_code FROM bursar.settle_lease($1::uuid, $2::uuid, -0.0000001, 'negative-settlement')",
-        "SELECT error_code FROM bursar.charge_usage_for_operation($1::uuid, 'chat', -0.0000001, 'negative-charge')",
-        "SELECT error_code FROM bursar.record_usage($1::uuid, 'chat', -0.0000001, 'negative-record')",
+        "SELECT error_code FROM bursar.post_usage($1::uuid, 'chat', -0.0000001, 'negative-charge', 'billable')",
+        "SELECT error_code FROM bursar.post_usage($1::uuid, 'chat', -0.0000001, 'negative-record', 'record_only')",
         "SELECT error_code FROM bursar.create_team($1::uuid, 'negative team', 'negative-team', -0.0000001)",
       ];
       for (const sql of statements) {

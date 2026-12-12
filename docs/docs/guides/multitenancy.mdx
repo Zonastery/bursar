@@ -18,13 +18,22 @@ import TabItem from "@theme/TabItem";
 ## Outcome
 
 - A provisioned tenant that every store and runtime is bound to by `tenant_id`.
-- Database-level isolation: tenant-prefixed unique constraints, forced row-level security, and composite foreign keys.
+- Database-level isolation through PostgreSQL row-level security, column privileges, and composite keys.
 
 Bursar uses one PostgreSQL schema with shared tables. Every catalog, credit,
 usage, quota, team, and billing row carries a mandatory `tenant_id`.
 Tenant-prefixed unique constraints let different tenants reuse subject,
 provider, and idempotency identifiers. Composite foreign keys prevent a row
-from referencing another tenant's rows even if privileged code has a bug.
+from referencing another tenant's rows. Forced row-level security checks
+which rows tenant queries can read and write. Column
+privileges also prevent cross-tenant maintenance jobs from changing a row's
+`tenant_id`.
+
+Tenant isolation uses native PostgreSQL and works without Supabase. The
+trusted server authorizes the tenant before binding the store. Keep database
+credentials server-side because application logins can select a tenant.
+The database requires `pg_jsonschema` for catalog validation and `pg_partman`
+for partition maintenance.
 
 ## Provision and bind a tenant
 
@@ -60,12 +69,11 @@ storage and lifecycle are Bursar implementation details behind the operator
 CLI.
 :::
 
-Pass the tenant UUID and the application runtime connection when constructing
-a store. The runtime principal must not be a superuser, have `BYPASSRLS`, or
-use Supabase's `service_role`. The store comes from the
-package top level; the optional runtime composition root lives in
-`bursar.storage` (Python) and the `@zonastery/bursar/node` subpath
-(TypeScript):
+Use a login with SET-only membership in `bursar_client` for the application.
+The Python, JavaScript, and Go runtimes can verify an optional slug against
+the bound tenant UUID at startup using just this login. If you also configure
+an operator connection, startup checks the slug on both connections.
+Keep the operator credentials in a separate worker when possible.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -83,8 +91,8 @@ store = PostgresStore(
 runtime = create_bursar_runtime(
     BursarRuntimeOptions(
         postgres=database_url,
-        operator_postgres=operator_database_url,
         tenant_id=tenant_id,
+        tenant_slug="acme",
         provider_environment="test",
     )
 )
@@ -105,8 +113,8 @@ const store = new PostgresStore({
 
 const runtime = await createBursarRuntime({
   postgres: databaseUrl,
-  operatorPostgres: operatorDatabaseUrl,
   tenantId,
+  tenantSlug: "acme",
   providerEnvironment: "test",
 });
 ```
@@ -117,13 +125,15 @@ const runtime = await createBursarRuntime({
 Each tenant has one immutable provider environment, chosen at provisioning.
 Use separate tenants for `test`, `sandbox`, and `live`; the same YAML can be
 published in each. Each SDK binds and validates both values in the same
-transaction before any read or write. For direct SQL, use the supported
-entry point before calling tenant RPCs:
+transaction before any read or write. For direct SQL, bind the tenant
+before querying a view or calling a tenant RPC.
 
 ```sql
 BEGIN;
+SET LOCAL ROLE bursar_client;
 SELECT bursar.bind_tenant_context('<tenant-uuid>'::uuid, 'test');
--- Call tenant-scoped Bursar RPCs here.
+SELECT revision_no, label, status, created_at
+FROM bursar.catalog_history ORDER BY revision_no DESC LIMIT 500;
 COMMIT;
 ```
 
@@ -132,10 +142,23 @@ transaction-local, so pooled connections cannot carry it to the next caller.
 
 ## Database enforcement
 
-Business tables use forced row-level security. Server SDKs supply the tenant
-through the validated transaction-local tenant and environment on the same checked-out
-connection as the RPC. Bursar does not derive the tenant from PostgREST JWT
-metadata, and a privileged connection is not an isolation boundary.
+Use the same checked-out connection for the binding and every query.
+The server SDKs use `bursar_client`, which can read selected columns
+across **all subjects in the bound tenant**. These include balances,
+ledger entries, team membership, customer emails and invoices. Check each
+user's access in your server before passing a subject or team ID to an SDK.
+Keep the database login and arbitrary SQL execution away from end users.
+
+The database checks the tenant's active status and provider environment.
+Catalog and subscription views omit internal state. The only direct client
+write is inserting the source and target plan IDs for a plan migration.
+PostgreSQL checks that both plans belong to the tenant and controls the
+job ID and progress. Use the SDK's transactional APIs for mutations.
+
+`bursar_operator` can read the bound tenant's queue counts through
+`bursar.outbox_stats` and select diagnostic columns directly
+from `bursar.event_outbox`. That table access is limited to dead letters
+and excludes payloads and claim tokens. Keep both credentials server-side.
 
 Missing tenant context fails closed on writes. Suspended and closed tenants
 cannot read or mutate business rows. Operators change lifecycle state:
@@ -161,9 +184,14 @@ Bursar resolves the active tenant, binds transaction-local context, assigns
 the active default plan, and runs eligible `account_created` grants. Host SQL
 must not read Bursar tables or implement those steps itself.
 
-The operator API can claim the global outbox, while SDK runtimes use the
-tenant-filtered claim overload so one runtime cannot take another tenant's
-work. Claimed events and exported payloads include `tenant_id`. S3 keys use
+Global operator workers can drain the outbox with `claim_outbox_events`
+even after a tenant is deactivated. SDK workers use
+`claim_tenant_outbox_events` for one active, bound tenant.
+Both paths require the current, unexpired claim token to complete or fail
+an event. Pass only a diagnostic code such as `Delivery:Timeout` on failure.
+Dead-letter readers can see this code, so keep secrets and raw errors out of it.
+
+Claimed events and exported payloads include `tenant_id`. S3 keys use
 `<prefix>/tenants/<tenant-id>/billing-events/...` (the prefix defaults to
 `bursar`), ClickHouse rows and analytics queries include a tenant filter, and
 archive exports embed the tenant id. Keep this field in any custom outbox

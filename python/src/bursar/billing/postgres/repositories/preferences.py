@@ -18,7 +18,11 @@ class BillingPreferencesRepository:
 
     def get(self, user_id: str) -> BillingPreferences | None:
         validate_non_empty(user_id, "user_id")
-        rows = self._execute("SELECT * FROM bursar.get_billing_preferences(%s::uuid)", [user_id])
+        rows = self._execute(
+            "SELECT subject_id, auto_recharge, overage_protection, email_notifications, "
+            "usage_alerts, invoice_reminders FROM bursar.billing_preferences WHERE subject_id = %s::uuid",
+            [user_id],
+        )
         row = optional_mapping_row(rows, "BillingPreferencesRepository.get")
         if row is None or row.get("subject_id") is None:
             return None

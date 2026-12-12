@@ -169,14 +169,14 @@ func TestStorageRepositoryLifecycleAndTenantGuards(t *testing.T) {
 	caller := &storageCallerStub{tenantID: storageTestTenant}
 	caller.call = func(_ context.Context, name string, _ ...any) ([]map[string]any, error) {
 		switch name {
-		case "claim_outbox_events":
+		case "claim_tenant_outbox_events":
 			return []map[string]any{{
 				"event_id": int64(7), "tenant_id": storageTestTenant, "topic": "usage",
 				"aggregate_type": "charge", "aggregate_id": storageTestCharge, "payload_version": 1,
 				"payload": map[string]any{"charge_id": storageTestCharge}, "claim_token": storageTestClaim,
 				"attempt_count": 1, "created_at": time.Now().UTC(),
 			}}, nil
-		case "get_outbox_stats":
+		case "outbox_stats":
 			return []map[string]any{{"pending_count": 1, "processing_count": 2, "delivered_count": 3, "dead_letter_count": 4}}, nil
 		case "renew_tenant_outbox_claim", "complete_tenant_outbox_event", "fail_tenant_outbox_event", "requeue_outbox_dead_letter", "archive_billing_event_payload":
 			return []map[string]any{{"result": true}}, nil

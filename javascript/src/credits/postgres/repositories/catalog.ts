@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
-import type { CallProc } from "../../../shared/postgres-types.js";
+import type { CallProc, QueryFn } from "../../../shared/postgres-types.js";
 import type { JsonObject, PostgresRow } from "../../../shared/json.js";
 import {
   optionalRecordRow,
@@ -20,6 +20,7 @@ const CatalogRevisionRowSchema = z
     created_at: z.union([z.string(), z.date().transform((v) => v.toISOString())]),
   })
   .strict();
+const CatalogSummarySchema = CatalogRevisionRowSchema.omit({ config: true });
 const PublishedRevisionSchema = z
   .object({
     revision_id: z.string().min(1),
@@ -29,21 +30,27 @@ const PublishedRevisionSchema = z
   .strict();
 export type CatalogRevisionRow = z.infer<typeof CatalogRevisionRowSchema>;
 
+function revisionFields(row: PostgresRow) {
+  return {
+    id: row.id,
+    version: row.revision_no,
+    label: row.label,
+    active: row.status === "active",
+    status: row.status,
+    created_at: row.created_at,
+  };
+}
+
 export class CatalogRepository {
-  constructor(private readonly callproc: CallProc) {}
+  constructor(
+    private readonly callproc: CallProc,
+    private readonly query: QueryFn,
+  ) {}
 
   private parseRevision(row: PostgresRow, context: string): CatalogRevisionRow {
     return safeParse(
       CatalogRevisionRowSchema,
-      {
-        id: row.id,
-        config: row.source_document,
-        version: row.revision_no,
-        label: row.label,
-        active: row.status === "active",
-        status: row.status,
-        created_at: row.created_at,
-      },
+      { ...revisionFields(row), config: row.source_document },
       context,
     );
   }
@@ -84,22 +91,24 @@ export class CatalogRepository {
     return published.revision_id;
   }
 
-  async getCatalogHistory(): Promise<CatalogRevisionRow[]> {
-    const rows = await this.callproc("list_catalog_revisions", [500]);
-    return (rows ?? []).map((row) => {
-      const parsedRow = optionalRecordRow([row], "CatalogRepository.getCatalogHistory");
-      if (parsedRow === null) {
-        throw new StoreError("CatalogRepository.getCatalogHistory returned a non-object row");
-      }
-      return this.parseRevision(parsedRow, "CatalogRepository.getCatalogHistory");
-    });
+  async getCatalogHistory(): Promise<z.infer<typeof CatalogSummarySchema>[]> {
+    const rows = await this.query(
+      "SELECT id, revision_no, label, status, created_at " +
+        "FROM bursar.catalog_history ORDER BY revision_no DESC LIMIT 500",
+    );
+    return rows.map((row) =>
+      safeParse(CatalogSummarySchema, revisionFields(row), "CatalogRepository.getCatalogHistory"),
+    );
   }
 
   async getCatalogRevision(version: number): Promise<CatalogRevisionRow | null> {
-    const rows = await this.callproc("catalog_revision_by_number", [version]);
+    const rows = await this.query(
+      "SELECT id, revision_no, label, status, created_at, source_document " +
+        "FROM bursar.catalog_history WHERE revision_no = $1::bigint",
+      [version],
+    );
     const row = optionalRecordRow(rows, "CatalogRepository.getCatalogRevision");
-    if (row === null || Object.values(row).every((value) => value === null)) return null;
-    return this.parseRevision(row, "CatalogRepository.getCatalogRevision");
+    return row === null ? null : this.parseRevision(row, "CatalogRepository.getCatalogRevision");
   }
 
   async activateCatalogRevision(version: number, rollout: JsonObject): Promise<CatalogRevisionRow> {

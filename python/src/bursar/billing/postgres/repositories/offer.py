@@ -16,6 +16,7 @@ class _CatalogOfferRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
+    plan_id: UUID
     catalog_revision_id: UUID
     offer_key: str = Field(min_length=1)
     plan_key: str = Field(min_length=1)
@@ -35,17 +36,6 @@ class _CatalogOfferRow(BaseModel):
         if any(value is None for value in fields) != all(value is None for value in fields):
             raise ValueError("cycle grant fields must either all be set or all be null")
         return self
-
-
-class _OfferContextRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    offer_key: str = Field(min_length=1)
-    plan_id: UUID
-    plan_key: str = Field(min_length=1)
-    billing_unit: Literal["day", "week", "month", "year"]
-    billing_count: int = Field(gt=0)
-    cycle_grant_amount: Decimal | None = None
 
 
 def _validate_row[T: BaseModel](model: type[T], value: object, context: str) -> T:
@@ -108,54 +98,12 @@ class BillingOfferRepository:
         raw_offer = unwrap_jsonb(rows)
         if raw_offer is None:
             return None
-        offer = _validate_row(
-            _CatalogOfferRow,
-            {
-                "id": raw_offer.get("id"),
-                "catalog_revision_id": raw_offer.get("catalog_revision_id"),
-                "offer_key": raw_offer.get("offer_key"),
-                "plan_key": raw_offer.get("plan_key"),
-                "billing_unit": raw_offer.get("billing_unit"),
-                "billing_count": raw_offer.get("billing_count"),
-                "cycle_grant_amount": raw_offer.get("cycle_grant_amount"),
-                "cycle_grant_bucket_key": raw_offer.get("cycle_grant_bucket_key"),
-                "cycle_grant_renewal": raw_offer.get("cycle_grant_renewal"),
-            },
-            context,
-        )
-
-        context_rows = self._execute(
-            "SELECT * FROM bursar.get_catalog_offer_context(%s::uuid, %s::uuid)",
-            [offer.id, offer.catalog_revision_id],
-        )
-        if len(context_rows) != 1:
-            raise StoreError(
-                f"{context}: catalog plan context is missing",
-                details={
-                    "offer_id": str(offer.id),
-                    "catalog_revision_id": str(offer.catalog_revision_id),
-                },
-            )
-        offer_context = _validate_row(_OfferContextRow, context_rows[0], f"{context}.context")
-        if (
-            offer_context.offer_key != offer.offer_key
-            or offer_context.plan_key != offer.plan_key
-            or offer_context.billing_unit != offer.billing_unit
-            or offer_context.billing_count != offer.billing_count
-        ):
-            raise StoreError(
-                f"{context}: catalog plan context does not match the resolved offer",
-                details={
-                    "offer_id": str(offer.id),
-                    "catalog_revision_id": str(offer.catalog_revision_id),
-                },
-            )
-
+        offer = _validate_row(_CatalogOfferRow, raw_offer, context)
         return _validate_row(
             BillingOfferRow,
             {
                 "id": offer.id,
-                "plan_id": offer_context.plan_id,
+                "plan_id": offer.plan_id,
                 "offer_key": offer.offer_key,
                 "plan": offer.plan_key,
                 "interval": offer.billing_unit,

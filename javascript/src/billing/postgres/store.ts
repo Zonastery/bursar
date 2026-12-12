@@ -1,7 +1,7 @@
 import { PricingDecimal } from "../../pricing-decimal.js";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
-import type { JsonObject, PostgresValue } from "../../shared/json.js";
+import type { JsonObject, PostgresRow, PostgresValue } from "../../shared/json.js";
 import type {
   BillingAutoRechargeAttempt,
   BillingAutoRechargeProfile,
@@ -20,7 +20,7 @@ import type {
   BillingTopupResult,
   ListBillingInvoicesOptions,
 } from "../types/index.js";
-import { BillingStore } from "../billing-store.js";
+import { BillingStore, type BillingRefundAction } from "../billing-store.js";
 import type {
   AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
@@ -67,7 +67,6 @@ import {
 } from "./repositories/subscription.js";
 import { BillingEventRepository } from "./repositories/event.js";
 import { BillingPaymentRepository } from "./repositories/payment.js";
-import { BillingRefundRepository } from "./repositories/refund.js";
 import { BillingInvoiceRepository } from "./repositories/invoice.js";
 import { BillingDisputeRepository } from "./repositories/dispute.js";
 import { BillingPreferencesRepository } from "./repositories/preferences.js";
@@ -78,6 +77,13 @@ const PgSafeMinorUnitsSchema = z
   .union([z.string().regex(/^\d+$/), z.number().int().nonnegative().safe()])
   .transform(Number)
   .refine(Number.isSafeInteger, "minor-unit amount exceeds JavaScript's safe integer range");
+
+const BillingRefundActionSchema = z.enum([
+  "refund_recorded",
+  "refund_clawback",
+  "refund_grant_not_found",
+  "refund_payment_not_found",
+]);
 
 const BillingCreditPostingRowSchema = z
   .object({
@@ -173,7 +179,6 @@ export class PostgresBillingStore extends BillingStore {
   private readonly billingSubscription: BillingSubscriptionRepository;
   private readonly billingEvent: BillingEventRepository;
   private readonly billingPayment: BillingPaymentRepository;
-  private readonly billingRefund: BillingRefundRepository;
   private readonly billingInvoice: BillingInvoiceRepository;
   private readonly billingDispute: BillingDisputeRepository;
   private readonly billingPreferences: BillingPreferencesRepository;
@@ -218,7 +223,6 @@ export class PostgresBillingStore extends BillingStore {
     this.billingSubscription = new BillingSubscriptionRepository(this.queryFn);
     this.billingEvent = new BillingEventRepository(this.queryFn);
     this.billingPayment = new BillingPaymentRepository(this.queryFn);
-    this.billingRefund = new BillingRefundRepository(this.queryFn);
     this.billingInvoice = new BillingInvoiceRepository(this.queryFn);
     this.billingDispute = new BillingDisputeRepository(this.queryFn);
     this.billingPreferences = new BillingPreferencesRepository(this.queryFn);
@@ -272,9 +276,9 @@ export class PostgresBillingStore extends BillingStore {
       throw new TypeError("requestDigest must be a 32-byte hex string");
     }
     const rows = await this.queryFn(
-      `SELECT bursar.create_checkout_intent(
-         $1::uuid, $2, $3, $4, $5, decode($6, 'hex'), $7::timestamptz, NULL, NULL, $8, $9::uuid, $10::uuid, $11
-       ) AS id`,
+      `SELECT * FROM bursar.create_checkout_intent(
+         $1::uuid, $2, $3, $4, $5, decode($6, 'hex'), $7::timestamptz, $8, $9::uuid, $10::uuid, $11
+       )`,
       [
         input.subjectId,
         input.provider,
@@ -289,20 +293,9 @@ export class PostgresBillingStore extends BillingStore {
         input.providerCustomerId ?? null,
       ],
     );
-    const id = requireResultField(
-      rows,
-      "id",
-      postgresUuid,
-      "PostgresBillingStore.createOrGetCheckoutIntent",
+    return this.parseCheckoutIntent(
+      requireRecordRow(rows, "PostgresBillingStore.createOrGetCheckoutIntent"),
     );
-    const intent = await this.getCheckoutIntent(id, input.subjectId);
-    if (!intent) {
-      throw new StoreError("checkout intent could not be read after creation", {
-        indeterminate: true,
-        details: { checkoutIntentId: id },
-      });
-    }
-    return intent;
   }
 
   async updateCheckoutIntent(id: string, update: CheckoutIntentUpdate): Promise<void> {
@@ -329,41 +322,32 @@ export class PostgresBillingStore extends BillingStore {
   override async findCheckoutIntent(
     subjectId: string,
     operationKey: string,
-    provider?: string,
+    _provider?: string,
   ): Promise<{ intent: CheckoutIntent; catalog: JsonObject } | null> {
-    const rows = await this.queryFn("SELECT * FROM bursar.find_checkout_intent($1::uuid, $2, $3)", [
-      subjectId,
-      operationKey,
-      provider ?? null,
-    ]);
-    if (rows.length === 0) return null;
-    if (rows.length !== 1)
-      throw new StoreError("checkout operation key matches multiple providers");
-    const row = rows[0]!;
-    const id = safeParse(postgresUuid, row.intent_id, "findCheckoutIntent.id");
+    const rows = await this.queryFn(
+      "SELECT (result.intent).*, result.source_document FROM bursar.get_checkout_intent(NULL, $1::uuid, $2) AS result",
+      [subjectId, operationKey],
+    );
+    const row = optionalRecordRow(rows, "PostgresBillingStore.findCheckoutIntent");
+    if (row === null) return null;
     const catalog = safeParse(
       z.record(z.string(), z.json()),
       row.source_document,
       "findCheckoutIntent.catalog",
     );
-    const intent = await this.getCheckoutIntent(id, subjectId);
-    if (!intent) throw new StoreError("checkout intent disappeared");
-    return { intent, catalog };
+    return { intent: this.parseCheckoutIntent(row), catalog };
   }
 
   async getCheckoutIntent(id: string, subjectId: string): Promise<CheckoutIntent | null> {
     const rows = await this.queryFn(
-      `SELECT * FROM bursar.get_checkout_intent($1::uuid, $2::uuid)`,
+      "SELECT (result.intent).* FROM bursar.get_checkout_intent($1::uuid, $2::uuid) AS result",
       [id, subjectId],
     );
-    if (rows.length === 0) return null;
-    if (rows.length !== 1) {
-      throw new StoreError("getCheckoutIntent: expected at most one row", {
-        details: { rowCount: rows.length, checkoutIntentId: id },
-      });
-    }
-    const row = rows[0];
-    if (!row) throw new StoreError("getCheckoutIntent: expected one row");
+    const row = optionalRecordRow(rows, "PostgresBillingStore.getCheckoutIntent");
+    return row === null ? null : this.parseCheckoutIntent(row);
+  }
+
+  private parseCheckoutIntent(row: PostgresRow): CheckoutIntent {
     return this.rowToCheckoutIntent(
       safeParse(
         CheckoutIntentRowSchema,
@@ -703,9 +687,9 @@ export class PostgresBillingStore extends BillingStore {
     return this.billingPayment.upsert(options);
   }
 
-  async createBillingCreditGrant(input: BillingCreditGrantCreate): Promise<string> {
+  async grantBillingCredit(input: BillingCreditGrantCreate): Promise<BillingCreditPostingResult> {
     const rows = await this.queryFn(
-      "SELECT bursar.create_billing_credit_grant($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid) AS id",
+      "SELECT * FROM bursar.grant_billing_credit($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid)",
       [
         input.paymentId ?? null,
         input.subscriptionId ?? null,
@@ -715,62 +699,41 @@ export class PostgresBillingStore extends BillingStore {
         input.billingEventId ?? null,
       ],
     );
-    return requireResultField(
-      rows,
-      "id",
-      postgresUuid,
-      "PostgresBillingStore.createBillingCreditGrant",
-    );
-  }
-
-  async grantBillingCredit(
-    grantId: string,
-    idempotencyKey: string,
-  ): Promise<BillingCreditPostingResult> {
-    const rows = await this.queryFn("SELECT * FROM bursar.grant_billing_credit($1::uuid, $2)", [
-      grantId,
-      idempotencyKey,
-    ]);
     return billingCreditPostingResult(rows, "PostgresBillingStore.grantBillingCredit");
   }
 
-  async getBillingCreditGrantByPayment(paymentId: string): Promise<string | null> {
+  async upsertBillingRefund(input: BillingRefundUpsert): Promise<BillingRefundAction> {
+    if (!input.providerPaymentId) throw new TypeError("refund requires providerPaymentId");
     const rows = await this.queryFn(
-      `SELECT * FROM bursar.get_billing_credit_grant_by_payment($1::uuid)`,
-      [paymentId],
+      `SELECT bursar.upsert_billing_refund(
+         $1, $2, $3, $4, $5, $6, $7::timestamptz, $8::uuid, $9, $10::jsonb
+       ) AS action`,
+      [
+        input.provider,
+        input.providerPaymentId,
+        input.providerRefundId,
+        input.amountMinor,
+        input.status,
+        input.reason ?? null,
+        input.providerUpdatedAt,
+        input.userId,
+        input.currency,
+        JSON.stringify(input.metadata ?? {}),
+      ],
     );
-    const row = optionalRecordRow(rows, "PostgresBillingStore.getBillingCreditGrantByPayment");
-    return row === null
-      ? null
-      : safeParse(postgresUuid, row.id, "PostgresBillingStore.getBillingCreditGrantByPayment.id");
-  }
-
-  async postBillingRefund(
-    refundId: string,
-    grantId: string,
-    amountMinor: number,
-    idempotencyKey: string,
-  ): Promise<BillingCreditPostingResult> {
-    const rows = await this.queryFn(
-      "SELECT * FROM bursar.post_billing_refund($1::uuid, $2::uuid, $3, $4)",
-      [refundId, grantId, amountMinor, idempotencyKey],
+    const action = requireResultField(
+      rows,
+      "action",
+      BillingRefundActionSchema,
+      "PostgresBillingStore.upsertBillingRefund",
     );
-    return billingCreditPostingResult(rows, "PostgresBillingStore.postBillingRefund");
-  }
-
-  async upsertBillingRefund(options: BillingRefundUpsert): Promise<string> {
-    return this.billingRefund.upsert(
-      options.provider,
-      options.providerRefundId,
-      options.providerPaymentId,
-      options.userId,
-      options.amountMinor,
-      options.currency,
-      options.reason ?? null,
-      options.metadata ? JSON.stringify(options.metadata) : null,
-      options.status,
-      options.providerUpdatedAt,
-    );
+    if (action === "refund_payment_not_found") {
+      throw new StoreError("refund payment not found", {
+        retryable: true,
+        details: { provider: input.provider, providerPaymentId: input.providerPaymentId },
+      });
+    }
+    return action;
   }
 
   async upsertBillingInvoice(options: BillingInvoiceUpsert): Promise<void> {

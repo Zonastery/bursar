@@ -70,7 +70,6 @@ func main() {
 		TenantSlug:          os.Getenv("BURSAR_TENANT_SLUG"),
 		ProviderEnvironment: bursar.ProviderEnvironmentTest,
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		OperatorDatabaseURL: os.Getenv("BURSAR_OPERATOR_DATABASE_URL"),
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -94,13 +93,13 @@ ClickHouse/S3 projections, and the outbox worker. Its `Start`, `Health`,
 database I/O. Use `CheckDependencies` when a probe should actively verify
 PostgreSQL, the loaded catalog revision, bounded outbox status, dead letters,
 and configured component health.
-The operator connection is deliberately unscoped and separate from the
-tenant-bound primary connection.
-For a tenant-only runtime, omit both `OperatorDatabaseURL` and `OperatorPool`.
-Tenant slug verification and local outbox delivery require an operator
-connection. To use S3 or ClickHouse with external outbox delivery, also set
-`DisableOutbox: true`. Operator maintenance and outbox recovery require an
-operator connection; outbox diagnostics report `unsupported` without one.
+
+The tenant store always uses `bursar_client`. Startup verifies `TenantSlug`
+on the primary connection and on the operator connection when configured.
+Supply a separate `OperatorDatabaseURL` or `OperatorPool` for local outbox
+delivery, operator maintenance or outbox recovery. For S3 or ClickHouse with
+external outbox delivery, set `DisableOutbox: true`. Outbox diagnostics
+report `unsupported` without an operator connection.
 
 The root `bursar.NewBursarRuntime` is the lightweight alternative. It accepts
 an already constructed `*bursar.Bursar` plus optional `RuntimeComponent`

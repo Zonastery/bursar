@@ -187,23 +187,24 @@ def _seed_usage_row(pg_database_url: str, *, clickhouse: bool = False, record_on
             """
         )
         _account_id, subject_id = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
-        query = """
+        cursor.execute(
+            """
             SELECT charge_id, error_code
-            FROM bursar.charge_usage(
+            FROM bursar.post_usage(
                 %s::uuid,
                 'completion',
                 0,
                 'storage-repo-usage-1',
+                %s,
                 p_model => 'small-model',
                 p_region => 'in',
                 p_measures => '{"input_tokens":12}'::jsonb,
                 p_dimensions => '{"tenant_tier":"starter"}'::jsonb,
                 p_metadata => '{"trace_id":"trace-1"}'::jsonb
             )
-            """
-        if record_only:
-            query = query.replace("bursar.charge_usage(", "bursar.record_usage(")
-        cursor.execute(query, (subject_id,))
+            """,
+            (subject_id, "record_only" if record_only else "billable"),
+        )
         charge_id, error_code = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
         assert error_code is None
         return str(charge_id), str(subject_id)
@@ -229,10 +230,11 @@ def _seed_storage_rows(pg_database_url: str, *, clickhouse: bool = False) -> tup
         _claim_status, billing_event_id, billing_claim_token = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
         cursor.execute(
             """
-            SELECT bursar.complete_billing_event(
+            SELECT bursar.finish_billing_event(
                 'stripe',
                 'evt-storage-repo-1',
-                %s::uuid
+                %s::uuid,
+                'completed'
             )
             """,
             (billing_claim_token,),
@@ -792,7 +794,6 @@ def test_operator_maintenance_runs_storage_and_partition_reconciliation(
     mismatched = create_bursar_runtime(
         BursarRuntimeOptions(
             postgres=pg_database_url,
-            operator_postgres=_operator_database_url(pg_database_url),
             tenant_id=UUID(TEST_TENANT_ID),
             tenant_slug="other-tenant",
             provider_environment="test",

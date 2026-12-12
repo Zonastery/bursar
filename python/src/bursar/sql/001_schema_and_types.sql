@@ -1,7 +1,7 @@
 -- Migration: 001_schema_and_types.sql
 -- Purpose: Establish Bursar's isolated schemas, extension prerequisites, shared
 --   validation helpers, tenant context, and provider-environment contract.
--- Depends on: PostgreSQL with pgcrypto, pg_jsonschema, and pg_partman 5.x available.
+-- Depends on: PostgreSQL 16+ with pg_jsonschema and pg_partman 5.x available.
 -- Security: Keeps dependencies schema-qualified and tenant/provider context fail-closed.
 
 -- Contents
@@ -39,40 +39,20 @@ BEGIN
 END
 $$;
 
-CREATE TABLE bursar.schema_migrations (
-    version text PRIMARY KEY,
-    checksum text NOT NULL,
-    applied_at timestamptz NOT NULL DEFAULT now()
-);
-
 CREATE SCHEMA IF NOT EXISTS extensions;
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 CREATE EXTENSION IF NOT EXISTS pg_jsonschema WITH SCHEMA extensions;
 
--- Fail installation if pre-existing extensions live elsewhere: all later
--- function bodies deliberately use stable, schema-qualified dependency names.
+-- Pre-installed extensions must match the schema-qualified calls below.
 DO $$
-DECLARE
-    v_extension text;
-    v_schema text;
 BEGIN
-    FOREACH v_extension IN ARRAY ARRAY['pgcrypto', 'pg_jsonschema'] LOOP
-        SELECT namespace_info.nspname
-        INTO v_schema
-        FROM pg_extension AS extension_info
-        JOIN pg_namespace AS namespace_info
-          ON namespace_info.oid = extension_info.extnamespace
-        WHERE extension_info.extname = v_extension;
-
-        IF v_schema IS DISTINCT FROM 'extensions' THEN
-            RAISE EXCEPTION
-                'Bursar requires % in schema extensions, not %',
-                v_extension,
-                COALESCE(v_schema, '<missing>')
-                USING ERRCODE = '3F000';
-        END IF;
-    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_extension
+        WHERE extname = 'pg_jsonschema' AND extnamespace = 'extensions'::regnamespace
+    ) THEN
+        RAISE EXCEPTION 'Bursar requires pg_jsonschema in schema extensions'
+            USING ERRCODE = '3F000';
+    END IF;
 END
 $$;
 
@@ -121,11 +101,11 @@ $$;
 -- Preserve its ambient ACLs; Bursar does not grant its runtime roles USAGE on
 -- this schema and reaches it only through locked-search_path operator wrappers.
 
-SET client_encoding = 'UTF8';
+SET LOCAL client_encoding = 'UTF8';
 
-SET standard_conforming_strings = on;
+SET LOCAL standard_conforming_strings = on;
 
-SET client_min_messages = warning;
+SET LOCAL client_min_messages = warning;
 
 -- Durable schema catalog documentation is attached with the rest of the
 -- baseline's public object descriptions in 027_documentation.sql.
@@ -144,46 +124,26 @@ DECLARE
     v_unix_ms bigint := floor(
         extract(epoch FROM clock_timestamp()) * 1000
     );
-    v_bytes bytea := extensions.gen_random_bytes(16);
+    -- Both send functions use network byte order. Keep the low 48 bits of
+    -- Unix milliseconds and the last 80 bits of a random UUID. UUIDv4 already
+    -- has the required variant, so only its version nibble needs replacing.
+    v_bytes bytea := substr(int8send(v_unix_ms), 3) || substr(uuid_send(gen_random_uuid()), 7);
 BEGIN
-    -- RFC 9562 UUIDv7: 48-bit Unix millisecond timestamp, version 7,
-    -- RFC 4122 variant, and 74 random bits. Values remain ordinary UUIDs
-    -- while newly inserted B-tree keys have time locality.
-    v_bytes := set_byte(v_bytes, 0, ((v_unix_ms >> 40) & 255)::integer);
-    v_bytes := set_byte(v_bytes, 1, ((v_unix_ms >> 32) & 255)::integer);
-    v_bytes := set_byte(v_bytes, 2, ((v_unix_ms >> 24) & 255)::integer);
-    v_bytes := set_byte(v_bytes, 3, ((v_unix_ms >> 16) & 255)::integer);
-    v_bytes := set_byte(v_bytes, 4, ((v_unix_ms >> 8) & 255)::integer);
-    v_bytes := set_byte(v_bytes, 5, (v_unix_ms & 255)::integer);
-    v_bytes := set_byte(
-        v_bytes,
-        6,
-        (get_byte(v_bytes, 6) & 15) | 112
-    );
-    v_bytes := set_byte(
-        v_bytes,
-        8,
-        (get_byte(v_bytes, 8) & 63) | 128
-    );
-
+    v_bytes := set_byte(v_bytes, 6, (get_byte(v_bytes, 6) & 15) | 112);
     RETURN encode(v_bytes, 'hex')::uuid;
 END
 $$;
+
+-- SQL expression bodies bind names at creation and let the planner inline
+-- scalar checks without a per-call search path change.
 
 -- Centralize the rejection of PostgreSQL's non-finite numeric sentinels before
 -- exact values enter balances, quantities, prices, or policy limits.
 CREATE FUNCTION bursar.is_finite_numeric(
     p_value numeric
 )
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_value NOT IN ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
-$$;
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_value NOT IN ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric);
 
 -- Accept exactly the values representable by Bursar's canonical credit type,
 -- numeric(20, 6), without relying on an assignment cast that could round or
@@ -191,16 +151,10 @@ $$;
 CREATE FUNCTION bursar.is_credit_numeric(
     p_value numeric
 )
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT bursar.is_finite_numeric(p_value)
-       AND p_value = round(p_value, 6)
-       AND abs(p_value) < 100000000000000::numeric
-$$;
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN bursar.is_finite_numeric(p_value)
+AND p_value = pg_catalog.round(p_value, 6)
+AND pg_catalog.abs(p_value) < 100000000000000::numeric;
 
 -- Store exact credits without a numeric typmod: numeric(20,6) silently rounds
 -- before a column CHECK can inspect the submitted value. This domain rejects
@@ -220,62 +174,23 @@ CHECK (VALUE IS NULL OR (
 CREATE FUNCTION bursar.is_nonnegative_safe_integer(
     p_value bigint
 )
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_value BETWEEN 0 AND 9007199254740991
-$$;
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_value BETWEEN 0 AND 9007199254740991;
 
 -- Require a non-zero minor-unit value while preserving the shared safe-integer
 -- boundary used by every SDK and JSON transport.
 CREATE FUNCTION bursar.is_positive_safe_integer(
     p_value bigint
 )
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_value BETWEEN 1 AND 9007199254740991
-$$;
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_value BETWEEN 1 AND 9007199254740991;
 
--- PostgreSQL accepts +/-infinity for temporal types. Bursar uses NULL for an
--- open end, so every persisted business timestamp/date must instead be finite.
-CREATE FUNCTION bursar.is_finite_timestamptz(
-    p_value timestamptz
-)
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL AND pg_catalog.isfinite(p_value)
-$$;
-
--- Apply the same finite-only contract to calendar dates used by rollups.
-CREATE FUNCTION bursar.is_finite_date(
-    p_value date
-)
-RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL AND pg_catalog.isfinite(p_value)
-$$;
-
--- The runner-owned ledger is part of the persisted schema contract too.
-ALTER TABLE bursar.schema_migrations
-ADD CONSTRAINT schema_migrations_applied_at_finite_check
-CHECK (bursar.is_finite_timestamptz(applied_at));
+CREATE TABLE bursar.schema_migrations (
+    version text PRIMARY KEY,
+    checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    applied_at timestamptz NOT NULL DEFAULT now()
+    CHECK (pg_catalog.isfinite(applied_at))
+);
 
 -- Quota thresholds are stored in the order they are crossed; enforcing their
 -- canonical increasing form removes duplicate notifications and sort drift.
@@ -314,14 +229,8 @@ $$;
 -- independent of representational trailing zeroes.
 CREATE FUNCTION bursar.digest_numeric_text(
     p_value numeric
-) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path TO '' AS $$
-    SELECT CASE
-        WHEN p_value IS NULL THEN NULL
-        WHEN p_value = trunc(p_value) THEN trunc(p_value)::text
-        ELSE rtrim(rtrim(p_value::text,'0'),'.')
-    END
-$$;
+) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN pg_catalog.trim_scale(p_value)::text;
 
 -- 3. Generated catalog contract and validation
 
@@ -486,6 +395,42 @@ AS $$
     END::json
 $$;
 
+-- The usual UTC policy needs no scan of the server's time zone catalog.
+CREATE FUNCTION bursar.is_valid_timezone(p_name text)
+RETURNS boolean
+LANGUAGE sql STABLE STRICT SET search_path TO '' AS $$
+    SELECT p_name = 'UTC' OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = p_name
+    )
+$$;
+
+-- The generated shape checks the expiry variant. Validate the values that
+-- require PostgreSQL's timestamp parser, interval bounds or time zone catalog.
+CREATE FUNCTION bursar.valid_expiry_parameters(p_policy jsonb)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+STRICT
+SET search_path TO ''
+AS $$
+DECLARE
+    v_period jsonb;
+BEGIN
+    CASE p_policy->>'type'
+        WHEN 'fixed_at' THEN
+            RETURN pg_catalog.isfinite((p_policy->>'at')::timestamptz) IS TRUE;
+        WHEN 'end_of_window' THEN v_period := p_policy->'window';
+        WHEN 'after_grant' THEN v_period := p_policy;
+        ELSE RETURN true;
+    END CASE;
+    RETURN COALESCE(v_period #>> '{interval,count}', v_period->>'count', '1')::integer > 0
+       AND bursar.is_valid_timezone(COALESCE(v_period->>'timezone', 'UTC'));
+EXCEPTION
+    WHEN invalid_datetime_format OR datetime_field_overflow OR numeric_value_out_of_range THEN
+        RETURN false;
+END
+$$;
+
 -- 4. Bounded-value and backend helpers
 
 -- Bound opaque JSON metadata at the database boundary to protect rows and
@@ -493,57 +438,28 @@ $$;
 CREATE FUNCTION bursar.is_bounded_json_object(
     p_value jsonb,
     p_max_bytes integer
-) RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_max_bytes > 0
-       AND COALESCE(
-           extensions.jsonb_matches_schema(
-               '{"type":"object"}'::json,
-               p_value
-           ),
-           false
-       )
-       AND octet_length(p_value::text) <= p_max_bytes
-$$;
+) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_max_bytes > 0
+AND pg_catalog.jsonb_typeof(p_value) = 'object'
+AND pg_catalog.octet_length(p_value::text) <= p_max_bytes;
 
 -- Apply a reusable character ceiling to externally supplied identifiers and
 -- labels while allowing callers to decide whether empty text is meaningful.
 CREATE FUNCTION bursar.is_bounded_text(
     p_value text,
     p_max_characters integer
-) RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_max_characters > 0
-       AND length(p_value) <= p_max_characters
-$$;
+) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_max_characters > 0 AND pg_catalog.length(p_value) <= p_max_characters;
 
 -- Require canonical, trimmed identifiers so uniqueness and provider matching
 -- cannot diverge through invisible leading or trailing whitespace.
 CREATE FUNCTION bursar.is_nonempty_bounded_text(
     p_value text,
-    p_max_characters integer
-) RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT p_value IS NOT NULL
-       AND p_max_characters IS NOT NULL
-       AND p_max_characters > 0
-       AND p_value = btrim(p_value)
-       AND length(p_value) BETWEEN 1 AND p_max_characters
-$$;
+    p_max_characters integer DEFAULT 255
+) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE
+RETURN p_value IS NOT NULL AND p_max_characters IS NOT NULL
+AND p_value = pg_catalog.btrim(p_value)
+AND pg_catalog.length(p_value) BETWEEN 1 AND p_max_characters;
 
 -- Validate compact one-dimensional identifier sets before a table-specific
 -- trigger resolves their relational targets. Empty arrays are allowed because
@@ -639,33 +555,6 @@ EXCEPTION
 END
 $$;
 
--- Use one default identifier bound where no domain-specific maximum is needed.
-CREATE FUNCTION bursar.is_nonempty_text(
-    p_value text
-) RETURNS boolean
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $$
-    SELECT bursar.is_nonempty_bounded_text(p_value, 255)
-$$;
-
--- Resolve the configured usage store from a closed set and default safely to
--- PostgreSQL when no transaction/session override exists.
-CREATE FUNCTION bursar.current_usage_backend()
-RETURNS text
-LANGUAGE plpgsql
-VOLATILE
-SET search_path TO ''
-AS $$
-BEGIN
-    RETURN bursar.check_usage_backend(
-        COALESCE(NULLIF(current_setting('bursar.usage_backend', true), ''), 'postgres')
-    );
-END
-$$;
-
 -- Resolve whether billing payload bodies remain in PostgreSQL or S3 while
 -- keeping relational billing facts independent of that storage choice.
 CREATE FUNCTION bursar.current_billing_payload_backend()
@@ -700,48 +589,39 @@ CREATE TABLE bursar.tenants (
     CHECK (usage_backend IN ('postgres', 'clickhouse')),
     usage_cutover_target text CHECK (usage_cutover_target IN ('postgres', 'clickhouse')),
     usage_cutover_cutoff timestamptz CHECK (
-        usage_cutover_cutoff IS NULL OR bursar.is_finite_timestamptz(usage_cutover_cutoff)
+        pg_catalog.isfinite(usage_cutover_cutoff)
     ),
     CHECK ((usage_cutover_target IS NULL) = (usage_cutover_cutoff IS NULL)),
     CHECK (usage_cutover_target IS NULL OR usage_cutover_target <> usage_backend),
     status text NOT NULL DEFAULT 'active'
     CHECK (status IN ('active', 'suspended', 'closed')),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     CHECK (
         display_name IS NULL
         OR bursar.is_bounded_text(display_name, 255)
     )
 );
 
-CREATE FUNCTION bursar.reject_tenant_environment_change()
-RETURNS trigger LANGUAGE plpgsql SET search_path TO '' AS $$
-BEGIN
-    IF NEW.provider_environment IS DISTINCT FROM OLD.provider_environment THEN
-        RAISE EXCEPTION 'tenant provider environment is immutable' USING ERRCODE = '23514';
-    END IF;
-    RETURN NEW;
-END
-$$;
-CREATE TRIGGER tenants_provider_environment_immutable
-BEFORE UPDATE OF provider_environment ON bursar.tenants
-FOR EACH ROW EXECUTE FUNCTION bursar.reject_tenant_environment_change();
-
 -- Read transaction-local tenant identity without inventing a fallback; NULL is
 -- useful to policy predicates that must deny access rather than raise.
 CREATE FUNCTION bursar.current_tenant_id()
-RETURNS uuid
-LANGUAGE sql
-STABLE
-SET search_path TO ''
-AS $$
-    SELECT NULLIF(current_setting('bursar.tenant_id', true), '')::uuid
-$$;
+RETURNS uuid LANGUAGE sql STABLE PARALLEL SAFE
+RETURN nullif(pg_catalog.current_setting('bursar.tenant_id', TRUE), '')::uuid;
 
--- Provide a strict tenant accessor for mutation paths where missing context is
--- an authentication failure, not an empty result set.
+-- The tenant runtime's registry policy restricts this view to the bound UUID.
+-- Only the active tenant in the specified provider environment is visible.
+CREATE VIEW bursar.bound_tenant WITH (security_barrier = TRUE) AS
+SELECT
+    id,
+    slug,
+    provider_environment,
+    CASE WHEN usage_cutover_target IS NULL THEN usage_backend END AS available_usage_backend
+FROM bursar.tenants
+WHERE
+    status = 'active'
+    AND provider_environment = current_setting('bursar.provider_environment', TRUE);
+
 CREATE FUNCTION bursar.require_tenant_id()
 RETURNS uuid
 LANGUAGE plpgsql
@@ -755,23 +635,31 @@ BEGIN
         RAISE EXCEPTION 'bursar tenant context is required'
             USING ERRCODE = '28000';
     END IF;
-    PERFORM bursar.current_provider_environment();
+    -- This path runs for every tenant policy and tenant_id default. Check
+    -- status and environment in one indexed lookup through the registry view.
+    IF NOT EXISTS (SELECT 1 FROM bursar.bound_tenant WHERE id = v_tenant) THEN
+        IF COALESCE(current_setting('bursar.provider_environment', TRUE), '') NOT IN ('live', 'test', 'sandbox') THEN
+            RAISE EXCEPTION 'bursar provider environment is required' USING ERRCODE = '22023';
+        END IF;
+        RAISE EXCEPTION 'bursar tenant is inactive or provider environment does not match'
+            USING ERRCODE = 'PZ001';
+    END IF;
     RETURN v_tenant;
 END
 $$;
 
 -- Serialize usage writes with an operator cutover and reject stale routing.
 -- The lock is retained until the caller transaction finishes, including writes.
-CREATE FUNCTION bursar.check_usage_backend(p_expected text)
+CREATE FUNCTION bursar.check_usage_backend(
+    p_expected text DEFAULT coalesce(nullif(pg_catalog.current_setting('bursar.usage_backend', TRUE), ''), 'postgres')
+)
 RETURNS text
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_tenant uuid := bursar.require_tenant_id();
+    v_tenant uuid := bursar.current_tenant_id();
     v_backend text;
-    v_target text;
 BEGIN
     IF p_expected IS NULL OR p_expected NOT IN ('postgres', 'clickhouse') THEN
         RAISE EXCEPTION 'invalid usage backend' USING ERRCODE = '22023';
@@ -779,40 +667,20 @@ BEGIN
     PERFORM pg_advisory_xact_lock_shared(
         hashtextextended('bursar.usage.backend:' || v_tenant::text, 0)
     );
-    SELECT usage_backend, usage_cutover_target
-    INTO v_backend, v_target
-    FROM bursar.tenants WHERE id = v_tenant AND status = 'active';
-    IF v_backend IS NULL OR v_target IS NOT NULL OR v_backend <> p_expected THEN
+    SELECT available_usage_backend INTO v_backend
+    FROM bursar.bound_tenant WHERE id = v_tenant;
+    IF NOT FOUND THEN
+        -- Preserve the context errors without repeating the registry query
+        -- on every successful usage write.
+        PERFORM bursar.require_tenant_id();
+    END IF;
+    IF v_backend IS DISTINCT FROM p_expected THEN
         RAISE EXCEPTION 'usage backend unavailable or mismatched for tenant'
             USING ERRCODE = 'PZ002';
     END IF;
     RETURN v_backend;
 END
 $$;
-REVOKE ALL ON FUNCTION bursar.check_usage_backend(text) FROM PUBLIC;
-
--- Gate tenant work on lifecycle state so suspension or closure disables new
--- accounting activity without rewriting historical ownership.
-CREATE FUNCTION bursar.current_tenant_is_active()
-RETURNS boolean
-LANGUAGE plpgsql
-STABLE
-SET search_path TO ''
-AS $$
-BEGIN
-    PERFORM bursar.current_provider_environment();
-    RETURN EXISTS (
-        SELECT 1
-        FROM bursar.tenants
-        WHERE id = bursar.current_tenant_id()
-          AND status = 'active'
-    );
-END
-$$;
-
-REVOKE ALL ON FUNCTION bursar.current_tenant_id() FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.require_tenant_id() FROM PUBLIC;
-REVOKE ALL ON FUNCTION bursar.current_tenant_is_active() FROM PUBLIC;
 
 -- Require an explicit live/test/sandbox provider namespace to prevent billing
 -- identifiers or events from crossing provider environments.
@@ -823,43 +691,39 @@ STABLE
 SET search_path TO ''
 AS $$
 DECLARE
-    v_environment text := NULLIF(
-        current_setting('bursar.provider_environment', true),
-        ''
-    );
+    v_environment text := NULLIF(current_setting('bursar.provider_environment', TRUE), '');
 BEGIN
-    IF v_environment IS NULL
-       OR v_environment NOT IN ('live', 'test', 'sandbox')
-    THEN
-        RAISE EXCEPTION 'bursar provider environment is required'
-            USING ERRCODE = '22023';
+    IF v_environment IS NULL THEN
+        RAISE EXCEPTION 'bursar provider environment is required' USING ERRCODE = '22023';
     END IF;
-
-    IF bursar.current_tenant_id() IS NULL THEN
-        RAISE EXCEPTION 'bursar tenant context is required' USING ERRCODE = '28000';
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM bursar.tenants
-        WHERE id = bursar.current_tenant_id()
-          AND status = 'active'
-          AND provider_environment = v_environment
-    ) THEN
-        RAISE EXCEPTION 'bursar tenant is inactive or provider environment does not match'
-            USING ERRCODE = 'PZ001';
-    END IF;
+    PERFORM bursar.require_tenant_id();
     RETURN v_environment;
 END
 $$;
 
 -- Bind and validate context before a store makes any tenant-scoped read or write.
 CREATE FUNCTION bursar.bind_tenant_context(p_tenant_id uuid, p_environment text)
-RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+RETURNS uuid LANGUAGE plpgsql SECURITY INVOKER SET search_path TO '' AS $$
 BEGIN
     PERFORM set_config('bursar.tenant_id', COALESCE(p_tenant_id::text, ''), true);
     PERFORM set_config('bursar.provider_environment', COALESCE(p_environment, ''), true);
     RETURN bursar.require_tenant_id();
 END
 $$;
+
+-- Compare only the bound tenant's slug. Operators and signup triggers use a
+-- separate lookup because they have to resolve a slug without a tenant ID.
+CREATE FUNCTION bursar.tenant_slug_matches(p_slug text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path TO '' AS $$
+    SELECT coalesce((
+        SELECT slug = lower(btrim(p_slug))
+        FROM bursar.bound_tenant
+        WHERE id = (SELECT bursar.require_tenant_id())
+    ), FALSE)
+$$;
+
+COMMENT ON FUNCTION bursar.tenant_slug_matches(text) IS
+'Checks the configured slug against the active transaction tenant without resolving other tenants.';
 
 COMMENT ON FUNCTION bursar.bind_tenant_context(uuid, text) IS
 'Binds and validates one active tenant and its immutable provider environment for the transaction.';

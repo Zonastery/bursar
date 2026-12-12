@@ -74,26 +74,20 @@ class BillingTopupRepository:
             return None
 
         context = f"BillingTopupRepository.{operation}"
-        if provider_payment_id and subject_id:
-            rows = self._execute(
-                "SELECT * FROM bursar.resolve_purchase_catalog_topup("
-                "%s::uuid, %s, %s, %s, %s, %s::uuid, %s::uuid, %s::uuid)",
-                [
-                    subject_id,
-                    provider,
-                    provider_payment_id,
-                    lookup_type,
-                    lookup_value,
-                    checkout_intent_id,
-                    recharge_attempt_id,
-                    billing_event_id,
-                ],
-            )
-        else:
-            rows = self._execute(
-                "SELECT * FROM bursar.resolve_catalog_topup(%s, %s, %s)",
-                [provider, lookup_type, lookup_value],
-            )
+        purchase = bool(provider_payment_id and subject_id)
+        rows = self._execute(
+            "SELECT * FROM bursar.resolve_catalog_topup(%s, %s, %s, %s::uuid, %s, %s::uuid, %s::uuid, %s::uuid)",
+            [
+                provider,
+                lookup_type,
+                lookup_value,
+                subject_id if purchase else None,
+                provider_payment_id if purchase else None,
+                checkout_intent_id if purchase else None,
+                recharge_attempt_id if purchase else None,
+                billing_event_id if purchase else None,
+            ],
+        )
         if len(rows) > 1:
             raise StoreError(
                 f"{context}: expected at most one top-up",

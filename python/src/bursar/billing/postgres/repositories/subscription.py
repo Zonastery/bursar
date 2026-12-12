@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import Any, cast
-from uuid import UUID
 
 from bursar.billing.postgres.repositories.schemas import (
     CatalogOfferContextRow,
@@ -31,7 +30,7 @@ def _subscription_with_offer(source: str) -> str:
     return (
         "SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, "  # noqa: S608
         "offer.billing_count, offer.cycle_grant_amount FROM " + source + " s "
-        "LEFT JOIN LATERAL bursar.get_catalog_offer_context(s.offer_id, s.catalog_revision_id) offer ON true"
+        "LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)"
     )
 
 
@@ -40,56 +39,19 @@ class BillingSubscriptionRepository:
         self._execute = execute
 
     def upsert(self, state: BillingSubscriptionState) -> None:
-        provider = state.provider
-        provider_subscription_id = state.provider_subscription_id
-        user_id = state.user_id
-        provider_customer_id = state.provider_customer_id
-        offer_id = state.offer_id
-
-        existing = self._execute(
-            "SELECT * FROM bursar.get_billing_subscription_by_provider(%s,%s)",
-            [provider, provider_subscription_id],
-        )
-        existing_row = optional_mapping_row(existing, "BillingSubscriptionRepository.upsert.existing")
-        existing_subscription = (
-            self._persisted(existing_row, "BillingSubscriptionRepository.upsert.existing")
-            if existing_row is not None
-            else None
-        )
-        if provider_customer_id is None and existing_subscription is not None:
-            provider_customer_id = existing_subscription.provider_customer_id
-        if offer_id is None and existing_subscription is not None:
-            offer_id = str(existing_subscription.offer_id)
-
-        offer_key = state.offer_key
-        if offer_id is None and offer_key is not None:
-            offer_rows = self._execute(
-                "SELECT * FROM bursar.resolve_active_catalog_offer(%s)",
-                [offer_key],
-            )
-            offer_row = optional_mapping_row(offer_rows, "BillingSubscriptionRepository.upsert.offer")
-            if offer_row is not None:
-                try:
-                    offer_id = str(UUID(str(offer_row.get("id"))))
-                except (AttributeError, TypeError, ValueError) as error:
-                    raise StoreError(
-                        "BillingSubscriptionRepository.upsert.offer: malformed offer identifier",
-                        cause=error,
-                    ) from error
-
-        if not user_id or not offer_id:
-            raise ValueError("subscription.upsert: subject, provider, subscription, and offer are required")
+        if not state.user_id or not state.provider or not state.provider_subscription_id:
+            raise ValueError("subscription.upsert: subject, provider and subscription are required")
 
         rows = self._execute(
             "SELECT bursar.upsert_billing_subscription("
             "%s::uuid,%s,%s,%s,%s::uuid,%s::bursar.billing_subscription_status,"
-            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s::uuid) AS id",
+            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s::uuid,%s) AS id",
             [
-                user_id,
-                provider,
-                provider_subscription_id,
-                provider_customer_id,
-                offer_id,
+                state.user_id,
+                state.provider,
+                state.provider_subscription_id,
+                state.provider_customer_id,
+                state.offer_id,
                 state.status,
                 state.current_period_start,
                 state.current_period_end,
@@ -101,6 +63,7 @@ class BillingSubscriptionRepository:
                 state.provider_updated_at,
                 state.grace_ends_at,
                 state.billing_event_id,
+                state.offer_key,
             ],
         )
         if len(rows) == 1 and isinstance(rows[0], dict) and rows[0].get("id", object()) is None:
@@ -192,7 +155,7 @@ class BillingSubscriptionRepository:
 
     def get(self, provider: str, provider_subscription_id: str) -> SubscriptionRow | None:
         rows = self._execute(
-            _subscription_with_offer("bursar.get_billing_subscription_by_provider(%s,%s)"),
+            _subscription_with_offer("bursar.list_billing_subscriptions(NULL::uuid, %s,%s)"),
             [provider, provider_subscription_id],
         )
         row = optional_mapping_row(rows, "BillingSubscriptionRepository.get")

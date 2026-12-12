@@ -241,7 +241,6 @@ func NewBursarRuntime(ctx context.Context, options Options) (*Runtime, error) {
 	primaryOptions.TenantID = tenantID
 	primaryOptions.ProviderEnvironment = environment
 	primaryOptions.Pool = options.Pool
-	primaryOptions.AccessRole = bursar.PostgresAccessRoleClient
 	primaryOptions.UsageBackend = usageBackend
 	primaryOptions.BillingPayloadBackend = payloadBackend
 	primary, err := bursar.NewPostgresStore(ctx, strings.TrimSpace(options.DatabaseURL), primaryOptions)
@@ -412,8 +411,8 @@ func normalizeOptions(options *Options) (string, string, bursar.ProviderEnvironm
 		return "", "", "", errors.New("primary database URL or pool is required")
 	}
 	if strings.TrimSpace(options.OperatorDatabaseURL) == "" && options.OperatorPool == nil &&
-		(tenantSlug != "" || (!options.DisableOutbox && (options.UsageSink != nil || options.ClickHouse != nil || options.BillingArchive != nil || options.S3 != nil))) {
-		return "", "", "", errors.New("operator database URL or pool is required for tenant slug verification or local outbox delivery")
+		!options.DisableOutbox && (options.UsageSink != nil || options.ClickHouse != nil || options.BillingArchive != nil || options.S3 != nil) {
+		return "", "", "", errors.New("operator database URL or pool is required for local outbox delivery")
 	}
 	if options.Pool != nil && options.OperatorPool != nil && options.Pool == options.OperatorPool {
 		return "", "", "", errors.New("primary and operator PostgreSQL pools must be distinct")
@@ -586,15 +585,6 @@ func (r *Runtime) Start(ctx context.Context, options ...StartOptions) error {
 	if err := r.verifyTenantIdentity(ctx); err != nil {
 		return err
 	}
-	if r.PrimaryStore != nil {
-		backend := "postgres"
-		if r.UsageSink != nil {
-			backend = "clickhouse"
-		}
-		if err := r.PrimaryStore.WithUsageBackend(ctx, backend, func() error { return nil }); err != nil {
-			return err
-		}
-	}
 	loadCatalog := true
 	if startOptions.LoadCatalog != nil {
 		loadCatalog = *startOptions.LoadCatalog
@@ -645,22 +635,28 @@ func (r *Runtime) Start(ctx context.Context, options ...StartOptions) error {
 }
 
 func (r *Runtime) verifyTenantIdentity(ctx context.Context) error {
-	if r.tenantSlug == "" {
+	if r.PrimaryStore == nil {
+		if r.tenantSlug != "" {
+			return errors.New("tenant slug verification requires a primary PostgreSQL store")
+		}
 		return nil
 	}
-	if r.OperatorClient == nil {
-		return errors.New("tenant slug verification requires an operator PostgreSQL client")
+	if r.PrimaryStore.TenantID() != r.tenantID {
+		return errors.New("primary PostgreSQL store tenant ID does not match the runtime")
+	}
+	if err := r.PrimaryStore.VerifyRuntime(ctx, r.tenantSlug); err != nil {
+		return fmt.Errorf("verify primary tenant: %w", err)
+	}
+	// The operator connection may point at a different database.
+	if r.tenantSlug == "" || r.OperatorClient == nil {
+		return nil
 	}
 	rows, err := r.OperatorClient.Query(ctx, "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id", r.tenantSlug)
 	if err != nil {
-		return fmt.Errorf("verify tenant slug: %w", err)
+		return fmt.Errorf("verify operator tenant slug: %w", err)
 	}
-	if len(rows) != 1 {
-		return errors.New("tenant slug resolver returned no tenant")
-	}
-	resolved := strings.TrimSpace(fmt.Sprint(rows[0]["tenant_id"]))
-	if resolved != r.tenantID {
-		return fmt.Errorf("tenant slug %q resolves to a different tenant ID", r.tenantSlug)
+	if len(rows) != 1 || rows[0]["tenant_id"] != r.tenantID {
+		return fmt.Errorf("operator tenant slug %q does not match the configured tenant ID", r.tenantSlug)
 	}
 	return nil
 }

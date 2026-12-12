@@ -56,10 +56,8 @@ BEGIN
        OR p_amount IS NULL
        OR NOT bursar.is_credit_numeric(p_amount)
        OR v_negative_amount
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
            16384
@@ -77,7 +75,7 @@ BEGIN
         RETURN;
     END IF;
 
-    v_digest := extensions.digest(
+    v_digest := pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'subject_id', p_subject_id,
@@ -86,8 +84,7 @@ BEGIN
                 'metadata', COALESCE(p_metadata, '{}'::jsonb)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
     -- Team membership mutations take this lock before touching a membership.
@@ -288,8 +285,7 @@ $$;
 -- 2. Trusted account posting
 
 -- Post exact credit directly to a tenant-visible account under its row lock.
--- This SECURITY DEFINER helper accepts an account identifier and is therefore a
--- trusted internal boundary: it hashes caller input, opens mutation context only
+-- The private helper hashes caller input, opens mutation context only
 -- transaction-locally, and atomically updates ledger, lots, and source allocations.
 CREATE FUNCTION bursar.post_credit_account(
     p_account_id uuid,
@@ -305,7 +301,7 @@ RETURNS TABLE (
     replayed boolean,
     error_code text
 )
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE plpgsql SET search_path TO '' AS $$
 DECLARE v_old bursar.credit_ledger_entries;
  v_balance numeric;
  v_entry uuid;
@@ -322,9 +318,6 @@ DECLARE v_old bursar.credit_ledger_entries;
  v_expiry_policy jsonb;
  v_lot_id uuid;
  v_allocation_id bigint;
- v_source record;
- v_source_remaining numeric;
- v_source_take numeric;
 
 BEGIN
  p_amount := round(p_amount, 6);
@@ -334,10 +327,8 @@ BEGIN
     OR p_amount IS NULL
     OR NOT bursar.is_credit_numeric(p_amount)
     OR p_amount=0
-    OR NOT bursar.is_nonempty_text(p_idempotency_key)
-    OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-    OR NOT bursar.is_nonempty_text(p_operation)
-    OR NOT bursar.is_bounded_text(p_operation, 255)
+    OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+    OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
     OR NOT bursar.is_bounded_json_object(
         COALESCE(p_metadata, '{}'::jsonb),
         16384
@@ -374,7 +365,7 @@ BEGIN
      RETURN;
  END IF;
 
-    v_digest:=extensions.digest(
+    v_digest:=pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'amount', bursar.digest_numeric_text(p_amount),
@@ -383,8 +374,7 @@ BEGIN
                 'metadata', COALESCE(p_metadata, '{}'::jsonb)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
  SELECT * INTO v_old FROM bursar.credit_ledger_entries WHERE account_id=p_account_id AND idempotency_key=p_idempotency_key;
@@ -461,63 +451,7 @@ BEGIN
             VALUES(v_entry,r.id,v_take,'spend')
             RETURNING id INTO v_allocation_id;
 
-            v_source_remaining := v_take;
-
-            FOR v_source IN
-                SELECT
-                    source.id,
-                    source.amount
-                        - COALESCE(allocated.amount, 0)
-                        + COALESCE(restored.amount, 0) AS available
-                FROM bursar.credit_lot_sources AS source
-                LEFT JOIN LATERAL (
-                    SELECT sum(source_allocation.amount) AS amount
-                    FROM bursar.credit_lot_source_allocations
-                        AS source_allocation
-                    WHERE source_allocation.lot_source_id = source.id
-                ) AS allocated ON true
-                LEFT JOIN LATERAL (
-                    SELECT sum(source_restoration.amount) AS amount
-                    FROM bursar.credit_lot_source_restorations
-                        AS source_restoration
-                    JOIN bursar.credit_lot_source_allocations
-                        AS source_allocation
-                      ON source_allocation.id =
-                         source_restoration.source_allocation_id
-                    WHERE source_allocation.lot_source_id = source.id
-                ) AS restored ON true
-                WHERE source.lot_id = r.id
-                  AND source.amount
-                        - COALESCE(allocated.amount, 0)
-                        + COALESCE(restored.amount, 0) > 0
-                ORDER BY source.created_at, source.id
-                FOR UPDATE OF source
-            LOOP
-                v_source_take := LEAST(
-                    v_source_remaining,
-                    v_source.available
-                );
-
-                INSERT INTO bursar.credit_lot_source_allocations(
-                    lot_allocation_id,
-                    lot_source_id,
-                    amount
-                )
-                VALUES (
-                    v_allocation_id,
-                    v_source.id,
-                    v_source_take
-                );
-
-                v_source_remaining :=
-                    v_source_remaining - v_source_take;
-                EXIT WHEN v_source_remaining <= 0;
-            END LOOP;
-
-            IF v_source_remaining > 0 THEN
-                RAISE EXCEPTION 'credit lot source balance mismatch'
-                    USING ERRCODE = '23514';
-            END IF;
+            PERFORM bursar.allocate_lot_sources(r.id, v_allocation_id, v_take);
 
             v_remaining:=v_remaining-v_take;
 
@@ -537,7 +471,7 @@ BEGIN
 
         END IF;
 
-        v_expiry:=bursar.bucket_expiry_at(v_subject,v_revision,v_bucket);
+        v_expiry := bursar.expiry_policy_at(v_subject, v_revision, v_expiry_policy, now(), NULL);
 
         INSERT INTO bursar.credit_lots(
             account_id,source_entry_id,catalog_revision_id,bucket_key,

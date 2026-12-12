@@ -14,25 +14,6 @@
 
 -- 1. Shared projection and outbox support
 
--- Give mutable operational rows a database-authored modification timestamp so
--- worker leases and operator changes share one authoritative clock.
-CREATE FUNCTION bursar.touch_updated_at()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-BEGIN
-    NEW.updated_at := now();
-    RETURN NEW;
-END
-$$;
-
--- Keep tenant lifecycle timestamps current even when status is changed outside
--- the application path that normally supplies updated_at.
-CREATE TRIGGER tenant_updated_at
-BEFORE UPDATE ON bursar.tenants
-FOR EACH ROW EXECUTE FUNCTION bursar.touch_updated_at();
-
 -- Project billable PostgreSQL-backed usage into sharded daily aggregates when
 -- its payload arrives; skip record-only facts and externally stored payloads.
 CREATE FUNCTION bursar.project_usage_charge()
@@ -78,8 +59,7 @@ BEGIN
     ON CONFLICT (usage_day, account_id, operation, model_key, region_key, rollup_shard)
     DO UPDATE SET charged = bursar.usage_daily_rollups.charged + EXCLUDED.charged,
         allowance_covered = bursar.usage_daily_rollups.allowance_covered + EXCLUDED.allowance_covered,
-        charge_count = bursar.usage_daily_rollups.charge_count + 1,
-        updated_at = now();
+        charge_count = bursar.usage_daily_rollups.charge_count + 1;
 
     RETURN NEW;
 END
@@ -180,10 +160,7 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
-    IF bursar.current_billing_payload_backend() = 'postgres'
-       AND NEW.status IN ('completed', 'ignored')
-       AND OLD.status IS DISTINCT FROM NEW.status
-    THEN
+    IF bursar.current_billing_payload_backend() = 'postgres' THEN
         INSERT INTO bursar.event_outbox(
             tenant_id,
             topic,
@@ -218,31 +195,6 @@ $$;
 
 -- 2. Time, billing lifecycle, and mutation guards
 
--- Validate named time zones against PostgreSQL's catalog so calendar windows
--- cannot be stored with an interpretation that workers cannot reproduce.
-CREATE FUNCTION bursar.require_valid_timezone()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_timezone text := to_jsonb(NEW)->>TG_ARGV[0];
-BEGIN
-    IF v_timezone IS NOT NULL
-       AND NOT EXISTS (
-           SELECT 1
-           FROM pg_catalog.pg_timezone_names
-           WHERE name = v_timezone
-       )
-    THEN
-        RAISE EXCEPTION 'invalid timezone: %', v_timezone
-            USING ERRCODE = '22023';
-    END IF;
-
-    RETURN NEW;
-END
-$$;
-
 -- Rearm active personal-account recharge only after an upward balance movement
 -- crosses rearm_above, preserving hysteresis around the charge threshold.
 CREATE FUNCTION bursar.rearm_auto_recharge_profile()
@@ -251,15 +203,13 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
-    IF NEW.account_kind = 'personal' AND NEW.balance > OLD.balance THEN
-        UPDATE bursar.billing_auto_recharge_profiles
-        SET armed = true
-        WHERE tenant_id = NEW.tenant_id
-          AND subject_id = NEW.subject_id
-          AND enabled
-          AND state = 'active'
-          AND NEW.balance >= rearm_above;
-    END IF;
+    UPDATE bursar.billing_auto_recharge_profiles
+    SET armed = true
+    WHERE tenant_id = NEW.tenant_id
+      AND subject_id = NEW.subject_id
+      AND enabled AND NOT armed
+      AND state = 'active'
+      AND NEW.balance >= rearm_above;
 
     RETURN NEW;
 END
@@ -364,19 +314,14 @@ BEGIN
 END
 $$;
 
--- Tenant ownership is part of every business key and must never be rewritten
--- in place; moving a row would invalidate audit history and relationship scope.
-CREATE FUNCTION bursar.reject_tenant_id_change()
+-- Maintain timestamps consumed by SDKs and retention jobs.
+CREATE FUNCTION bursar.touch_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
-    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id THEN
-        RAISE EXCEPTION 'tenant ownership is immutable'
-            USING ERRCODE = '55000';
-    END IF;
-
+    NEW.updated_at := now();
     RETURN NEW;
 END
 $$;
@@ -417,7 +362,7 @@ BEGIN
     SELECT balance
     INTO v_balance
     FROM bursar.credit_accounts
-    WHERE id = NEW.account_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.account_id
     FOR UPDATE;
 
     IF NOT FOUND OR NEW.balance_after <> v_balance + NEW.amount THEN
@@ -429,7 +374,7 @@ BEGIN
         SELECT account_id
         INTO v_reference_account
         FROM bursar.credit_ledger_entries
-        WHERE id = NEW.reference_entry_id;
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.reference_entry_id;
 
         IF v_reference_account IS DISTINCT FROM NEW.account_id THEN
             RAISE EXCEPTION 'ledger reference belongs to another account'
@@ -455,7 +400,7 @@ BEGIN
     SELECT account_id, amount
     INTO v_entry_account, v_entry_amount
     FROM bursar.credit_ledger_entries
-    WHERE id = NEW.source_entry_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.source_entry_id
     FOR UPDATE;
 
     IF NOT FOUND
@@ -488,19 +433,19 @@ BEGIN
     SELECT account_id, amount
     INTO v_entry_account, v_entry_amount
     FROM bursar.credit_ledger_entries
-    WHERE id = NEW.ledger_entry_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.ledger_entry_id
     FOR UPDATE;
 
     SELECT account_id, granted
     INTO v_lot_account, v_lot_granted
     FROM bursar.credit_lots
-    WHERE id = NEW.lot_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_id
     FOR UPDATE;
 
     SELECT COALESCE(sum(amount), 0)
     INTO v_existing_sources
     FROM bursar.credit_lot_sources
-    WHERE lot_id = NEW.lot_id;
+    WHERE tenant_id = NEW.tenant_id AND lot_id = NEW.lot_id;
 
     IF v_entry_account IS NULL
        OR v_entry_account <> v_lot_account
@@ -532,13 +477,13 @@ BEGIN
     SELECT amount, account_id
     INTO v_debit, v_account
     FROM bursar.credit_ledger_entries
-    WHERE id = NEW.debit_entry_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.debit_entry_id
     FOR UPDATE;
 
     SELECT account_id
     INTO v_lot_account
     FROM bursar.credit_lots
-    WHERE id = NEW.lot_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_id
     FOR UPDATE;
 
     IF v_debit IS NULL OR v_debit >= 0 OR v_account <> v_lot_account THEN
@@ -549,7 +494,7 @@ BEGIN
     SELECT COALESCE(sum(amount), 0)
     INTO v_total
     FROM bursar.credit_lot_allocations
-    WHERE debit_entry_id = NEW.debit_entry_id;
+    WHERE tenant_id = NEW.tenant_id AND debit_entry_id = NEW.debit_entry_id;
 
     IF v_total + NEW.amount > -v_debit THEN
         RAISE EXCEPTION 'lot allocations exceed debit'
@@ -578,32 +523,33 @@ BEGIN
     SELECT lot_id, amount
     INTO v_allocation_lot, v_allocation_amount
     FROM bursar.credit_lot_allocations
-    WHERE id = NEW.lot_allocation_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_allocation_id
     FOR UPDATE;
 
     SELECT lot_id, amount
     INTO v_source_lot, v_source_amount
     FROM bursar.credit_lot_sources
-    WHERE id = NEW.lot_source_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_source_id
     FOR UPDATE;
 
     SELECT COALESCE(sum(amount), 0)
     INTO v_allocation_total
     FROM bursar.credit_lot_source_allocations
-    WHERE lot_allocation_id = NEW.lot_allocation_id;
+    WHERE tenant_id = NEW.tenant_id AND lot_allocation_id = NEW.lot_allocation_id;
 
     SELECT
         COALESCE((
             SELECT sum(source_allocation.amount)
             FROM bursar.credit_lot_source_allocations AS source_allocation
-            WHERE source_allocation.lot_source_id = NEW.lot_source_id
+            WHERE source_allocation.tenant_id = NEW.tenant_id AND source_allocation.lot_source_id = NEW.lot_source_id
         ), 0)
         - COALESCE((
             SELECT sum(restored.amount)
             FROM bursar.credit_lot_source_restorations AS restored
             JOIN bursar.credit_lot_source_allocations AS source_allocation
-              ON source_allocation.id = restored.source_allocation_id
-            WHERE source_allocation.lot_source_id = NEW.lot_source_id
+              ON source_allocation.tenant_id = restored.tenant_id
+             AND source_allocation.id = restored.source_allocation_id
+            WHERE source_allocation.tenant_id = NEW.tenant_id AND source_allocation.lot_source_id = NEW.lot_source_id
         ), 0)
     INTO v_source_consumed;
 
@@ -641,14 +587,14 @@ BEGIN
     SELECT account_id, amount, reference_entry_id
     INTO v_refund_account, v_refund_amount, v_reference_entry
     FROM bursar.credit_ledger_entries
-    WHERE id = NEW.refund_entry_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.refund_entry_id
       AND kind = 'refund'
     FOR UPDATE;
 
     SELECT debit_entry_id, lot_id, amount
     INTO v_debit_entry, v_lot, v_allocation_amount
     FROM bursar.credit_lot_allocations
-    WHERE id = NEW.original_allocation_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.original_allocation_id
     FOR UPDATE;
 
     IF v_refund_amount IS NULL
@@ -658,7 +604,7 @@ BEGIN
        OR NOT EXISTS (
            SELECT 1
            FROM bursar.credit_lots
-           WHERE id = NEW.lot_id
+           WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_id
              AND account_id = v_refund_account
        )
     THEN
@@ -669,12 +615,12 @@ BEGIN
     SELECT COALESCE(sum(amount), 0)
     INTO v_restored
     FROM bursar.credit_lot_restorations
-    WHERE original_allocation_id = NEW.original_allocation_id;
+    WHERE tenant_id = NEW.tenant_id AND original_allocation_id = NEW.original_allocation_id;
 
     SELECT COALESCE(sum(amount), 0)
     INTO v_refund_restored
     FROM bursar.credit_lot_restorations
-    WHERE refund_entry_id = NEW.refund_entry_id;
+    WHERE tenant_id = NEW.tenant_id AND refund_entry_id = NEW.refund_entry_id;
 
     IF v_restored + NEW.amount > v_allocation_amount
        OR v_refund_restored + NEW.amount > v_refund_amount
@@ -705,24 +651,24 @@ BEGIN
     SELECT original_allocation_id, amount
     INTO v_original_allocation, v_restoration_amount
     FROM bursar.credit_lot_restorations
-    WHERE id = NEW.lot_restoration_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_restoration_id
     FOR UPDATE;
 
     SELECT lot_allocation_id, amount
     INTO v_source_allocation_id, v_source_allocation_amount
     FROM bursar.credit_lot_source_allocations
-    WHERE id = NEW.source_allocation_id
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.source_allocation_id
     FOR UPDATE;
 
     SELECT COALESCE(sum(amount), 0)
     INTO v_restoration_total
     FROM bursar.credit_lot_source_restorations
-    WHERE lot_restoration_id = NEW.lot_restoration_id;
+    WHERE tenant_id = NEW.tenant_id AND lot_restoration_id = NEW.lot_restoration_id;
 
     SELECT COALESCE(sum(amount), 0)
     INTO v_source_restored
     FROM bursar.credit_lot_source_restorations
-    WHERE source_allocation_id = NEW.source_allocation_id;
+    WHERE tenant_id = NEW.tenant_id AND source_allocation_id = NEW.source_allocation_id;
 
     IF v_original_allocation IS NULL
        OR v_source_allocation_id IS NULL
@@ -751,17 +697,17 @@ DECLARE
     v_quota record;
     v_original bursar.quota_usage_events;
     v_corrected numeric;
-    v_storage bursar.storage_settings;
+    v_max_lateness integer;
 BEGIN
-    SELECT *
-    INTO v_storage
+    SELECT quota_max_lateness_seconds
+    INTO STRICT v_max_lateness
     FROM bursar.storage_settings
     WHERE singleton;
 
     IF NEW.correction_of_event_id IS NULL
        AND (
            NEW.event_at < now()
-               - make_interval(secs => v_storage.quota_max_lateness_seconds)
+               - make_interval(secs => v_max_lateness)
            OR NEW.event_at > now() + interval '5 minutes'
        )
     THEN
@@ -779,9 +725,10 @@ BEGIN
     INTO v_quota
     FROM bursar.catalog_plan_quotas AS quota
     JOIN bursar.catalog_plans AS plan
-      ON plan.catalog_revision_id = quota.catalog_revision_id
+      ON plan.tenant_id = quota.tenant_id
+     AND plan.catalog_revision_id = quota.catalog_revision_id
      AND plan.plan_key = quota.plan_key
-    WHERE quota.id = NEW.catalog_quota_id;
+    WHERE quota.tenant_id = NEW.tenant_id AND quota.id = NEW.catalog_quota_id;
 
     IF v_quota.catalog_revision_id IS NULL
        OR (
@@ -800,14 +747,14 @@ BEGIN
        OR NOT EXISTS (
            SELECT 1
            FROM bursar.credit_accounts AS account
-           WHERE account.id = NEW.account_id
+           WHERE account.tenant_id = NEW.tenant_id AND account.id = NEW.account_id
        )
        OR (
            NEW.usage_charge_id IS NOT NULL
            AND NOT EXISTS (
                SELECT 1
                FROM bursar.credit_usage_charges AS charge
-               WHERE charge.id = NEW.usage_charge_id
+               WHERE charge.tenant_id = NEW.tenant_id AND charge.id = NEW.usage_charge_id
                  AND charge.account_id = NEW.account_id
            )
        )
@@ -820,7 +767,7 @@ BEGIN
         SELECT *
         INTO v_original
         FROM bursar.quota_usage_events
-        WHERE id = NEW.correction_of_event_id
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.correction_of_event_id
         FOR UPDATE;
 
         IF NOT FOUND
@@ -836,7 +783,7 @@ BEGIN
         SELECT COALESCE(sum(-amount), 0)
         INTO v_corrected
         FROM bursar.quota_usage_events
-        WHERE correction_of_event_id = NEW.correction_of_event_id;
+        WHERE tenant_id = NEW.tenant_id AND correction_of_event_id = NEW.correction_of_event_id;
 
         IF v_corrected + (-NEW.amount) > v_original.amount THEN
             RAISE EXCEPTION 'quota correction exceeds original event'
@@ -946,209 +893,126 @@ $$;
 
 -- 5. Catalog immutability and projection validation
 
--- Catalog projection rows are immutable snapshots: new revisions replace them
--- instead of in-place updates that would rewrite historical policy decisions.
-CREATE FUNCTION bursar.reject_catalog_projection_mutation()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-BEGIN
-    RAISE EXCEPTION 'projected catalog rows are immutable'
-        USING ERRCODE = '55000';
-END
-$$;
-
--- Keep projected feature type/default columns identical to source JSON and
--- ensure the default satisfies the definition-derived runtime schema.
-CREATE FUNCTION bursar.validate_catalog_entitlement_feature()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_value_schema json;
-    v_definition_name text := CASE NEW.value_type
-        WHEN 'boolean' THEN 'BooleanFeature'
-        WHEN 'integer' THEN 'IntegerFeature'
-        WHEN 'string' THEN 'StringFeature'
-        WHEN 'enum' THEN 'EnumFeature'
-    END;
-BEGIN
-    IF v_definition_name IS NULL
-       OR NOT bursar.matches_catalog_definitions(
-           NEW.definition,
-           v_definition_name
-       )
-       OR NEW.definition->>'type' IS DISTINCT FROM NEW.value_type
-       OR NEW.definition->'default' IS DISTINCT FROM NEW.default_value
-    THEN
-        RAISE EXCEPTION 'invalid entitlement feature definition'
-            USING ERRCODE = '23514';
-    END IF;
-
-    v_value_schema := bursar.entitlement_value_schema(NEW.definition);
-    IF v_value_schema IS NULL
-       OR NOT extensions.jsonschema_is_valid(v_value_schema)
-    THEN
-        RAISE EXCEPTION 'invalid entitlement value schema'
-            USING ERRCODE = '23514';
-    END IF;
-
-    IF NOT extensions.jsonb_matches_schema(
-        v_value_schema,
-        NEW.default_value
-    ) THEN
-        RAISE EXCEPTION 'invalid entitlement default'
-            USING ERRCODE = '23514';
-    END IF;
-
-    RETURN NEW;
-END
-$$;
-
--- Require every plan feature to be declared in the same revision and validate
--- its concrete value against that feature's derived schema.
+-- The foreign key enforces existence. The immutable feature row already passed
+-- schema validation, so only its plan-specific override remains to be checked.
 CREATE FUNCTION bursar.validate_catalog_plan_feature()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
-DECLARE
-    v_feature bursar.catalog_entitlement_features;
-    v_value_schema json;
 BEGIN
-    SELECT *
-    INTO v_feature
-    FROM bursar.catalog_entitlement_features
-    WHERE catalog_revision_id = NEW.catalog_revision_id
-      AND feature_key = NEW.feature_key;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'plan entitlement feature is not declared'
-            USING ERRCODE = '23503';
-    END IF;
-
-    v_value_schema := bursar.entitlement_value_schema(v_feature.definition);
-    IF v_value_schema IS NULL
-       OR NOT extensions.jsonschema_is_valid(v_value_schema) THEN
-        RAISE EXCEPTION 'invalid entitlement value schema'
-            USING ERRCODE = '23514';
-    END IF;
-
-    IF NOT extensions.jsonb_matches_schema(
-        v_value_schema,
-        NEW.feature_value
+    IF EXISTS (
+        SELECT 1 FROM bursar.catalog_entitlement_features AS feature
+        WHERE feature.tenant_id = NEW.tenant_id
+          AND feature.catalog_revision_id = NEW.catalog_revision_id
+          AND feature.feature_key = NEW.feature_key
+          AND extensions.jsonb_matches_schema(
+              bursar.entitlement_value_schema(feature.definition), NEW.feature_value
+          ) IS NOT TRUE
     ) THEN
-        RAISE EXCEPTION 'invalid plan entitlement value'
-            USING ERRCODE = '23514';
+        RAISE EXCEPTION 'invalid plan entitlement value' USING ERRCODE = '23514';
     END IF;
 
     RETURN NEW;
 END
 $$;
 
--- Resolve every denormalized operation allow-list member to the same catalog
--- revision. The table CHECK separately rejects malformed, duplicate, or
--- noncanonical array members before this relational validation runs.
-CREATE FUNCTION bursar.validate_catalog_plan_allowed_operations()
+-- Operations and rate cards live only in the immutable revision document.
+-- Check each projection batch against its revision, fetching the pricing
+-- document once per revision, even for plans with many quotas.
+CREATE FUNCTION bursar.validate_catalog_pricing_references()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_operation_key text;
+    v_revision record;
+    v_operations jsonb;
+    v_cards jsonb;
+    v_longest_window bigint;
+    v_invalid_duration boolean;
+    v_available_seconds bigint;
 BEGIN
-    SELECT allowed.operation_key
-    INTO v_operation_key
-    FROM unnest(NEW.allowed_operations) AS allowed(operation_key)
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM bursar.catalog_operations AS operation
-        WHERE operation.tenant_id = NEW.tenant_id
-          AND operation.catalog_revision_id = NEW.catalog_revision_id
-          AND operation.operation_key = allowed.operation_key
-    )
-    LIMIT 1;
+    FOR v_revision IN
+        SELECT r.tenant_id, r.id, r.source_document->'pricing' AS pricing
+        FROM (SELECT DISTINCT tenant_id, catalog_revision_id FROM inserted) AS batch
+        JOIN bursar.catalog_revisions AS r
+          ON r.tenant_id = batch.tenant_id AND r.id = batch.catalog_revision_id
+    LOOP
+        v_operations := COALESCE(v_revision.pricing->'operations', '{}'::jsonb);
+        CASE TG_TABLE_NAME
+            WHEN 'catalog_plans' THEN
+                v_cards := COALESCE(v_revision.pricing->'rate_cards', '{}'::jsonb);
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS plan
+                    WHERE plan.tenant_id = v_revision.tenant_id AND plan.catalog_revision_id = v_revision.id
+                      AND plan.rate_card IS NOT NULL AND NOT v_cards ? plan.rate_card
+                ) THEN
+                    RAISE EXCEPTION 'plan references an unknown rate card' USING ERRCODE = '23503';
+                END IF;
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS plan
+                    WHERE plan.tenant_id = v_revision.tenant_id AND plan.catalog_revision_id = v_revision.id
+                      AND NOT v_operations ?& plan.allowed_operations
+                ) THEN
+                    RAISE EXCEPTION 'plan references an unknown allowed operation' USING ERRCODE = '23503';
+                END IF;
+            WHEN 'catalog_plan_quotas' THEN
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS quota
+                    WHERE quota.tenant_id = v_revision.tenant_id AND quota.catalog_revision_id = v_revision.id
+                      AND (v_operations->quota.operation_key->'measures' ? quota.measure_key) IS NOT TRUE
+                ) THEN
+                    RAISE EXCEPTION 'quota references an unknown operation measure' USING ERRCODE = '23503';
+                END IF;
+            WHEN 'catalog_admission_policies' THEN
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS policy
+                    CROSS JOIN LATERAL jsonb_object_keys(policy.definition->'operations') AS op(key)
+                    WHERE policy.tenant_id = v_revision.tenant_id AND policy.catalog_revision_id = v_revision.id
+                      AND NOT v_operations ? op.key
+                ) THEN
+                    RAISE EXCEPTION 'admission policy references an unknown operation' USING ERRCODE = '23503';
+                END IF;
+        END CASE;
+    END LOOP;
 
-    IF FOUND THEN
-        RAISE EXCEPTION
-            'plan references unknown allowed operation: %',
-            v_operation_key
-            USING ERRCODE = '23503';
-    END IF;
+    -- Retention is global. The longest rolling window bounds the whole batch.
+    IF TG_TABLE_NAME = 'catalog_plan_quotas' THEN
+        WITH windows AS MATERIALIZED (
+            SELECT bursar.policy_duration_seconds(window_policy) AS seconds
+            FROM inserted WHERE window_policy->>'type' = 'rolling'
+        )
+        SELECT max(seconds), bool_or(seconds IS NULL)
+        INTO v_longest_window, v_invalid_duration
+        FROM windows;
 
-    RETURN NEW;
-END
-$$;
-
--- Validate operation measures and ensure rolling quota history remains retained
--- through lateness, correction, and safety horizons.
-CREATE FUNCTION bursar.validate_catalog_plan_quota()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_measures jsonb;
-    v_duration_seconds bigint;
-    v_required_seconds bigint;
-    v_storage bursar.storage_settings;
-BEGIN
-    SELECT measures
-    INTO v_measures
-    FROM bursar.catalog_operations
-    WHERE catalog_revision_id = NEW.catalog_revision_id
-      AND operation_key = NEW.operation_key;
-
-    IF NOT FOUND OR NOT (v_measures ? NEW.measure_key) THEN
-        RAISE EXCEPTION 'quota references an unknown operation measure'
-            USING ERRCODE = '23503';
-    END IF;
-
-    v_duration_seconds := bursar.policy_duration_seconds(NEW.window_policy);
-
-    IF v_duration_seconds IS NULL THEN
-        RAISE EXCEPTION 'invalid rolling quota duration'
-            USING ERRCODE = '23514';
-    END IF;
-
-    IF v_duration_seconds > 0 THEN
-        IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
-            RAISE EXCEPTION 'rolling quota publication requires read committed isolation'
-                USING ERRCODE = '0A000';
+        IF v_invalid_duration THEN
+            RAISE EXCEPTION 'invalid rolling quota duration' USING ERRCODE = '23514';
         END IF;
-        -- Serialize validation with retention changes until publication commits.
-        -- The operator takes the exclusive counterpart before inspecting quotas.
-        PERFORM pg_advisory_xact_lock_shared(
-            hashtextextended('bursar.quota.retention', 0)
-        );
-        SELECT *
-        INTO v_storage
-        FROM bursar.storage_settings
-        WHERE singleton;
 
-        v_required_seconds :=
-            v_duration_seconds
-            + v_storage.quota_max_lateness_seconds
-            + v_storage.quota_correction_window_days * 86400::bigint
-            + v_storage.quota_retention_safety_days * 86400::bigint;
+        IF v_longest_window IS NOT NULL THEN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'rolling quota publication requires read committed isolation'
+                    USING ERRCODE = '0A000';
+            END IF;
 
-        IF v_required_seconds
-           > v_storage.quota_event_retention_days * 86400::bigint
-        THEN
-            RAISE EXCEPTION
-                'rolling quota exceeds configured event retention horizon'
-                USING ERRCODE = '23514',
-                      DETAIL = format(
-                          'required=%s seconds configured=%s seconds',
-                          v_required_seconds,
-                          v_storage.quota_event_retention_days * 86400::bigint
-                      );
+            -- Retention changes take the exclusive lock before inspecting quotas.
+            PERFORM pg_advisory_xact_lock_shared(hashtextextended('bursar.quota.retention', 0));
+            SELECT (quota_event_retention_days - quota_correction_window_days - quota_retention_safety_days)
+                   * 86400::bigint - quota_max_lateness_seconds
+            INTO STRICT v_available_seconds
+            FROM bursar.storage_settings
+            WHERE singleton;
+
+            IF v_longest_window > v_available_seconds THEN
+                RAISE EXCEPTION 'rolling quota exceeds configured event retention horizon'
+                    USING ERRCODE = '23514';
+            END IF;
         END IF;
     END IF;
 
-    RETURN NEW;
+    RETURN NULL;
 END
 $$;
 
@@ -1159,21 +1023,13 @@ RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
-DECLARE
-    v_trigger_type text;
 BEGIN
-    SELECT trigger_type
-    INTO v_trigger_type
-    FROM bursar.catalog_grant_programs
-    WHERE id = NEW.grant_program_id
-      AND catalog_revision_id = NEW.catalog_revision_id;
-
-    IF v_trigger_type IS NULL
-       OR (
-           NEW.recipient = 'referrer'
-           AND v_trigger_type <> 'referral_completed'
-       )
-    THEN
+    IF EXISTS (
+        SELECT 1 FROM bursar.catalog_grant_programs
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.grant_program_id
+          AND catalog_revision_id = NEW.catalog_revision_id
+          AND trigger_type <> 'referral_completed'
+    ) THEN
         RAISE EXCEPTION
             'referrer grant awards require referral_completed trigger'
             USING ERRCODE = '23514';
@@ -1183,39 +1039,34 @@ BEGIN
 END
 $$;
 
--- Require every eligible auto-recharge top-up to exist in the same immutable
--- catalog revision; the default key must also be one of that explicit set.
+-- The same quantity bounds and minor-unit cap must work for every eligible
+-- top-up, including catalogs published directly through SQL.
 CREATE FUNCTION bursar.validate_catalog_auto_recharge_policy()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_topup_key text;
+    v_count integer;
+    v_currencies integer;
+    v_quantities_valid boolean;
 BEGIN
-    IF NOT NEW.default_topup_key = ANY(NEW.eligible_topup_keys) THEN
-        RAISE EXCEPTION
-            'default auto-recharge top-up must be eligible'
-            USING ERRCODE = '23514';
+    SELECT count(*), count(DISTINCT currency),
+           bool_and(NEW.quantity_min >= min_quantity AND NEW.quantity_max <= max_quantity)
+    INTO v_count, v_currencies, v_quantities_valid
+    FROM bursar.catalog_topups
+    WHERE tenant_id = NEW.tenant_id
+      AND catalog_revision_id = NEW.catalog_revision_id
+      AND topup_key = ANY(NEW.eligible_topup_keys);
+
+    IF v_count <> cardinality(NEW.eligible_topup_keys) THEN
+        RAISE EXCEPTION 'auto-recharge policy references unknown top-up'
+            USING ERRCODE = '23503';
     END IF;
 
-    SELECT eligible.topup_key
-    INTO v_topup_key
-    FROM unnest(NEW.eligible_topup_keys) AS eligible(topup_key)
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM bursar.catalog_topups AS topup
-        WHERE topup.tenant_id = NEW.tenant_id
-          AND topup.catalog_revision_id = NEW.catalog_revision_id
-          AND topup.topup_key = eligible.topup_key
-    )
-    LIMIT 1;
-
-    IF FOUND THEN
-        RAISE EXCEPTION
-            'auto-recharge policy references unknown top-up: %',
-            v_topup_key
-            USING ERRCODE = '23503';
+    IF v_currencies <> 1 OR NOT v_quantities_valid THEN
+        RAISE EXCEPTION 'incompatible auto-recharge top-up currencies or quantities'
+            USING ERRCODE = '23514';
     END IF;
 
     RETURN NEW;
@@ -1289,9 +1140,18 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.status <> 'draft' THEN
+            RAISE EXCEPTION 'catalog revisions are immutable' USING ERRCODE = '55000';
+        END IF;
+        RETURN OLD;
+    END IF;
+
     IF OLD.status <> 'draft'
        AND (
-           NEW.yaml_schema_version <> OLD.yaml_schema_version
+           NEW.id <> OLD.id
+           OR NEW.revision_no <> OLD.revision_no
+           OR NEW.yaml_schema_version <> OLD.yaml_schema_version
            OR NEW.source_document <> OLD.source_document
            OR NEW.digest <> OLD.digest
            OR NEW.label IS DISTINCT FROM OLD.label
@@ -1304,7 +1164,7 @@ BEGIN
     IF NOT (
         NEW.status = OLD.status
         OR (OLD.status = 'draft' AND NEW.status IN ('published', 'active'))
-        OR (OLD.status = 'published' AND NEW.status IN ('active', 'retired'))
+        OR (OLD.status = 'published' AND NEW.status = 'active')
         OR (OLD.status = 'active' AND NEW.status = 'retired')
         OR (OLD.status = 'retired' AND NEW.status = 'active')
     )
@@ -1315,7 +1175,7 @@ BEGIN
             USING ERRCODE = '55000';
     END IF;
 
-    IF NEW.status = 'active' THEN
+    IF NEW.status = 'active' AND OLD.status <> 'active' THEN
         PERFORM pg_advisory_xact_lock(
             hashtextextended(
                 'bursar.tenant:'
@@ -1325,47 +1185,36 @@ BEGIN
             )
         );
 
+        -- Transaction start can predate the last activation. After locking,
+        -- share one instant between both revisions and their history intervals.
+        NEW.activated_at := clock_timestamp();
+        NEW.published_at := COALESCE(OLD.published_at, NEW.activated_at);
+        NEW.retired_at := NULL;
+
         UPDATE bursar.catalog_revisions
         SET status = 'retired',
-            retired_at = now()
+            retired_at = NEW.activated_at
         WHERE tenant_id = NEW.tenant_id
           AND status = 'active'
           AND id <> NEW.id;
 
-        IF OLD.status <> 'active' THEN
-            NEW.activated_at := now();
-        END IF;
+        INSERT INTO bursar.catalog_activation_history(
+            tenant_id, catalog_revision_id, activated_at, label
+        )
+        VALUES (NEW.tenant_id, NEW.id, NEW.activated_at, NEW.label);
+    ELSIF NEW.status = 'retired' AND OLD.status = 'active' THEN
+        NEW.retired_at := COALESCE(NEW.retired_at, clock_timestamp());
 
-        NEW.published_at := COALESCE(NEW.published_at, now());
-        NEW.retired_at := NULL;
-    END IF;
-
-    IF NEW.status = 'published' THEN
-        NEW.published_at := COALESCE(NEW.published_at, now());
-    END IF;
-
-    IF NEW.status = 'retired' AND OLD.status <> 'retired' THEN
-        NEW.retired_at := now();
+        UPDATE bursar.catalog_activation_history
+        SET deactivated_at = NEW.retired_at
+        WHERE tenant_id = OLD.tenant_id
+          AND catalog_revision_id = OLD.id
+          AND deactivated_at IS NULL;
+    ELSIF NEW.status = 'published' AND OLD.status = 'draft' THEN
+        NEW.published_at := clock_timestamp();
     END IF;
 
     RETURN NEW;
-END
-$$;
-
--- Allow abandoned drafts to be removed but preserve every published, active, or
--- retired revision as immutable historical evidence.
-CREATE FUNCTION bursar.reject_revision_delete()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-BEGIN
-    IF OLD.status <> 'draft' THEN
-        RAISE EXCEPTION 'catalog revisions are immutable'
-            USING ERRCODE = '55000';
-    END IF;
-
-    RETURN OLD;
 END
 $$;
 
@@ -1390,7 +1239,6 @@ DECLARE
     v_payment_environment text;
     v_payment_currency text;
     v_grant_credits numeric;
-    v_total_credits numeric;
     v_clawed_back numeric;
     v_allocated_minor numeric;
 BEGIN
@@ -1406,7 +1254,7 @@ BEGIN
             v_payment_environment,
             v_payment_currency
         FROM bursar.billing_payments
-        WHERE id = NEW.payment_id
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.payment_id
         FOR UPDATE;
 
         IF NOT FOUND THEN
@@ -1425,7 +1273,7 @@ BEGIN
         SELECT COALESCE(sum(amount_minor), 0)
         INTO v_refunded
         FROM bursar.billing_refunds
-        WHERE payment_id = NEW.payment_id
+        WHERE tenant_id = NEW.tenant_id AND payment_id = NEW.payment_id
           AND status NOT IN ('failed', 'canceled')
           AND (
               (
@@ -1466,7 +1314,7 @@ BEGIN
         SELECT payment_id, amount_minor
         INTO v_payment, v_refund_amount
         FROM bursar.billing_refunds
-        WHERE id = NEW.refund_id
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.refund_id
         FOR UPDATE;
 
         IF NOT FOUND THEN
@@ -1476,39 +1324,27 @@ BEGIN
         SELECT payment_id, configured_credits * quantity
         INTO v_grant_payment, v_grant_credits
         FROM bursar.billing_credit_grants
-        WHERE id = NEW.grant_id
-        FOR UPDATE;
+        WHERE tenant_id = NEW.tenant_id AND id = NEW.grant_id;
 
         IF NOT FOUND OR v_grant_payment IS DISTINCT FROM v_payment THEN
             RAISE EXCEPTION 'refund grant payment mismatch'
                 USING ERRCODE = '23514';
         END IF;
 
+        -- One immutable grant per payment. Serialize cumulative rounding
+        -- on the same payment lock as the refund bounds check above.
         SELECT amount_minor::numeric + tax_minor::numeric
         INTO v_original
         FROM bursar.billing_payments
-        WHERE id = v_payment;
+        WHERE tenant_id = NEW.tenant_id AND id = v_payment
+        FOR UPDATE;
 
-        SELECT sum(configured_credits * quantity)
-        INTO v_total_credits
-        FROM bursar.billing_credit_grants
-        WHERE payment_id = v_payment;
-
-        IF v_original <= 0
-           OR v_total_credits IS NULL
-           OR v_total_credits <= 0
-        THEN
+        IF v_original <= 0 THEN
             RAISE EXCEPTION 'refund credit rate unavailable'
                 USING ERRCODE = '23514';
         END IF;
 
-        SELECT COALESCE(sum(amount_minor), 0)
-        INTO v_refunded
-        FROM bursar.billing_refund_grants
-        WHERE refund_id = NEW.refund_id
-          AND grant_id <> NEW.grant_id;
-
-        IF v_refunded + NEW.amount_minor > v_refund_amount THEN
+        IF NEW.amount_minor > v_refund_amount THEN
             RAISE EXCEPTION 'refund grant exceeds refund'
                 USING ERRCODE = '23514';
         END IF;
@@ -1516,11 +1352,11 @@ BEGIN
         SELECT COALESCE(sum(amount_minor), 0), COALESCE(sum(credit_amount), 0)
         INTO v_allocated_minor, v_clawed_back
         FROM bursar.billing_refund_grants
-        WHERE grant_id = NEW.grant_id
-          AND NOT (refund_id = NEW.refund_id AND grant_id = NEW.grant_id);
+        WHERE tenant_id = NEW.tenant_id AND grant_id = NEW.grant_id
+          AND refund_id <> NEW.refund_id;
 
         NEW.credit_amount := round(
-            (v_allocated_minor + NEW.amount_minor)::numeric * v_total_credits / v_original,
+            (v_allocated_minor + NEW.amount_minor) * v_grant_credits / v_original,
             6
         ) - v_clawed_back;
 

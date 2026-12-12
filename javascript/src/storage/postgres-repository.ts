@@ -52,7 +52,9 @@ const outboxDeadLetterListOptionsSchema = z
     cursor: z
       .object({
         createdAt: timestampSchema,
-        eventId: positiveBigintTextSchema,
+        eventId: positiveBigintTextSchema
+          .max(19)
+          .refine((id) => id.length < 19 || id <= "9223372036854775807"),
       })
       .strict()
       .nullable()
@@ -133,11 +135,11 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
     leaseSeconds: number,
   ): Promise<OutboxEvent[]> {
     const rows = await this.query(
-      "SELECT claimed.*, jsonb_build_object('measures', (claimed.payload->'measures')::text, 'dimensions', (claimed.payload->'dimensions')::text, 'metadata', (claimed.payload->'metadata')::text, 'pricing_snapshot', (claimed.payload->'pricing_snapshot')::text) AS payload_raw, (claimed.payload->'envelope')::text AS envelope_raw, claimed.created_at::text AS created_at FROM bursar.claim_outbox_events($1::uuid, $2::integer, $3::integer, $4::text[]) AS claimed",
+      "SELECT claimed.*, jsonb_build_object('measures', (claimed.payload->'measures')::text, 'dimensions', (claimed.payload->'dimensions')::text, 'metadata', (claimed.payload->'metadata')::text, 'pricing_snapshot', (claimed.payload->'pricing_snapshot')::text) AS payload_raw, (claimed.payload->'envelope')::text AS envelope_raw, claimed.created_at::text AS created_at FROM bursar.claim_tenant_outbox_events($1::uuid, $2::integer, $3::integer, $4::text[]) AS claimed",
       [this.tenantId, limit, leaseSeconds, [...topics]],
     );
     return rows.map((raw) => {
-      const row = asRow(raw, "claim_outbox_events");
+      const row = asRow(raw, "claim_tenant_outbox_events");
       const event: OutboxEvent = {
         eventId: requiredString(row, "event_id", "outbox event"),
         tenantId: requiredString(row, "tenant_id", "outbox event"),
@@ -200,13 +202,17 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
   }
 
   async stats(): Promise<OutboxStats> {
-    const rows = await this.query("SELECT * FROM bursar.get_outbox_stats($1::uuid)", [
-      this.tenantId,
-    ]);
+    const rows = await this.query(
+      `SELECT pending_count, processing_count, delivered_count, dead_letter_count,
+              oldest_pending_at::text AS oldest_pending_at
+       FROM bursar.outbox_stats
+       WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))`,
+      [this.tenantId],
+    );
     if (rows.length !== 1) {
-      throw new Error(`get_outbox_stats returned ${rows.length} rows; expected one`);
+      throw new Error(`outbox_stats returned ${rows.length} rows; expected one`);
     }
-    const row = asRow(rows[0], "get_outbox_stats");
+    const row = asRow(rows[0], "outbox_stats");
     return {
       pendingCount: nonnegativeInteger(row, "pending_count", "outbox stats"),
       processingCount: nonnegativeInteger(row, "processing_count", "outbox stats"),
@@ -219,16 +225,23 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
   async listDeadLetters(options: OutboxDeadLetterListOptions = {}): Promise<OutboxDeadLetterPage> {
     const parsed = outboxDeadLetterListOptionsSchema.parse(options);
     const rows = await this.query(
-      "SELECT dead.*, dead.created_at::text AS created_at, dead.updated_at::text AS updated_at FROM bursar.list_outbox_dead_letters($1::uuid, $2::timestamptz, $3::bigint, $4::integer) AS dead",
+      `SELECT id AS event_id, tenant_id, topic, aggregate_type, aggregate_id, payload_version,
+              attempt_count, last_error, created_at::text AS created_at, updated_at::text AS updated_at
+       FROM bursar.event_outbox AS dead
+       WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))
+         AND status = 'dead_letter'
+         AND (dead.created_at, dead.id) > ($2::timestamptz, $3::bigint)
+       ORDER BY dead.created_at, dead.id
+       LIMIT $4::integer + 1`,
       [
         this.tenantId,
-        parsed.cursor?.createdAt ?? null,
-        parsed.cursor?.eventId ?? null,
+        parsed.cursor?.createdAt ?? "-infinity",
+        parsed.cursor?.eventId ?? 0,
         parsed.limit,
       ],
     );
     const deadLetters: OutboxDeadLetter[] = rows.map((raw) => {
-      const row = asRow(raw, "list_outbox_dead_letters");
+      const row = asRow(raw, "event_outbox");
       return {
         eventId: safeParse(positiveBigintTextSchema, row.event_id, "outbox dead letter.event_id"),
         tenantId: requiredString(row, "tenant_id", "outbox dead letter"),

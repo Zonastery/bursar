@@ -78,6 +78,7 @@ class _CutoverCursor:
         self.statements: list[str] = []
         self.single = None
         self.page_calls = 0
+        self.role = "none"
 
     def __enter__(self):
         return self
@@ -90,7 +91,14 @@ class _CutoverCursor:
         if self.fail_statement is not None and self.fail_statement in statement:
             raise RuntimeError("query failed")
         self.single = None
-        if "pg_try_advisory_lock" in statement:
+        if statement == "SHOW role":
+            self.single = (self.role,)
+        elif statement == "SET ROLE bursar_operator":
+            self.role = "bursar_operator"
+        elif "set_config('role'" in statement:
+            self.role = _parameters[0]
+        elif "pg_try_advisory_lock" in statement:
+            assert self.role == "bursar_operator"
             self.single = (self.lock_acquired,)
         elif "begin_usage_backend_cutover" in statement:
             self.single = ({"cutoff": "2026-01-01T00:00:00+00:00", "backend": self.source},)
@@ -112,6 +120,13 @@ class _CutoverConnection:
     def __init__(self, cursor: _CutoverCursor):
         self._cursor = cursor
         self.autocommit = False
+        self.closed = False
+
+    def get_transaction_status(self):
+        return psycopg2.extensions.TRANSACTION_STATUS_IDLE
+
+    def close(self):
+        self.closed = True
 
     def cursor(self, **_kwargs):
         return self._cursor
@@ -166,7 +181,8 @@ def test_cutover_copies_verifies_and_switches_only_after_full_scan(monkeypatch, 
     )
 
     assert count == 1
-    assert connection.autocommit
+    assert not connection.autocommit
+    assert cursor.role == "none"
     assert any("verify_usage_cutover_item" in statement for statement in cursor.statements)
     assert any("finish_usage_backend_cutover" in statement for statement in cursor.statements)
     assert any("pg_advisory_unlock" in statement for statement in cursor.statements)
@@ -176,6 +192,8 @@ def test_cutover_copies_verifies_and_switches_only_after_full_scan(monkeypatch, 
 
 def test_cutover_releases_driver_lock_when_source_payload_is_missing(monkeypatch):
     connection, cursor, _writes, client = _patch_cutover(monkeypatch, "postgres", _usage_row(), payload_available=False)
+    connection.autocommit = True
+    cursor.role = "bursar_client"
 
     with pytest.raises(RuntimeError, match="retained PostgreSQL usage payload is missing"):
         cutover.run_cutover(
@@ -188,6 +206,8 @@ def test_cutover_releases_driver_lock_when_source_payload_is_missing(monkeypatch
         )
 
     assert any("pg_advisory_unlock" in statement for statement in cursor.statements)
+    assert connection.autocommit
+    assert cursor.role == "bursar_client"
 
 
 def test_cutover_refuses_to_start_when_another_driver_owns_the_lock(monkeypatch):
@@ -204,6 +224,17 @@ def test_cutover_refuses_to_start_when_another_driver_owns_the_lock(monkeypatch)
         )
 
     assert not any("begin_usage_backend_cutover" in statement for statement in cursor.statements)
+    assert not any("pg_advisory_unlock" in statement for statement in cursor.statements)
+    assert not connection.autocommit
+    assert cursor.role == "none"
+
+
+def test_cutover_discards_connection_if_role_cannot_be_restored(monkeypatch):
+    connection, cursor, _writes, client = _patch_cutover(monkeypatch, "postgres", _usage_row())
+    cursor.fail_statement = "set_config('role'"
+    with pytest.raises(RuntimeError, match="query failed"):
+        cutover.run_cutover(connection, client, TENANT_ID, "clickhouse", datetime.now(UTC), "bursar_usage_events")
+    assert connection.closed
 
 
 def test_clickhouse_lookup_helpers_page_rows_and_reject_duplicate_identity():

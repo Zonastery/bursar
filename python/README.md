@@ -95,7 +95,6 @@ from bursar.storage import BursarRuntimeOptions, create_bursar_runtime
 runtime = create_bursar_runtime(
     BursarRuntimeOptions(
         postgres=os.environ["DATABASE_URL"],
-        operator_postgres=os.environ["BURSAR_OPERATOR_DATABASE_URL"],
         tenant_id=os.environ["BURSAR_TENANT_ID"],
         provider_environment="test",
     )
@@ -103,6 +102,11 @@ runtime = create_bursar_runtime(
 runtime.start()
 bursar = runtime.bursar
 ```
+
+Supply a separate `operator_postgres` connection for local outbox delivery,
+outbox recovery or operator maintenance. If you set `tenant_slug`, startup
+verifies it against the tenant ID on the primary connection and on the
+operator connection when present.
 
 With no S3/ClickHouse configuration the runtime creates no background worker
 and analytics query PostgreSQL directly. See the

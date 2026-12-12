@@ -4,7 +4,39 @@
 -- Security: SECURITY DEFINER entry points use an empty search path and the
 --   transaction-local tenant context; catalog activation is serialized per tenant.
 
--- Publish immutable catalogs and resolve their active credit policy.
+-- Validate overrides once, at activation or on a publish-only request.
+CREATE FUNCTION bursar.valid_plan_rollout(p_rollout jsonb)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE SET search_path TO '' AS $$
+    SELECT CASE WHEN p_rollout IN ('{}'::jsonb, '{"plans": {}}'::jsonb) THEN true
+        ELSE extensions.jsonb_matches_schema($schema$
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plans": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "effective": {
+                "enum": [
+                  "immediate",
+                  "next_renewal",
+                  "new_assignments_only"
+                ]
+              },
+              "include_pinned": {"type": "boolean"}
+            },
+            "required": ["effective"]
+          }
+        }
+      }
+    }
+    $schema$::json, p_rollout) IS TRUE
+    END
+$$;
 
 -- Validate and hash the complete catalog document, then project one immutable
 -- tenant revision under the catalog activation advisory lock. Identical source
@@ -32,23 +64,21 @@ DECLARE
     v_no bigint;
     v_digest bytea;
     v_default_bucket text;
+    v_operations jsonb := COALESCE(p_source_document #> '{pricing,operations}', '{}'::jsonb);
+    v_cards jsonb := COALESCE(p_source_document #> '{pricing,rate_cards}', '{}'::jsonb);
     v_provider_environment text := bursar.current_provider_environment();
     v_status bursar.catalog_revision_status;
     v_binding record;
-    v_provider_id jsonb;
+    v_provider_field text;
+    v_reference jsonb;
+    v_recharge jsonb := NULLIF(p_source_document #> '{commerce,auto_recharge}', 'null'::jsonb);
+    v_eligible_topups text[];
 BEGIN
     IF p_activate IS NULL
        OR p_yaml_schema_version IS NULL
        OR p_yaml_schema_version <> 1
        OR p_source_document IS NULL
-       OR p_rollout IS NULL
-       OR NOT COALESCE(
-           extensions.jsonb_matches_schema(
-               bursar.catalog_plan_rollout_schema(),
-               p_rollout
-           ),
-           false
-       )
+       OR (NOT p_activate AND NOT bursar.valid_plan_rollout(p_rollout))
        OR (
            p_label IS NOT NULL
            AND NOT bursar.is_nonempty_bounded_text(p_label, 255)
@@ -59,50 +89,40 @@ BEGIN
 
     PERFORM bursar.require_catalog_document_shape(p_source_document);
 
-    -- The public shape permits omitting the redundant built-in discriminator.
-    -- Normalize it before projection and reject unknown or mismatched providers.
+    -- The schema fixes each provider's ID field and discriminator. Check that
+    -- the reference belongs to the declared provider and bind bare IDs to
+    -- the current environment before hashing. Rewrite each reference at most once.
     FOR v_binding IN
         SELECT offer.key AS offer_key, provider.key AS provider_key,
                provider.value AS reference,
                p_source_document #>> ARRAY['commerce','providers',provider.key,'type'] AS provider_type
-        FROM jsonb_each(COALESCE(p_source_document #> '{commerce,offers}', '{}'::jsonb)) offer
-        CROSS JOIN LATERAL jsonb_each(COALESCE(offer.value->'providers', '{}'::jsonb)) provider
+        FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer
+        CROSS JOIN LATERAL jsonb_each(offer.value->'providers') AS provider
     LOOP
-        IF v_binding.provider_type = 'stripe'
-           AND COALESCE(v_binding.reference->>'type', 'stripe_price') = 'stripe_price'
-           AND v_binding.reference ? 'price_id' THEN
-            p_source_document := jsonb_set(p_source_document,
-                ARRAY['commerce','offers',v_binding.offer_key,'providers',v_binding.provider_key,'type'],
-                '"stripe_price"'::jsonb);
-        ELSIF v_binding.provider_type = 'dodo'
-           AND COALESCE(v_binding.reference->>'type', 'dodo_product') = 'dodo_product'
-           AND v_binding.reference ? 'product_id' THEN
-            p_source_document := jsonb_set(p_source_document,
-                ARRAY['commerce','offers',v_binding.offer_key,'providers',v_binding.provider_key,'type'],
-                '"dodo_product"'::jsonb);
-        ELSIF v_binding.provider_type = 'custom'
-           AND v_binding.reference->>'type' = 'custom_object'
-           AND v_binding.reference ? 'external_id' THEN
-            NULL;
-        ELSE
+        v_provider_field := CASE v_binding.provider_type
+            WHEN 'stripe' THEN 'price_id'
+            WHEN 'dodo' THEN 'product_id'
+            WHEN 'custom' THEN 'external_id'
+        END;
+        IF v_provider_field IS NULL OR NOT v_binding.reference ? v_provider_field THEN
             RAISE EXCEPTION 'unknown or incompatible catalog provider reference' USING ERRCODE = '22023';
         END IF;
 
-        v_provider_id := CASE v_binding.provider_type
-            WHEN 'stripe' THEN v_binding.reference->'price_id'
-            WHEN 'dodo' THEN v_binding.reference->'product_id'
-            ELSE v_binding.reference->'external_id'
-        END;
-        IF jsonb_typeof(v_provider_id) = 'object' AND (
-            v_provider_id = '{}'::jsonb OR EXISTS (
-                SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof(v_provider_id) = 'object'
-                    THEN v_provider_id ELSE '{}'::jsonb END) binding
-                WHERE binding.key NOT IN ('test', 'live', 'sandbox')
-                   OR jsonb_typeof(binding.value) <> 'string'
-                   OR NOT bursar.is_nonempty_bounded_text(binding.value #>> '{}', 255)
-            )
-        ) THEN
-            RAISE EXCEPTION 'invalid catalog provider environment bindings' USING ERRCODE = '22023';
+        v_reference := v_binding.reference;
+        IF NOT v_reference ? 'type' THEN
+            v_reference := v_reference || jsonb_build_object(
+                'type', CASE v_binding.provider_type WHEN 'stripe' THEN 'stripe_price' ELSE 'dodo_product' END
+            );
+        END IF;
+        IF jsonb_typeof(v_reference->v_provider_field) = 'string' THEN
+            v_reference := jsonb_set(
+                v_reference, ARRAY[v_provider_field],
+                jsonb_build_object(v_provider_environment, v_reference->v_provider_field)
+            );
+        END IF;
+        IF v_reference <> v_binding.reference THEN
+            p_source_document := jsonb_set(p_source_document,
+                ARRAY['commerce','offers',v_binding.offer_key,'providers',v_binding.provider_key], v_reference);
         END IF;
     END LOOP;
 
@@ -110,167 +130,55 @@ BEGIN
     -- SDKs before this boundary so no accepted authoring field is ignored.
     IF COALESCE(p_source_document->'credits', '{}'::jsonb) ? 'on_signup'
        OR EXISTS (
-           SELECT 1 FROM jsonb_each(COALESCE(p_source_document #> '{pricing,operations}', '{}'::jsonb)) op
+           SELECT 1 FROM jsonb_each(v_operations) op
            WHERE op.value ? 'charge'
        )
     THEN
         RAISE EXCEPTION 'catalog shorthand must be expanded before publication' USING ERRCODE = '22023';
     END IF;
 
-    -- Bind bare IDs before hashing: the same scalar published in two
-    -- namespaces must not reuse a revision with only one namespace projected.
-    FOR v_binding IN
-        SELECT offer.key AS offer_key, provider.key AS provider_key, field.name AS field_name,
-               provider.value->field.name AS value
-        FROM jsonb_each(COALESCE(p_source_document #> '{commerce,offers}', '{}'::jsonb)) offer
-        CROSS JOIN LATERAL jsonb_each(COALESCE(offer.value->'providers', '{}'::jsonb)) provider
-        CROSS JOIN (VALUES ('price_id'), ('product_id'), ('external_id')) AS field(name)
-        WHERE jsonb_typeof(provider.value->field.name) = 'string'
-    LOOP
-        p_source_document := jsonb_set(p_source_document,
-            ARRAY['commerce','offers',v_binding.offer_key,'providers',v_binding.provider_key,v_binding.field_name],
-            jsonb_build_object(v_provider_environment, v_binding.value));
-    END LOOP;
-
     v_default_bucket := p_source_document #>> '{credits,default_bucket}';
 
-    IF v_default_bucket IS NOT NULL
-       AND NOT COALESCE(
-           p_source_document #> '{credits,buckets}',
-           '{}'::jsonb
-       ) ? v_default_bucket
-    THEN
-        RAISE EXCEPTION 'credits.default_bucket must select configured bucket'
-            USING ERRCODE = '22023';
+    IF v_default_bucket IS NOT NULL AND NOT COALESCE(
+        p_source_document #> '{credits,buckets}', '{}'::jsonb
+    ) ? v_default_bucket THEN
+        RAISE EXCEPTION 'credits.default_bucket must select configured bucket' USING ERRCODE = '22023';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(p_source_document #> '{credits,buckets}')
+        GROUP BY (value->>'priority')::integer HAVING count(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'credit bucket priorities must be unique' USING ERRCODE = '22023';
     END IF;
 
     IF EXISTS (
         SELECT 1
-        FROM jsonb_each(
-            COALESCE(
-                p_source_document #> '{credits,buckets}',
-                '{}'::jsonb
-            )
-        ) AS bucket_entry(key, value)
-        GROUP BY (value->>'priority')::integer
-        HAVING count(*) > 1
-    )
-    THEN
-        RAISE EXCEPTION 'credit bucket priorities must be unique'
+        FROM jsonb_each(p_source_document->'plans') AS plan
+        JOIN jsonb_each(p_source_document #> '{credits,buckets}') AS bucket
+          ON (bucket.value->>'priority')::integer =
+             (plan.value #>> '{credit_allowance,priority}')::integer
+    ) THEN
+        RAISE EXCEPTION 'credit allowance priority must not conflict with a bucket priority'
             USING ERRCODE = '22023';
     END IF;
 
-    IF EXISTS (
-        SELECT 1
-        FROM jsonb_each(
-            COALESCE(p_source_document->'plans', '{}'::jsonb)
-        ) AS plan_entry(key, value)
-        WHERE plan_entry.value #>> '{credit_allowance,priority}' IS NOT NULL
-          AND EXISTS (
-              SELECT 1
-              FROM jsonb_each(
-                  COALESCE(
-                      p_source_document #> '{credits,buckets}',
-                      '{}'::jsonb
-                  )
-              ) AS bucket_entry(key, value)
-              WHERE (bucket_entry.value->>'priority')::integer =
-                    (
-                        plan_entry.value
-                            #>> '{credit_allowance,priority}'
-                    )::integer
-          )
-    )
-    THEN
-        RAISE EXCEPTION
-            'credit allowance priority must not conflict with a bucket priority'
-            USING ERRCODE = '22023';
+    IF v_default_bucket IS NULL AND EXISTS (
+        SELECT 1 FROM jsonb_each(p_source_document->'plans') WHERE value #> '{credit_allowance,window}' IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'credit allowance requires credits.default_bucket' USING ERRCODE = '22023';
     END IF;
 
+    -- An omitted rollout already defaults to immediate without an offer.
     IF EXISTS (
-        SELECT 1
-        FROM jsonb_each(
-            COALESCE(p_source_document->'plans', '{}'::jsonb)
-        ) AS plan_entry(key, value)
-        WHERE value ? 'credit_allowance'
-          AND v_default_bucket IS NULL
-    )
-    THEN
-        RAISE EXCEPTION 'credit allowance requires credits.default_bucket'
-            USING ERRCODE = '22023';
-    END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM jsonb_each(
-            COALESCE(p_source_document->'plans', '{}'::jsonb)
-        ) AS plan_entry(key, value)
-        WHERE plan_entry.value ? 'rank'
-          AND (plan_entry.value->>'rank')::numeric < 0
-    )
-    THEN
-        RAISE EXCEPTION 'plans.*.rank must be a non-negative integer'
-            USING ERRCODE = '22023';
-    END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM jsonb_each(
-            COALESCE(p_source_document->'plans', '{}'::jsonb)
-        ) AS plan_entry(key, value)
-        WHERE COALESCE(
-            plan_entry.value #>> '{evolution,default_rollout}',
-            CASE WHEN EXISTS (
-                SELECT 1
-                FROM jsonb_each(
-                    COALESCE(
-                        p_source_document #> '{commerce,offers}',
-                        '{}'::jsonb
-                    )
-                ) AS offer_entry(key, value)
-                WHERE offer_entry.value->>'type' = 'subscription'
-                  AND offer_entry.value->>'plan' = plan_entry.key
-            ) THEN 'next_renewal' ELSE 'immediate' END
-        ) = 'next_renewal'
+        SELECT 1 FROM jsonb_each(p_source_document->'plans') AS plan
+        WHERE plan.value #>> '{evolution,default_rollout}' = 'next_renewal'
           AND NOT EXISTS (
-              SELECT 1
-              FROM jsonb_each(
-                  COALESCE(
-                      p_source_document #> '{commerce,offers}',
-                      '{}'::jsonb
-                  )
-              ) AS offer_entry(key, value)
-              WHERE offer_entry.value->>'type' = 'subscription'
-                AND offer_entry.value->>'plan' = plan_entry.key
+              SELECT 1 FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer
+              WHERE offer.value->>'type' = 'subscription' AND offer.value->>'plan' = plan.key
           )
-    )
-    THEN
-        RAISE EXCEPTION
-            'next_renewal default rollout requires a subscription offer'
-            USING ERRCODE = '22023';
-    END IF;
-
-    IF p_source_document #> '{commerce,auto_recharge}' IS NOT NULL
-       AND EXISTS (
-           SELECT 1
-           FROM jsonb_array_elements_text(
-               COALESCE(
-                   p_source_document
-                       #> '{commerce,auto_recharge,eligible_topups}',
-                   '[]'::jsonb
-               )
-           ) AS eligible(topup_key)
-           WHERE NOT COALESCE(
-               p_source_document #> '{commerce,offers}',
-               '{}'::jsonb
-           ) ? eligible.topup_key
-              OR p_source_document
-                   #>> ARRAY['commerce', 'offers', eligible.topup_key, 'type']
-                 <> 'topup'
-       )
-    THEN
-        RAISE EXCEPTION 'auto recharge references unknown topup'
-            USING ERRCODE = '22023';
+    ) THEN
+        RAISE EXCEPTION 'next_renewal default rollout requires a subscription offer' USING ERRCODE = '22023';
     END IF;
 
     PERFORM pg_advisory_xact_lock(
@@ -282,10 +190,7 @@ BEGIN
         )
     );
 
-    v_digest := extensions.digest(
-        convert_to(p_source_document::text, 'UTF8'),
-        'sha256'
-    );
+    v_digest := pg_catalog.sha256(convert_to(p_source_document::text, 'UTF8'));
 
     SELECT
         id,
@@ -298,42 +203,11 @@ BEGIN
     FOR UPDATE;
 
     IF FOUND THEN
-        IF p_activate AND v_status <> 'active'
-        THEN
-            UPDATE bursar.catalog_activation_history
-            SET deactivated_at = now()
-            WHERE deactivated_at IS NULL;
-
-            UPDATE bursar.catalog_revisions
-            SET status = 'active'
-            WHERE id = v_revision;
-
-            INSERT INTO bursar.catalog_activation_history(
-                catalog_revision_id,
-                label
-            )
-            VALUES (v_revision, p_label);
-
-            PERFORM bursar.schedule_catalog_plan_rollout(
-                v_revision,
-                p_rollout
-            );
-            v_status := 'active';
-        ELSIF p_activate
-              AND p_rollout IS DISTINCT FROM '{}'::jsonb
-              AND p_rollout IS DISTINCT FROM '{"plans": {}}'::jsonb
-        THEN
-            PERFORM bursar.schedule_catalog_plan_rollout(
-                v_revision,
-                p_rollout
-            );
+        IF p_activate THEN
+            SELECT activated.status INTO v_status
+            FROM bursar.activate_catalog_revision(v_no, p_rollout) AS activated;
         END IF;
-
-        RETURN QUERY
-        SELECT
-            v_revision,
-            v_no,
-            v_status;
+        RETURN QUERY SELECT v_revision, v_no, v_status;
         RETURN;
     END IF;
 
@@ -351,151 +225,89 @@ BEGIN
         v_digest,
         'published',
         p_label,
-        now()
+        clock_timestamp()
     )
     RETURNING id, catalog_revisions.revision_no, catalog_revisions.status
     INTO v_revision, v_no, v_status;
 
     INSERT INTO bursar.catalog_buckets(
-        catalog_revision_id,
-        bucket_key,
-        label,
-        priority,
-        definition,
-        expiry_policy,
-        expiry_type,
-        expires_after_unit,
-        expires_after_count,
-        expires_after_anchor,
-        expires_after_timezone,
-        fixed_expires_at,
-        is_default
+        catalog_revision_id, bucket_key, priority, expiry_policy, is_default
     )
     SELECT
         v_revision,
         bucket_entry.key,
-        initcap(replace(bucket_entry.key, '_', ' ')),
         (bucket_entry.value->>'priority')::integer,
-        bucket_entry.value,
-        COALESCE(
-            bucket_entry.value->'expiry',
-            '{"type":"never"}'::jsonb
-        ),
-        COALESCE(bucket_entry.value #>> '{expiry,type}', 'never'),
-        CASE bucket_entry.value #>> '{expiry,type}'
-            WHEN 'after_grant'
-                THEN bucket_entry.value #>> '{expiry,interval,unit}'
-            WHEN 'end_of_window'
-                THEN CASE bucket_entry.value #>> '{expiry,window,type}'
-                    WHEN 'calendar'
-                        THEN bucket_entry.value #>> '{expiry,window,unit}'
-                    WHEN 'plan_assignment'
-                        THEN bucket_entry.value
-                            #>> '{expiry,window,interval,unit}'
-                END
-        END,
-        CASE bucket_entry.value #>> '{expiry,type}'
-            WHEN 'after_grant'
-                THEN (
-                    bucket_entry.value #>> '{expiry,interval,count}'
-                )::integer
-            WHEN 'end_of_window'
-                THEN CASE bucket_entry.value #>> '{expiry,window,type}'
-                    WHEN 'calendar'
-                        THEN COALESCE(
-                            (
-                                bucket_entry.value
-                                    #>> '{expiry,window,count}'
-                            )::integer,
-                            1
-                        )
-                    WHEN 'plan_assignment'
-                        THEN COALESCE(
-                            (
-                                bucket_entry.value
-                                    #>> '{expiry,window,interval,count}'
-                            )::integer,
-                            1
-                        )
-                END
-        END,
-        CASE bucket_entry.value #>> '{expiry,type}'
-            WHEN 'after_grant' THEN 'rolling'
-            WHEN 'end_of_window'
-                THEN bucket_entry.value #>> '{expiry,window,type}'
-        END,
-        CASE bucket_entry.value #>> '{expiry,type}'
-            WHEN 'after_grant'
-                THEN COALESCE(
-                    bucket_entry.value #>> '{expiry,timezone}',
-                    'UTC'
-                )
-            WHEN 'end_of_window'
-                THEN COALESCE(
-                    bucket_entry.value #>> '{expiry,window,timezone}',
-                    'UTC'
-                )
-        END,
-        CASE bucket_entry.value #>> '{expiry,type}'
-            WHEN 'fixed_at'
-                THEN (
-                    bucket_entry.value #>> '{expiry,at}'
-                )::timestamptz
-        END,
-        bucket_entry.key = v_default_bucket
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{credits,buckets}',
-            '{}'::jsonb
-        )
-    ) AS bucket_entry(key, value);
+        COALESCE(bucket_entry.value->'expiry', '{"type":"never"}'::jsonb),
+        bucket_entry.key IS NOT DISTINCT FROM v_default_bucket
+    FROM jsonb_each(p_source_document #> '{credits,buckets}') AS bucket_entry;
 
-    INSERT INTO bursar.catalog_operations(
-        catalog_revision_id,
-        operation_key,
-        measures,
-        dimensions,
-        definition
-    )
-    SELECT
-        v_revision,
-        operation_entry.key,
-        COALESCE(operation_entry.value->'measures', '{}'::jsonb),
-        COALESCE(operation_entry.value->'dimensions', '{}'::jsonb),
-        operation_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{pricing,operations}',
-            '{}'::jsonb
-        )
-    ) AS operation_entry(key, value);
+    -- The source schema checks the pricing shapes. Enforce key and size
+    -- limits, then resolve every reference inside this revision only.
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(v_operations) AS op
+        WHERE NOT bursar.is_nonempty_bounded_text(op.key, 255)
+           OR NOT bursar.is_bounded_json_object(op.value, 262144)
+           OR octet_length((op.value->'measures')::text) > 65536
+           OR octet_length((op.value->'dimensions')::text) > 65536
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: invalid operation key or size' USING ERRCODE = '22023';
+    END IF;
 
-    INSERT INTO bursar.catalog_rate_cards(
-        catalog_revision_id,
-        rate_card_key,
-        extends_key,
-        definition
-    )
-    SELECT
-        v_revision,
-        rate_card_entry.key,
-        rate_card_entry.value->>'extends',
-        rate_card_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{pricing,rate_cards}',
-            '{}'::jsonb
-        )
-    ) AS rate_card_entry(key, value);
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(v_cards) AS card
+        WHERE NOT bursar.is_nonempty_bounded_text(card.key, 255)
+           OR NOT bursar.is_bounded_json_object(card.value, 262144)
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: invalid rate card key or size' USING ERRCODE = '22023';
+    END IF;
 
-    SET CONSTRAINTS ALL IMMEDIATE;
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(v_cards) AS card
+        WHERE card.value->>'extends' IS NOT NULL AND NOT v_cards ? (card.value->>'extends')
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: unknown parent rate card' USING ERRCODE = '22023';
+    END IF;
+
+    -- Each card has one parent at most. Once parents are known, only a
+    -- cycle can leave a card unreachable from every root.
+    IF EXISTS (
+        WITH RECURSIVE cards AS (
+            SELECT key, value->>'extends' AS parent FROM jsonb_each(v_cards)
+        ), rooted AS (
+            SELECT key FROM cards WHERE parent IS NULL
+            UNION ALL
+            SELECT child.key FROM cards AS child JOIN rooted ON rooted.key = child.parent
+        )
+        SELECT key FROM cards EXCEPT SELECT key FROM rooted
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: rate-card inheritance cycle' USING ERRCODE = '22023';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(v_cards) AS card
+        CROSS JOIN LATERAL jsonb_object_keys(card.value->'operations') AS priced(operation_key)
+        WHERE NOT v_operations ? priced.operation_key
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: rate card prices an unknown operation' USING ERRCODE = '22023';
+    END IF;
+
+    -- The revision already stores the full validated definitions. Limit
+    -- each policy and program (including all its awards) before projection.
+    IF EXISTS (
+        SELECT 1 FROM jsonb_each(p_source_document #> '{credits,policies}')
+        WHERE octet_length(value::text) > 262144
+    ) OR EXISTS (
+        SELECT 1 FROM jsonb_each(p_source_document #> '{credits,grant_programs}')
+        WHERE octet_length(value::text) > 262144
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: oversized credit policy or grant program' USING ERRCODE = '22023';
+    END IF;
 
     INSERT INTO bursar.catalog_credit_policies(
         catalog_revision_id,
         policy_key,
         policy_type,
-        credit_limit,
-        definition
+        credit_limit
     )
     SELECT
         v_revision,
@@ -504,8 +316,7 @@ BEGIN
         CASE policy_entry.value->>'type'
             WHEN 'credit_line'
                 THEN (policy_entry.value->>'limit')::numeric
-        END,
-        policy_entry.value
+        END
     FROM jsonb_each(
         COALESCE(
             p_source_document #> '{credits,policies}',
@@ -531,46 +342,9 @@ BEGIN
         )
     ) AS policy_entry(key, value);
 
-    INSERT INTO bursar.catalog_admission_operation_policies(
-        catalog_revision_id,
-        admission_policy_key,
-        operation_key,
-        max_in_flight
-    )
-    SELECT
-        v_revision,
-        admission_entry.key,
-        operation_entry.key,
-        (operation_entry.value->>'max_in_flight')::integer
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{admission,policies}',
-            '{}'::jsonb
-        )
-    ) AS admission_entry(key, value)
-    CROSS JOIN LATERAL jsonb_each(
-        COALESCE(admission_entry.value->'operations', '{}'::jsonb)
-    ) AS operation_entry(key, value);
-
-    INSERT INTO bursar.catalog_entitlement_features(
-        catalog_revision_id,
-        feature_key,
-        value_type,
-        default_value,
-        definition
-    )
-    SELECT
-        v_revision,
-        feature_entry.key,
-        feature_entry.value->>'type',
-        feature_entry.value->'default',
-        feature_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{entitlements,features}',
-            '{}'::jsonb
-        )
-    ) AS feature_entry(key, value);
+    INSERT INTO bursar.catalog_entitlement_features(catalog_revision_id, feature_key, definition)
+    SELECT v_revision, feature.key, feature.value
+    FROM jsonb_each(p_source_document #> '{entitlements,features}') AS feature;
 
     INSERT INTO bursar.catalog_plans(
         catalog_revision_id,
@@ -622,73 +396,25 @@ BEGIN
             ELSE 'immediate'
             END
         ),
-        CASE WHEN plan_entry.value ? 'credit_allowance'
-            THEN (
-                plan_entry.value #>> '{credit_allowance,amount}'
-            )::numeric
-        END,
-        CASE WHEN plan_entry.value ? 'credit_allowance'
-            THEN (
-                plan_entry.value #>> '{credit_allowance,priority}'
-            )::integer
-        END,
-        CASE WHEN plan_entry.value ? 'credit_allowance'
-            THEN v_default_bucket
-        END,
-        CASE plan_entry.value #>> '{credit_allowance,window,type}'
-            WHEN 'calendar'
-                THEN plan_entry.value
-                    #>> '{credit_allowance,window,unit}'
-            WHEN 'plan_assignment'
-                THEN plan_entry.value
-                    #>> '{credit_allowance,window,interval,unit}'
-            WHEN 'rolling'
-                THEN plan_entry.value
-                    #>> '{credit_allowance,window,duration,unit}'
-        END,
-        CASE plan_entry.value #>> '{credit_allowance,window,type}'
-            WHEN 'calendar'
-                THEN COALESCE(
-                    (
-                        plan_entry.value
-                            #>> '{credit_allowance,window,count}'
-                    )::integer,
-                    1
-                )
-            WHEN 'plan_assignment'
-                THEN COALESCE(
-                    (
-                        plan_entry.value
-                            #>> '{credit_allowance,window,interval,count}'
-                    )::integer,
-                    1
-                )
-            WHEN 'rolling'
-                THEN (
-                    plan_entry.value
-                        #>> '{credit_allowance,window,duration,count}'
-                )::integer
-        END,
-        plan_entry.value #>> '{credit_allowance,window,type}',
-        CASE plan_entry.value #>> '{credit_allowance,window,type}'
-            WHEN 'calendar'
-                THEN COALESCE(
-                    plan_entry.value
-                        #>> '{credit_allowance,window,timezone}',
-                    'UTC'
-                )
-            WHEN 'plan_assignment'
-                THEN COALESCE(
-                    plan_entry.value
-                        #>> '{credit_allowance,window,timezone}',
-                    'UTC'
-                )
-            WHEN 'rolling' THEN 'UTC'
-        END,
+        (plan_entry.value #>> '{credit_allowance,amount}')::numeric,
+        (plan_entry.value #>> '{credit_allowance,priority}')::integer,
+        CASE WHEN allowance.period IS NOT NULL THEN v_default_bucket END,
+        COALESCE(
+            allowance.period->>'unit',
+            allowance.period #>> '{interval,unit}',
+            allowance.period #>> '{duration,unit}'
+        ),
+        CASE WHEN allowance.period IS NOT NULL THEN COALESCE(
+            (allowance.period->>'count')::integer,
+            (allowance.period #>> '{interval,count}')::integer,
+            (allowance.period #>> '{duration,count}')::integer,
+            1
+        ) END,
+        allowance.period->>'type',
+        CASE WHEN allowance.period IS NOT NULL THEN COALESCE(allowance.period->>'timezone', 'UTC') END,
         plan_entry.value
-    FROM jsonb_each(
-        COALESCE(p_source_document->'plans', '{}'::jsonb)
-    ) AS plan_entry(key, value);
+    FROM jsonb_each(p_source_document->'plans') AS plan_entry
+    CROSS JOIN LATERAL (SELECT plan_entry.value #> '{credit_allowance,window}' AS period) AS allowance;
 
     INSERT INTO bursar.catalog_plan_features(
         catalog_revision_id,
@@ -753,8 +479,7 @@ BEGIN
         availability,
         eligibility,
         max_awards_per_subject,
-        idempotency_scope,
-        definition
+        idempotency_scope
     )
     SELECT
         v_revision,
@@ -769,8 +494,7 @@ BEGIN
         COALESCE(
             program_entry.value->>'idempotency_scope',
             'subject'
-        ),
-        program_entry.value
+        )
     FROM jsonb_each(
         COALESCE(
             p_source_document #> '{credits,grant_programs}',
@@ -785,8 +509,7 @@ BEGIN
         recipient,
         amount,
         bucket_key,
-        expiry_policy,
-        definition
+        expiry_policy
     )
     SELECT
         v_revision,
@@ -795,8 +518,7 @@ BEGIN
         COALESCE(award.value->>'recipient', 'subject'),
         (award.value->>'amount')::numeric,
         award.value->>'bucket',
-        award.value->'expiry',
-        award.value
+        NULLIF(award.value->'expiry', 'null'::jsonb)
     FROM jsonb_each(
         COALESCE(
             p_source_document #> '{credits,grant_programs}',
@@ -914,7 +636,7 @@ BEGIN
             (offer_entry.value #>> '{quantity,default}')::integer,
             1
         ),
-        offer_entry.value->'expiry',
+        NULLIF(offer_entry.value->'expiry', 'null'::jsonb),
         COALESCE(
             offer_entry.value->>'lot_behavior',
             'separate_lots'
@@ -968,7 +690,8 @@ BEGIN
         WHEN 'custom_object' THEN provider_entry.value->'external_id'
     END) AS binding(key, value);
 
-    IF p_source_document #> '{commerce,auto_recharge}' IS NOT NULL THEN
+    IF v_recharge IS NOT NULL THEN
+        v_eligible_topups := ARRAY(SELECT jsonb_array_elements_text(v_recharge->'eligible_topups'));
         INSERT INTO bursar.catalog_auto_recharge_policies(
             catalog_revision_id,
             eligible_topup_keys,
@@ -991,160 +714,53 @@ BEGIN
             period_timezone,
             definition
         )
-        SELECT
+        VALUES (
             v_revision,
-            ARRAY(
-                SELECT jsonb_array_elements_text(
-                    p_source_document
-                        #> '{commerce,auto_recharge,eligible_topups}'
-                )
-            ),
-            p_source_document
-                #>> '{commerce,auto_recharge,eligible_topups,0}',
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,quantity,minimum}'
-            )::integer,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,quantity,maximum}'
-            )::integer,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,quantity,default}'
-            )::integer,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,balance_below,minimum}'
-            )::numeric,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,balance_below,maximum}'
-            )::numeric,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,balance_below,default}'
-            )::numeric,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,rearm_above}'
-            )::numeric,
-            (
-                p_source_document
-                    #>> '{commerce,auto_recharge,limits,max_purchases}'
-            )::integer,
+            v_eligible_topups,
+            v_eligible_topups[1],
+            (v_recharge #>> '{quantity,minimum}')::integer,
+            (v_recharge #>> '{quantity,maximum}')::integer,
+            (v_recharge #>> '{quantity,default}')::integer,
+            (v_recharge #>> '{balance_below,minimum}')::numeric,
+            (v_recharge #>> '{balance_below,maximum}')::numeric,
+            (v_recharge #>> '{balance_below,default}')::numeric,
+            (v_recharge->>'rearm_above')::numeric,
+            (v_recharge #>> '{limits,max_purchases}')::integer,
             COALESCE(
-                (
-                    p_source_document
-                        #>> '{commerce,auto_recharge,limits,max_charge_minor}'
-                )::bigint,
-                (
-                    SELECT max(amount_minor * max_quantity)
-                    FROM bursar.catalog_topups
-                    WHERE catalog_revision_id = v_revision
-                      AND topup_key = ANY(ARRAY(
-                          SELECT jsonb_array_elements_text(
-                              p_source_document
-                                  #> '{commerce,auto_recharge,eligible_topups}'
-                          )
-                      ))
-                )
+                (v_recharge #>> '{limits,max_charge_minor}')::bigint,
+                (SELECT max(amount_minor * max_quantity)
+                 FROM bursar.catalog_topups
+                 WHERE catalog_revision_id = v_revision
+                   AND topup_key = ANY(v_eligible_topups))
             ),
             COALESCE(
-                CASE p_source_document
-                    #>> '{commerce,auto_recharge,limits,cooldown,unit}'
-                    WHEN 'second' THEN (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,cooldown,count}'
-                    )::integer
-                    WHEN 'minute' THEN (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,cooldown,count}'
-                    )::integer * 60
-                    WHEN 'hour' THEN (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,cooldown,count}'
-                    )::integer * 3600
-                    WHEN 'day' THEN (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,cooldown,count}'
-                    )::integer * 86400
-                    WHEN 'week' THEN (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,cooldown,count}'
-                    )::integer * 604800
+                (v_recharge #>> '{limits,cooldown,count}')::integer *
+                CASE v_recharge #>> '{limits,cooldown,unit}'
+                    WHEN 'second' THEN 1
+                    WHEN 'minute' THEN 60
+                    WHEN 'hour' THEN 3600
+                    WHEN 'day' THEN 86400
+                    WHEN 'week' THEN 604800
                 END,
                 1
             ),
+            COALESCE((v_recharge #>> '{limits,max_consecutive_failures}')::integer, 3),
+            COALESCE(v_recharge #>> '{limits,failure_action}', 'pause'),
+            COALESCE(v_recharge #>> '{limits,window,unit}', v_recharge #>> '{limits,window,duration,unit}'),
             COALESCE(
-                (
-                    p_source_document
-                        #>> '{commerce,auto_recharge,limits,max_consecutive_failures}'
-                )::integer,
-                3
+                (v_recharge #>> '{limits,window,count}')::integer,
+                (v_recharge #>> '{limits,window,duration,count}')::integer,
+                1
             ),
-            COALESCE(
-                p_source_document
-                    #>> '{commerce,auto_recharge,limits,failure_action}',
-                'pause'
-            ),
-            CASE p_source_document
-                #>> '{commerce,auto_recharge,limits,window,type}'
-                WHEN 'calendar'
-                    THEN p_source_document
-                        #>> '{commerce,auto_recharge,limits,window,unit}'
-                WHEN 'rolling'
-                    THEN p_source_document
-                        #>> '{commerce,auto_recharge,limits,window,duration,unit}'
-            END,
-            CASE p_source_document
-                #>> '{commerce,auto_recharge,limits,window,type}'
-                WHEN 'calendar' THEN COALESCE(
-                    (
-                        p_source_document
-                            #>> '{commerce,auto_recharge,limits,window,count}'
-                    )::integer,
-                    1
-                )
-                WHEN 'rolling' THEN (
-                    p_source_document
-                        #>> '{commerce,auto_recharge,limits,window,duration,count}'
-                )::integer
-            END,
-            p_source_document
-                #>> '{commerce,auto_recharge,limits,window,type}',
-            CASE p_source_document
-                #>> '{commerce,auto_recharge,limits,window,type}'
-                WHEN 'calendar' THEN COALESCE(
-                    p_source_document
-                        #>> '{commerce,auto_recharge,limits,window,timezone}',
-                    'UTC'
-                )
-                ELSE 'UTC'
-            END,
-            p_source_document #> '{commerce,auto_recharge}';
+            v_recharge #>> '{limits,window,type}',
+            COALESCE(v_recharge #>> '{limits,window,timezone}', 'UTC'),
+            v_recharge
+        );
     END IF;
 
     IF p_activate THEN
-        UPDATE bursar.catalog_activation_history
-        SET deactivated_at = now()
-        WHERE deactivated_at IS NULL;
-
-        UPDATE bursar.catalog_revisions
-        SET status = 'active'
-        WHERE id = v_revision;
-
-        INSERT INTO bursar.catalog_activation_history(
-            catalog_revision_id,
-            label
-        )
-        VALUES (v_revision, p_label);
-
-        PERFORM bursar.schedule_catalog_plan_rollout(
-            v_revision,
-            p_rollout
-        );
-        v_status := 'active';
+        SELECT activated.status INTO v_status
+        FROM bursar.activate_catalog_revision(v_no, p_rollout) AS activated;
     END IF;
 
     RETURN QUERY
@@ -1163,58 +779,24 @@ $$;
 
 -- 2. Revision lookup and activation
 
--- Return the active revision visible in the bound tenant context. SECURITY
--- DEFINER supplies table access only; RLS tenant binding remains authoritative.
+-- Project SDK columns only. Forced RLS supplies the entire row filter.
+-- A second barrier here would block the active revision partial index.
+CREATE VIEW bursar.catalog_history AS
+SELECT
+    tenant_id,
+    id,
+    revision_no,
+    label,
+    status,
+    created_at,
+    source_document
+FROM bursar.catalog_revisions;
+
+-- The host also checks this entry point when verifying its caller roles.
 CREATE FUNCTION bursar.active_catalog_revision()
-RETURNS bursar.catalog_revisions
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.catalog_revisions
-    WHERE status = 'active'
-$$;
-
--- Resolve one tenant-visible immutable revision by its monotonic revision number.
-CREATE FUNCTION bursar.catalog_revision_by_number(
-    p_revision_no bigint
-)
-RETURNS bursar.catalog_revisions
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT *
-    FROM bursar.catalog_revisions
-    WHERE revision_no = p_revision_no
-$$;
-
--- List a bounded, newest-first tenant revision history without exposing catalog
--- rows from any other transaction-local tenant context.
-CREATE FUNCTION bursar.list_catalog_revisions(
-    p_limit integer DEFAULT 100
-)
-RETURNS SETOF bursar.catalog_revisions
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-BEGIN
-    IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 500 THEN
-        RAISE EXCEPTION 'invalid catalog revision limit'
-            USING ERRCODE = '22023';
-    END IF;
-
-    RETURN QUERY
-    SELECT revision.*
-    FROM bursar.catalog_revisions AS revision
-    ORDER BY revision.revision_no DESC
-    LIMIT p_limit;
-END
+RETURNS bursar.catalog_history
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path TO '' AS $$
+    SELECT * FROM bursar.catalog_history WHERE status = 'active'
 $$;
 
 -- Serialize a tenant's active-revision transition, preserve published history,
@@ -1232,14 +814,7 @@ DECLARE
     v_revision bursar.catalog_revisions;
 BEGIN
     IF p_revision_no IS NULL
-       OR p_rollout IS NULL
-       OR NOT COALESCE(
-           extensions.jsonb_matches_schema(
-               bursar.catalog_plan_rollout_schema(),
-               p_rollout
-           ),
-           false
-       )
+       OR NOT bursar.valid_plan_rollout(p_rollout)
     THEN
         RAISE EXCEPTION 'invalid_catalog_activation'
             USING ERRCODE = '22023';
@@ -1271,33 +846,15 @@ BEGIN
     END IF;
 
     IF v_revision.status <> 'active' THEN
-        UPDATE bursar.catalog_activation_history
-        SET deactivated_at = now()
-        WHERE deactivated_at IS NULL;
-
         UPDATE bursar.catalog_revisions
         SET status = 'active'
         WHERE id = v_revision.id
         RETURNING * INTO v_revision;
-
-        INSERT INTO bursar.catalog_activation_history(
-            catalog_revision_id,
-            label
-        )
-        VALUES (v_revision.id, v_revision.label);
-
-        PERFORM bursar.schedule_catalog_plan_rollout(
-            v_revision.id,
-            p_rollout
-        );
-    ELSIF p_rollout IS DISTINCT FROM '{}'::jsonb
-          AND p_rollout IS DISTINCT FROM '{"plans": {}}'::jsonb
-    THEN
-        PERFORM bursar.schedule_catalog_plan_rollout(
-            v_revision.id,
-            p_rollout
-        );
+    ELSIF p_rollout IN ('{}'::jsonb, '{"plans": {}}'::jsonb) THEN
+        RETURN v_revision;
     END IF;
+
+    PERFORM bursar.schedule_catalog_plan_rollout(v_revision.id, p_rollout);
 
     RETURN v_revision;
 END
@@ -1318,7 +875,6 @@ CREATE FUNCTION bursar.expiry_policy_at(
 RETURNS timestamptz
 LANGUAGE plpgsql
 STABLE
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -1329,13 +885,6 @@ DECLARE
     v_anchor text;
     v_base timestamptz;
     v_expiry timestamptz;
-    v_step interval;
-    v_base_local timestamp;
-    v_granted_local timestamp;
-    v_step_months bigint;
-    v_elapsed_months bigint;
-    v_periods bigint;
-    v_candidate timestamp;
 BEGIN
     IF p_subject_id IS NULL
        OR p_catalog_revision_id IS NULL
@@ -1390,7 +939,8 @@ BEGIN
             1
         );
         v_timezone := COALESCE(p_policy->>'timezone', 'UTC');
-        v_anchor := 'rolling';
+        -- The first interval begins at the grant itself.
+        v_anchor := 'plan_assignment';
         v_base := p_granted_at;
     ELSIF v_type = 'end_of_window' THEN
         v_anchor := p_policy #>> '{window,type}';
@@ -1405,10 +955,6 @@ BEGIN
                 (p_policy #>> '{window,count}')::integer,
                 1
             );
-            v_base := date_trunc(
-                v_unit,
-                p_granted_at AT TIME ZONE v_timezone
-            ) AT TIME ZONE v_timezone;
         ELSIF v_anchor = 'plan_assignment' THEN
             v_unit := p_policy #>> '{window,interval,unit}';
             v_count := COALESCE(
@@ -1444,90 +990,16 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
-    IF v_count IS NULL
-       OR v_count < 1
-       OR v_base IS NULL
-       OR NOT pg_catalog.isfinite(v_base)
-       OR NOT EXISTS (
-           SELECT 1
-           FROM pg_catalog.pg_timezone_names
-           WHERE name = v_timezone
-       )
-    THEN
-        RAISE EXCEPTION 'invalid expiry interval'
-            USING ERRCODE = '22023';
+    IF v_unit NOT IN ('day', 'week', 'month', 'year') THEN
+        RAISE EXCEPTION 'unsupported expiry interval' USING ERRCODE = '22023';
     END IF;
 
-    v_step := CASE v_unit
-        WHEN 'day' THEN make_interval(days => v_count)
-        WHEN 'week' THEN make_interval(weeks => v_count)
-        WHEN 'month' THEN make_interval(months => v_count)
-        WHEN 'year' THEN make_interval(years => v_count)
-    END;
-
-    IF v_step IS NULL
-       OR NOT pg_catalog.isfinite(v_step)
-       OR v_step <= interval '0'
-    THEN
-        RAISE EXCEPTION 'unsupported expiry interval'
-            USING ERRCODE = '22023';
-    END IF;
-
-    IF v_anchor = 'plan_assignment' THEN
-        v_base_local := v_base AT TIME ZONE v_timezone;
-        v_granted_local := p_granted_at AT TIME ZONE v_timezone;
-
-        -- Jump directly to the first assignment boundary after the grant.
-        -- Iterating by a day or month makes an old assignment an unbounded CPU
-        -- path during refunds or catalog grant execution.
-        IF v_unit IN ('day', 'week') THEN
-            v_candidate := date_bin(
-                v_step,
-                v_granted_local,
-                v_base_local
-            ) + v_step;
-        ELSE
-            v_step_months := v_count::bigint
-                * CASE WHEN v_unit = 'year' THEN 12 ELSE 1 END;
-            v_elapsed_months :=
-                (extract(year FROM v_granted_local)::bigint
-                    - extract(year FROM v_base_local)::bigint) * 12
-                + extract(month FROM v_granted_local)::bigint
-                - extract(month FROM v_base_local)::bigint;
-            v_periods := greatest(v_elapsed_months / v_step_months, 0);
-
-            IF v_periods * v_step_months > 2147483647 THEN
-                RAISE EXCEPTION 'invalid expiry interval'
-                    USING ERRCODE = '22023';
-            END IF;
-
-            v_candidate := v_base_local + make_interval(
-                months => (v_periods * v_step_months)::integer
-            );
-            IF v_candidate <= v_granted_local THEN
-                v_periods := v_periods + 1;
-                IF v_periods * v_step_months > 2147483647 THEN
-                    RAISE EXCEPTION 'invalid expiry interval'
-                        USING ERRCODE = '22023';
-                END IF;
-                v_candidate := v_base_local + make_interval(
-                    months => (v_periods * v_step_months)::integer
-                );
-            END IF;
-        END IF;
-
-        v_expiry := v_candidate AT TIME ZONE v_timezone;
-    ELSE
-        v_expiry := (
-            v_base AT TIME ZONE v_timezone + v_step
-        ) AT TIME ZONE v_timezone;
-    END IF;
-
-    IF NOT pg_catalog.isfinite(v_expiry) THEN
-        RAISE EXCEPTION 'expiry timestamp must be finite'
-            USING ERRCODE = '22023';
-    END IF;
-
+    -- A multi-month calendar bucket expires at the same boundary as a
+    -- quota or allowance with that window, even when granted mid-period.
+    SELECT period.window_end INTO v_expiry
+    FROM bursar.policy_period_window(
+        v_base, v_unit, v_count, v_anchor, v_timezone, p_granted_at
+    ) AS period;
     RETURN v_expiry;
 EXCEPTION
     WHEN invalid_datetime_format
@@ -1536,42 +1008,5 @@ EXCEPTION
     THEN
         RAISE EXCEPTION 'invalid expiry policy timestamp'
             USING ERRCODE = '22023';
-END
-$$;
-
--- Resolve a catalog bucket in the bound tenant and delegate its immutable policy
--- snapshot to expiry_policy_at; a missing bucket is a stable foreign-key outcome.
-CREATE FUNCTION bursar.bucket_expiry_at(
-    p_subject_id uuid,
-    p_revision_id uuid,
-    p_bucket_key text
-)
-RETURNS timestamptz
-LANGUAGE plpgsql
-STABLE
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_policy jsonb;
-BEGIN
-    SELECT expiry_policy
-    INTO v_policy
-    FROM bursar.catalog_buckets
-    WHERE catalog_revision_id = p_revision_id
-      AND bucket_key = p_bucket_key;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'catalog bucket not found'
-            USING ERRCODE = '23503';
-    END IF;
-
-    RETURN bursar.expiry_policy_at(
-        p_subject_id,
-        p_revision_id,
-        v_policy,
-        now(),
-        NULL
-    );
 END
 $$;

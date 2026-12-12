@@ -42,7 +42,7 @@ class _Row(BaseModel):
 
 
 class _OpenChangeResult(_Row):
-    change_id: int | None = Field(default=None, gt=0)
+    id: int | None = Field(default=None, gt=0)
     state: _ChangeState | None = None
     error_code: _OpenError | None = None
     created: bool
@@ -50,7 +50,7 @@ class _OpenChangeResult(_Row):
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
         succeeded = self.error_code is None
-        if succeeded != (self.change_id is not None and self.state is not None):
+        if succeeded != (self.id is not None and self.state is not None):
             raise ValueError("subscription-change result has inconsistent success fields")
         return self
 
@@ -161,7 +161,7 @@ class BillingSubscriptionChangeRepository:
         input: BillingSubscriptionChangeInput,
     ) -> BillingSubscriptionChange:
         rows = self._execute(
-            """SELECT * FROM bursar.open_subscription_change(
+            """SELECT (change_record).*, error_code, created FROM bursar.open_subscription_change(
                    %s::uuid,%s::uuid,%s::timestamptz,%s,%s,%s,%s,%s
                )""",
             [
@@ -179,7 +179,7 @@ class BillingSubscriptionChangeRepository:
         result = _validate(
             _OpenChangeResult,
             {
-                "change_id": raw.get("change_id"),
+                "id": raw.get("id"),
                 "state": raw.get("state"),
                 "error_code": raw.get("error_code"),
                 "created": raw.get("created"),
@@ -192,20 +192,8 @@ class BillingSubscriptionChangeRepository:
                 f"subscription change rejected: {result.error_code}",
                 details={"error_code": result.error_code},
             )
-        if result.change_id is None:
-            raise StoreError("subscription change returned no identifier", indeterminate=True)
-        change = self.get_by_id(str(result.change_id))
-        if change is None:
-            raise StoreError(
-                "subscription change could not be read after creation",
-                indeterminate=True,
-                details={"subscription_change_id": str(result.change_id)},
-            )
+        change = self._parse_change(raw, "BillingSubscriptionChangeRepository.create", indeterminate=True)
         return change.model_copy(update={"created": result.created})
-
-    def get_by_id(self, id: str) -> BillingSubscriptionChange | None:
-        rows = self._execute("SELECT * FROM bursar.get_billing_subscription_change(%s::bigint)", [id])
-        return self._parse_optional(rows, "BillingSubscriptionChangeRepository.get_by_id")
 
     def find(
         self, provider: str, provider_subscription_id: str, operation_key: str
@@ -218,7 +206,7 @@ class BillingSubscriptionChangeRepository:
 
     def get_open(self, provider: str, provider_subscription_id: str) -> BillingSubscriptionChange | None:
         rows = self._execute(
-            "SELECT * FROM bursar.get_open_billing_subscription_change(%s,%s)",
+            "SELECT * FROM bursar.find_billing_subscription_change(%s,%s)",
             [provider, provider_subscription_id],
         )
         return self._parse_optional(rows, "BillingSubscriptionChangeRepository.get_open")
@@ -243,9 +231,12 @@ class BillingSubscriptionChangeRepository:
 
     def _parse_optional(self, rows: list[Any], context: str) -> BillingSubscriptionChange | None:
         raw = optional_mapping_row(rows, context)
-        if raw is None:
-            return None
-        row = _validate(_ChangeRow, _project_change(raw), context)
+        return None if raw is None else self._parse_change(raw, context)
+
+    def _parse_change(
+        self, raw: dict[str, Any], context: str, *, indeterminate: bool = False
+    ) -> BillingSubscriptionChange:
+        row = _validate(_ChangeRow, _project_change(raw), context, indeterminate=indeterminate)
         from_offer, to_offer = self._offer_contexts(row, context)
         return BillingSubscriptionChange(
             id=str(row.id),
@@ -271,16 +262,14 @@ class BillingSubscriptionChangeRepository:
         context: str,
     ) -> tuple[_OfferContextRow, _OfferContextRow]:
         rows = self._execute(
-            """SELECT requested.side, requested.offer_id, offer_context.*
+            """SELECT requested.side, offer.offer_id, offer.offer_key, offer.plan_id, offer.plan_key,
+                      offer.billing_unit, offer.billing_count
                FROM (
                    VALUES
                        ('from', %s::uuid, %s::uuid),
                        ('to', %s::uuid, %s::uuid)
                ) AS requested(side, offer_id, catalog_revision_id)
-               CROSS JOIN LATERAL bursar.get_catalog_offer_context(
-                   requested.offer_id,
-                   requested.catalog_revision_id
-               ) AS offer_context""",
+               JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)""",
             [
                 row.from_offer_id,
                 row.from_catalog_revision_id,

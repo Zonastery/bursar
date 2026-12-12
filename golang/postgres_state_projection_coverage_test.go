@@ -170,15 +170,6 @@ func TestPostgresBillingStateProjectionHelpers(t *testing.T) {
 		if value, err := billingOptionalBoolResult([]map[string]any{{"value": false}}, "bool_projection"); err != nil || value {
 			t.Fatalf("optional bool = %v, %v", value, err)
 		}
-		if id, err := billingOptionalIDResult(nil, "id_projection"); err != nil || id != "" {
-			t.Fatalf("missing optional ID = %q, %v", id, err)
-		}
-		if _, err := billingOptionalIDResult([]map[string]any{{"id": " "}}, "id_projection"); err == nil {
-			t.Fatal("invalid optional ID was accepted")
-		}
-		if id, err := billingOptionalIDResult([]map[string]any{{"id": "grant"}}, "id_projection"); err != nil || id != "grant" {
-			t.Fatalf("optional ID = %q, %v", id, err)
-		}
 	})
 }
 
@@ -364,9 +355,6 @@ func TestPostgresBillingStateRemainingValidationPaths(t *testing.T) {
 			_, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: "alpha", ProviderPaymentID: "payment", ProviderRefundID: "refund"})
 			return err
 		}},
-		{"refund grant", func() error { _, err := store.PostBillingRefund(ctx, validID, "", 1, "key"); return err }},
-		{"refund ID", func() error { _, err := store.PostBillingRefund(ctx, "bad", validID, 1, "key"); return err }},
-		{"refund grant ID", func() error { _, err := store.PostBillingRefund(ctx, validID, "bad", 1, "key"); return err }},
 		{"invoice ID", func() error { return store.UpsertBillingInvoiceState(ctx, BillingInvoiceUpsert{Provider: "alpha"}) }},
 		{"invoice account", func() error {
 			return store.UpsertBillingInvoiceState(ctx, BillingInvoiceUpsert{Provider: "alpha", ProviderInvoiceID: "invoice"})

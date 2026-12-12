@@ -1544,14 +1544,17 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       (await bs.getBillingSubscription("stripe", "sub_provider_migration_stripe"))?.status,
     ).toBe("active");
     const selected = await pool.query(
-      `SELECT subscription.provider
-       FROM bursar.billing_entitlement_sources AS source
-       JOIN bursar.billing_subscriptions AS subscription
-         ON subscription.id = source.subscription_id
-       WHERE source.subject_id = $1 AND source.selected`,
+      `SELECT provider, entitlement_selected_at IS NOT NULL AS selected,
+              entitlement_deselected_at IS NOT NULL AS superseded
+       FROM bursar.billing_subscriptions
+       WHERE subject_id = $1
+       ORDER BY provider`,
       [USER_ID2],
     );
-    expect(selected.rows).toEqual([{ provider: "dodo" }]);
+    expect(selected.rows).toEqual([
+      { provider: "dodo", selected: true, superseded: false },
+      { provider: "stripe", selected: true, superseded: true },
+    ]);
   });
 
   it("quarantines a second current subscription for the same provider", async () => {
@@ -4433,24 +4436,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       providerUpdatedAt: TEST_INSTANT,
       metadata: { email: "pii@example.com" },
     });
-    const tenantClient = await pool.connect();
-    try {
-      await tenantClient.query("BEGIN");
-      await tenantClient.query("SELECT set_config('bursar.tenant_id', $1, true)", [TEST_TENANT_ID]);
-      await tenantClient.query("SELECT set_config('bursar.provider_environment', 'test', true)");
-      await tenantClient.query(
-        `INSERT INTO bursar.external_identities(
-           subject_id, provider, external_subject
-         ) VALUES ($1, 'host', 'external-user-4')`,
-        [USER_ID4],
-      );
-      await tenantClient.query("COMMIT");
-    } catch (error) {
-      await tenantClient.query("ROLLBACK");
-      throw error;
-    } finally {
-      tenantClient.release();
-    }
 
     await expect(bm.pseudonymizeFinancialSubject(USER_ID4)).resolves.toBeUndefined();
     await bs.upsertBillingCustomer(
@@ -4476,11 +4461,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
          subject.pseudonymized_at IS NOT NULL AS pseudonymized,
          customer.email,
          customer.metadata AS customer_metadata,
-         payment.metadata AS payment_metadata,
-         EXISTS (
-           SELECT 1 FROM bursar.external_identities AS identity
-           WHERE identity.subject_id = subject.id
-         ) AS has_external_identity
+         payment.metadata AS payment_metadata
        FROM bursar.subjects AS subject
        JOIN bursar.billing_customers AS customer ON customer.subject_id = subject.id
        JOIN bursar.billing_payments AS payment ON payment.subject_id = subject.id
@@ -4492,7 +4473,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       email: null,
       customer_metadata: {},
       payment_metadata: {},
-      has_external_identity: false,
     });
   });
 
@@ -5422,7 +5402,7 @@ describe.runIf(DATABASE_URL)("provider-only payment recovery", () => {
         await truncateBursarTables(pool);
         const { cm, bm, bs } = await makePgComponents(pool);
         const fail = vi
-          .spyOn(PostgresBillingStore.prototype, "createBillingCreditGrant")
+          .spyOn(PostgresBillingStore.prototype, "grantBillingCredit")
           .mockRejectedValueOnce(new Error("temporary failure"));
         const event = {
           provider: PROVIDER,

@@ -207,9 +207,14 @@ func TestPostgresBillingPersistenceSurface(t *testing.T) {
 	if err != nil || payment == nil || payment.AmountMinor != 500 {
 		t.Fatalf("payment = %+v, error = %v", payment, err)
 	}
-	refundID, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: "alpha", ProviderRefundID: "refund-" + runID, ProviderPaymentID: paymentID, AccountID: accountID, AmountMinor: 100, Currency: "USD", Reason: "requested_by_customer", Status: "succeeded", ProviderUpdatedAt: now})
-	if err != nil || refundID == "" {
-		t.Fatalf("upsert refund = %q, error = %v", refundID, err)
+	refund := BillingRefundUpsert{Provider: "alpha", ProviderRefundID: "refund-" + runID, ProviderPaymentID: paymentID, AccountID: accountID, AmountMinor: 100, Currency: "USD", Reason: "requested_by_customer", Status: "pending", ProviderUpdatedAt: now}
+	if action, err := store.UpsertBillingRefundState(ctx, refund); err != nil || action != "refund_recorded" {
+		t.Fatalf("upsert refund = %q, error = %v", action, err)
+	}
+	refund.Status = "succeeded"
+	refund.ProviderUpdatedAt = now.Add(time.Second)
+	if _, err := store.UpsertBillingRefundState(ctx, refund); err == nil {
+		t.Fatal("settled top-up refund without a credit grant was accepted")
 	}
 	if _, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: "alpha", ProviderRefundID: "refund-missing-" + runID, ProviderPaymentID: "missing-" + runID, AccountID: accountID, AmountMinor: 100, Currency: "USD", Reason: "requested_by_customer", Status: "succeeded", ProviderUpdatedAt: now}); err == nil {
 		t.Fatal("refund for unknown payment was accepted")

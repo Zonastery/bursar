@@ -14,21 +14,18 @@
 -- 1. Direct assignment and revision pinning
 -- ---------------------------------------------------------------------------
 
--- Assign one exact plan to a tenant-owned subject, closing prior history and
--- carrying compatible allowance/quota state into the new effective interval.
-
-CREATE FUNCTION bursar.apply_plan_assignment(
+-- Signup and manual assignment use the defaults. Billing supplies the source
+-- subscription so ownership and the plan change are committed in one write.
+CREATE FUNCTION bursar.assign_plan(
     p_subject_id uuid,
     p_plan_id uuid,
-    p_starts_at timestamptz,
-    p_ends_at timestamptz,
-    p_source_type text,
-    p_source_id uuid,
-    p_reason text
+    p_starts_at timestamptz DEFAULT NULL,
+    p_ends_at timestamptz DEFAULT NULL,
+    p_subscription_id uuid DEFAULT NULL,
+    p_reason text DEFAULT 'manual_assignment'
 )
 RETURNS boolean
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -36,21 +33,15 @@ DECLARE
     v_plan bursar.catalog_plans;
     v_current bursar.account_plan_assignments;
     v_starts_at timestamptz := COALESCE(p_starts_at, now());
+    v_source_type text := CASE WHEN p_subscription_id IS NULL THEN 'manual' ELSE 'subscription' END;
 BEGIN
     IF p_subject_id IS NULL
        OR p_plan_id IS NULL
-       OR p_source_type NOT IN ('manual', 'subscription')
-       OR (p_source_type = 'manual' AND p_source_id IS NOT NULL)
-       OR (p_source_type = 'subscription' AND p_source_id IS NULL)
        OR NOT bursar.is_nonempty_bounded_text(p_reason, 255)
-       OR NOT bursar.is_finite_timestamptz(v_starts_at)
-       OR (
-           p_ends_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_ends_at)
-       )
-       OR (p_ends_at IS NOT NULL
-       AND p_ends_at <= v_starts_at
-       )
+       OR pg_catalog.isfinite(v_starts_at) IS NOT TRUE
+       OR (p_ends_at IS NOT NULL AND (
+           pg_catalog.isfinite(p_ends_at) IS NOT TRUE OR p_ends_at <= v_starts_at
+       ))
     THEN
         RETURN false;
     END IF;
@@ -72,61 +63,32 @@ BEGIN
     WHERE account_id = v_account
     FOR UPDATE;
 
-    -- Billing providers may re-provision the same commercial plan on every
-    -- webhook. Keep catalog rollout timing authoritative: a same-key
-    -- reassignment may refresh the assignment period, but it must not jump to
-    -- the active catalog revision or clear a revision pin.
-    IF v_current.account_id IS NOT NULL
-       AND v_current.plan_key = v_plan.plan_key
-       AND (p_starts_at IS NULL OR p_starts_at <= now())
-    THEN
-        PERFORM set_config(
-            'bursar.assignment_reason',
-            p_reason,
-            true
-        );
+    -- Same-key refreshes keep their pinned revision and existing dates unless
+    -- the caller supplies a new interval.
+    IF v_current.plan_key = v_plan.plan_key AND v_starts_at <= now() THEN
+        IF p_starts_at IS NULL AND p_ends_at IS NULL THEN
+            p_ends_at := v_current.ends_at;
+        END IF;
+        v_starts_at := COALESCE(p_starts_at, v_current.starts_at);
+        PERFORM set_config('bursar.assignment_reason', p_reason, true);
 
         UPDATE bursar.account_plan_assignments
-        SET source_type = p_source_type,
-            source_id = p_source_id,
-            starts_at = COALESCE(p_starts_at, starts_at),
-            ends_at = CASE
-                WHEN p_starts_at IS NULL AND p_ends_at IS NULL
-                    THEN ends_at
-                ELSE p_ends_at
-            END
+        SET source_type = v_source_type,
+            source_id = p_subscription_id,
+            starts_at = v_starts_at,
+            ends_at = p_ends_at
         WHERE account_id = v_account
-          AND ROW(source_type, source_id, starts_at, ends_at) IS DISTINCT FROM ROW(
-              p_source_type,
-              p_source_id,
-              COALESCE(p_starts_at, starts_at),
-              CASE
-                  WHEN p_starts_at IS NULL AND p_ends_at IS NULL
-                      THEN ends_at
-                  ELSE p_ends_at
-              END
-          );
-
+          AND ROW(source_type, source_id, starts_at, ends_at) IS DISTINCT FROM
+              ROW(v_source_type, p_subscription_id, v_starts_at, p_ends_at);
         RETURN true;
     END IF;
 
-    -- Re-requesting the exact current plan at a future time changes nothing;
-    -- retain the current interval and report it as applied.
-    IF v_current.account_id IS NOT NULL
-       AND v_current.plan_id = p_plan_id
-       AND p_starts_at IS NOT NULL AND p_starts_at > now()
-    THEN
-        RETURN true;
-    END IF;
+    IF v_current.account_id IS NOT NULL AND v_starts_at > now() THEN
+        -- A future request for the exact current plan is a no-op.
+        IF v_current.plan_id = p_plan_id THEN
+            RETURN true;
+        END IF;
 
-    -- Evaluate same-plan idempotency before scheduling. Otherwise a harmless
-    -- refresh whose timestamp is slightly ahead of the database clock tries
-    -- to insert a from-plan == to-plan transition, which is intentionally
-    -- forbidden by plan_assignment_changes.
-    IF FOUND
-       AND p_starts_at IS NOT NULL
-       AND p_starts_at > now()
-    THEN
         INSERT INTO bursar.plan_assignment_changes(
             account_id,
             from_plan_id,
@@ -175,12 +137,12 @@ BEGIN
         v_plan.catalog_revision_id,
         v_plan.plan_key,
         false,
-        p_source_type,
-        p_source_id,
+        v_source_type,
+        p_subscription_id,
         v_starts_at,
         p_ends_at
     )
-    ON CONFLICT (account_id) DO UPDATE
+    ON CONFLICT (tenant_id, account_id) DO UPDATE
     SET plan_id = EXCLUDED.plan_id,
         catalog_revision_id = EXCLUDED.catalog_revision_id,
         plan_key = EXCLUDED.plan_key,
@@ -192,30 +154,6 @@ BEGIN
 
     RETURN true;
 END
-$$;
-
--- Keep manual callers on the stable four-argument API while the internal
--- assignment primitive records the durable business source in the same write.
-CREATE FUNCTION bursar.assign_plan(
-    p_subject_id uuid,
-    p_plan_id uuid,
-    p_starts_at timestamptz DEFAULT NULL,
-    p_ends_at timestamptz DEFAULT NULL
-)
-RETURNS boolean
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-    SELECT bursar.apply_plan_assignment(
-        p_subject_id,
-        p_plan_id,
-        p_starts_at,
-        p_ends_at,
-        'manual',
-        NULL,
-        'manual_assignment'
-    )
 $$;
 
 -- Public, key-based assignment boundary used by the SDK. Resolution and
@@ -245,8 +183,7 @@ BEGIN
     IF p_subject_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_plan_key, 255)
        OR (
-           p_starts_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_starts_at)
+           NOT pg_catalog.isfinite(p_starts_at)
        )
     THEN
         RAISE EXCEPTION 'subject id and plan key are required'
@@ -259,9 +196,7 @@ BEGIN
     JOIN bursar.catalog_revisions AS revision
       ON revision.id = plan.catalog_revision_id
      AND revision.status = 'active'
-    WHERE plan.plan_key = p_plan_key
-    ORDER BY revision.revision_no DESC
-    LIMIT 1;
+    WHERE plan.plan_key = p_plan_key;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'unknown active plan key: %', p_plan_key
@@ -271,39 +206,6 @@ BEGIN
     IF NOT bursar.assign_plan(p_subject_id, v_plan.id, p_starts_at) THEN
         RAISE EXCEPTION 'plan assignment was rejected'
             USING ERRCODE = 'P0001';
-    END IF;
-
-    UPDATE bursar.account_plan_assignments AS assignment
-    SET source_type = 'manual',
-        source_id = NULL
-    FROM bursar.credit_accounts AS account
-    WHERE assignment.account_id = account.id
-      AND account.subject_id = p_subject_id
-      AND account.account_kind = 'personal'
-      AND assignment.plan_key = v_plan.plan_key
-      AND (p_starts_at IS NULL OR p_starts_at <= now())
-      AND ROW(assignment.source_type, assignment.source_id)
-          IS DISTINCT FROM ROW('manual'::text, NULL::uuid);
-
-    IF p_starts_at IS NOT NULL AND p_starts_at > now() AND EXISTS (
-        SELECT 1 FROM bursar.plan_assignment_changes AS change
-        JOIN bursar.credit_accounts AS account ON account.id = change.account_id
-        WHERE account.subject_id = p_subject_id AND account.account_kind = 'personal'
-          AND change.change_kind = 'manual' AND change.state = 'scheduled'
-          AND change.to_plan_id = v_plan.id AND change.effective_at = p_starts_at
-    ) OR (p_starts_at IS NOT NULL AND p_starts_at > now() AND EXISTS (
-        SELECT 1 FROM bursar.account_plan_assignments AS assignment
-        JOIN bursar.credit_accounts AS account ON account.id = assignment.account_id
-        WHERE account.subject_id = p_subject_id AND account.account_kind = 'personal'
-          AND assignment.plan_id = v_plan.id AND assignment.starts_at = p_starts_at
-    )) THEN
-        RETURN QUERY SELECT
-            p_subject_id,
-            v_plan.id,
-            v_plan.plan_key,
-            p_starts_at,
-            'scheduled'::text;
-        RETURN;
     END IF;
 
     SELECT assignment.*
@@ -317,6 +219,21 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'plan assignment committed without a current assignment'
             USING ERRCODE = 'P0001';
+    END IF;
+
+    -- A first assignment can itself start in the future. An existing
+    -- assignment instead keeps its interval until the queued change is due.
+    IF p_starts_at > now() AND (
+        (v_assignment.plan_id = v_plan.id AND v_assignment.starts_at = p_starts_at)
+        OR EXISTS (
+            SELECT 1 FROM bursar.plan_assignment_changes AS change
+            WHERE change.account_id = v_assignment.account_id
+              AND change.change_kind = 'manual' AND change.state = 'scheduled'
+              AND change.to_plan_id = v_plan.id AND change.effective_at = p_starts_at
+        )
+    ) THEN
+        RETURN QUERY SELECT p_subject_id, v_plan.id, v_plan.plan_key, p_starts_at, 'scheduled'::text;
+        RETURN;
     END IF;
 
     RETURN QUERY SELECT
@@ -360,15 +277,6 @@ BEGIN
         RETURN true;
     END IF;
 
-    PERFORM 1
-    FROM bursar.account_plan_assignments
-    WHERE account_id = v_account
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RETURN true;
-    END IF;
-
     PERFORM set_config('bursar.assignment_reason', p_reason, true);
 
     DELETE FROM bursar.account_plan_assignments
@@ -378,91 +286,32 @@ BEGIN
 END
 $$;
 
--- End a subject plan assignment only while its durable source identity still
--- matches. This compare-and-delete boundary lets asynchronous billing
--- maintenance avoid revoking a later manual or replacement assignment.
-CREATE FUNCTION bursar.unassign_plan_if_source(
-    p_subject_id uuid,
-    p_source_type text,
-    p_source_id uuid,
-    p_reason text
-)
-RETURNS boolean
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_account uuid;
-BEGIN
-    IF p_subject_id IS NULL
-       OR p_source_id IS NULL
-       OR p_source_type NOT IN ('manual', 'subscription', 'migration', 'system')
-       OR NOT bursar.is_nonempty_bounded_text(p_reason, 255)
-    THEN
-        RETURN false;
-    END IF;
-
-    -- Revocation is never an account-provisioning boundary: creating a missing
-    -- account here would also execute account_created grant programs.
-    SELECT account.id
-    INTO v_account
-    FROM bursar.credit_accounts AS account
-    WHERE account.subject_id = p_subject_id
-      AND account.account_kind = 'personal'
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RETURN false;
-    END IF;
-
-    PERFORM set_config('bursar.assignment_reason', p_reason, true);
-
-    DELETE FROM bursar.account_plan_assignments
-    WHERE account_id = v_account
-      AND source_type = p_source_type
-      AND source_id = p_source_id;
-
-    RETURN FOUND;
-END
-$$;
-
--- Replace a subscription-owned assignment only while its durable source still
--- matches. Applying the optional terminal plan in this same statement ensures
--- a failed replacement rolls the source deletion back.
+-- Both callers already locked subject, existing account and subscription in
+-- that order. Never provision a missing account or revoke a manual assignment.
 CREATE FUNCTION bursar.replace_subscription_entitlement_if_source(
     p_subject_id uuid,
+    p_account_id uuid,
     p_subscription_id uuid,
     p_reason text
 )
 RETURNS boolean
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_replaced boolean;
     v_terminal_plan_key text;
 BEGIN
-    -- Keep the shared subject -> account lock order used by subscription
-    -- upserts before unassign_plan_if_source locks the personal account.
-    PERFORM 1
-    FROM bursar.subjects AS subject
-    WHERE subject.id = p_subject_id
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
+    IF p_account_id IS NULL THEN
         RETURN false;
     END IF;
 
-    v_replaced := bursar.unassign_plan_if_source(
-        p_subject_id,
-        'subscription',
-        p_subscription_id,
-        p_reason
-    );
+    PERFORM set_config('bursar.assignment_reason', p_reason, true);
+    DELETE FROM bursar.account_plan_assignments
+    WHERE account_id = p_account_id
+      AND source_type = 'subscription'
+      AND source_id = p_subscription_id;
 
-    IF NOT v_replaced THEN
+    IF NOT FOUND THEN
         RETURN false;
     END IF;
 
@@ -518,18 +367,16 @@ DECLARE
     v_plan_id uuid;
     v_plan_key text;
     v_replaced boolean;
+    v_selected_at timestamptz;
 BEGIN
     IF p_subject_id IS NULL
        OR p_subscription_id IS NULL
        OR p_billing_event_id IS NULL
        OR p_expected_status IS NULL
        OR p_apply_entitlement IS NULL
-       OR NOT bursar.is_finite_timestamptz(
-           p_expected_provider_updated_at
-       )
+       OR pg_catalog.isfinite(p_expected_provider_updated_at) IS NOT TRUE
        OR (
-           p_plan_assigned_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_plan_assigned_at)
+           NOT pg_catalog.isfinite(p_plan_assigned_at)
        )
        OR NOT bursar.is_nonempty_bounded_text(p_reason, 255)
     THEN
@@ -690,7 +537,7 @@ BEGIN
                 USING ERRCODE = 'P0001';
         END IF;
 
-        IF NOT bursar.apply_plan_assignment(
+        IF NOT bursar.assign_plan(
             p_subject_id,
             v_plan_id,
             CASE
@@ -698,7 +545,6 @@ BEGIN
                 ELSE LEAST(p_plan_assigned_at, now())
             END,
             NULL,
-            'subscription',
             p_subscription_id,
             p_reason
         )
@@ -719,41 +565,23 @@ BEGIN
                 USING ERRCODE = 'P0001';
         END IF;
 
-        UPDATE bursar.billing_entitlement_sources AS source
-        SET selected = false,
-            deselected_at = now()
-        WHERE source.tenant_id = v_tenant_id
-          AND source.subject_id = p_subject_id
-          AND source.provider_environment = v_environment
-          AND source.selected;
-
-        INSERT INTO bursar.billing_entitlement_sources(
-            subject_id,
-            provider_environment,
-            subscription_id,
-            selected,
-            selected_at
-        )
-        VALUES (
-            p_subject_id,
-            v_environment,
-            p_subscription_id,
-            true,
-            now()
-        )
-        ON CONFLICT (
-            tenant_id,
-            subject_id,
-            provider_environment,
-            subscription_id
-        )
-        DO UPDATE
-        SET selected = true,
-            selected_at = now(),
-            deselected_at = NULL;
+        -- The subject lock serializes switches, including across providers.
+        -- Use one timestamp after locking so concurrent transactions cannot
+        -- close the previous selection before it began.
+        v_selected_at := clock_timestamp();
+        UPDATE bursar.billing_subscriptions
+        SET entitlement_deselected_at = v_selected_at
+        WHERE tenant_id = v_tenant_id
+          AND subject_id = p_subject_id
+          AND provider_environment = v_environment
+          AND entitlement_selected_at IS NOT NULL
+          AND entitlement_deselected_at IS NULL
+          AND id <> p_subscription_id;
 
         UPDATE bursar.billing_subscriptions
-        SET entitlement_provider_updated_at = p_expected_provider_updated_at,
+        SET entitlement_selected_at = v_selected_at,
+            entitlement_deselected_at = NULL,
+            entitlement_provider_updated_at = p_expected_provider_updated_at,
             entitlement_billing_event_id = p_billing_event_id,
             entitlement_reconciliation_outcome = 'applied'
         WHERE id = p_subscription_id;
@@ -771,21 +599,17 @@ BEGIN
     THEN
         v_replaced := bursar.replace_subscription_entitlement_if_source(
             p_subject_id,
+            v_account_id,
             p_subscription_id,
             p_reason
         );
 
-        UPDATE bursar.billing_entitlement_sources AS source
-        SET selected = false,
-            deselected_at = now()
-        WHERE source.tenant_id = v_tenant_id
-          AND source.subject_id = p_subject_id
-          AND source.provider_environment = v_environment
-          AND source.subscription_id = p_subscription_id
-          AND source.selected;
-
         UPDATE bursar.billing_subscriptions
-        SET entitlement_provider_updated_at = p_expected_provider_updated_at,
+        SET entitlement_deselected_at = CASE
+                WHEN entitlement_selected_at IS NOT NULL
+                    THEN COALESCE(entitlement_deselected_at, clock_timestamp())
+            END,
+            entitlement_provider_updated_at = p_expected_provider_updated_at,
             entitlement_billing_event_id = p_billing_event_id,
             entitlement_reconciliation_outcome = CASE
                 WHEN v_replaced THEN 'revoked'
@@ -825,7 +649,7 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_marked boolean;
+    v_account_id uuid;
 BEGIN
     IF p_subject_id IS NULL OR p_subscription_id IS NULL THEN
         RETURN false;
@@ -842,37 +666,35 @@ BEGIN
         RETURN false;
     END IF;
 
-    PERFORM 1
+    SELECT account.id INTO v_account_id
     FROM bursar.credit_accounts AS account
     WHERE account.subject_id = p_subject_id
       AND account.account_kind = 'personal'
     FOR UPDATE;
 
-    PERFORM 1
-    FROM bursar.billing_subscriptions AS subscription
+    -- Compare and mark the exact deadline under the subscription row lock.
+    UPDATE bursar.billing_subscriptions AS subscription
+    SET grace_expired_at = p_expired_at,
+        entitlement_deselected_at = CASE
+            WHEN entitlement_selected_at IS NOT NULL
+                THEN COALESCE(entitlement_deselected_at, clock_timestamp())
+        END
     WHERE subscription.id = p_subscription_id
       AND subscription.subject_id = p_subject_id
-    FOR UPDATE;
+      AND pg_catalog.isfinite(p_expected_grace_ends_at) IS TRUE
+      AND pg_catalog.isfinite(p_expired_at) IS TRUE
+      AND status = 'past_due'
+      AND grace_ends_at = p_expected_grace_ends_at
+      AND grace_ends_at <= p_expired_at
+      AND grace_expired_at IS NULL;
 
     IF NOT FOUND THEN
         RETURN false;
     END IF;
 
-    v_marked := COALESCE(
-        bursar.mark_subscription_grace_expired(
-            p_subscription_id,
-            p_expected_grace_ends_at,
-            p_expired_at
-        ),
-        false
-    );
-
-    IF NOT v_marked THEN
-        RETURN false;
-    END IF;
-
     PERFORM bursar.replace_subscription_entitlement_if_source(
         p_subject_id,
+        v_account_id,
         p_subscription_id,
         'subscription_grace_expired'
     );
@@ -898,22 +720,17 @@ BEGIN
         RETURN false;
     END IF;
 
-    SELECT assignment.account_id
-    INTO v_account_id
+    UPDATE bursar.account_plan_assignments AS assignment
+    SET catalog_revision_pinned = p_pinned
     FROM bursar.credit_accounts AS account
-    JOIN bursar.account_plan_assignments AS assignment
-      ON assignment.account_id = account.id
     WHERE account.subject_id = p_subject_id
       AND account.account_kind = 'personal'
-    FOR UPDATE OF assignment;
+      AND assignment.account_id = account.id
+    RETURNING assignment.account_id INTO v_account_id;
 
-    IF v_account_id IS NULL THEN
+    IF NOT FOUND THEN
         RETURN false;
     END IF;
-
-    UPDATE bursar.account_plan_assignments
-    SET catalog_revision_pinned = p_pinned
-    WHERE account_id = v_account_id;
 
     IF p_pinned THEN
         UPDATE bursar.plan_assignment_changes
@@ -938,7 +755,6 @@ CREATE FUNCTION bursar.carry_catalog_plan_revision_state(
 )
 RETURNS void
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -1026,8 +842,7 @@ BEGIN
         UPDATE bursar.allowance_windows AS allowance
         SET plan_id = v_to.id,
             catalog_revision_id = v_to.catalog_revision_id,
-            allowance = v_to.credit_allowance_amount,
-            policy_snapshot = v_to.definition->'credit_allowance'
+            allowance = v_to.credit_allowance_amount
         WHERE allowance.account_id = p_account_id
           AND allowance.plan_id = v_from.id
           AND allowance.catalog_revision_id = v_from.catalog_revision_id
@@ -1040,8 +855,7 @@ BEGIN
         operation_key = target_quota.operation_key,
         measure_key = target_quota.measure_key,
         quota_limit = target_quota.quota_limit,
-        enforcement = target_quota.enforcement,
-        policy_snapshot = target_quota.definition
+        enforcement = target_quota.enforcement
     FROM bursar.catalog_plan_quotas AS source_quota
     JOIN bursar.catalog_plan_quotas AS target_quota
       ON target_quota.catalog_revision_id = v_to.catalog_revision_id
@@ -1063,42 +877,6 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 2. Catalog rollout scheduling and application
 -- ---------------------------------------------------------------------------
-
--- Return the closed JSON Schema accepted by catalog plan rollout manifests.
-CREATE FUNCTION bursar.catalog_plan_rollout_schema()
-RETURNS json
-LANGUAGE sql
-IMMUTABLE
-PARALLEL SAFE
-SET search_path TO ''
-AS $function$
-    SELECT $schema$
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "plans": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "effective": {
-                "enum": [
-                  "immediate",
-                  "next_renewal",
-                  "new_assignments_only"
-                ]
-              },
-              "include_pinned": {"type": "boolean"}
-            },
-            "required": ["effective"]
-          }
-        }
-      }
-    }
-    $schema$::json
-$function$;
 
 -- Compare only the configuration a plan actually uses. Rate-card inheritance
 -- and operation pricing are included, while unrelated offers and labels do not
@@ -1156,7 +934,6 @@ CREATE FUNCTION bursar.schedule_catalog_plan_rollout(
 )
 RETURNS integer
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -1173,19 +950,6 @@ BEGIN
     )
     THEN
         RAISE EXCEPTION 'rollout target must be active'
-            USING ERRCODE = '22023';
-    END IF;
-
-    IF p_rollout IS NULL
-       OR NOT COALESCE(
-           extensions.jsonb_matches_schema(
-               bursar.catalog_plan_rollout_schema(),
-               p_rollout
-           ),
-           false
-       )
-    THEN
-        RAISE EXCEPTION 'invalid catalog rollout manifest'
             USING ERRCODE = '22023';
     END IF;
 
@@ -1358,23 +1122,17 @@ BEGIN
             v_effective_at := NULL;
             SELECT subscription.current_period_end
             INTO v_effective_at
-            FROM bursar.billing_entitlement_sources AS source
-            JOIN bursar.billing_subscriptions AS subscription
-              ON subscription.id = source.subscription_id
+            FROM bursar.billing_subscriptions AS subscription
             JOIN bursar.credit_accounts AS account
-              ON account.subject_id = source.subject_id
+              ON account.subject_id = subscription.subject_id
              AND account.account_kind = 'personal'
             WHERE account.id = assignment_row.account_id
               AND assignment_row.source_type = 'subscription'
               AND subscription.id = assignment_row.source_id
-              AND source.selected
-              AND source.provider_environment =
-                  bursar.current_provider_environment()
-              AND subscription.status IN (
-                  'trialing', 'active', 'past_due'
-              )
-            ORDER BY subscription.current_period_end DESC NULLS LAST
-            LIMIT 1;
+              AND subscription.entitlement_selected_at IS NOT NULL
+              AND subscription.entitlement_deselected_at IS NULL
+              AND subscription.provider_environment = bursar.current_provider_environment()
+              AND subscription.status IN ('trialing', 'active', 'past_due');
 
             v_effective_at := COALESCE(
                 v_effective_at,
@@ -1584,49 +1342,15 @@ $$;
 -- 3. Explicit account-plan migrations
 -- ---------------------------------------------------------------------------
 
--- Create a fresh tenant-scoped migration from an optional source to a distinct target.
-CREATE FUNCTION bursar.start_plan_migration(
-    p_from_plan_id uuid,
-    p_to_plan_id uuid
-)
+-- The two tenant-composite FKs and the distinct-plan check validate this request.
+CREATE FUNCTION bursar.start_plan_migration(p_from_plan_id uuid, p_to_plan_id uuid)
 RETURNS uuid
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_id uuid;
-BEGIN
-    IF p_to_plan_id IS NULL
-       OR p_from_plan_id IS NOT DISTINCT FROM p_to_plan_id
-       OR NOT EXISTS (
-           SELECT 1 FROM bursar.catalog_plans WHERE id = p_to_plan_id
-       )
-       OR (
-           p_from_plan_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1
-               FROM bursar.catalog_plans
-               WHERE id = p_from_plan_id
-           )
-       )
-    THEN
-        RAISE EXCEPTION 'invalid source or target plan for migration'
-            USING ERRCODE = '22023';
-    END IF;
-
-    INSERT INTO bursar.credit_plan_migrations(
-        from_plan_id,
-        to_plan_id,
-        strategy,
-        effective_at
-    )
-    VALUES (p_from_plan_id, p_to_plan_id, 'immediate', now())
-    RETURNING id INTO v_id;
-
-    RETURN v_id;
-END
-$$;
+LANGUAGE sql
+BEGIN ATOMIC
+    INSERT INTO bursar.credit_plan_migrations (from_plan_id, to_plan_id)
+    VALUES (p_from_plan_id, p_to_plan_id)
+    RETURNING id;
+END;
 
 -- Advance one migration through a bounded account batch using its stable cursor.
 CREATE FUNCTION bursar.migrate_plan_batch(
@@ -1747,8 +1471,7 @@ CREATE FUNCTION bursar.open_subscription_change(
     p_quote_fingerprint text
 )
 RETURNS TABLE (
-    change_id bigint,
-    state text,
+    change_record bursar.billing_subscription_changes,
     error_code text,
     created boolean
 )
@@ -1764,7 +1487,7 @@ BEGIN
     IF p_subscription_id IS NULL
        OR p_to_offer_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
-       OR NOT bursar.is_finite_timestamptz(p_effective_at)
+       OR pg_catalog.isfinite(p_effective_at) IS NOT TRUE
        OR p_effective_behavior IS NULL
        OR p_effective_behavior NOT IN ('immediate', 'renewal')
        OR (p_region IS NOT NULL AND (octet_length(p_region) > 16 OR upper(btrim(p_region)) !~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$'))
@@ -1776,7 +1499,7 @@ BEGIN
            'none'
        )
     THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_request', false;
+        RETURN QUERY SELECT NULL::bursar.billing_subscription_changes, 'invalid_request', false;
         RETURN;
     END IF;
 
@@ -1787,7 +1510,7 @@ BEGIN
     FOR UPDATE;
 
     IF NOT FOUND THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'missing_subscription', false;
+        RETURN QUERY SELECT NULL::bursar.billing_subscription_changes, 'missing_subscription', false;
         RETURN;
     END IF;
 
@@ -1810,10 +1533,9 @@ BEGIN
            ))
         THEN
             RETURN QUERY
-            SELECT NULL::bigint, NULL::text, 'idempotency_conflict', false;
+            SELECT NULL::bursar.billing_subscription_changes, 'idempotency_conflict', false;
         ELSE
-            RETURN QUERY
-            SELECT change_row.id, change_row.state, NULL::text, false;
+            RETURN QUERY SELECT change_row, NULL::text, false;
         END IF;
         RETURN;
     END IF;
@@ -1827,12 +1549,12 @@ BEGIN
     WHERE offer.id = p_to_offer_id;
 
     IF NOT FOUND OR subscription_row.offer_id = p_to_offer_id THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'invalid_target_offer', false;
+        RETURN QUERY SELECT NULL::bursar.billing_subscription_changes, 'invalid_target_offer', false;
         RETURN;
     END IF;
 
     IF NOT bursar.offer_is_available(target_offer.availability, p_region) THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'offer_unavailable', false;
+        RETURN QUERY SELECT NULL::bursar.billing_subscription_changes, 'offer_unavailable', false;
         RETURN;
     END IF;
 
@@ -1843,7 +1565,7 @@ BEGIN
           AND billing_subscription_changes.state IN ('awaiting_payment', 'scheduled')
     )
     THEN
-        RETURN QUERY SELECT NULL::bigint, NULL::text, 'open_change_exists', false;
+        RETURN QUERY SELECT NULL::bursar.billing_subscription_changes, 'open_change_exists', false;
         RETURN;
     END IF;
 
@@ -1882,7 +1604,7 @@ BEGIN
     )
     RETURNING * INTO change_row;
 
-    RETURN QUERY SELECT change_row.id, change_row.state, NULL::text, true;
+    RETURN QUERY SELECT change_row, NULL::text, true;
 END
 $$;
 

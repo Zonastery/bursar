@@ -168,26 +168,27 @@ func TestPostgresStateScalarAndFinancialMapperBoundaries(t *testing.T) {
 	baseSubscription := map[string]any{
 		"id": storageTestBilling, "subject_id": storageTestTenant, "provider": "stripe", "provider_subscription_id": "sub",
 		"offer_id": storageTestBilling, "catalog_revision_id": storageTestBilling, "status": "active", "provider_updated_at": now,
+		"offer_key": "pro_month", "plan_id": storageTestBilling, "plan_key": "pro", "billing_unit": "month", "billing_count": 1,
 		"cancel_at_period_end": false, "metadata": `{}`,
 	}
-	for _, key := range []string{"id", "subject_id", "provider", "provider_subscription_id", "offer_id", "catalog_revision_id", "status"} {
+	for _, key := range []string{"id", "subject_id", "provider", "provider_subscription_id", "offer_id", "catalog_revision_id", "status", "offer_key", "plan_id", "plan_key", "billing_unit", "billing_count"} {
 		row := cloneAnyMap(baseSubscription)
 		delete(row, key)
-		if _, err := commerceStateSubscriptionFromRow(ctx, nil, row, "subscription"); err == nil {
+		if _, err := commerceStateSubscriptionFromRow(row, "subscription"); err == nil {
 			t.Errorf("subscription missing %s accepted", key)
 		}
 	}
 	invalidSubscription := cloneAnyMap(baseSubscription)
 	invalidSubscription["status"] = "invalid"
-	if _, err := commerceStateSubscriptionFromRow(ctx, nil, invalidSubscription, "subscription"); err == nil {
+	if _, err := commerceStateSubscriptionFromRow(invalidSubscription, "subscription"); err == nil {
 		t.Fatal("invalid subscription status accepted")
 	}
 
-	baseOffer := map[string]any{"id": storageTestBilling, "catalog_revision_id": storageTestBilling, "offer_key": "offer", "plan_key": "plan"}
-	for _, key := range []string{"id", "catalog_revision_id", "offer_key", "plan_key"} {
+	baseOffer := map[string]any{"id": storageTestBilling, "catalog_revision_id": storageTestBilling, "offer_key": "offer", "plan_key": "plan", "plan_id": storageTestBilling, "billing_unit": "month", "billing_count": 1}
+	for _, key := range []string{"id", "catalog_revision_id", "offer_key", "plan_key", "plan_id", "billing_unit", "billing_count"} {
 		row := cloneAnyMap(baseOffer)
 		delete(row, key)
-		if _, err := commerceStateBillingOfferFromRow(ctx, nil, row, "stripe", "product", "price", "lookup", "offer"); err == nil {
+		if _, err := commerceStateBillingOfferFromRow(row, "stripe", "product", "price", "lookup", "offer"); err == nil {
 			t.Errorf("offer missing %s accepted", key)
 		}
 	}

@@ -88,26 +88,33 @@ func TestPostgresBillingStateValidationCoverage(t *testing.T) {
 		}},
 		{"topup provider", func() error { _, err := store.ResolveBillingTopup(ctx, "", "product", "", ""); return err }},
 		{"grant credits", func() error {
-			_, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{Quantity: 1})
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Quantity: 1})
 			return err
 		}},
 		{"grant quantity", func() error {
-			_, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{Credits: MustAmount("1")})
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1")})
 			return err
 		}},
 		{"grant source", func() error {
-			_, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1})
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1})
 			return err
 		}},
 		{"grant payment uuid", func() error {
-			_, err := store.CreateBillingCreditGrant(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1, PaymentID: "bad"})
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1, PaymentID: "bad", TopupID: postgresStateCoverageTenant})
 			return err
 		}},
-		{"grant id", func() error { _, err := store.GrantBillingCredit(ctx, "", "key"); return err }},
-		{"grant key", func() error { _, err := store.GrantBillingCredit(ctx, postgresStateCoverageTenant, " "); return err }},
-		{"grant uuid", func() error { _, err := store.GrantBillingCredit(ctx, "bad", "key"); return err }},
-		{"grant lookup", func() error { _, err := store.GetBillingCreditGrantByPayment(ctx, ""); return err }},
-		{"grant lookup uuid", func() error { _, err := store.GetBillingCreditGrantByPayment(ctx, "bad"); return err }},
+		{"grant subscription uuid", func() error {
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1, SubscriptionID: "bad"})
+			return err
+		}},
+		{"grant topup uuid", func() error {
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1, PaymentID: postgresStateCoverageTenant, TopupID: "bad"})
+			return err
+		}},
+		{"grant event uuid", func() error {
+			_, err := store.GrantBillingCredit(ctx, BillingCreditGrantCreate{Credits: MustAmount("1"), Quantity: 1, SubscriptionID: postgresStateCoverageTenant, BillingEventID: "bad"})
+			return err
+		}},
 		{"refund provider", func() error { _, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{}); return err }},
 		{"refund amount", func() error {
 			_, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: "stripe", ProviderRefundID: "re", ProviderPaymentID: "pi", AccountID: postgresStateCoverageTenant, AmountMinor: 0, Currency: "USD", Status: "succeeded", ProviderUpdatedAt: now})
@@ -115,18 +122,6 @@ func TestPostgresBillingStateValidationCoverage(t *testing.T) {
 		}},
 		{"refund currency", func() error {
 			_, err := store.UpsertBillingRefundState(ctx, BillingRefundUpsert{Provider: "stripe", ProviderRefundID: "re", ProviderPaymentID: "pi", AccountID: postgresStateCoverageTenant, AmountMinor: 1, Currency: "US", Status: "succeeded", ProviderUpdatedAt: now})
-			return err
-		}},
-		{"refund posting id", func() error {
-			_, err := store.PostBillingRefund(ctx, "", postgresStateCoverageTenant, 1, "key")
-			return err
-		}},
-		{"refund posting amount", func() error {
-			_, err := store.PostBillingRefund(ctx, postgresStateCoverageTenant, postgresStateCoverageTenant, 0, "key")
-			return err
-		}},
-		{"refund posting key", func() error {
-			_, err := store.PostBillingRefund(ctx, postgresStateCoverageTenant, postgresStateCoverageTenant, 1, " ")
 			return err
 		}},
 		{"invoice provider", func() error { return store.UpsertBillingInvoiceState(ctx, BillingInvoiceUpsert{}) }},
@@ -306,24 +301,40 @@ func TestPostgresCommerceStateValidationCoverage(t *testing.T) {
 	if commerceStateAutoRechargeAttemptState("invalid") {
 		t.Fatal("invalid auto-recharge attempt state accepted")
 	}
-	for _, transition := range []struct {
-		from, to AutoRechargeAttemptState
-		want     int
+}
+
+func TestAutoRechargeAdvanceResult(t *testing.T) {
+	const op = "advance_auto_recharge_attempt"
+	direct := AutoRechargeAttemptUpdate{ID: postgresStateCoverageTenant, State: AutoRechargeAttemptSucceeded}
+	webhook := AutoRechargeAttemptUpdate{ProviderAttemptID: "payment", State: AutoRechargeAttemptSucceeded}
+	for _, test := range []struct {
+		name      string
+		update    AutoRechargeAttemptUpdate
+		rows      []map[string]any
+		wantError bool
 	}{
-		{AutoRechargeAttemptClaimed, AutoRechargeAttemptProcessing, 2},
-		{AutoRechargeAttemptSubmitted, AutoRechargeAttemptActionRequired, 1},
-		{AutoRechargeAttemptUnknown, AutoRechargeAttemptSucceeded, 1},
-		{AutoRechargeAttemptActionRequired, AutoRechargeAttemptFailed, 1},
-		{AutoRechargeAttemptSucceeded, AutoRechargeAttemptFailed, -1},
+		{"success", direct, []map[string]any{{op: "advanced"}}, false},
+		{"unrelated payment", webhook, []map[string]any{{op: "not_found"}}, false},
+		{"missing attempt", direct, []map[string]any{{op: "not_found"}}, true},
+		{"rejected webhook", webhook, []map[string]any{{op: "rejected"}}, true},
+		{"empty", webhook, nil, true},
+		{"null", direct, []map[string]any{{op: nil}}, true},
+		{"legacy boolean", direct, []map[string]any{{op: true}}, true},
+		{"unknown outcome", direct, []map[string]any{{op: "unknown"}}, true},
+		{"wrong column", direct, []map[string]any{{"unexpected": "advanced"}}, true},
+		{"extra columns", direct, []map[string]any{{op: "advanced", "other": 1}}, true},
+		{"extra rows", direct, []map[string]any{{op: "advanced"}, {op: "advanced"}}, true},
 	} {
-		path, err := commerceStateAutoRechargeTransitionPath(transition.from, transition.to)
-		if transition.want < 0 {
-			if err == nil {
-				t.Errorf("invalid transition %s -> %s accepted", transition.from, transition.to)
+		t.Run(test.name, func(t *testing.T) {
+			err := autoRechargeAdvanceResult(test.rows, test.update)
+			if test.wantError {
+				if result, ok := AsBursarError(err); !ok || result.Code != ErrorCodeStore {
+					t.Fatalf("expected a store error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
-		} else if err != nil || len(path) != transition.want {
-			t.Errorf("transition %s -> %s = %#v, %v", transition.from, transition.to, path, err)
-		}
+		})
 	}
 }
 

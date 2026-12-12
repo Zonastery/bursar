@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from bursar.billing.contracts import (
     AutoRechargeAttemptClaim,
@@ -39,6 +39,8 @@ from bursar.billing.types import (
     SubscriptionEntitlementOutcome,
 )
 
+type BillingRefundAction = Literal["refund_recorded", "refund_clawback", "refund_grant_not_found"]
+
 
 class BillingStore(ABC):
     def run_billing_event_transaction(self, callback: Callable[[], Any]) -> Any:
@@ -69,25 +71,7 @@ class BillingStore(ABC):
     ) -> None: ...
 
     @abstractmethod
-    def create_billing_credit_grant(
-        self,
-        input: BillingCreditGrantCreate,
-    ) -> str: ...
-
-    @abstractmethod
-    def grant_billing_credit(self, grant_id: str, idempotency_key: str) -> BillingCreditPostingResult: ...
-
-    @abstractmethod
-    def get_billing_credit_grant_by_payment(self, payment_id: str) -> str | None: ...
-
-    @abstractmethod
-    def post_billing_refund(
-        self,
-        refund_id: str,
-        grant_id: str,
-        amount_minor: int,
-        idempotency_key: str,
-    ) -> BillingCreditPostingResult: ...
+    def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult: ...
 
     @abstractmethod
     def resolve_billing_offer(
@@ -214,7 +198,7 @@ class BillingStore(ABC):
     def upsert_billing_refund(
         self,
         input: BillingRefundUpsert,
-    ) -> str: ...
+    ) -> BillingRefundAction: ...
 
     @abstractmethod
     def upsert_billing_invoice(

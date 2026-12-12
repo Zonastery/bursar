@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -90,7 +92,7 @@ def test_plan_change_recovery_is_defined_at_its_origins() -> None:
     tables = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
     queries = (SQL_DIR / "024_query_rpc.sql").read_text(encoding="utf-8")
     lifecycle = (SQL_DIR / "025_plan_migration_rpc.sql").read_text(encoding="utf-8")
-    security = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
+    security = "".join((SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8").split())
 
     assert "quote_fingerprint text CHECK (" in tables
     assert "bursar.is_nonempty_bounded_text(quote_fingerprint, 255)" in tables
@@ -99,8 +101,8 @@ def test_plan_change_recovery_is_defined_at_its_origins() -> None:
     assert "change_row.quote_fingerprint IS DISTINCT FROM p_quote_fingerprint" in lifecycle
     assert "provider_outcome_unknown" in lifecycle
     assert "CREATE FUNCTION bursar.find_billing_subscription_change(" in queries
-    assert "'bursar.open_subscription_change(uuid,uuid,timestamptz,text,text,text,text,text)'" in security
-    assert "'bursar.find_billing_subscription_change(text,text,text)'" in security
+    assert "bursar.open_subscription_change(uuid,uuid,timestamptz,text,text,text,text,text)" in security
+    assert "bursar.find_billing_subscription_change(text,text,text)" in security
     assert not (SQL_DIR / "031_plan_change_recovery.sql").exists()
 
 
@@ -108,27 +110,25 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
     billing_sql = (SQL_DIR / "019_billing_lifecycle_rpc.sql").read_text(encoding="utf-8")
     billing_tables_sql = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
     plan_sql = (SQL_DIR / "025_plan_migration_rpc.sql").read_text(encoding="utf-8")
-    security_sql = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
+    security_sql = "".join((SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8").split())
     generic_unassign_sql = plan_sql.split("CREATE FUNCTION bursar.unassign_plan(", 1)[1].split(
-        "CREATE FUNCTION bursar.unassign_plan_if_source(", 1
-    )[0]
-    source_unassign_sql = plan_sql.split("CREATE FUNCTION bursar.unassign_plan_if_source(", 1)[1].split(
         "CREATE FUNCTION bursar.replace_subscription_entitlement_if_source(", 1
     )[0]
+    source_unassign_sql = plan_sql.split("CREATE FUNCTION bursar.replace_subscription_entitlement_if_source(", 1)[
+        1
+    ].split("CREATE FUNCTION bursar.reconcile_subscription_entitlement(", 1)[0]
 
     assert "CREATE FUNCTION bursar.select_entitlement_source(" not in billing_sql
-    assert "e.balance_after::numeric" in billing_sql
-
-    assert "SET source_type = 'manual'" in plan_sql
-    assert "source_id = NULL" in plan_sql
+    credits_sql = (SQL_DIR / "022_billing_credit_recharge_rpc.sql").read_text(encoding="utf-8")
+    assert "e.balance_after::numeric" in credits_sql
+    assert "bursar.create_billing_credit_grant(" not in security_sql
+    assert "bursar.post_billing_refund(" not in security_sql
     assert "FROM bursar.credit_accounts AS account" in generic_unassign_sql
     assert "bursar.account_for_subject" not in generic_unassign_sql
-    assert "CREATE FUNCTION bursar.unassign_plan_if_source(" in plan_sql
-    assert "FROM bursar.credit_accounts AS account" in source_unassign_sql
     assert "bursar.account_for_subject" not in source_unassign_sql
-    assert "AND source_type = p_source_type" in source_unassign_sql
-    assert "AND source_id = p_source_id" in source_unassign_sql
-    assert "CREATE FUNCTION bursar.replace_subscription_entitlement_if_source(" in plan_sql
+    assert "WHERE account_id = p_account_id" in source_unassign_sql
+    assert "AND source_type = 'subscription'" in source_unassign_sql
+    assert "AND source_id = p_subscription_id" in source_unassign_sql
     assert "CREATE FUNCTION bursar.reconcile_subscription_entitlement(" in plan_sql
     assert "p_billing_event_id uuid" in plan_sql
     assert "subscription.status = p_expected_status" in plan_sql
@@ -151,7 +151,6 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
     advance_sql = plan_sql.split("CREATE FUNCTION bursar.advance_subscription_change(", 1)[1]
     assert "bursar.account_plan_assignments" not in advance_sql
     assert "CREATE FUNCTION bursar.expire_subscription_grace_period(" in plan_sql
-    assert "bursar.mark_subscription_grace_expired(" in plan_sql
     expiry_sql = plan_sql.split("CREATE FUNCTION bursar.expire_subscription_grace_period(", 1)[1].split(
         "CREATE FUNCTION bursar.set_plan_revision_pin(", 1
     )[0]
@@ -159,17 +158,18 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
         "FROM bursar.credit_accounts AS account"
     )
     assert expiry_sql.index("FROM bursar.credit_accounts AS account") < expiry_sql.index(
-        "FROM bursar.billing_subscriptions AS subscription"
+        "UPDATE bursar.billing_subscriptions AS subscription"
     )
+    assert "AND subscription.subject_id = p_subject_id" in expiry_sql
+    assert "AND grace_ends_at = p_expected_grace_ends_at" in expiry_sql
+    assert "AND grace_expired_at IS NULL" in expiry_sql
 
-    assert "'bursar.unassign_plan_if_source(uuid,text,uuid,text)'" not in security_sql
-    assert "'bursar.replace_subscription_entitlement_if_source(uuid,uuid,text)'" not in security_sql
-    assert "'bursar.mark_subscription_grace_expired(uuid,timestamptz,timestamptz)'" not in security_sql
+    assert "bursar.replace_subscription_entitlement_if_source(uuid,uuid,uuid,text)" not in security_sql
     assert (
-        "'bursar.reconcile_subscription_entitlement(uuid,uuid,uuid,"
-        "bursar.billing_subscription_status,timestamptz,timestamptz,boolean,text)'" in security_sql
+        "bursar.reconcile_subscription_entitlement(uuid,uuid,uuid,"
+        "bursar.billing_subscription_status,timestamptz,timestamptz,boolean,text)" in security_sql
     )
-    assert "'bursar.expire_subscription_grace_period(uuid,uuid,timestamptz,timestamptz)'" in security_sql
+    assert "bursar.expire_subscription_grace_period(uuid,uuid,timestamptz,timestamptz)" in security_sql
     assert not (SQL_DIR / "031_subscription_entitlement_source_rpc.sql").exists()
     assert not (SQL_DIR / "032_grant_billing_credit_replay_cast.sql").exists()
 
@@ -187,37 +187,25 @@ def test_migration_ledger_exactly_matches_the_greenfield_baseline(
 def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
     pg_database_url: str,
 ) -> None:
-    security_sql = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
-    client_block = re.search(
-        r"v_client_functions constant text\[\] := ARRAY\[(.*?)\n\s*\];",
-        security_sql,
-        re.DOTALL,
-    )
-    assert client_block is not None
-    client_signatures = sorted(set(re.findall(r"'(bursar\.[^']+\([^']*\))'", client_block.group(1))))
-    assert client_signatures
-
     operator_signatures = (
-        "bursar.get_storage_settings()",
         (
             "bursar.configure_storage(integer,integer,integer,integer,integer,"
             "integer,integer,integer,integer,integer,integer,integer,integer,integer)"
         ),
-        "bursar.claim_outbox_events(integer,integer,text[])",
-        "bursar.claim_outbox_events(uuid,integer,integer,text[])",
+        "bursar.claim_outbox_events(integer,integer,text[],uuid)",
+        "bursar.claim_tenant_outbox_events(uuid,integer,integer,text[])",
         "bursar.renew_tenant_outbox_claim(uuid,bigint,uuid,integer)",
         "bursar.complete_tenant_outbox_event(uuid,bigint,uuid)",
         "bursar.fail_tenant_outbox_event(uuid,bigint,uuid,text,integer,integer)",
-        "bursar.get_outbox_stats(uuid)",
-        "bursar.list_outbox_dead_letters(uuid,timestamptz,bigint,integer)",
+        "bursar.require_outbox_tenant(uuid)",
         "bursar.requeue_outbox_dead_letter(uuid,bigint)",
         "bursar.export_usage_charge(uuid)",
         "bursar.export_billing_event_payload(uuid)",
-        "bursar.complete_outbox_event(bigint,uuid)",
+        "bursar.complete_outbox_event(bigint,uuid,uuid)",
         "bursar.archive_billing_event_payload(uuid,text,text)",
-        "bursar.fail_outbox_event(bigint,uuid,text,integer,integer)",
+        "bursar.fail_outbox_event(bigint,uuid,text,integer,integer,uuid)",
         "bursar.run_storage_partition_maintenance(text,timestamptz)",
-        "bursar.run_storage_maintenance(timestamptz)",
+        "bursar.run_storage_maintenance(timestamptz,boolean)",
         "bursar.maybe_run_storage_maintenance(timestamptz)",
         "bursar.create_tenant(uuid,text,text,text)",
         "bursar.get_tenant_context_by_slug(text)",
@@ -225,12 +213,48 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
     )
 
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-        for signature in client_signatures:
-            cursor.execute(
-                "SELECT has_function_privilege('bursar_client', %s, 'EXECUTE')",
-                (signature,),
-            )
-            assert cursor.fetchone() == (True,), signature
+        cursor.execute(
+            """
+            SELECT p.oid::regprocedure::text
+            FROM pg_proc AS p
+            WHERE p.pronamespace = 'bursar'::regnamespace
+              AND has_function_privilege('bursar_client', p.oid, 'EXECUTE')
+                  IS DISTINCT FROM (
+                      p.proowner = 'bursar_runtime'::regrole
+                      AND p.prorettype <> 'trigger'::regtype
+                  )
+            """
+        )
+        assert cursor.fetchall() == []
+
+        cursor.execute(
+            """
+            SELECT p.oid::regprocedure::text, p.proowner::regrole
+            FROM pg_proc AS p
+            WHERE p.pronamespace = 'bursar'::regnamespace
+              AND p.prosecdef
+              AND p.proowner NOT IN (
+                  'bursar_runtime'::regrole,
+                  'bursar_operator_runtime'::regrole,
+                  'bursar_partition_runtime'::regrole
+              )
+            """
+        )
+        assert cursor.fetchall() == []
+
+        # Only the host signup hook is a definer outside the caller RPCs.
+        cursor.execute(
+            """
+            SELECT p.oid::regprocedure::text
+            FROM pg_proc AS p
+            WHERE p.pronamespace = 'bursar'::regnamespace
+              AND p.prosecdef
+              AND NOT has_function_privilege('bursar_client', p.oid, 'EXECUTE')
+              AND NOT has_function_privilege('bursar_operator', p.oid, 'EXECUTE')
+              AND p.oid <> 'bursar.provision_subject_account_on_insert()'::regprocedure
+            """
+        )
+        assert cursor.fetchall() == []
 
         for signature in operator_signatures:
             cursor.execute(
@@ -243,6 +267,23 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
                 (signature, signature, signature),
             )
             assert cursor.fetchone() == (True, False, False), signature
+
+        cursor.execute(
+            """
+            SELECT p.oid::regprocedure::text
+            FROM pg_proc AS p
+            WHERE p.prosecdef AND p.oid IN (
+                'bursar.claim_tenant_outbox_events(uuid,integer,integer,text[])'::regprocedure,
+                'bursar.complete_tenant_outbox_event(uuid,bigint,uuid)'::regprocedure,
+                'bursar.fail_tenant_outbox_event(uuid,bigint,uuid,text,integer,integer)'::regprocedure,
+                'bursar.maybe_run_storage_maintenance(timestamptz)'::regprocedure,
+                'bursar.start_plan_migration(uuid,uuid)'::regprocedure,
+                'bursar.observe_billing_invoice_outcome(text,text,text)'::regprocedure,
+                'bursar.check_usage_backend(text)'::regprocedure
+            )
+            """
+        )
+        assert cursor.fetchall() == []
 
         trigger_tenant_resolver = "bursar.resolve_active_tenant_for_trigger(text)"
         cursor.execute(
@@ -262,10 +303,11 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
 
         for signature in (
             "bursar.require_internal_mutation()",
-            "bursar.bucket_expiry_at(uuid,uuid,text)",
+            "bursar.expiry_policy_at(uuid,uuid,jsonb,timestamptz,uuid)",
             "bursar.provision_subject_account_on_insert()",
             "bursar.secure_tenant_partition(regclass)",
-            "bursar.unassign_plan_if_source(uuid,text,uuid,text)",
+            "bursar.replace_subscription_entitlement_if_source(uuid,uuid,uuid,text)",
+            "bursar.assign_plan(uuid,uuid,timestamptz,timestamptz,uuid,text)",
         ):
             cursor.execute(
                 """
@@ -298,12 +340,14 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
               ON member_role.oid = membership.member
             WHERE granted_role.rolname IN (
                 'bursar_runtime',
+                'bursar_operator_runtime',
+                'bursar_partition_runtime',
                 'bursar_client',
                 'bursar_operator'
             )
               AND member_role.rolname <> current_user
               AND (
-                  granted_role.rolname = 'bursar_runtime'
+                  granted_role.rolname NOT IN ('bursar_client', 'bursar_operator')
                   OR NOT member_role.rolcanlogin
                   OR member_role.rolsuper
                   OR member_role.rolcreatedb
@@ -342,17 +386,43 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
 
         cursor.execute(
             """
-            SELECT c.relname, r.rolname, privilege_type
-            FROM pg_class AS c
-            JOIN pg_namespace AS n ON n.oid = c.relnamespace
-            CROSS JOIN pg_roles AS r
-            CROSS JOIN LATERAL (
-                SELECT unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS privilege_type
-            ) AS privileges
-            WHERE n.nspname = 'bursar'
-              AND c.relkind IN ('r', 'p')
-              AND r.rolname IN ('bursar_client', 'bursar_operator')
-              AND has_table_privilege(r.rolname, c.oid, privileges.privilege_type)
+            SELECT c.relname, r.rolname
+            FROM pg_class c CROSS JOIN pg_roles r
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind IN ('r', 'p')
+              AND (r.rolname IN ('bursar_client', 'bursar_operator')
+                   OR (c.relispartition AND r.rolname IN ('bursar_runtime', 'bursar_operator_runtime')))
+              AND (has_any_column_privilege(r.oid, c.oid, 'UPDATE')
+                   OR has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, DELETE, TRUNCATE')
+                   OR (c.relispartition AND has_any_column_privilege(r.oid, c.oid, 'SELECT')))
+            """
+        )
+        assert cursor.fetchall() == []
+
+        cursor.execute(
+            """
+            SELECT r.rolname, c.relname, a.attname
+            FROM pg_class c JOIN pg_attribute a ON c.oid = a.attrelid CROSS JOIN pg_roles r
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind IN ('r', 'p')
+              AND a.attnum > 0 AND NOT a.attisdropped
+              AND (r.rolname IN ('bursar_client', 'bursar_operator')
+                   OR (c.relispartition AND r.rolname IN ('bursar_runtime', 'bursar_operator_runtime')))
+              AND has_column_privilege(r.oid, c.oid, a.attnum, 'INSERT')
+            ORDER BY a.attnum
+            """
+        )
+        assert cursor.fetchall() == [
+            ("bursar_client", "credit_plan_migrations", "from_plan_id"),
+            ("bursar_client", "credit_plan_migrations", "to_plan_id"),
+        ]
+
+        cursor.execute(
+            """
+            SELECT c.relname, r.rolname
+            FROM pg_class c CROSS JOIN pg_roles r
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind = 'S'
+              AND r.rolname IN ('bursar_runtime', 'bursar_operator_runtime', 'bursar_partition_runtime',
+                                'bursar_client', 'bursar_operator')
+              AND has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE')
             """
         )
         assert cursor.fetchall() == []
@@ -404,6 +474,173 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
         assert cursor.fetchall() == []
 
 
+def test_sdk_read_projections_are_narrow_and_read_only(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT p.proname
+            FROM pg_proc p
+            WHERE p.pronamespace = 'bursar'::regnamespace
+              AND p.prosecdef AND p.provolatile = 's'
+              AND has_function_privilege('bursar_client', p.oid, 'EXECUTE')
+            ORDER BY p.proname
+            """
+        )
+        assert cursor.fetchall() == [
+            ("get_checkout_intent",),
+            ("resolve_catalog_offer",),
+            ("resolve_catalog_topup",),
+        ]
+        cursor.execute(
+            """
+            SELECT c.relname, r.rolname
+            FROM pg_class c CROSS JOIN pg_roles r
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind = 'v'
+              AND r.rolname IN ('bursar_client', 'bursar_operator')
+              AND (has_any_column_privilege(r.oid, c.oid, 'INSERT, UPDATE')
+                   OR has_table_privilege(r.oid, c.oid, 'DELETE'))
+            """
+        )
+        assert cursor.fetchall() == []
+        cursor.execute(
+            """
+            SELECT c.relname, array_agg(a.attname::text ORDER BY a.attnum)
+            FROM pg_class c JOIN pg_attribute a ON c.oid = a.attrelid
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind = 'v'
+              AND a.attnum > 0 AND NOT a.attisdropped
+            GROUP BY c.relname
+            """
+        )
+        assert dict(cursor.fetchall()) == {
+            "bound_tenant": ["id", "slug", "provider_environment", "available_usage_backend"],
+            "catalog_history": "tenant_id id revision_no label status created_at source_document".split(),
+            "catalog_offer_context": (
+                "offer_id catalog_revision_id offer_key plan_id plan_key billing_unit billing_count cycle_grant_amount"
+            ).split(),
+            "outbox_stats": (
+                "tenant_id pending_count processing_count delivered_count dead_letter_count oldest_pending_at"
+            ).split(),
+            "subscription_details": (
+                "id subject_id provider provider_subscription_id provider_customer_id offer_id catalog_revision_id "
+                "status current_period_start current_period_end trial_end cancel_at cancel_at_period_end ended_at "
+                "grace_ends_at grace_expired_at provider_updated_at metadata created_at"
+            ).split(),
+        }
+        cursor.execute(
+            """
+            SELECT c.relname, array_agg(a.attname::text ORDER BY a.attnum)
+            FROM pg_class c JOIN pg_attribute a ON c.oid = a.attrelid
+            WHERE c.relnamespace = 'bursar'::regnamespace AND c.relkind IN ('r', 'p')
+              AND a.attnum > 0 AND NOT a.attisdropped
+              AND has_column_privilege('bursar_operator', c.oid, a.attnum, 'SELECT')
+            GROUP BY c.relname
+            """
+        )
+        assert dict(cursor.fetchall()) == {
+            "event_outbox": (
+                "tenant_id id topic aggregate_type aggregate_id payload_version status "
+                "attempt_count last_error created_at updated_at"
+            ).split()
+        }
+
+
+def test_client_column_grants_always_require_validated_tenant_rls(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT t.relname
+            FROM pg_class t
+            LEFT JOIN pg_policy p ON p.polrelid = t.oid
+              AND (0 = ANY(p.polroles) OR 'bursar_client'::regrole = ANY(p.polroles))
+            WHERE t.relnamespace = 'bursar'::regnamespace AND t.relkind IN ('r', 'p')
+              AND has_any_column_privilege('bursar_client', t.oid, 'SELECT')
+            GROUP BY t.oid, t.relname
+            HAVING NOT (t.relrowsecurity AND t.relforcerowsecurity) OR count(p.oid) <> 1
+                OR NOT bool_and(
+                    p.polcmd IN ('*', 'r') AND 'bursar_client'::regrole = ANY(p.polroles)
+                    AND pg_get_expr(p.polqual, p.polrelid) LIKE '%require_tenant_id()%'
+                )
+            """
+        )
+        assert cursor.fetchall() == []
+
+
+def test_tenant_access_uses_one_validated_policy_per_parent(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT t.relname
+            FROM pg_class t
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'tenant_id'
+            LEFT JOIN pg_policy p ON p.polrelid = t.oid
+              AND (0 = ANY(p.polroles) OR 'bursar_runtime'::regrole = ANY(p.polroles))
+            WHERE t.relnamespace = 'bursar'::regnamespace AND t.relkind IN ('r', 'p')
+              AND NOT t.relispartition AND t.relname <> 'usage_backend_cutover_items'
+            GROUP BY t.relname
+            HAVING count(p.oid) <> 1 OR NOT bool_and(
+                p.polroles <@ ARRAY['bursar_runtime'::regrole::oid, 'bursar_client'::regrole::oid]
+                AND pg_get_expr(coalesce(p.polqual, p.polwithcheck), p.polrelid) LIKE '%require_tenant_id()%'
+                AND ((p.polcmd = '*' AND p.polwithcheck IS NULL)
+                     OR (p.polcmd = 'a' AND t.relname = 'usage_rollup_contributions'))
+            )
+            """
+        )
+        assert cursor.fetchall() == []
+
+
+def test_runtime_roles_cannot_reassign_tenants_or_rewrite_projections(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT t.relname, r.rolname, a.attname
+            FROM pg_class t
+            JOIN pg_attribute a ON a.attrelid = t.oid AND NOT a.attisdropped
+            CROSS JOIN pg_roles r
+            WHERE t.relnamespace = 'bursar'::regnamespace AND t.relkind IN ('r', 'p')
+              AND r.rolname IN ('bursar_runtime', 'bursar_operator_runtime', 'bursar_client', 'bursar_operator')
+              AND (a.attname = 'tenant_id'
+                   OR (t.relname = 'tenants' AND a.attname IN ('id', 'slug', 'provider_environment')))
+              AND has_column_privilege(r.oid, t.oid, a.attnum, 'UPDATE')
+            """
+        )
+        assert cursor.fetchall() == []
+
+        cursor.execute(
+            """
+            SELECT t.relname, r.rolname
+            FROM pg_class t CROSS JOIN pg_roles r
+            WHERE t.relnamespace = 'bursar'::regnamespace AND t.relkind IN ('r', 'p')
+              AND r.rolname IN ('bursar_runtime', 'bursar_operator_runtime')
+              AND ((starts_with(t.relname, 'catalog_') AND t.relname NOT IN (
+                      'catalog_revisions', 'catalog_activation_history'
+                   )) OR t.relname IN (
+                       'grant_program_events', 'grant_award_executions', 'credit_lot_source_restorations',
+                       'billing_credit_grants'
+                   ))
+              AND (has_any_column_privilege(r.oid, t.oid, 'UPDATE') OR has_table_privilege(r.oid, t.oid, 'DELETE'))
+            """
+        )
+        assert cursor.fetchall() == []
+
+
+def test_every_tenant_relationship_preserves_tenant_identity(pg_database_url: str) -> None:
+    """Check even optional relationships and keys whose tenant column comes last."""
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT fk.conrelid::regclass, fk.conname
+            FROM pg_constraint fk
+            JOIN pg_attribute parent ON parent.attrelid = fk.confrelid
+              AND parent.attname = CASE WHEN fk.confrelid = 'bursar.tenants'::regclass THEN 'id' ELSE 'tenant_id' END
+            LEFT JOIN pg_attribute child ON child.attrelid = fk.conrelid AND child.attname = 'tenant_id'
+            WHERE fk.connamespace = 'bursar'::regnamespace AND fk.contype = 'f'
+              AND (NOT fk.convalidated OR fk.confupdtype NOT IN ('a', 'r')
+                   OR fk.confkey[array_position(fk.conkey, child.attnum)] IS DISTINCT FROM parent.attnum)
+            """
+        )
+        assert cursor.fetchall() == []
+
+
 def test_schema_and_public_rpc_comments_are_present(pg_database_url: str) -> None:
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT obj_description('bursar'::regnamespace, 'pg_namespace')")
@@ -417,7 +654,7 @@ def test_schema_and_public_rpc_comments_are_present(pg_database_url: str) -> Non
             FROM pg_class AS c
             JOIN pg_namespace AS n ON n.oid = c.relnamespace
             WHERE n.nspname = 'bursar'
-              AND c.relkind IN ('r', 'p')
+              AND c.relkind IN ('r', 'p', 'v')
               AND c.relname <> 'schema_migrations'
               AND obj_description(c.oid, 'pg_class') IS NULL
             """
@@ -480,7 +717,6 @@ def test_relational_keys_have_supporting_indexes(pg_database_url: str) -> None:
                   FROM pg_index AS index_info
                   WHERE index_info.indrelid = constraint_info.conrelid
                     AND index_info.indisvalid
-                    AND index_info.indnkeyatts >= cardinality(constraint_info.conkey)
                     AND (
                         index_info.indpred IS NULL OR EXISTS (
                             SELECT 1 FROM pg_attribute AS attribute
@@ -491,14 +727,49 @@ def test_relational_keys_have_supporting_indexes(pg_database_url: str) -> None:
                         )
                     )
                     AND (
-                        regexp_split_to_array(
-                            trim(index_info.indkey::text),
-                            ' +'
-                        )
-                    )[1:cardinality(constraint_info.conkey)]::smallint[]
-                        = constraint_info.conkey
+                        -- A unique prefix already resolves at most one child,
+                        -- e.g. (tenant_id, payment_id) for a subject-qualified FK.
+                        (index_info.indisunique AND index_info.indnkeyatts < cardinality(constraint_info.conkey)
+                         AND index_info.indkey[0:index_info.indnkeyatts - 1]
+                             = constraint_info.conkey[1:index_info.indnkeyatts])
+                        OR (index_info.indnkeyatts >= cardinality(constraint_info.conkey)
+                            AND index_info.indkey[0:cardinality(constraint_info.conkey) - 1]
+                                = constraint_info.conkey)
+                    )
               )
             ORDER BY 1, 2
+            """
+        )
+        assert cursor.fetchall() == []
+
+
+def test_tenant_ownership_has_a_nonnullable_foreign_key_path(pg_database_url: str) -> None:
+    """Dependent rows inherit tenant existence from their required parent."""
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            """
+            WITH RECURSIVE tenant_tables AS (
+                SELECT c.oid, a.attnum
+                FROM pg_class c
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id'
+                WHERE c.relnamespace = 'bursar'::regnamespace
+                  AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+            ), owned(relid, tenant_col) AS (
+                SELECT attrelid, attnum FROM pg_attribute
+                WHERE attrelid = 'bursar.tenants'::regclass AND attname = 'id'
+                UNION
+                SELECT child.oid, child.attnum
+                FROM owned parent
+                JOIN pg_constraint fk ON fk.confrelid = parent.relid AND fk.contype = 'f'
+                JOIN tenant_tables child ON child.oid = fk.conrelid
+                WHERE fk.convalidated
+                  AND fk.confkey[array_position(fk.conkey, child.attnum)] = parent.tenant_col
+                  AND NOT EXISTS (
+                      SELECT FROM pg_attribute a WHERE a.attrelid = child.oid
+                      AND a.attnum = ANY(fk.conkey) AND NOT a.attnotnull
+                  )
+            )
+            SELECT oid::regclass FROM tenant_tables WHERE oid NOT IN (SELECT relid FROM owned)
             """
         )
         assert cursor.fetchall() == []
@@ -583,11 +854,14 @@ def test_database_generated_ids_are_uuid_v7(pg_database_url: str) -> None:
             """
             SELECT
                 substring(generated.id::text, 15, 1),
-                get_byte(uuid_send(generated.id), 8) >> 6
+                get_byte(uuid_send(generated.id), 8) >> 6,
+                substr(uuid_send(generated.id), 1, 6) BETWEEN
+                    substr(int8send(floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint), 3)
+                    AND substr(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint), 3)
             FROM (SELECT bursar.uuid_v7() AS id) AS generated
             """
         )
-        assert cursor.fetchone() == ("7", 2)
+        assert cursor.fetchone() == ("7", 2, True)
 
         cursor.execute(
             """
@@ -705,11 +979,7 @@ def test_exact_credit_and_finite_temporal_table_boundaries(
                     AND constraint_info.conkey @>
                         ARRAY[attribute_info.attnum]::smallint[]
                     AND pg_get_constraintdef(constraint_info.oid) LIKE
-                        CASE attribute_info.atttypid
-                            WHEN 'date'::regtype
-                                THEN '%%is_finite_date%%'
-                            ELSE '%%is_finite_timestamptz%%'
-                        END
+                        '%%isfinite(' || quote_ident(attribute_info.attname) || ')%%'
               )
             ORDER BY 1, 2
             """
@@ -799,7 +1069,6 @@ def test_projected_catalog_arrays_are_canonical_at_the_table_boundary(
 
 def test_internal_history_ids_use_bigint_identity(pg_database_url: str) -> None:
     table_names = [
-        "account_plan_assignment_history",
         "billing_subscription_changes",
         "billing_subscription_conflicts",
         "credit_lot_allocations",
@@ -826,7 +1095,7 @@ def test_internal_history_ids_use_bigint_identity(pg_database_url: str) -> None:
         assert cursor.fetchall() == [(table_name, "bigint", "YES", "ALWAYS") for table_name in table_names]
 
 
-def test_raw_catalog_publication_defaults_omitted_flat_measures(pg_database_url: str) -> None:
+def test_catalog_publication_accepts_flat_pricing_without_measures(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
     from tests.conftest import TEST_TENANT_ID
@@ -848,12 +1117,9 @@ def test_raw_catalog_publication_defaults_omitted_flat_measures(pg_database_url:
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
-        cursor.execute("SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
-        row = cursor.fetchone()
-        assert row is not None
-        revision_id = row[0]
-        cursor.execute("SELECT measures FROM bursar.catalog_operations WHERE catalog_revision_id = %s", (revision_id,))
-        assert cursor.fetchone() == ({},)
+        cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        cursor.execute("SELECT source_document FROM bursar.active_catalog_revision()")
+        assert cursor.fetchone() == (document,)
 
 
 def test_claim_keeps_the_financial_document_that_can_fund_a_cycle(pg_database_url: str) -> None:
@@ -939,9 +1205,9 @@ def test_signup_grant_policy_is_enforced_by_catalog_table(pg_database_url: str) 
                 cursor.execute(
                     "INSERT INTO bursar.catalog_grant_programs "
                     "(catalog_revision_id, program_key, trigger_type, availability, eligibility, "
-                    "max_awards_per_subject, idempotency_scope, definition) "
+                    "max_awards_per_subject, idempotency_scope) "
                     "SELECT catalog_revision_id, 'constraint_probe', trigger_type, availability, eligibility, "
-                    "%s, %s, definition FROM bursar.catalog_grant_programs "
+                    "%s, %s FROM bursar.catalog_grant_programs "
                     "WHERE catalog_revision_id = %s AND program_key = 'signup'",
                     (maximum, scope, revision_id),
                 )
@@ -956,3 +1222,219 @@ def test_signup_grant_policy_is_enforced_by_catalog_table(pg_database_url: str) 
         )
         assert cursor.fetchone() is not None
         connection.rollback()
+
+
+def test_rate_card_inheritance_preserves_host_constraint_timing(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    cards = {"a": {"extends": "z"}, "z": {}}
+    document = {"version": 1, "pricing": {"operations": {"export": {}}, "rate_cards": cards}}
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        # A parent written later in this host transaction must remain valid.
+        cursor.execute("CREATE TEMP TABLE parent (id int PRIMARY KEY)")
+        cursor.execute("CREATE TEMP TABLE child (id int REFERENCES parent DEFERRABLE INITIALLY DEFERRED)")
+        cursor.execute("INSERT INTO child VALUES (1)")
+        cursor.execute("SELECT status FROM bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        assert cursor.fetchone() == ("active",)
+        cursor.execute("INSERT INTO parent VALUES (1)")
+
+        for invalid_card, message in (
+            ({"extends": "a"}, "inheritance cycle"),
+            ({"extends": "missing"}, "unknown parent rate card"),
+            ({"operations": {"missing": {"unmatched": {"action": "reject"}}}}, "unknown operation"),
+        ):
+            cards["z"] = invalid_card
+            cursor.execute("SAVEPOINT invalid_card")
+            with pytest.raises(psycopg2.errors.InvalidParameterValue, match=message):
+                cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_card")
+        cursor.execute("SELECT revision_no, status FROM bursar.catalog_revisions")
+        assert cursor.fetchall() == [(1, "active")]
+
+
+def test_entitlement_defaults_come_from_the_validated_definition(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    feature = {"type": "integer", "minimum": 2, "default": 1}
+    document = {"version": 1, "entitlements": {"features": {"seats": feature}}}
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SAVEPOINT invalid_feature")
+        with pytest.raises(psycopg2.errors.InvalidParameterValue, match="invalid_catalog"):
+            cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        cursor.execute("ROLLBACK TO SAVEPOINT invalid_feature")
+        feature["default"] = 3
+        cursor.execute("SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        revision = cursor.fetchone()
+        assert revision is not None
+        cursor.execute(
+            "SELECT value_type, default_value FROM bursar.catalog_entitlement_features "
+            "WHERE catalog_revision_id = %s AND feature_key = 'seats'",
+            (revision[0],),
+        )
+        assert cursor.fetchone() == ("integer", 3)
+
+
+def test_pricing_references_are_revision_local_and_admission_overrides_survive(pg_database_url: str) -> None:
+    from uuid import uuid4
+
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    subject = str(uuid4())
+    overrides = {"export": {"max_in_flight": 2}}
+    policy = {"max_in_flight": 5, "operations": overrides}
+    plan = {
+        "display_name": "Pro",
+        "rate_card": "base",
+        "admission_policy": "cap",
+        "allowed_operations": ["export", "read"],
+    }
+    document = {
+        "version": 1,
+        "pricing": {"operations": {"export": {}, "read": {}}, "rate_cards": {"base": {}}},
+        "admission": {"policies": {"cap": policy}},
+        "plans": {"pro": plan},
+    }
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        cursor.execute("SELECT bursar.set_subject_plan(%s, 'pro')", (subject,))
+        cursor.execute(
+            "SELECT admission_max_in_flight, operation_admission FROM bursar.get_subject_plan(%s)", (subject,)
+        )
+        assert cursor.fetchone() == (5, overrides)
+        # Exercise both the per-operation override and the shared policy cap.
+        for index, operation in enumerate(("export", "export", "export", "read", "read", "read", "read")):
+            cursor.execute(
+                "SELECT error_code FROM bursar.create_lease_for_operation(%s, %s, 0, %s)",
+                (subject, operation, f"admission-{index}"),
+            )
+            expected = "max_concurrent_reached" if index in (2, 6) else None
+            assert cursor.fetchone() == (expected,)
+
+        quota = {
+            "operation": "export",
+            "measure": "missing",
+            "limit": "10",
+            "window": {"type": "calendar", "unit": "day"},
+            "enforcement": "block",
+        }
+        for change, message in (
+            ({"pricing": {"operations": {"export": {}}}}, "unknown rate card"),
+            ({"pricing": {"operations": {"read": {}}}}, "admission policy references an unknown operation"),
+            ({"plans": {"pro": plan | {"allowed_operations": ["missing"]}}}, "unknown allowed operation"),
+            ({"plans": {"pro": plan | {"quotas": {"daily": quota}}}}, "unknown operation measure"),
+            ({"pricing": {"operations": {"x" * 256: {}}}}, "invalid operation key"),
+            ({"pricing": {"operations": {"export": {}}, "rate_cards": {"x" * 256: {}}}}, "invalid rate card key"),
+        ):
+            cursor.execute("SAVEPOINT invalid_pricing")
+            with pytest.raises(psycopg2.errors.InvalidParameterValue, match=message):
+                cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document | change),))
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_pricing")
+
+
+def test_catalog_bucket_defaults_and_calendar_expiry(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    document = {
+        "version": 1,
+        "credits": {
+            "buckets": {
+                "trial": {"priority": 1, "expiry": {"type": "after_grant", "interval": {"unit": "month"}}},
+                "bonus": {
+                    "priority": 2,
+                    "expiry": {"type": "end_of_window", "window": {"type": "calendar", "unit": "month", "count": 3}},
+                },
+                "other": {"priority": 3},
+            },
+        },
+    }
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
+        cursor.execute(
+            """
+            SELECT bucket_key, is_default, bursar.expiry_policy_at(
+                gen_random_uuid(), catalog_revision_id, expiry_policy, '2024-02-29T13:00:00Z'
+            ) FROM bursar.catalog_buckets ORDER BY priority
+            """
+        )
+        assert cursor.fetchall() == [
+            ("trial", False, datetime(2024, 3, 29, 13, tzinfo=UTC)),
+            ("bonus", False, datetime(2024, 4, 1, tzinfo=UTC)),
+            ("other", False, None),
+        ]
+        cursor.execute("SELECT label, expires FROM bursar.get_credit_bucket_balances(gen_random_uuid())")
+        assert cursor.fetchall() == [("Trial", True), ("Bonus", True), ("Other", False)]
+
+        for expiry in (
+            {"type": "after_grant", "interval": {"unit": "month", "count": 0}},
+            {"type": "end_of_window", "window": {"type": "calendar", "unit": "day", "timezone": "Bad/Zone"}},
+            {"type": "fixed_at", "at": "infinity"},
+        ):
+            bucket = {"priority": 1, "expiry": expiry}
+            invalid = {"version": 1, "credits": {"buckets": {"trial": bucket}}}
+            cursor.execute("SAVEPOINT invalid_expiry")
+            with pytest.raises(psycopg2.errors.InvalidParameterValue):
+                cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(invalid),))
+            cursor.execute("ROLLBACK TO SAVEPOINT invalid_expiry")
+
+
+def test_activation_intervals_follow_lock_order_instead_of_transaction_start(pg_database_url: str) -> None:
+    from tests.conftest import TEST_TENANT_ID
+
+    with psycopg2.connect(pg_database_url) as first, first.cursor() as early:
+        early.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        with psycopg2.connect(pg_database_url) as second, second.cursor() as later:
+            later.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+            later.execute("""SELECT bursar.publish_and_activate_catalog(1, '{"version":1}')""")
+
+        # This transaction began first but publishes after the other committed.
+        early.execute("""SELECT bursar.publish_and_activate_catalog(1, '{"version":1,"credits":{}}')""")
+        early.execute("SELECT bursar.activate_catalog_revision(1)")
+        early.execute("SELECT bursar.activate_catalog_revision(1)")
+        early.execute(
+            """
+            SELECT r.revision_no, h.activated_at, h.deactivated_at
+            FROM bursar.catalog_activation_history h
+            JOIN bursar.catalog_revisions r ON r.id = h.catalog_revision_id
+            ORDER BY h.id
+            """
+        )
+        intervals = early.fetchall()
+        assert [row[0] for row in intervals] == [1, 2, 1]
+        assert intervals[0][2] == intervals[1][1] <= intervals[1][2] == intervals[2][1]
+        assert intervals[2][2] is None
+
+
+def test_concurrent_catalog_publication_assigns_one_number_per_digest(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from tests.conftest import TEST_TENANT_ID
+
+    def publish(priority: int) -> int:
+        document = {"version": 1, "credits": {"buckets": {"trial": {"priority": priority}}}}
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+            cursor.execute(
+                "SELECT revision_no FROM bursar.publish_and_activate_catalog(1, %s, NULL, false)",
+                (Json(document),),
+            )
+            result = cursor.fetchone()
+            assert result is not None
+            return result[0]
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        numbers = list(workers.map(publish, (1, 2, 3, 1, 4, 2)))
+    assert sorted(set(numbers)) == [1, 2, 3, 4]
+    assert numbers[0] == numbers[3]
+    assert numbers[1] == numbers[5]
