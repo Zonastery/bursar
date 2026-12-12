@@ -565,6 +565,47 @@ def test_lease_reserves_the_assignment_quota_window_used_by_direct_charges(store
     assert store.get_quota_state(USER_ID)[0].consumed == 2
 
 
+def test_direct_charge_reclaims_expired_fixed_quota_and_allowance(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    plan = config["plans"]["pro"]
+    plan["allowed_operations"] = ["completion"]
+    plan["credit_allowance"] = {
+        "amount": "2",
+        "priority": 5,
+        "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
+    }
+    plan["quotas"] = {
+        "tokens": {
+            "operation": "completion",
+            "measure": "input_tokens",
+            "limit": "2",
+            "window": {"type": "plan_assignment", "interval": {"unit": "month", "count": 1}, "timezone": "UTC"},
+            "enforcement": "block",
+        }
+    }
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(config)
+    store.set_user_plan(USER_ID, "pro", datetime.now(UTC) - timedelta(days=1))
+    lease = store.create_lease(
+        USER_ID, Decimal("2"), "completion", CreateLeaseOptions(idempotency_key="hold", measures={"input_tokens": 2})
+    )
+    assert lease.lease_id is not None
+    assert store.get_quota_state(USER_ID)[0].reserved == 2
+    _expire_lease(store, lease.lease_id)
+    assert store.get_quota_state(USER_ID)[0].reserved == 0
+    allowance = service.check_allowance(USER_ID)
+    assert allowance is not None and allowance.allowance_remaining == 2
+
+    charge = store.deduct_with_allowance(
+        USER_ID, Decimal("2"), operation="completion", measures={"input_tokens": 2}, idempotency_key="direct"
+    )
+    assert charge.error is None
+    assert charge.allowance_consumed == 2 and charge.amount == 0
+    quota = store.get_quota_state(USER_ID)[0]
+    assert (quota.reserved, quota.consumed) == (0, 2)
+    assert store.expire_leases(25) == 0
+
+
 def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: PostgresStore) -> None:
     config = deepcopy(CONFIG)
     window = {"type": "rolling", "duration": {"unit": "day", "count": 1}}
@@ -587,6 +628,19 @@ def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: Po
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cursor.execute("SET LOCAL bursar.provider_environment TO 'test'")
+        cursor.execute(
+            """
+            SELECT lease_id FROM bursar.create_lease_for_operation(
+                %s, 'completion', 1, 'same-transaction', p_measures => '{"input_tokens":1}'
+            )
+            """,
+            (USER_ID,),
+        )
+        lease = cursor.fetchone()
+        assert lease is not None and lease[0] is not None
+        cursor.execute("SELECT status FROM bursar.change_lease(%s, %s, 'release')", (USER_ID, lease[0]))
+        assert cursor.fetchone() == ("released",)
+
         for key, expected in (("first", (2, 0, None)), ("second", (0, 2, None)), ("third", (0, 0, "quota_exceeded"))):
             cursor.execute(
                 """
@@ -600,6 +654,16 @@ def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: Po
             assert cursor.fetchone() == expected
             cursor.execute("SELECT allowance_remaining FROM bursar.get_subject_allowance(%s)", (USER_ID,))
             assert cursor.fetchone() == (0,)
+
+        cursor.execute(
+            """
+            SELECT error_code FROM bursar.create_lease_for_operation(
+                %s, 'completion', 1, 'after-charges', p_measures => '{"input_tokens":1}'
+            )
+            """,
+            (USER_ID,),
+        )
+        assert cursor.fetchone() == ("quota_exceeded",)
 
 
 @pytest.mark.concurrency
@@ -938,6 +1002,21 @@ def test_lease_release_is_idempotent_and_prevents_renewal(store: PostgresStore) 
     assert store.get_available(USER_ID).reserved == 0
 
 
+def _expire_lease(store: PostgresStore, lease_id: str) -> None:
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute(
+            """
+            UPDATE bursar.credit_leases
+            SET created_at = created_at - interval '2 minutes',
+                expires_at = now() - interval '1 second'
+            WHERE id = %s
+            """,
+            [lease_id],
+        )
+        assert cursor.rowcount == 1
+
+
 def test_expired_lease_releases_reservation_and_cannot_settle(
     store: PostgresStore,
 ) -> None:
@@ -955,19 +1034,7 @@ def test_expired_lease_releases_reservation_and_cannot_settle(
     assert store.get_available(user_id).available == Decimal("1")
     assert store.get_available(user_id).reserved == Decimal("3")
 
-    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
-        cursor.execute(
-            """
-            UPDATE bursar.credit_leases
-            SET created_at = created_at - interval '2 minutes',
-                expires_at = now() - interval '1 second'
-            WHERE id = %s
-            """,
-            [lease.lease_id],
-        )
-        assert cursor.rowcount == 1
-
+    _expire_lease(store, lease.lease_id)
     assert store.expire_leases(25) == 1
     assert store.get_available(user_id).available == Decimal("4")
     assert store.get_available(user_id).reserved == Decimal("0")
@@ -1234,6 +1301,7 @@ def test_settlement_reports_net_debit_and_full_allowance_replay(store: PostgresS
     assert (lease.available, lease.reserved_total) == (12, 0)
     options = SettleOptions(idempotency_key="settlement-allowance-settle")
     result = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
+    service.add_credits(USER_ID, Decimal("1"), idempotency_key="later-funding")
     replay = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
     assert result.amount == 0 and result.allowance_consumed == 4 and result.entry_id is None
     assert replay.idempotent and replay.amount == 0 and replay.balance_after == 12
@@ -1314,6 +1382,9 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
     assert charge("pro-rest", 3).allowance_consumed == 3
     paid = charge("paid", 2)
     assert paid.amount == 2 and paid.allowance_consumed == 0
+    free_replay = charge("pro", 2)
+    assert free_replay.idempotent and free_replay.balance_after == 3
+    assert charge("pro", 1).error == "idempotency_conflict"
     replay = charge("paid", 2)
     assert replay.idempotent and replay.usage_charge_id == paid.usage_charge_id
     assert charge("paid", 1).error == "idempotency_conflict"

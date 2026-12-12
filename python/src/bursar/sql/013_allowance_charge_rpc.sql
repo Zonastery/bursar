@@ -39,15 +39,14 @@ AS $$
           AND lease.catalog_revision_id = p_catalog_revision_id
           AND lease.status = 'active'
           AND lease.reserved_allowance > 0
-          AND lease.expires_at > now()
+          AND lease.expires_at > p_window_end
           AND (p_excluded_lease_id IS NULL OR lease.id <> p_excluded_lease_id)
     ) AS held
 $$;
 
 -- Charges and leases share one policy decision under the caller's account
 -- lock. A planless subject can use catalog feature defaults, but has no
--- allowance or quota. Charges pin p_at. For leases, quota reservations use
--- the row's creation time and allowance headroom uses the latest wall time.
+-- allowance or quota. Pin quota and allowance to the same post-lock instant.
 CREATE FUNCTION bursar.admit_operation(
     p_account_id uuid,
     p_plan bursar.catalog_plans,
@@ -57,7 +56,7 @@ CREATE FUNCTION bursar.admit_operation(
     p_measures jsonb,
     p_idempotency_key text,
     p_requested numeric,
-    p_at timestamptz DEFAULT NULL
+    p_at timestamptz
 )
 RETURNS TABLE (window_id uuid, covered numeric, error_code text)
 LANGUAGE plpgsql SET search_path TO '' AS $$
@@ -99,9 +98,10 @@ BEGIN
         RETURN;
     END IF;
 
+    PERFORM bursar.expire_account_leases(p_account_id, p_at);
     error_code := bursar.check_operation_quotas(
         p_account_id, p_plan.id, p_plan.catalog_revision_id, p_plan.plan_key,
-        p_starts_at, p_operation, p_measures, p_idempotency_key, COALESCE(p_at, now())
+        p_starts_at, p_operation, p_measures, p_idempotency_key, p_at
     );
     IF error_code IS NOT NULL OR p_plan.credit_allowance_amount IS NULL OR p_requested = 0 THEN
         RETURN NEXT;
@@ -112,7 +112,7 @@ BEGIN
     FROM bursar.policy_period_window(
         p_starts_at, p_plan.credit_allowance_reset_unit, p_plan.credit_allowance_reset_count,
         p_plan.credit_allowance_reset_anchor, p_plan.credit_allowance_reset_timezone,
-        COALESCE(p_at, clock_timestamp())
+        p_at
     );
     IF p_plan.credit_allowance_reset_anchor = 'rolling' THEN
         covered := bursar.rolling_allowance_remaining(

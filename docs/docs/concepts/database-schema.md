@@ -705,6 +705,7 @@ erDiagram
         uuid plan_id FK
         text rate_card_key
         uuid ledger_entry_id FK
+        bursar_credit_numeric balance_without_debit
         uuid correction_of_charge_id
         text idempotency_key
         bytea request_digest

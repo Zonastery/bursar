@@ -289,6 +289,8 @@ CREATE TABLE bursar.credit_usage_charges (
         rate_card_key IS NULL OR bursar.is_nonempty_bounded_text(rate_card_key)
     ),
     ledger_entry_id uuid,
+    -- Only a billable receipt without a ledger entry needs its own replay balance.
+    balance_without_debit bursar.credit_numeric,
     correction_of_charge_id uuid,
     idempotency_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
@@ -313,6 +315,7 @@ CREATE TABLE bursar.credit_usage_charges (
     CHECK (plan_id IS NULL OR catalog_revision_id IS NOT NULL),
     CHECK (rate_card_key IS NULL OR plan_id IS NOT NULL),
     CHECK ((charged > 0) = (ledger_entry_id IS NOT NULL)),
+    CHECK ((billing_disposition = 'billable' AND charged = 0) = (balance_without_debit IS NOT NULL)),
     UNIQUE (tenant_id, id, event_at),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, account_id)

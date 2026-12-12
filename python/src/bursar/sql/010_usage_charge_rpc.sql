@@ -122,6 +122,7 @@ DECLARE
     v_post record;
     v_id uuid;
     v_ledger_entry uuid;
+    v_balance_without_debit numeric;
     v_revision uuid;
     v_plan uuid;
     v_rate_card text;
@@ -324,6 +325,9 @@ BEGIN
         END IF;
 
         v_ledger_entry := v_post.entry_id;
+    ELSE
+        SELECT state.balance INTO STRICT v_balance_without_debit
+        FROM bursar.get_credit_state(p_subject_id) AS state;
     END IF;
 
     PERFORM set_config('bursar.mutation_context','internal',true);
@@ -331,14 +335,14 @@ BEGIN
     INSERT INTO bursar.credit_usage_charges(
         id,account_id,operation,event_at,requested,charged,
         allowance_requested,allowance_covered,billing_disposition,
-        catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,idempotency_key,
+        catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,balance_without_debit,idempotency_key,
         request_digest
     )
     VALUES(
         v_id,v_account,p_operation,p_event_at,
         p_requested,p_requested-p_allowance,
         p_allowance_requested,p_allowance,'billable',v_revision,v_plan,v_rate_card,
-        v_ledger_entry,p_idempotency_key,v_digest
+        v_ledger_entry,v_balance_without_debit,p_idempotency_key,v_digest
     )
     RETURNING * INTO v_receipt;
 

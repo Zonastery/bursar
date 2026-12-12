@@ -57,7 +57,7 @@ DECLARE
     v_active_count bigint;
     v_operation_count bigint;
     v_expires_at timestamptz;
-    v_stale_lease_id uuid;
+    v_at timestamptz;
     v_negative_estimate boolean := p_estimate < 0;
 BEGIN
     status := 'active';
@@ -101,8 +101,16 @@ BEGIN
         RETURN;
     END IF;
 
+    IF p_expected_revision_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
+            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
+        ));
+    END IF;
+    v_account := bursar.account_for_subject(p_subject_id);
+
+    v_at := clock_timestamp();
     BEGIN
-        v_expires_at := now() + p_ttl;
+        v_expires_at := v_at + p_ttl;
     EXCEPTION
         WHEN datetime_field_overflow THEN
             error_code := 'invalid_request';
@@ -110,18 +118,11 @@ BEGIN
             RETURN;
     END;
 
-    IF NOT pg_catalog.isfinite(v_expires_at) THEN
+    IF NOT pg_catalog.isfinite(v_expires_at) OR v_expires_at <= v_at THEN
         error_code := 'invalid_request';
         RETURN NEXT;
         RETURN;
     END IF;
-
-    IF p_expected_revision_no IS NOT NULL THEN
-        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
-            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
-        ));
-    END IF;
-    v_account := bursar.account_for_subject(p_subject_id);
 
     -- Idempotency describes only caller input. Derived plan policy is persisted
     -- on the lease, but must not turn a retry into a conflict after activation
@@ -156,7 +157,7 @@ BEGIN
             RETURN NEXT;
         ELSE
             IF v_existing.status = 'active'
-               AND v_existing.expires_at <= now()
+               AND v_existing.expires_at <= v_at
             THEN
                 PERFORM bursar.finish_unused_lease(v_existing.id, 'expired');
                 v_existing.status := 'expired';
@@ -197,7 +198,7 @@ BEGIN
     LEFT JOIN bursar.catalog_admission_policies AS admission
       ON admission.catalog_revision_id = plan.catalog_revision_id AND admission.policy_key = plan.admission_policy_key
     WHERE assignment.account_id = v_account
-      AND assignment.starts_at <= now() AND (assignment.ends_at IS NULL OR assignment.ends_at > now())
+      AND assignment.starts_at <= v_at AND (assignment.ends_at IS NULL OR assignment.ends_at > v_at)
     FOR SHARE OF assignment;
     v_plan := v_policy.policy;
     v_plan_id := v_plan.id;
@@ -213,22 +214,6 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
     END IF;
-
-    -- Admission cannot depend on a background sweeper having run. Release all
-    -- expired holds for this account before reading allowance/quota caches;
-    -- otherwise stale rows can deny fresh work indefinitely. Account locking
-    -- serializes this cleanup with settlement, renewal, and other admissions.
-    FOR v_stale_lease_id IN
-        SELECT lease.id
-        FROM bursar.credit_leases AS lease
-        WHERE lease.account_id = v_account
-          AND lease.status = 'active'
-          AND lease.expires_at <= now()
-        ORDER BY lease.expires_at, lease.id
-        FOR UPDATE
-    LOOP
-        PERFORM bursar.finish_unused_lease(v_stale_lease_id, 'expired');
-    END LOOP;
 
     IF v_plan_id IS NOT NULL THEN
         IF (p_minimum_balance IS NOT NULL AND p_minimum_balance <> v_policy.minimum_balance)
@@ -256,7 +241,7 @@ BEGIN
     INTO STRICT v_allowance_window_id, v_allowance_reserved, error_code
     FROM bursar.admit_operation(
         v_account, v_plan, v_policy.starts_at, p_operation, p_feature,
-        COALESCE(p_measures, '{}'::jsonb), p_idempotency_key, p_estimate
+        COALESCE(p_measures, '{}'::jsonb), p_idempotency_key, p_estimate, v_at
     ) AS admission;
     IF error_code IS NOT NULL THEN
         RETURN NEXT;
@@ -269,7 +254,7 @@ BEGIN
     FROM bursar.credit_lots
     WHERE account_id = v_account
       AND consumed < granted
-      AND credit_lots.expires_at <= now();
+      AND credit_lots.expires_at <= v_at;
 
     -- Check headroom and both concurrency limits against the same active leases.
     SELECT
@@ -280,7 +265,7 @@ BEGIN
     FROM bursar.credit_leases AS lease
     WHERE lease.account_id = v_account
       AND lease.status = 'active'
-      AND lease.expires_at > now();
+      AND lease.expires_at > v_at;
 
     v_credit_estimate := p_estimate - v_allowance_reserved;
 
@@ -329,6 +314,7 @@ BEGIN
         allowance_window_id,
         minimum_balance,
         max_concurrent,
+        created_at,
         expires_at,
         idempotency_key,
         request_digest
@@ -347,6 +333,7 @@ BEGIN
         v_allowance_window_id,
         p_minimum_balance,
         v_max_concurrent,
+        v_at,
         v_expires_at,
         p_idempotency_key,
         v_digest
