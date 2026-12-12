@@ -16,7 +16,7 @@ require (
 	github.com/pashagolub/pgxmock/v6 v6.0.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/shopspring/decimal v1.6.0
-	github.com/standard-webhooks/standard-webhooks/libraries v1.4.1
+	github.com/standard-webhooks/standard-webhooks/libraries v1.4.2
 	github.com/stripe/stripe-go/v87 v87.2.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
