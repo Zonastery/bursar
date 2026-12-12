@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
-TAG = "v2.3.4"
+TAG = "v3.0.0"
 
 
 class ReleaseTests(unittest.TestCase):
@@ -90,7 +90,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.command("bash", script, tarball), "published")
         self.env["RESPONSE"] = json.dumps({"dist": {"integrity": "sha512-different"}})
         self.command("bash", script, tarball, success=False)
-        self.env["GITHUB_REF_NAME"] = "v2.3.5"
+        self.env["GITHUB_REF_NAME"] = "v3.0.1"
         self.env["HTTP_STATUS"] = "404"
         self.command("bash", script, tarball, success=False)
 
@@ -98,8 +98,8 @@ class ReleaseTests(unittest.TestCase):
         for directory in ["python", "javascript", "golang/integrations/googleadk"]:
             (self.directory / directory).mkdir(parents=True)
         version = TAG[1:]
-        core = "github.com/Zonastery/bursar/golang/v2"
-        adapter = "github.com/Zonastery/bursar/golang/integrations/googleadk/v2"
+        core = "github.com/Zonastery/bursar/golang/v3"
+        adapter = "github.com/Zonastery/bursar/golang/integrations/googleadk/v3"
         (self.directory / "python/pyproject.toml").write_text(f'[project]\nname="bursar"\nversion="{version}"\n')
         (self.directory / "javascript/package.json").write_text(
             json.dumps({"name": "@zonastery/bursar", "version": version})

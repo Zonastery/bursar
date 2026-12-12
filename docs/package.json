@@ -45,7 +45,7 @@
     "@docusaurus/types": "3.10.2",
     "@types/react": "^19.3.3",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "db-schema-toolkit": "3.0.1",
+    "db-schema-toolkit": "3.1.5",
     "docusaurus-plugin-llms": "^0.6.2",
     "docusaurus-plugin-typedoc": "^1.4.3",
     "prettier": "^3.10.1",

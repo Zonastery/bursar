@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
-	"github.com/Zonastery/bursar/golang/v2/storage/clickhouse"
-	"github.com/Zonastery/bursar/golang/v2/storage/s3"
+	bursar "github.com/Zonastery/bursar/golang/v3"
+	"github.com/Zonastery/bursar/golang/v3/storage/clickhouse"
+	"github.com/Zonastery/bursar/golang/v3/storage/s3"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )

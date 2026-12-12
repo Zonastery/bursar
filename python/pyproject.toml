@@ -1,6 +1,6 @@
 [project]
 name = "bursar"
-version = "2.2.0"
+version = "3.0.0"
 description = "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -52,7 +52,7 @@ Changelog = "https://github.com/Zonastery/bursar/releases"
 Security = "https://github.com/Zonastery/bursar/security/policy"
 
 [build-system]
-requires = ["uv_build==0.13.12"]
+requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [project.scripts]
