@@ -14,8 +14,11 @@ export type { JsonObject, JsonValue } from "../shared/json.js";
 type ConfigValue = JsonValue | undefined;
 
 const DURATION_UNITS = ["second", "minute", "hour", "day", "week"] as const;
-const BILLING_INTERVAL_UNITS = ["day", "week", "month", "year"] as const;
 const CALENDAR_UNITS = ["day", "week", "month", "year"] as const;
+const decimalInput = z.union([z.string(), z.number()]);
+const integerInput = z.int();
+const stringInput = z.string();
+const booleanInput = z.boolean();
 
 function requiredValue(value: ConfigValue, path: string): JsonValue {
   if (value === undefined) semanticError(`${path} is required`);
@@ -51,18 +54,20 @@ export function validateIdentifiers(value: JsonObject, path: string): void {
   for (const key of Object.keys(value)) identifier(key, `${path}.${key}`);
 }
 
-export function validateRegions(values: string[], path: string): void {
+export function parseRegions(value: ConfigValue, path: string): string[] {
+  const values = asStringArray(value ?? [], path);
   if (new Set(values).size !== values.length) {
     semanticError(`${path} must not contain duplicates`);
   }
   if (values.some((value) => !REGION.test(value))) {
     semanticError(`${path} must contain uppercase ISO-style region codes`);
   }
+  return values;
 }
 
 export function asDecimal(value: ConfigValue, path = "value"): Decimal {
   const candidate = requiredValue(value, path);
-  const parsed = z.union([z.string(), z.number()]).safeParse(candidate);
+  const parsed = decimalInput.safeParse(candidate);
   if (!parsed.success) {
     semanticError(`${path} must be a decimal string or number`);
   }
@@ -77,7 +82,7 @@ export function asDecimal(value: ConfigValue, path = "value"): Decimal {
 
 export function asInteger(value: ConfigValue, path = "value"): number {
   const candidate = requiredValue(value, path);
-  const parsed = z.number().int().safeParse(candidate);
+  const parsed = integerInput.safeParse(candidate);
   if (!parsed.success) {
     semanticError(`${path} must be an integer`);
   }
@@ -86,14 +91,14 @@ export function asInteger(value: ConfigValue, path = "value"): number {
 
 export function asString(value: ConfigValue, path = "value"): string {
   const candidate = requiredValue(value, path);
-  const parsed = z.string().safeParse(candidate);
+  const parsed = stringInput.safeParse(candidate);
   if (!parsed.success) semanticError(`${path} must be a string`);
   return parsed.data;
 }
 
 export function asBoolean(value: ConfigValue, path = "value"): boolean {
   const candidate = requiredValue(value, path);
-  const parsed = z.boolean().safeParse(candidate);
+  const parsed = booleanInput.safeParse(candidate);
   if (!parsed.success) semanticError(`${path} must be a boolean`);
   return parsed.data;
 }
@@ -130,7 +135,7 @@ export function parseDuration(value: ConfigValue): Duration {
 export function parseBillingInterval(value: ConfigValue): BillingInterval {
   const raw = asObject(value, "billing_interval");
   return {
-    unit: enumValue(raw.unit, BILLING_INTERVAL_UNITS, "billing_interval.unit"),
+    unit: enumValue(raw.unit, CALENDAR_UNITS, "billing_interval.unit"),
     count: asInteger(raw.count ?? 1, "billing_interval.count"),
   };
 }
@@ -161,13 +166,7 @@ export function parseAvailability(value: ConfigValue): Availability {
   const startsAt =
     raw.starts_at == null ? undefined : asString(raw.starts_at, "availability.starts_at");
   const endsAt = raw.ends_at == null ? undefined : asString(raw.ends_at, "availability.ends_at");
-  const regions = Array.isArray(raw.regions)
-    ? raw.regions.map((region, index) => asString(region, `availability.regions[${index}]`))
-    : [];
-  if (raw.regions != null && !Array.isArray(raw.regions)) {
-    semanticError("availability.regions must be an array");
-  }
-  validateRegions(regions, "availability.regions");
+  const regions = parseRegions(raw.regions, "availability.regions");
   if (startsAt != null && endsAt != null && Date.parse(endsAt) <= Date.parse(startsAt)) {
     semanticError("availability.ends_at must be later than starts_at");
   }

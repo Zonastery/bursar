@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -309,30 +310,30 @@ class GraduatedTier(StrictModel):
     rate: DecimalValue = Field(ge=0)
 
 
+def _validate_tiers(tiers: list[GraduatedTier]) -> list[GraduatedTier]:
+    previous: Decimal | None = None
+    for index, tier in enumerate(tiers):
+        if (tier.up_to is None) != (index == len(tiers) - 1):
+            raise ValueError("graduated tiers must end with exactly one open-ended tier")
+        if previous is not None and tier.up_to is not None and tier.up_to <= previous:
+            raise ValueError("graduated tier bounds must be strictly increasing")
+        previous = tier.up_to
+    return tiers
+
+
+_Tiers = Annotated[list[GraduatedTier], Field(min_length=1), AfterValidator(_validate_tiers)]
+
+
 class GraduatedCharge(StrictModel):
     type: Literal["graduated"]
     measure: str
-    tiers: list[GraduatedTier] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_tiers(self) -> GraduatedCharge:
-        finite = [tier.up_to for tier in self.tiers if tier.up_to is not None]
-        if self.tiers[-1].up_to is not None or any(tier.up_to is None for tier in self.tiers[:-1]):
-            raise ValueError("graduated tiers must end with exactly one open-ended tier")
-        if finite != sorted(finite) or len(finite) != len(set(finite)):
-            raise ValueError("graduated tier bounds must be strictly increasing")
-        return self
+    tiers: _Tiers
 
 
 class VolumeCharge(StrictModel):
     type: Literal["volume"]
     measure: str
-    tiers: list[GraduatedTier] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_tiers(self) -> VolumeCharge:
-        GraduatedCharge(type="graduated", measure=self.measure, tiers=self.tiers)
-        return self
+    tiers: _Tiers
 
 
 class ExpressionCharge(StrictModel):
@@ -616,15 +617,7 @@ class CatalogRollout(StrictModel):
         return values
 
     def as_database_dict(self) -> dict[str, dict[str, dict[str, str | bool]]]:
-        return {
-            "plans": {
-                plan_key: {
-                    "effective": rollout.effective,
-                    "include_pinned": rollout.include_pinned,
-                }
-                for plan_key, rollout in self.plans.items()
-            }
-        }
+        return self.model_dump(mode="json")
 
 
 class PlanDefinition(StrictModel):
@@ -773,7 +766,7 @@ class DecimalRange(StrictModel):
 
     @model_validator(mode="after")
     def validate_bounds(self) -> DecimalRange:
-        if self.minimum > self.maximum or not self.minimum <= self.default <= self.maximum:
+        if not self.minimum <= self.default <= self.maximum:
             raise ValueError("decimal range requires minimum <= default <= maximum")
         return self
 
@@ -785,7 +778,7 @@ class IntegerRange(StrictModel):
 
     @model_validator(mode="after")
     def validate_bounds(self) -> IntegerRange:
-        if self.minimum > self.maximum or not self.minimum <= self.default <= self.maximum:
+        if not self.minimum <= self.default <= self.maximum:
             raise ValueError("integer range requires minimum <= default <= maximum")
         return self
 

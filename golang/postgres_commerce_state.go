@@ -5,6 +5,7 @@ package bursar
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,26 +48,9 @@ func (s *PostgresStore) UpsertBillingCustomer(ctx context.Context, customer Bill
 	if err != nil {
 		return err
 	}
-	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "upsert_billing_customer", typedAccountID, customer.Provider, customer.ProviderCustomerID, nullableText(customer.Email))
-		if callErr != nil {
-			return callErr
-		}
-		_, callErr = commerceStateRequiredTextResult(rows, "upsert_billing_customer")
-		return callErr
-	})
-}
-
-func commerceStateRequiredTextResult(rows []map[string]any, operation string) (string, error) {
-	row, err := rowRequired(rows, operation)
-	if err != nil {
-		return "", err
-	}
-	value, err := firstScalar(row, operation)
-	if err != nil {
-		return "", err
-	}
-	return textFromScalar(value, operation)
+	_, err = rpcScalar(ctx, s, "upsert_billing_customer", textFromScalar,
+		typedAccountID, customer.Provider, customer.ProviderCustomerID, nullableText(customer.Email))
+	return err
 }
 
 func (s *PostgresStore) GetBillingCustomer(ctx context.Context, accountID, provider string) (result *BillingCustomerRecord, err error) {
@@ -142,13 +126,9 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 	if err != nil {
 		return nil, err
 	}
-	allowed, err := commerceStateSubscriptionStatusSet(statuses)
+	allowed, err := validatedSubscriptionStatuses(statuses)
 	if err != nil {
 		return nil, err
-	}
-	wanted := make([]string, 0, len(allowed))
-	for status := range allowed {
-		wanted = append(wanted, status)
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
 		const query = subscriptionSelect + `(
@@ -158,7 +138,7 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 			         provider_updated_at DESC, id DESC
 			LIMIT 1
 		) AS s` + subscriptionOfferJoin
-		rows, callErr := tx.Query(ctx, query, typedAccountID, wanted)
+		rows, callErr := tx.Query(ctx, query, typedAccountID, allowed)
 		if callErr != nil {
 			return callErr
 		}
@@ -180,35 +160,6 @@ func (s *PostgresStore) GetBillingSubscription(ctx context.Context, accountID st
 		return nil
 	})
 	return result, err
-}
-
-func commerceStateSelectSubscriptionRow(rows []map[string]any, allowed map[string]bool, operation string) (map[string]any, error) {
-	var selected map[string]any
-	var selectedUpdatedAt time.Time
-	var selectedCurrent bool
-	var selectedID string
-	for _, row := range rows {
-		status, err := requiredRowText(row, "status", operation)
-		if err != nil {
-			return nil, err
-		}
-		updatedAt, err := rowTime(row, "provider_updated_at", operation)
-		if err != nil {
-			return nil, err
-		}
-		if !allowed[status] {
-			continue
-		}
-		id, err := requiredRowText(row, "id", operation)
-		if err != nil {
-			return nil, err
-		}
-		current := containsText(currentSubscriptionStatuses, status)
-		if selected == nil || (current && !selectedCurrent) || (current == selectedCurrent && (updatedAt.After(selectedUpdatedAt) || (updatedAt.Equal(selectedUpdatedAt) && id > selectedID))) {
-			selected, selectedUpdatedAt, selectedCurrent, selectedID = row, updatedAt, current, id
-		}
-	}
-	return selected, nil
 }
 
 // ListBillingSubscriptions returns all persisted subscriptions visible to the
@@ -245,28 +196,21 @@ func (s *PostgresStore) ListBillingSubscriptions(ctx context.Context, accountID 
 	return result, err
 }
 
-func commerceStateSubscriptionStatusSet(statuses []string) (map[string]bool, error) {
+func validatedSubscriptionStatuses(statuses []string) ([]string, error) {
 	if statuses == nil {
 		statuses = commerceStateDefaultSubscriptionStatuses
 	}
-	allowed := make(map[string]bool, len(statuses))
+	allowed := []string{}
 	for _, status := range statuses {
 		status = strings.TrimSpace(status)
-		if !commerceStateSubscriptionStatus(status) {
+		if !billingSubscriptionStatus(status) {
 			return nil, NewError("invalid billing subscription status", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Details: map[string]any{"status": status}})
 		}
-		allowed[status] = true
+		if !slices.Contains(allowed, status) {
+			allowed = append(allowed, status)
+		}
 	}
 	return allowed, nil
-}
-
-func commerceStateSubscriptionStatus(status string) bool {
-	switch status {
-	case "incomplete", "incomplete_expired", "trialing", "active", "past_due", "canceled", "unpaid", "paused", "expired":
-		return true
-	default:
-		return false
-	}
 }
 
 func commerceStateSubscriptionFromRow(row map[string]any, operation string) (*CommerceSubscription, error) {
@@ -298,7 +242,7 @@ func commerceStateSubscriptionFromRow(row map[string]any, operation string) (*Co
 	if err != nil {
 		return nil, err
 	}
-	if !commerceStateSubscriptionStatus(status) {
+	if !billingSubscriptionStatus(status) {
 		return nil, NewStoreError(operation+" returned an unsupported subscription status", ErrorOptions{Details: map[string]any{"status": status}})
 	}
 	interval, intervalCount, offerKey, planID, planKey, err := commerceStateOfferContextRow(row, operation)
@@ -454,26 +398,16 @@ func (s *PostgresStore) resolveBillingOfferForCheckout(ctx context.Context, prov
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "resolve_catalog_offer", provider, lookupType, lookupValue, typedAccount, typedIntent)
-		if callErr != nil {
-			return callErr
-		}
+	return rpcRows(ctx, s, "resolve_catalog_offer", func(rows []map[string]any) (*BillingOffer, error) {
 		if len(rows) > 1 {
-			return NewStoreError("resolve_catalog_offer returned multiple offers", ErrorOptions{Details: map[string]any{"provider": provider, "lookup_type": lookupType}})
+			return nil, NewStoreError("resolve_catalog_offer returned multiple offers", ErrorOptions{Details: map[string]any{"provider": provider, "lookup_type": lookupType}})
 		}
 		row := rowOptional(rows)
 		if row == nil {
-			return nil
+			return nil, nil
 		}
-		mapped, mapErr := commerceStateBillingOfferFromRow(row, provider, productID, priceID, lookupKey, "resolve_catalog_offer")
-		if mapErr != nil {
-			return mapErr
-		}
-		result = mapped
-		return nil
-	})
-	return result, err
+		return commerceStateBillingOfferFromRow(row, provider, productID, priceID, lookupKey, "resolve_catalog_offer")
+	}, provider, lookupType, lookupValue, typedAccount, typedIntent)
 }
 
 func commerceStateOfferLookup(productID, priceID, lookupKey string) (string, string) {
@@ -727,7 +661,7 @@ func advanceBillingSubscriptionChangeTx(ctx context.Context, tx *PostgresTransac
 	if err != nil {
 		return err
 	}
-	advanced, err := commerceStateRequiredBoolResult(rows, "advance_subscription_change")
+	advanced, err := billingRequiredBoolResult(rows, "advance_subscription_change")
 	if err != nil {
 		return err
 	}
@@ -869,22 +803,6 @@ func pointerText(value *string) string {
 	return *value
 }
 
-func scalarBoolFromRow(row map[string]any, operation string) (bool, error) {
-	value, err := firstScalar(row, operation)
-	if err != nil {
-		return false, err
-	}
-	return scalarBool(value, operation)
-}
-
-func commerceStateRequiredBoolResult(rows []map[string]any, operation string) (bool, error) {
-	row, err := rowRequired(rows, operation)
-	if err != nil {
-		return false, err
-	}
-	return scalarBoolFromRow(row, operation)
-}
-
 func (s *PostgresStore) GetBillingPreferences(ctx context.Context, accountID string) (result *BillingPreferences, err error) {
 	accountID, err = requireText(accountID, "billing preferences account ID")
 	if err != nil {
@@ -974,7 +892,7 @@ func (s *PostgresStore) UpsertBillingPreferences(ctx context.Context, preference
 		if callErr != nil {
 			return callErr
 		}
-		updated, valueErr := commerceStateRequiredBoolResult(rows, "upsert_billing_preferences")
+		updated, valueErr := billingRequiredBoolResult(rows, "upsert_billing_preferences")
 		if valueErr != nil {
 			return valueErr
 		}
@@ -991,23 +909,7 @@ func (s *PostgresStore) HasBillingInvoice(ctx context.Context, accountID, provid
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "has_billing_invoice", account, provider, invoiceID)
-		if callErr != nil {
-			return callErr
-		}
-		row, callErr := rowRequired(rows, "has_billing_invoice")
-		if callErr != nil {
-			return callErr
-		}
-		value, callErr := firstScalar(row, "has_billing_invoice")
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = scalarBool(value, "has_billing_invoice")
-		return callErr
-	})
-	return result, err
+	return rpcScalar(ctx, s, "has_billing_invoice", scalarBool, account, provider, invoiceID)
 }
 
 // ListBillingInvoices returns a bounded keyset page of account-owned provider
@@ -1199,15 +1101,9 @@ func (s *PostgresStore) ResolveAutoRechargeTopup(ctx context.Context, lookup Aut
 		return nil, NewError("auto-recharge top-up provider reference has no product identifier", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
 	}
 	productID := providerProductID(lookup.Reference)
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "resolve_catalog_topup", lookup.Provider, lookupType, lookupValue)
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = commerceStateAutoRechargeTopupFromRows(rows, lookup.Provider, lookupType, lookup.OfferKey, productID)
-		return callErr
-	})
-	return result, err
+	return rpcRows(ctx, s, "resolve_catalog_topup", func(rows []map[string]any) (*AutoRechargeTopup, error) {
+		return commerceStateAutoRechargeTopupFromRows(rows, lookup.Provider, lookupType, lookup.OfferKey, productID)
+	}, lookup.Provider, lookupType, lookupValue)
 }
 
 func commerceStateAutoRechargeTopupFromRows(rows []map[string]any, provider, lookupType, offerKey, productID string) (*AutoRechargeTopup, error) {
@@ -1443,7 +1339,7 @@ func (s *PostgresStore) UpsertAutoRechargeProfile(ctx context.Context, profile A
 		if callErr != nil {
 			return callErr
 		}
-		updated, valueErr := commerceStateRequiredBoolResult(rows, "upsert_auto_recharge_profile")
+		updated, valueErr := billingRequiredBoolResult(rows, "upsert_auto_recharge_profile")
 		if valueErr != nil {
 			return valueErr
 		}
@@ -1463,15 +1359,8 @@ func (s *PostgresStore) ResumeAutoRechargeProfile(ctx context.Context, profile A
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, e := tx.Call(ctx, "resume_auto_recharge_profile", userID, profile.Provider, topupID, profile.Quantity, amountArgument(profile.Threshold))
-		if e != nil {
-			return e
-		}
-		result, e = commerceStateRequiredBoolResult(rows, "resume_auto_recharge_profile")
-		return e
-	})
-	return result, err
+	return rpcScalar(ctx, s, "resume_auto_recharge_profile", scalarBool,
+		userID, profile.Provider, topupID, profile.Quantity, amountArgument(profile.Threshold))
 }
 
 func (s *PostgresStore) ClaimAutoRechargeAttempt(ctx context.Context, claim AutoRechargeAttemptClaim) (result *AutoRechargeAttempt, err error) {
@@ -1747,15 +1636,9 @@ func (s *PostgresStore) CountAutoRechargeAttempts(ctx context.Context, userID st
 	if err != nil {
 		return 0, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "count_auto_recharge_attempts", typedUserID, since.UTC())
-		if callErr != nil {
-			return callErr
-		}
-		result, callErr = commerceStateCountResult(rows, "count_auto_recharge_attempts")
-		return callErr
-	})
-	return result, err
+	return rpcRows(ctx, s, "count_auto_recharge_attempts", func(rows []map[string]any) (int, error) {
+		return commerceStateCountResult(rows, "count_auto_recharge_attempts")
+	}, typedUserID, since.UTC())
 }
 
 func commerceStateCountResult(rows []map[string]any, operation string) (int, error) {

@@ -116,6 +116,19 @@ const DEFAULT_LEASE_TTL_SECONDS = 600;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 200;
 
+const OperationReceiptRowSchema = z.object({
+  kind: z.enum(["charge", "lease"]),
+  receipt_id: z.string(),
+  operation: z.string(),
+  requested: z.string(),
+  charged: z.string().nullable(),
+  allowance_amount: z.string(),
+  status: z.string(),
+  expires_at: z.union([z.string(), z.date()]).nullable(),
+  ledger_entry_id: z.string().nullable(),
+  usage_charge_id: z.string().nullable(),
+});
+
 function validateAnalyticsRange(start: Date, end: Date): void {
   if (!(start instanceof Date) || !(end instanceof Date) || !(end > start)) {
     throw new RangeError("analytics requires end after start");
@@ -262,19 +275,7 @@ export class PostgresStore extends CreditStore {
       kind,
     ]);
     if (rows.length === 0) return null;
-    const schema = z.object({
-      kind: z.enum(["charge", "lease"]),
-      receipt_id: z.string(),
-      operation: z.string(),
-      requested: z.string(),
-      charged: z.string().nullable(),
-      allowance_amount: z.string(),
-      status: z.string(),
-      expires_at: z.union([z.string(), z.date()]).nullable(),
-      ledger_entry_id: z.string().nullable(),
-      usage_charge_id: z.string().nullable(),
-    });
-    const parsed = schema.safeParse(rows[0]);
+    const parsed = OperationReceiptRowSchema.safeParse(rows[0]);
     if (rows.length !== 1 || !parsed.success || parsed.data.kind !== kind) {
       throw new StoreError("get_operation_receipt returned a malformed result");
     }
@@ -341,13 +342,9 @@ export class PostgresStore extends CreditStore {
     this.bucketRepo = new BucketRepository(callproc);
   }
 
-  private async query(text: string, params?: PostgresParams) {
-    return this.postgres.query(text, params);
-  }
-
   /** Check the same tenant-scoped connection used by financial operations. */
   async checkReachability(): Promise<void> {
-    const rows = await this.query("SELECT 1 AS bursar_reachable");
+    const rows = await this.postgres.query("SELECT 1 AS bursar_reachable");
     if (rows.length !== 1 || rows[0]?.bursar_reachable !== 1) {
       throw new Error("PostgreSQL reachability check returned an invalid result");
     }
@@ -359,10 +356,10 @@ export class PostgresStore extends CreditStore {
     tenantSlug: string | null,
   ): Promise<void> {
     if (tenantSlug === null) {
-      await this.query("SELECT bursar.check_usage_backend($1::text)", [expected]);
+      await this.postgres.query("SELECT bursar.check_usage_backend($1::text)", [expected]);
       return;
     }
-    const rows = await this.query(
+    const rows = await this.postgres.query(
       "SELECT bursar.check_usage_backend($1::text), bursar.tenant_slug_matches($2) AS matches",
       [expected, tenantSlug],
     );
@@ -419,16 +416,16 @@ export class PostgresStore extends CreditStore {
     const sql = `SELECT ${PostgresStore.CURSOR_PROJECTIONS.get(name) ?? "*"} FROM bursar.${name}(${placeholders})`;
     const rows = await query(sql, params);
     if (PostgresStore.SCALAR_RPC_NAMES.has(name) && rows.length === 1) {
-      const row = rows[0];
-      if (row === undefined) return rows;
-      const keys = Object.keys(row);
-      const key = keys[0];
-      if (keys.length === 1 && key !== undefined) {
-        const value = row[key];
-        if (value !== undefined) return [value];
-      }
+      const values = Object.values(rows[0] ?? {});
+      if (values.length === 1 && values[0] !== undefined) return values;
     }
     return rows;
+  }
+
+  private withRpcTransaction<T>(action: (callproc: CallProc) => Promise<T>): Promise<T> {
+    return this.postgres.withTransaction((query) =>
+      action((name, params) => this.callproc(name, params, query)),
+    );
   }
 
   async getBalance(userId: string): Promise<BalanceResult> {
@@ -451,10 +448,8 @@ export class PostgresStore extends CreditStore {
     const stableKey = requireStableKey(options?.idempotencyKey);
     const metadata = JSON.stringify(callerMetadata(options.metadata));
     const expiresAt = options.expiresAt?.toISOString() ?? null;
-    return this.postgres.withTransaction(async (query) => {
-      const repository = new BalanceRepository((name, params) =>
-        this.callproc(name, params, query),
-      );
+    return this.withRpcTransaction(async (callproc) => {
+      const repository = new BalanceRepository(callproc);
       const row = await repository.addCredits(
         userId,
         decParam(amount),
@@ -497,8 +492,8 @@ export class PostgresStore extends CreditStore {
       z.string().min(1).safeParse(options?.metadata?.operation).data ??
       "usage";
     const params = usageParams(userId, operation, amount, options);
-    return this.postgres.withTransaction(async (query) => {
-      const repository = new DeductionRepository((name, args) => this.callproc(name, args, query));
+    return this.withRpcTransaction(async (callproc) => {
+      const repository = new DeductionRepository(callproc);
       const row = await repository.deductWithAllowance(params).catch(mapStaleQuote);
       return mapDeduction(row, userId, "post_usage");
     });
@@ -511,8 +506,8 @@ export class PostgresStore extends CreditStore {
     options: DeductWithAllowanceOptions,
   ): Promise<UsageRecordResult> {
     const params = usageParams(userId, operation, amount, options);
-    return this.postgres.withTransaction<UsageRecordResult>(async (query) => {
-      const repository = new DeductionRepository((name, args) => this.callproc(name, args, query));
+    return this.withRpcTransaction<UsageRecordResult>(async (callproc) => {
+      const repository = new DeductionRepository(callproc);
       const row = await repository.recordUsage(params).catch(mapStaleQuote);
       const requested = dec(row.requested);
       if (row.error_code !== null) {
@@ -535,8 +530,7 @@ export class PostgresStore extends CreditStore {
     options: CreateLeaseOptions,
   ): Promise<LeaseResult> {
     const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    return this.postgres.withTransaction(async (query) => {
-      const callproc = (name: string, params: PostgresParams) => this.callproc(name, params, query);
+    return this.withRpcTransaction(async (callproc) => {
       const repository = new LeaseRepository(callproc);
       const row = await repository
         .createLease({
@@ -570,8 +564,8 @@ export class PostgresStore extends CreditStore {
       options?.idempotencyKey === undefined
         ? `lease:${leaseId}:settle`
         : requireStableKey(options.idempotencyKey);
-    return this.postgres.withTransaction(async (query) => {
-      const repository = new LeaseRepository((name, params) => this.callproc(name, params, query));
+    return this.withRpcTransaction(async (callproc) => {
+      const repository = new LeaseRepository(callproc);
       const row = await repository.settleLease({
         userId,
         leaseId,
@@ -618,8 +612,7 @@ export class PostgresStore extends CreditStore {
     if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1) {
       throw new RangeError("ttlSeconds must be a positive integer");
     }
-    return this.postgres.withTransaction(async (query) => {
-      const callproc = (name: string, params: PostgresParams) => this.callproc(name, params, query);
+    return this.withRpcTransaction(async (callproc) => {
       const row = await new LeaseRepository(callproc).renewLease(userId, leaseId, ttlSeconds);
       return mapLease(row, callproc, "change_lease");
     });
@@ -637,10 +630,6 @@ export class PostgresStore extends CreditStore {
   }
 
   async getActiveCatalog(): Promise<CatalogRevision | null> {
-    return this.loadActiveCatalog();
-  }
-
-  private async loadActiveCatalog(): Promise<CatalogRevision | null> {
     const row = await this.catalogRepo.getActiveCatalog();
     return row === null ? null : normalizeCatalogRevision(row);
   }
@@ -970,20 +959,20 @@ export class PostgresStore extends CreditStore {
   async spendByUser(start: Date, end: Date): Promise<SpendByUserRow[]> {
     validateAnalyticsRange(start, end);
     const rows = await this.analyticsRepo.spendByUser(start.toISOString(), end.toISOString());
-    return (rows ?? []).map((r) => ({
-      userId: r.user_id,
+    return rows.map((r) => ({
+      userId: r.subject_id,
       totalSpend: dec(r.total_spend),
-      entryCount: r.entry_count,
+      entryCount: r.charge_count,
     }));
   }
 
   async spendByModel(start: Date, end: Date): Promise<SpendByModelRow[]> {
     validateAnalyticsRange(start, end);
     const rows = await this.analyticsRepo.spendByModel(start.toISOString(), end.toISOString());
-    return (rows ?? []).map((r) => ({
+    return rows.map((r) => ({
       model: r.model,
       totalSpend: dec(r.total_spend),
-      entryCount: r.entry_count,
+      entryCount: r.charge_count,
     }));
   }
 
@@ -992,9 +981,13 @@ export class PostgresStore extends CreditStore {
       throw new RangeError("topUsers limit must be between 1 and 10000");
     }
     validateAnalyticsRange(start, end);
-    const rows = await this.analyticsRepo.topUsers(limit, start.toISOString(), end.toISOString());
-    return (rows ?? []).map((r) => ({
-      userId: r.user_id,
+    const rows = await this.analyticsRepo.spendByUser(
+      start.toISOString(),
+      end.toISOString(),
+      limit,
+    );
+    return rows.map((r) => ({
+      userId: r.subject_id,
       totalSpend: dec(r.total_spend),
     }));
   }
@@ -1002,10 +995,10 @@ export class PostgresStore extends CreditStore {
   async dailySpend(start: Date, end: Date): Promise<DailySpendRow[]> {
     validateAnalyticsRange(start, end);
     const rows = await this.analyticsRepo.dailySpend(start.toISOString(), end.toISOString());
-    return (rows ?? []).map((r) => ({
-      date: r.date,
+    return rows.map((r) => ({
+      date: r.day,
       totalSpend: dec(r.total_spend),
-      entryCount: r.entry_count,
+      entryCount: r.charge_count,
     }));
   }
 

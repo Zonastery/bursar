@@ -149,6 +149,22 @@ describe("Stripe webhook mapper", () => {
     }
   });
 
+  it.each([
+    ["customer.subscription.updated", "active", "subscription.cancellation_scheduled"],
+    ["customer.subscription.updated", "canceled", "subscription.canceled"],
+    ["customer.subscription.deleted", "active", "subscription.canceled"],
+  ])("maps %s with %s status to %s", async (type, status, expected) => {
+    const target = sink();
+    const subscription = { ...subscriptionFixture(), status, cancel_at_period_end: true };
+    await handleStripeWebhook(event(type, subscription), target, fakeStripe());
+    const mapped = target.events[0];
+    expect(mapped?.eventType).toBe(expected);
+    if (type === "customer.subscription.deleted") {
+      expect(mapped?.subscription?.status).toBe("canceled");
+      expect(mapped?.subscription?.endedAt).toBe(mapped?.occurredAt);
+    }
+  });
+
   it("maps current subscription periods and invoice parent references", async () => {
     const target = sink();
     const subscription = subscriptionFixture();
@@ -366,6 +382,35 @@ describe("Stripe webhook mapper", () => {
       eventType: "checkout.expired",
       metadata: { checkout_intent_id: "intent_expired" },
     });
+  });
+
+  it("preserves the subscription and payment on async checkout failure", async () => {
+    const target = sink();
+    const checkoutRetrieve = vi.fn(async () => ({ line_items: { data: [] } }));
+    const subscriptionRetrieve = vi.fn(async () => subscriptionFixture());
+    await handleStripeWebhook(
+      event("checkout.session.async_payment_failed", {
+        id: "cs_1",
+        mode: "subscription",
+        payment_status: "unpaid",
+        subscription: "sub_1",
+        payment_intent: "pi_1",
+        amount_total: 3239,
+        total_details: { amount_tax: 240 },
+        currency: "usd",
+      }),
+      target,
+      fakeStripe({ checkoutRetrieve, subscriptionRetrieve }),
+    );
+    expect(checkoutRetrieve).toHaveBeenCalledOnce();
+    expect(subscriptionRetrieve).toHaveBeenCalledExactlyOnceWith("sub_1");
+    expect(target.events).toMatchObject([
+      {
+        eventType: "payment.failed",
+        payment: { providerPaymentId: "pi_1", amountMinor: 2999 },
+        subscription: { providerSubscriptionId: "sub_1" },
+      },
+    ]);
   });
 
   it("maps failed invoices to canonical failed payments", async () => {

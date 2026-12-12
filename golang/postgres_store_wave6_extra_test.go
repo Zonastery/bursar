@@ -307,8 +307,8 @@ func TestPostgresStoreProjectionAndPaginationBoundaries(t *testing.T) {
 	if _, err := rowCalendarDate(map[string]any{"day": "bad"}, "day", "calendar"); err == nil {
 		t.Fatal("invalid calendar date accepted")
 	}
-	if rowTextFallback(map[string]any{"subject_id": "subject"}, "subject_id", "user_id") != "subject" || rowTextFallback(map[string]any{"user_id": "user"}, "subject_id", "user_id") != "user" {
-		t.Fatal("rowTextFallback did not select the available identity")
+	if _, err := topUsersFromRows([]map[string]any{{"user_id": "user", "total_spend": "1"}}); err == nil {
+		t.Fatal("top users accepted a row missing subject_id")
 	}
 
 	now := time.Date(2026, 8, 19, 0, 0, 0, 0, time.UTC)

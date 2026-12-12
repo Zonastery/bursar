@@ -34,8 +34,8 @@ func TestStripeMappingHelpersCoverFinancialIdentifiersAndPeriods(t *testing.T) {
 	if got := stripeInvoiceSubscriptionID(invoice); got != "sub_1" {
 		t.Fatalf("subscription ID = %q", got)
 	}
-	metadata := stripeInvoiceMetadata(invoice)
-	if metadata["invoice"] != "value" || metadata["bursar_account_id"] != "acct_1" {
+	metadata := stripeInvoiceMetadata(invoice, &stripego.Subscription{Metadata: map[string]string{"bursar_account_id": "fallback", "invoice": "fallback", "plan": "pro"}})
+	if metadata["plan"] != "pro" || metadata["invoice"] != "value" || metadata["bursar_account_id"] != "acct_1" {
 		t.Fatalf("invoice metadata = %#v", metadata)
 	}
 	if got := stripeInvoicePaymentID(invoice); got != "pi_1" {
@@ -60,7 +60,7 @@ func TestStripeMappingHelpersCoverFinancialIdentifiersAndPeriods(t *testing.T) {
 	if got := stripeMetadataAny(map[string]string{"key": "value"}); got["key"] != "value" || stripeMetadataAny(nil) != nil {
 		t.Fatalf("metadata projection = %#v", got)
 	}
-	if info, err := stripeSubscriptionInfo(&stripego.Subscription{ID: "sub_1", Status: stripego.SubscriptionStatusActive, Customer: &stripego.Customer{ID: "cus_1"}, Metadata: map[string]string{"bursar_account_id": "acct_1"}, TrialEnd: 10, CancelAt: 11, CanceledAt: 12, EndedAt: 13, CancelAtPeriodEnd: true, Items: &stripego.SubscriptionItemList{Data: []*stripego.SubscriptionItem{{CurrentPeriodStart: 10, CurrentPeriodEnd: 20, Price: &stripego.Price{ID: "price_1", Product: &stripego.Product{ID: "prod_1"}, Recurring: &stripego.PriceRecurring{Interval: stripego.PriceRecurringIntervalMonth, IntervalCount: 1}}}}}}, "", nil); err != nil || info.Refs == nil || info.Interval != "month" {
+	if info, err := stripeSubscriptionInfo(&stripego.Subscription{ID: "sub_1", Status: stripego.SubscriptionStatusActive, Customer: &stripego.Customer{ID: "cus_1"}, Metadata: map[string]string{"bursar_account_id": "acct_1"}, TrialEnd: 10, CancelAt: 11, CanceledAt: 12, EndedAt: 13, CancelAtPeriodEnd: true, Items: &stripego.SubscriptionItemList{Data: []*stripego.SubscriptionItem{{CurrentPeriodStart: 10, CurrentPeriodEnd: 20, Price: &stripego.Price{ID: "price_1", Product: &stripego.Product{ID: "prod_1"}, Recurring: &stripego.PriceRecurring{Interval: stripego.PriceRecurringIntervalMonth, IntervalCount: 1}}}}}}, ""); err != nil || info.Refs == nil || info.Interval != "month" {
 		t.Fatalf("subscription projection = %#v, err = %v", info, err)
 	}
 	if got := stripeUnixPointer(10); got == nil || !got.Equal(time.Unix(10, 0).UTC()) || stripeUnixPointer(0) != nil {
@@ -583,7 +583,7 @@ func TestStripeEventMappingFailureMatrix(t *testing.T) {
 	if _, err := mapStripeEvent(context.Background(), badRefund, []byte(`raw`), resources); err == nil {
 		t.Fatal("expected invalid refund amount")
 	}
-	if _, err := stripeFinalizeEvent(stripego.Event{ID: "", Created: 1}, []byte(`raw`), bursar.BillingEventPaymentSucceeded, "", nil, nil, nil, nil, nil, nil, nil, time.Unix(1, 0)); err == nil {
+	if _, err := stripeFinalizeEvent(&bursar.BillingEvent{Provider: ProviderName, Type: bursar.BillingEventPaymentSucceeded, OccurredAt: time.Unix(1, 0)}, []byte(`raw`)); err == nil {
 		t.Fatal("expected invalid normalized event")
 	}
 }

@@ -160,10 +160,10 @@ func TestDodoPaymentRefundAndDisputeHelpers(t *testing.T) {
 	if _, _, err := dodoRefund(map[string]any{"refund_id": "ref", "payment_id": "pay", "refund_amount": 0, "currency": "USD"}, nil, false); err == nil {
 		t.Fatal("expected invalid refund amount")
 	}
-	if id, value, err := dodoDispute(map[string]any{"id": "dis_1", "payment_id": "pay_1"}, nil, "dispute.opened"); err != nil || id != "dis_1" || value.Status != "needs_response" {
+	if id, value, err := dodoDispute(map[string]any{"id": "dis_1", "payment_id": "pay_1"}, nil, dodoDisputeEvents["dispute.opened"].status); err != nil || id != "dis_1" || value.Status != "needs_response" {
 		t.Fatalf("dispute = %#v, %v", value, err)
 	}
-	if _, _, err := dodoDispute(map[string]any{"dispute_id": "dis", "payment_id": "pay", "reason": 1}, nil, "dispute.won"); err == nil {
+	if _, _, err := dodoDispute(map[string]any{"dispute_id": "dis", "payment_id": "pay", "reason": 1}, nil, dodoDisputeEvents["dispute.won"].status); err == nil {
 		t.Fatal("expected invalid dispute reason")
 	}
 }

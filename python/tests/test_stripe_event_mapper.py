@@ -120,6 +120,25 @@ async def test_official_subscription_lifecycle_event_set(sink: MagicMock) -> Non
         assert event.subscription.refs.product_id == "prod_pro"
 
 
+@pytest.mark.parametrize(
+    ("event_type", "status", "expected"),
+    [
+        ("customer.subscription.updated", "active", "subscription.cancellation_scheduled"),
+        ("customer.subscription.updated", "canceled", "subscription.canceled"),
+        ("customer.subscription.deleted", "active", "subscription.canceled"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_subscription_cancellation_mapping(sink: MagicMock, event_type: str, status: str, expected: str) -> None:
+    subscription = {**subscription_fixture(), "status": status, "cancel_at_period_end": True}
+    await emit(event_type, subscription, sink, stripe_client())
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_type == expected
+    if event_type == "customer.subscription.deleted":
+        assert event.subscription.status == "canceled"
+        assert event.subscription.ended_at == event.occurred_at
+
+
 @pytest.mark.asyncio
 async def test_current_subscription_periods_and_invoice_parent_references(sink: MagicMock) -> None:
     subscription = subscription_fixture()
@@ -168,6 +187,7 @@ async def test_current_subscription_periods_and_invoice_parent_references(sink: 
         "subscription.canceled",
         "invoice.paid",
     ]
+    assert "payment" not in events[2].model_fields_set
     assert events[0].subscription.period_start == "2025-12-01T00:00:00+00:00"
     assert events[0].subscription.period_end == "2026-01-01T00:00:00+00:00"
     assert events[0].subscription.refs.price_id == "price_pro"
@@ -220,6 +240,7 @@ async def test_delayed_checkout_events_wait_and_separate_tax(sink: MagicMock) ->
     )
     succeeded = sink.ingest_billing_event.call_args_list[0].args[0]
     assert succeeded.event_type == "payment.succeeded"
+    assert "subscription" not in succeeded.model_fields_set
     assert succeeded.account_id == "u1"
     assert succeeded.customer.provider_customer_id == "cus_1"
     assert succeeded.customer.email == "u1@example.com"
@@ -246,6 +267,30 @@ async def test_delayed_checkout_events_wait_and_separate_tax(sink: MagicMock) ->
     assert failed.event_type == "payment.failed"
     assert failed.payment.provider_payment_id == "pi_2"
     assert failed.payment.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_async_checkout_failure_preserves_subscription_and_payment(sink: MagicMock) -> None:
+    stripe = stripe_client()
+    session = {
+        "id": "cs_1",
+        "mode": "subscription",
+        "payment_status": "unpaid",
+        "subscription": "sub_1",
+        "payment_intent": "pi_1",
+        "amount_total": 3239,
+        "total_details": {"amount_tax": 240},
+        "currency": "usd",
+    }
+    await emit("checkout.session.async_payment_failed", session, sink, stripe)
+    stripe.v1.checkout.sessions.retrieve_async.assert_awaited_once()
+    stripe.v1.subscriptions.retrieve_async.assert_awaited_once_with("sub_1")
+    sink.ingest_billing_event.assert_called_once()
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_type == "payment.failed"
+    assert event.payment.provider_payment_id == "pi_1"
+    assert event.payment.amount_minor == 2999
+    assert event.subscription.provider_subscription_id == "sub_1"
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,9 @@ from bursar.credits.postgres.repositories.plan import PlanRepository
 from bursar.credits.postgres.repositories.schemas import (
     CatalogRevisionRow,
     CreateLeaseParams,
+    DeductionRow,
     DeductParams,
+    LeaseRow,
     SettleLeaseParams,
 )
 from bursar.credits.postgres.repositories.team import TeamRepository
@@ -44,6 +46,7 @@ from bursar.credits.types import (
     AllowanceResult,
     AvailableResult,
     BalanceResult,
+    BillingMode,
     BucketBalance,
     BucketBalancesResult,
     CatalogRevision,
@@ -161,6 +164,57 @@ class DecimalEncoder(json.JSONEncoder):
         return super().default(o)
 
 
+def _map_deduction(row: DeductionRow, user_id: str, procedure: str) -> DeductionResult:
+    # The repository validates that denied receipts contain no committed fields.
+    return DeductionResult(
+        entry_id=_require_text(row.entry_id, procedure) if row.entry_id is not None else None,
+        usage_charge_id=_require_text(row.charge_id, procedure) if row.error is None else None,
+        user_id=user_id,
+        amount=_dec(row.amount),
+        allowance_consumed=_dec(row.allowance_consumed),
+        balance_after=_dec(row.balance_after) if row.error is None else None,
+        idempotent=row.idempotent,
+        bucket_breakdown=_dec_map(row.bucket_breakdown),
+        error=row.error,
+    )
+
+
+def _map_lease(row: LeaseRow, user_id: str, procedure: str, requested_mode: BillingMode = "strict") -> LeaseResult:
+    if row.error is not None:
+        return LeaseResult(
+            lease_id=None,
+            user_id=user_id,
+            amount=None,
+            available=Decimal(0),
+            reserved_total=Decimal(0),
+            minimum_balance=None,
+            billing_mode=requested_mode,
+            expires_at=None,
+            error=row.error,
+        )
+    minimum_balance = _dec(row.minimum_balance)
+    return LeaseResult(
+        lease_id=_require_text(row.lease_id, procedure),
+        user_id=user_id,
+        amount=_dec(row.amount),
+        available=_dec(row.available),
+        reserved_total=_dec(row.reserved_total),
+        minimum_balance=minimum_balance,
+        billing_mode="overdraft" if minimum_balance < 0 else "strict",
+        expires_at=_require_text(row.expires_at, procedure),
+        error=None,
+    )
+
+
+def _lease_dimensions(options: CreateLeaseOptions | SettleLeaseOptions) -> str:
+    dimensions = dict(options.dimensions or {})
+    if options.model is not None:
+        dimensions.setdefault("model", options.model)
+    if options.region is not None:
+        dimensions.setdefault("region", options.region)
+    return json.dumps(dimensions, cls=DecimalEncoder)
+
+
 def _credit_transaction[**P, R](
     method: Callable[Concatenate[PostgresStore, P], R],
 ) -> Callable[Concatenate[PostgresStore, P], R]:
@@ -214,7 +268,6 @@ class PostgresStore(CreditStore):
         super().__init__()
         self._tenant_id = str(UUID(str(tenant_id)))
         self._provider_environment: ProviderEnvironment = provider_environment
-        self._usage_backend = usage_backend
         if pool is None:
             if not isinstance(database_url, str) or not database_url.strip():
                 raise ValueError("database_url is required when pool is not provided")
@@ -266,18 +319,6 @@ class PostgresStore(CreditStore):
     def tenant_id(self) -> str:
         """Tenant UUID bound to every store transaction."""
         return self._tenant_id
-
-    def _bind_tenant(self, cursor: Any) -> None:
-        if self._tenant_id is None:
-            raise RuntimeError("tenant_id is required for Bursar store operations")
-        cursor.execute(
-            "SELECT set_config('bursar.tenant_id', %s, true)",
-            (self._tenant_id,),
-        )
-        cursor.execute(
-            "SELECT set_config('bursar.usage_backend', %s, true)",
-            (self._usage_backend,),
-        )
 
     # ── Repository getters ─────────────────────────────────────────────
     @cached_property
@@ -524,29 +565,7 @@ class PostgresStore(CreditStore):
             dimensions=json.dumps(dimensions or {}, cls=DecimalEncoder),
             metadata=json.dumps(meta, cls=DecimalEncoder),
         )
-        result = self._deduction_repo.deduct_with_allowance(params)
-
-        if result.error is not None:
-            return DeductionResult(
-                entry_id=None,
-                user_id=user_id,
-                amount=_dec(result.amount),
-                allowance_consumed=_dec(result.allowance_consumed),
-                balance_after=_dec(result.balance_after) if result.balance_after is not None else None,
-                idempotent=False,
-                error=str(result.error),
-            )
-
-        return DeductionResult(
-            entry_id=(_require_text(result.entry_id, "post_usage") if result.entry_id is not None else None),
-            usage_charge_id=_require_text(result.charge_id, "post_usage"),
-            user_id=user_id,
-            amount=_dec(result.amount),
-            allowance_consumed=_dec(result.allowance_consumed),
-            balance_after=_dec(result.balance_after),
-            idempotent=result.idempotent,
-            bucket_breakdown=_dec_map(result.bucket_breakdown),
-        )
+        return _map_deduction(self._deduction_repo.deduct_with_allowance(params), user_id, "post_usage")
 
     @_credit_transaction
     def record_usage(
@@ -612,36 +631,10 @@ class PostgresStore(CreditStore):
         operation_type: str,
         options: CreateLeaseOptions,
     ) -> LeaseResult:
-        """Create a credit lease (reservation) for admission control.
-
-        Args:
-            user_id: The user ID.
-            amount: The worst-case amount to reserve.
-            operation_type: The operation type key.
-            billing_mode: Billing mode policy ("strict", "overdraft").
-            floor: Minimum balance floor during lease.
-            max_concurrent: Max concurrent leases for this user, or None.
-            ttl_seconds: Time-to-live for the lease in seconds.
-            model: The AI model identifier, or None.
-            overdraft_floor: Overdraft floor, or None.
-            metadata: Optional structured metadata.
-            period_start: Calendar period start date, or None.
-            feature: Entitlement feature key, or None.
-
-        Returns:
-            LeaseResult with lease_id and reservation details.
-
-        Raises:
-            StoreError: If the RPC returns no result (admission denied).
-        """
+        """Reserve the worst-case cost using the requested admission policy."""
         amount = _dec(amount)
         floor = _dec(options.floor)
         effective_idempotency_key = options.idempotency_key
-        effective_dimensions = dict(options.dimensions or {})
-        if options.model is not None:
-            effective_dimensions.setdefault("model", options.model)
-        if options.region is not None:
-            effective_dimensions.setdefault("region", options.region)
 
         params = CreateLeaseParams(
             expected_plan_id=options.expected_plan_id,
@@ -657,34 +650,12 @@ class PostgresStore(CreditStore):
             ),
             feature=options.feature,
             measures=json.dumps(options.measures or {}, cls=DecimalEncoder),
-            dimensions=json.dumps(effective_dimensions, cls=DecimalEncoder),
+            dimensions=_lease_dimensions(options),
             minimum_balance=str(floor),
             max_concurrent=options.max_concurrent,
         )
-        result = self._lease_repo.create_lease(params)
-        if result.error is not None:
-            return LeaseResult(
-                lease_id=None,
-                user_id=user_id,
-                amount=_dec(result.amount) if result.amount is not None else None,
-                available=Decimal(0),
-                reserved_total=Decimal(0),
-                minimum_balance=(_dec(result.minimum_balance) if result.minimum_balance is not None else None),
-                billing_mode=options.billing_mode,
-                expires_at=None,
-                error=str(result.error),
-            )
-        minimum_balance = _dec(result.minimum_balance)
-        return LeaseResult(
-            lease_id=_require_text(result.lease_id, "create_lease_for_operation"),
-            user_id=user_id,
-            amount=_dec(result.amount),
-            available=_dec(result.available),
-            reserved_total=_dec(result.reserved_total),
-            minimum_balance=minimum_balance,
-            billing_mode="overdraft" if minimum_balance < 0 else "strict",
-            expires_at=_require_text(result.expires_at, "create_lease_for_operation"),
-            error=None,
+        return _map_lease(
+            self._lease_repo.create_lease(params), user_id, "create_lease_for_operation", options.billing_mode
         )
 
     @_credit_transaction
@@ -695,32 +666,11 @@ class PostgresStore(CreditStore):
         amount: Decimal,
         options: SettleLeaseOptions | None = None,
     ) -> DeductionResult:
-        """Settle a lease by deducting the actual amount used.
-
-        Args:
-            user_id: The user ID.
-            lease_id: The lease ID to settle.
-            amount: The actual amount to charge.
-            idempotency_key: Idempotency key for replay protection.
-            floor: Minimum balance floor after deduction.
-            model: The AI model identifier, or None.
-            metadata: Optional structured metadata.
-            skip_allowance: If True, skip plan allowance checks.
-            period_start: Calendar period start date, or None.
-            feature: Entitlement feature key, or None.
-
-        Returns:
-            DeductionResult with ledger entry details.
-        """
+        """Settle a lease against actual usage, including any applicable allowance."""
         options = options or SettleLeaseOptions()
         amount = _dec(amount)
         meta = _credit_metadata_dict(options.metadata)
         effective_idempotency_key = options.idempotency_key or f"lease:{lease_id}:settle"
-        effective_dimensions = dict(options.dimensions or {})
-        if options.model is not None:
-            effective_dimensions.setdefault("model", options.model)
-        if options.region is not None:
-            effective_dimensions.setdefault("region", options.region)
 
         params = SettleLeaseParams(
             user_id=user_id,
@@ -731,31 +681,10 @@ class PostgresStore(CreditStore):
             feature=options.feature,
             region=options.region,
             measures=json.dumps(options.measures or {}, cls=DecimalEncoder),
-            dimensions=json.dumps(effective_dimensions, cls=DecimalEncoder),
+            dimensions=_lease_dimensions(options),
             metadata=json.dumps(meta, cls=DecimalEncoder),
         )
-        result = self._lease_repo.settle_lease(params)
-
-        if result.error is not None:
-            return DeductionResult(
-                entry_id=None,
-                user_id=user_id,
-                amount=_dec(result.amount),
-                allowance_consumed=Decimal(0),
-                balance_after=_dec(result.balance_after) if result.balance_after is not None else None,
-                idempotent=False,
-                error=str(result.error),
-            )
-        return DeductionResult(
-            entry_id=_require_text(result.entry_id, "settle_lease") if result.entry_id is not None else None,
-            usage_charge_id=_require_text(result.charge_id, "settle_lease"),
-            user_id=user_id,
-            amount=_dec(result.amount),
-            allowance_consumed=_dec(result.allowance_consumed),
-            balance_after=_dec(result.balance_after),
-            idempotent=result.idempotent,
-            bucket_breakdown=_dec_map(result.bucket_breakdown),
-        )
+        return _map_deduction(self._lease_repo.settle_lease(params), user_id, "settle_lease")
 
     def get_lease_pricing_context(self, user_id: str, lease_id: str) -> LeasePricingContext | None:
         """Read the immutable pricing context captured by a subject-owned lease."""
@@ -791,33 +720,7 @@ class PostgresStore(CreditStore):
     @_credit_transaction
     def renew_lease(self, user_id: str, lease_id: str, ttl_seconds: int) -> LeaseResult:
         """Extend an active lease's expiry without changing its reservation or minimum balance."""
-        result = self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds)
-        if result.error is not None:
-            return LeaseResult(
-                lease_id=None,
-                user_id=user_id,
-                amount=_dec(result.amount) if result.amount is not None else None,
-                available=Decimal(0),
-                reserved_total=Decimal(0),
-                minimum_balance=(_dec(result.minimum_balance) if result.minimum_balance is not None else None),
-                billing_mode=(
-                    "overdraft" if result.minimum_balance is not None and _dec(result.minimum_balance) < 0 else "strict"
-                ),
-                expires_at=None,
-                error=result.error,
-            )
-        minimum_balance = _dec(result.minimum_balance)
-        return LeaseResult(
-            lease_id=_require_text(result.lease_id, "change_lease"),
-            user_id=user_id,
-            amount=_dec(result.amount),
-            available=_dec(result.available),
-            reserved_total=_dec(result.reserved_total),
-            minimum_balance=minimum_balance,
-            billing_mode="overdraft" if minimum_balance < 0 else "strict",
-            expires_at=_require_text(result.expires_at, "change_lease"),
-            error=None,
-        )
+        return _map_lease(self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds), user_id, "change_lease")
 
     def expire_leases(self, limit: int = 100) -> int:
         """Expire a bounded batch of abandoned leases and release reservations."""
@@ -1289,99 +1192,42 @@ class PostgresStore(CreditStore):
     # ── Usage analytics ─────────────────────────────────────────────────
 
     def spend_by_user(self, start: datetime, end: datetime) -> list[SpendByUserRow]:
-        """Get total spend grouped by user within a date range.
-
-        Args:
-            start: The range start datetime.
-            end: The range end datetime.
-
-        Returns:
-            List of SpendByUserRow (may be empty).
-        """
+        """Return total spend grouped by user for the requested interval."""
         rows = self._analytics_repo.spend_by_user(start.isoformat(), end.isoformat())
         return [
-            SpendByUserRow(
-                user_id=str(r.user_id),
-                total_spend=_dec(r.total_spend),
-                entry_count=int(r.entry_count),
-            )
+            SpendByUserRow(user_id=r.subject_id, total_spend=_dec(r.total_spend), entry_count=r.charge_count)
             for r in rows
         ]
 
     def spend_by_model(self, start: datetime, end: datetime) -> list[SpendByModelRow]:
-        """Get total spend grouped by model within a date range.
-
-        Args:
-            start: The range start datetime.
-            end: The range end datetime.
-
-        Returns:
-            List of SpendByModelRow (may be empty).
-        """
+        """Return total spend grouped by model for the requested interval."""
         rows = self._analytics_repo.spend_by_model(start.isoformat(), end.isoformat())
         return [
-            SpendByModelRow(
-                model=str(r.model),
-                total_spend=_dec(r.total_spend),
-                entry_count=int(r.entry_count),
-            )
-            for r in rows
+            SpendByModelRow(model=r.model, total_spend=_dec(r.total_spend), entry_count=r.charge_count) for r in rows
         ]
 
     def top_users(self, limit: int, start: datetime, end: datetime) -> list[TopUserRow]:
-        """Get the top users by spend within a date range.
-
-        Args:
-            limit: Maximum number of users to return.
-            start: The range start datetime.
-            end: The range end datetime.
-
-        Returns:
-            List of TopUserRow (may be empty).
-        """
-        rows = self._analytics_repo.top_users(limit, start.isoformat(), end.isoformat())
-        return [
-            TopUserRow(
-                user_id=str(r.user_id),
-                total_spend=_dec(r.total_spend),
-            )
-            for r in rows
-        ]
+        """Return the highest-spending users in descending order."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if limit == 0:
+            return []
+        rows = self._analytics_repo.spend_by_user(start.isoformat(), end.isoformat(), limit)
+        return [TopUserRow(user_id=r.subject_id, total_spend=_dec(r.total_spend)) for r in rows]
 
     def daily_spend(self, start: datetime, end: datetime) -> list[DailySpendRow]:
-        """Get total spend broken down by day within a date range.
-
-        Args:
-            start: The range start datetime.
-            end: The range end datetime.
-
-        Returns:
-            List of DailySpendRow (may be empty).
-        """
+        """Return total spend grouped by UTC calendar day."""
         rows = self._analytics_repo.daily_spend(start.isoformat(), end.isoformat())
         return [
-            DailySpendRow(
-                date=r.date.isoformat() if isinstance(r.date, date) else r.date,
-                total_spend=_dec(r.total_spend),
-                entry_count=int(r.entry_count),
-            )
-            for r in rows
+            DailySpendRow(date=_text(r.day), total_spend=_dec(r.total_spend), entry_count=r.charge_count) for r in rows
         ]
 
     def aggregate_stats(self, start: datetime, end: datetime) -> AggregateStats:
-        """Get aggregate usage statistics for a date range.
-
-        Args:
-            start: The range start datetime.
-            end: The range end datetime.
-
-        Returns:
-            AggregateStats with summary statistics.
-        """
+        """Return aggregate usage statistics for the requested interval."""
         result = self._analytics_repo.aggregate_stats(start.isoformat(), end.isoformat())
         return AggregateStats(
             total_credits_consumed=_dec(result.total_credits_consumed),
-            active_users=int(result.active_users),
+            active_users=result.active_users,
             avg_daily_spend=_dec(result.avg_daily_spend),
             top_model=result.top_model,
             top_user=result.top_user,

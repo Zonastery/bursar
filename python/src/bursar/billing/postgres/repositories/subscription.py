@@ -5,7 +5,6 @@ from datetime import datetime
 from typing import Any, cast
 
 from bursar.billing.postgres.repositories.schemas import (
-    CatalogOfferContextRow,
     PersistedSubscriptionRow,
     SubscriptionRow,
 )
@@ -73,85 +72,18 @@ class BillingSubscriptionRepository:
         require_identifier_result(rows, "id", "BillingSubscriptionRepository.upsert")
 
     @staticmethod
-    def _persisted(row: dict[str, Any], context: str) -> PersistedSubscriptionRow:
-        return validate_row(
-            PersistedSubscriptionRow,
-            {
-                "id": row.get("id"),
-                "subject_id": row.get("subject_id"),
-                "provider": row.get("provider"),
-                "provider_subscription_id": row.get("provider_subscription_id"),
-                "provider_customer_id": row.get("provider_customer_id"),
-                "offer_id": row.get("offer_id"),
-                "catalog_revision_id": row.get("catalog_revision_id"),
-                "status": row.get("status"),
-                "current_period_start": row.get("current_period_start"),
-                "current_period_end": row.get("current_period_end"),
-                "trial_end": row.get("trial_end"),
-                "cancel_at": row.get("cancel_at"),
-                "ended_at": row.get("ended_at"),
-                "cancel_at_period_end": row.get("cancel_at_period_end"),
-                "grace_ends_at": row.get("grace_ends_at"),
-                "grace_expired_at": row.get("grace_expired_at"),
-                "provider_updated_at": row.get("provider_updated_at"),
-                "metadata": row.get("metadata"),
-            },
-            context,
-        )
-
-    def _offer_context(self, row: PersistedSubscriptionRow, context: dict[str, Any]) -> CatalogOfferContextRow:
-        if context.get("offer_key") is None:
+    def _parse(row: dict[str, Any]) -> SubscriptionRow:
+        # A failed LEFT JOIN must not make a persisted subscription disappear.
+        if row.get("offer_key") is None:
+            persisted = validate_row(PersistedSubscriptionRow, row, "BillingSubscriptionRepository")
             raise StoreError(
                 "billing subscription offer context is missing",
                 details={
-                    "offer_id": str(row.offer_id),
-                    "catalog_revision_id": str(row.catalog_revision_id),
+                    "offer_id": str(persisted.offer_id),
+                    "catalog_revision_id": str(persisted.catalog_revision_id),
                 },
             )
-        return validate_row(
-            CatalogOfferContextRow,
-            {
-                "offer_key": context.get("offer_key"),
-                "plan_id": context.get("plan_id"),
-                "plan_key": context.get("plan_key"),
-                "billing_unit": context.get("billing_unit"),
-                "billing_count": context.get("billing_count"),
-                "cycle_grant_amount": context.get("cycle_grant_amount"),
-            },
-            "BillingSubscriptionRepository.offer_context",
-        )
-
-    def _map(self, row: PersistedSubscriptionRow, raw: dict[str, Any]) -> SubscriptionRow:
-        context = self._offer_context(row, raw)
-        return validate_row(
-            SubscriptionRow,
-            {
-                "id": row.id,
-                "user_id": row.subject_id,
-                "provider": row.provider,
-                "provider_subscription_id": row.provider_subscription_id,
-                "provider_customer_id": row.provider_customer_id,
-                "offer_id": row.offer_id,
-                "offer_key": context.offer_key,
-                "plan_id": context.plan_id,
-                "plan": context.plan_key,
-                "cycle_grant_amount": context.cycle_grant_amount,
-                "status": row.status,
-                "current_period_start": row.current_period_start,
-                "current_period_end": row.current_period_end,
-                "trial_end": row.trial_end,
-                "cancel_at": row.cancel_at,
-                "ended_at": row.ended_at,
-                "cancel_at_period_end": row.cancel_at_period_end,
-                "interval": context.billing_unit,
-                "interval_count": context.billing_count,
-                "grace_ends_at": row.grace_ends_at,
-                "grace_expired_at": row.grace_expired_at,
-                "provider_updated_at": row.provider_updated_at,
-                "metadata": row.metadata,
-            },
-            "BillingSubscriptionRepository",
-        )
+        return validate_row(SubscriptionRow, row, "BillingSubscriptionRepository")
 
     def get(self, provider: str, provider_subscription_id: str) -> SubscriptionRow | None:
         rows = self._execute(
@@ -159,7 +91,7 @@ class BillingSubscriptionRepository:
             [provider, provider_subscription_id],
         )
         row = optional_mapping_row(rows, "BillingSubscriptionRepository.get")
-        return None if row is None else self._map(self._persisted(row, "BillingSubscriptionRepository.get"), row)
+        return None if row is None else self._parse(row)
 
     def get_user_subscription(self, user_id: str, statuses: list[str] | None = None) -> SubscriptionRow | None:
         rows = self._execute(
@@ -170,11 +102,7 @@ class BillingSubscriptionRepository:
             [user_id, statuses if statuses is not None else ["active", "trialing"]],
         )
         row = optional_mapping_row(rows, "BillingSubscriptionRepository.get_user_subscription")
-        return (
-            None
-            if row is None
-            else self._map(self._persisted(row, "BillingSubscriptionRepository.get_user_subscription"), row)
-        )
+        return None if row is None else self._parse(row)
 
     def get_user_subscriptions(self, user_id: str) -> list[SubscriptionRow]:
         rows = self._execute(
@@ -183,11 +111,7 @@ class BillingSubscriptionRepository:
         )
         if any(not isinstance(row, dict) for row in rows):
             raise StoreError("BillingSubscriptionRepository.get_user_subscriptions: expected object rows")
-        return [
-            self._map(self._persisted(row, "BillingSubscriptionRepository.get_user_subscriptions"), row)
-            for row in rows
-            if isinstance(row, dict)
-        ]
+        return [self._parse(row) for row in rows]
 
     def list_expired_grace_subscriptions(self, now: datetime, limit: int = 100) -> list[SubscriptionRow]:
         rows = self._execute(
@@ -197,11 +121,7 @@ class BillingSubscriptionRepository:
         )
         if any(not isinstance(row, dict) for row in rows):
             raise StoreError("BillingSubscriptionRepository.list_expired_grace_subscriptions: expected object rows")
-        return [
-            self._map(self._persisted(row, "BillingSubscriptionRepository.list_expired_grace_subscriptions"), row)
-            for row in rows
-            if isinstance(row, dict)
-        ]
+        return [self._parse(row) for row in rows]
 
     def reconcile_entitlement(
         self,

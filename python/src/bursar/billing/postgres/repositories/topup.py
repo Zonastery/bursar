@@ -2,25 +2,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import ValidationError
-
 from bursar.billing.postgres.repositories.schemas import BillingTopupRow
 from bursar.credits.postgres.repositories._types import DbQuery
-from bursar.credits.postgres.repositories._utils import unwrap_jsonb, validate_non_empty
+from bursar.credits.postgres.repositories._utils import unwrap_jsonb, validate_non_empty, validate_row
 from bursar.errors import StoreError
-
-_TOPUP_FIELDS = (
-    "id",
-    "topup_key",
-    "credits_per_unit",
-    "bucket_key",
-    "amount_minor",
-    "tax_behavior",
-    "currency",
-    "min_quantity",
-    "max_quantity",
-    "default_quantity",
-)
 
 
 class BillingTopupRepository:
@@ -96,11 +81,4 @@ class BillingTopupRepository:
         raw_topup = unwrap_jsonb(rows)
         if raw_topup is None:
             return None
-        try:
-            return BillingTopupRow.model_validate({field: raw_topup.get(field) for field in _TOPUP_FIELDS})
-        except ValidationError as exc:
-            raise StoreError(
-                f"{context}: result validation failed",
-                cause=exc,
-                details={"context": context},
-            ) from exc
+        return validate_row(BillingTopupRow, raw_topup, context)

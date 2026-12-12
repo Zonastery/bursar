@@ -379,15 +379,15 @@ func TestPostgresStorePureProjections(t *testing.T) {
 		if got, err := spendByUserFromRows([]map[string]any{userRow}); err != nil || got[0].UserID != "user" {
 			t.Fatalf("spend by user = %+v, %v", got, err)
 		}
-		if got, err := spendByUserFromRows([]map[string]any{{"user_id": "fallback", "total_spend": "4", "entry_count": 2}}); err != nil || got[0].UserID != "fallback" {
-			t.Fatalf("fallback spend by user = %+v, %v", got, err)
+		if _, err := spendByUserFromRows([]map[string]any{{"user_id": "fallback", "total_spend": "4", "charge_count": 2}}); err == nil {
+			t.Fatal("spend_by_user accepted a row missing subject_id")
 		}
 		modelRow := map[string]any{"model": "model", "total_spend": "4", "charge_count": 2}
 		if got, err := spendByModelFromRows([]map[string]any{modelRow}); err != nil || got[0].Model != "model" {
 			t.Fatalf("spend by model = %+v, %v", got, err)
 		}
-		if _, err := spendByModelFromRows([]map[string]any{{"model": "model", "total_spend": "4", "entry_count": 2}}); err != nil {
-			t.Fatalf("fallback spend count: %v", err)
+		if _, err := spendByModelFromRows([]map[string]any{{"model": "model", "total_spend": "4", "entry_count": 2}}); err == nil {
+			t.Fatal("spend_by_model accepted a row missing charge_count")
 		}
 		if got, err := topUsersFromRows([]map[string]any{userRow}); err != nil || got[0].UserID != "user" {
 			t.Fatalf("top users = %+v, %v", got, err)
@@ -396,8 +396,8 @@ func TestPostgresStorePureProjections(t *testing.T) {
 		if got, err := dailySpendFromRows([]map[string]any{daily}); err != nil || got[0].EntryCount != 2 {
 			t.Fatalf("daily spend = %+v, %v", got, err)
 		}
-		if _, err := dailySpendFromRows([]map[string]any{{"date": "2026-08-19", "total_spend": "4", "entry_count": 2}}); err != nil {
-			t.Fatalf("daily fallbacks: %v", err)
+		if _, err := dailySpendFromRows([]map[string]any{{"date": "2026-08-19", "total_spend": "4", "charge_count": 2}}); err == nil {
+			t.Fatal("daily_spend accepted a row missing day")
 		}
 		stats := map[string]any{"total_credits_consumed": "4", "active_users": 2, "avg_daily_spend": "2", "top_model": "model", "top_user": "user"}
 		if got, err := aggregateStatsFromRow(stats); err != nil || got.ActiveUsers != 2 {

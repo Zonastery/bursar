@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bursar.billing.postgres.repositories.schemas import BillingEventRow
+from bursar.billing.types import BillingEventClaim
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     require_boolean_result,
@@ -27,7 +28,7 @@ class BillingEventRepository:
         event_id: str,
         event_type: str,
         metadata: str,
-    ) -> BillingEventRow:
+    ) -> BillingEventClaim:
         """Claim a billing event for processing (idempotent).
 
         Args:
@@ -45,16 +46,17 @@ class BillingEventRepository:
             "SELECT * FROM bursar.claim_billing_event(%s, %s, %s, %s::jsonb)",
             [provider, event_id, event_type, metadata],
         )
-        row = require_mapping_row(rows, "BillingEventRepository.claim")
-        return validate_row(
-            BillingEventRow,
-            {
-                "event_id": row.get("event_id"),
-                "status": row.get("result"),
-                "claim_token": row.get("claim_token"),
-            },
-            "BillingEventRepository.claim",
-            indeterminate=True,
+        context = "BillingEventRepository.claim"
+        result = validate_row(BillingEventRow, require_mapping_row(rows, context), context, indeterminate=True)
+        return BillingEventClaim(
+            status=result.status,
+            claim_token=str(result.claim_token) if result.claim_token is not None else None,
+            billing_event_id=(
+                str(result.event_id)
+                if result.event_id is not None
+                and result.status in {"claimed", "idempotency_conflict", "max_retries_exceeded"}
+                else None
+            ),
         )
 
     def complete(self, provider: str, event_id: str, claim_token: str) -> bool:

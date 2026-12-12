@@ -594,18 +594,24 @@ describe("billing diagnostic and repository boundaries", () => {
     });
   });
 
-  it.each(["idempotency_conflict", "max_retries_exceeded"] as const)(
-    "rejects a malformed %s claim without its stored event id",
-    async (status) => {
-      const repository = new BillingEventRepository(
-        vi.fn().mockResolvedValue([{ result: status, event_id: null, claim_token: null }]),
-      );
-
-      await expect(
-        repository.claim("stripe", "evt_malformed", "invoice.paid", "{}"),
-      ).rejects.toMatchObject({ name: StoreError.name, indeterminate: true });
-    },
-  );
+  it.each([
+    ["claimed", BILLING_EVENT_ID, null],
+    ["busy", BILLING_EVENT_ID, CLAIM_TOKEN],
+    ["duplicate", null, null],
+    ["invalid_request", BILLING_EVENT_ID, null],
+    ["idempotency_conflict", null, null],
+    ["max_retries_exceeded", null, null],
+  ])("rejects inconsistent identifiers for a %s claim", async (result, event_id, claim_token) => {
+    const repository = new BillingEventRepository(
+      vi.fn().mockResolvedValue([{ result, event_id, claim_token }]),
+    );
+    await expect(
+      repository.claim("stripe", "evt_malformed", "invoice.paid", "{}"),
+    ).rejects.toMatchObject({
+      name: StoreError.name,
+      indeterminate: true,
+    });
+  });
 
   it("calls and validates the canonical eight-argument entitlement RPC", async () => {
     const query = vi.fn().mockResolvedValue([{ outcome: "applied" }]);

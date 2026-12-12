@@ -40,7 +40,6 @@ from bursar.billing.postgres.repositories.offer import BillingOfferRepository
 from bursar.billing.postgres.repositories.payment import BillingPaymentRepository
 from bursar.billing.postgres.repositories.preferences import BillingPreferencesRepository
 from bursar.billing.postgres.repositories.schemas import (
-    BillingOfferRow,
     BillingTopupRow,
     SubscriptionRow,
 )
@@ -55,7 +54,6 @@ from bursar.billing.types import (
     BillingCreditPostingResult,
     BillingCustomerRecord,
     BillingEventClaim,
-    BillingGrantResult,
     BillingInvoiceCursor,
     BillingInvoicePage,
     BillingOfferResult,
@@ -76,6 +74,7 @@ from bursar.credits.postgres.repositories._utils import (
     require_boolean_result,
     require_mapping_row,
     validate_non_empty,
+    validate_row,
 )
 from bursar.errors import BursarError, StoreError
 from bursar.providers.types import ProviderEnvironment
@@ -97,22 +96,6 @@ def _required_utc_iso(value: str | datetime, context: str) -> str:
     if result is None:  # pragma: no cover - excluded by the non-null input type
         raise StoreError(f"{context}: timestamp is required")
     return result
-
-
-def _billing_credit_posting_result(
-    rows: list[Any] | None,
-    context: str,
-) -> BillingCreditPostingResult:
-    row = require_mapping_row(rows, context)
-    try:
-        return BillingCreditPostingResult.model_validate(row)
-    except ValueError as exc:
-        raise StoreError(
-            f"{context}: result validation failed",
-            cause=exc,
-            indeterminate=True,
-            details={"context": context},
-        ) from exc
 
 
 class PostgresBillingStore(BillingStore):
@@ -258,60 +241,31 @@ class PostgresBillingStore(BillingStore):
     # ── Helpers ────────────────────────────────────────────────────────
 
     @staticmethod
-    def _row_to_subscription_state(r: SubscriptionRow | None) -> BillingSubscriptionState | None:
-        if r is None:
-            return None
+    def _row_to_subscription_state(r: SubscriptionRow) -> BillingSubscriptionState:
         return BillingSubscriptionState(
             cycle_grant_credits=r.cycle_grant_amount,
             subscription_id=str(r.id),
-            user_id=str(r.user_id),
+            user_id=str(r.subject_id),
             provider=r.provider,
             provider_subscription_id=r.provider_subscription_id,
-            provider_customer_id=str(r.provider_customer_id) if r.provider_customer_id else None,
+            provider_customer_id=r.provider_customer_id,
             offer_id=str(r.offer_id),
             offer_key=r.offer_key,
             plan_id=str(r.plan_id),
-            plan=r.plan,
-            status=BillingSubscriptionStatus(r.status),
+            plan=r.plan_key,
+            status=r.status,
             current_period_start=_to_utc_iso(r.current_period_start),
             current_period_end=_to_utc_iso(r.current_period_end),
             trial_end=_to_utc_iso(r.trial_end),
             cancel_at=_to_utc_iso(r.cancel_at),
             ended_at=_to_utc_iso(r.ended_at),
             cancel_at_period_end=r.cancel_at_period_end,
-            interval=r.interval,
-            interval_count=r.interval_count,
+            interval=r.billing_unit,
+            interval_count=r.billing_count,
             grace_ends_at=_to_utc_iso(r.grace_ends_at),
             grace_expired_at=_to_utc_iso(r.grace_expired_at),
             provider_updated_at=_required_utc_iso(r.provider_updated_at, "billing subscription"),
             metadata=r.metadata,
-        )
-
-    @staticmethod
-    def _row_to_offer(result: BillingOfferRow | None) -> BillingOfferResult | None:
-        if result is None:
-            return None
-        grant = None
-        if result.grant_mode is not None:
-            if result.grant_credits is None or result.grant_bucket is None:
-                raise StoreError(
-                    "resolved billing offer has an incomplete cycle grant",
-                    details={"offer_id": result.id, "offer_key": result.offer_key},
-                )
-            grant = BillingGrantResult(
-                mode="cycle_grant",
-                credits=result.grant_credits,
-                bucket=result.grant_bucket,
-                replace_prior=result.grant_replace_prior,
-            )
-        return BillingOfferResult(
-            offer_id=str(result.id),
-            offer_key=str(result.offer_key),
-            plan_id=str(result.plan_id),
-            plan=result.plan,
-            interval=result.interval,
-            interval_count=result.interval_count,
-            grant=grant,
         )
 
     @staticmethod
@@ -433,8 +387,7 @@ class PostgresBillingStore(BillingStore):
         Returns:
             BillingOfferResult if found, None otherwise.
         """
-        result = self._offer_repo.resolve_by_price(provider, price_id, product_id, account_id, intent_id, lookup_key)
-        return self._row_to_offer(result)
+        return self._offer_repo.resolve_by_price(provider, price_id, product_id, account_id, intent_id, lookup_key)
 
     def claim_billing_event(
         self,
@@ -453,45 +406,11 @@ class PostgresBillingStore(BillingStore):
         Returns:
             BillingEventClaim with the explicit database lifecycle status.
         """
-        result = self._event_repo.claim(
+        return self._event_repo.claim(
             provider,
             event_id,
             event_type,
             json.dumps(envelope or {"eventType": event_type}),
-        )
-        raw_status = result.status
-        claim_token = result.claim_token
-        billing_event_id = result.event_id
-        if raw_status == "claimed":
-            if not claim_token or not billing_event_id:
-                raise StoreError(
-                    "billing event claim returned no claim identifiers",
-                    details={"provider": provider, "event_id": event_id},
-                )
-            return BillingEventClaim(
-                status="claimed",
-                claim_token=str(claim_token),
-                billing_event_id=str(billing_event_id),
-            )
-        if raw_status == "duplicate":
-            return BillingEventClaim(status="duplicate")
-        if raw_status == "busy":
-            return BillingEventClaim(status="busy")
-        if raw_status == "invalid_request":
-            return BillingEventClaim(status="invalid_request")
-        if raw_status in {"idempotency_conflict", "max_retries_exceeded"}:
-            if billing_event_id is None:
-                raise StoreError(
-                    "billing event terminal claim returned no event identifier",
-                    details={"provider": provider, "event_id": event_id, "status": raw_status},
-                )
-            return BillingEventClaim(
-                status=raw_status,
-                billing_event_id=str(billing_event_id),
-            )
-        raise StoreError(
-            "billing event claim returned an unsupported status",
-            details={"provider": provider, "event_id": event_id, "status": raw_status},
         )
 
     def complete_billing_event(self, provider: str, event_id: str, claim_token: str) -> bool:
@@ -566,7 +485,7 @@ class PostgresBillingStore(BillingStore):
             BillingSubscriptionState if found, None otherwise.
         """
         result = self._subscription_repo.get(provider, provider_subscription_id)
-        return self._row_to_subscription_state(result)
+        return self._row_to_subscription_state(result) if result is not None else None
 
     def get_user_subscription(
         self,
@@ -584,7 +503,7 @@ class PostgresBillingStore(BillingStore):
             BillingSubscriptionState if found, None otherwise.
         """
         result = self._subscription_repo.get_user_subscription(user_id, statuses=statuses)
-        return self._row_to_subscription_state(result)
+        return self._row_to_subscription_state(result) if result is not None else None
 
     def create_billing_subscription_change(
         self,
@@ -672,8 +591,7 @@ class PostgresBillingStore(BillingStore):
         Returns:
             BillingOfferResult if found, None otherwise.
         """
-        result = self._offer_repo.resolve_by_lookup(provider, lookup_key)
-        return self._row_to_offer(result)
+        return self._offer_repo.resolve_by_lookup(provider, lookup_key)
 
     def resolve_credit_topup_by_lookup(
         self,
@@ -692,40 +610,8 @@ class PostgresBillingStore(BillingStore):
         result = self._topup_repo.resolve_by_lookup(provider, lookup_key)
         return self._row_to_topup(result)
 
-    def upsert_billing_payment(
-        self,
-        input: BillingPaymentUpsert,
-    ) -> str:
-        """Insert or update a billing payment record.
-
-        Args:
-            provider: The billing provider identifier.
-            provider_payment_id: The provider payment ID.
-            provider_invoice_id: The associated invoice ID, or None.
-            user_id: The user ID, or None.
-            amount_minor: The payment amount in minor currency units.
-            tax_minor: The tax amount in minor currency units, or None.
-            currency: The ISO 4217 currency code (default "USD").
-            purpose: The payment purpose (default "unknown").
-            status: The payment status (default "succeeded").
-            provider_updated_at: Optional provider timestamp.
-            metadata: Optional structured metadata dict.
-        """
-        return self._payment_repo.upsert(
-            input.provider,
-            input.provider_payment_id,
-            input.provider_invoice_id,
-            input.user_id,
-            input.amount_minor,
-            input.tax_minor,
-            input.currency,
-            input.purpose,
-            json.dumps(input.metadata) if input.metadata else None,
-            input.status,
-            input.provider_updated_at,
-            input.topup_id,
-            input.billing_event_id,
-        )
+    def upsert_billing_payment(self, input: BillingPaymentUpsert) -> str:
+        return self._payment_repo.upsert(input)
 
     def upsert_billing_refund(self, input: BillingRefundUpsert) -> BillingRefundAction:
         """Record the refund and apply any credit clawback in one transaction."""
@@ -760,25 +646,8 @@ class PostgresBillingStore(BillingStore):
             raise StoreError("PostgresBillingStore.upsert_billing_refund: invalid action", indeterminate=True)
         return action
 
-    def upsert_billing_invoice(
-        self,
-        input: BillingInvoiceUpsert,
-    ) -> None:
-        """Insert or update a billing invoice record.
-
-        Args:
-            provider: The billing provider identifier.
-            provider_invoice_id: The provider invoice ID.
-            provider_subscription_id: The associated subscription ID, or None.
-            user_id: The user ID, or None.
-            status: The invoice status, or None.
-            amount_paid_minor: Amount paid in minor currency units, or None.
-            amount_due_minor: Amount due in minor currency units, or None.
-            currency: The ISO 4217 currency code (default "USD").
-            period_start: The billing period start, or None.
-            period_end: The billing period end, or None.
-            metadata: Optional structured metadata dict.
-        """
+    def upsert_billing_invoice(self, input: BillingInvoiceUpsert) -> None:
+        """Resolve the provider subscription before recording a linked invoice."""
         subscription = (
             self._subscription_repo.get(
                 input.provider,
@@ -797,20 +666,7 @@ class PostgresBillingStore(BillingStore):
                     "provider_subscription_id": input.provider_subscription_id,
                 },
             )
-        self._invoice_repo.upsert(
-            input.user_id,
-            input.provider,
-            input.provider_invoice_id,
-            str(subscription.id) if subscription and subscription.id else None,
-            input.status,
-            input.amount_due_minor,
-            input.amount_paid_minor,
-            input.currency,
-            input.period_start,
-            input.period_end,
-            json.dumps(input.metadata or {}),
-            input.provider_updated_at,
-        )
+        self._invoice_repo.upsert(input, str(subscription.id) if subscription else None)
 
     def list_billing_invoices(
         self, user_id: str, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
@@ -820,21 +676,8 @@ class PostgresBillingStore(BillingStore):
     def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool:
         return self._invoice_repo.has_for_user(user_id, provider, invoice_id)
 
-    def upsert_billing_dispute(
-        self,
-        input: BillingDisputeUpsert,
-    ) -> None:
-        """Insert or update a billing dispute record.
-
-        Args:
-            provider: The billing provider identifier.
-            provider_dispute_id: The provider dispute ID.
-            provider_payment_id: The associated payment ID, or None.
-            user_id: The user ID, or None.
-            status: The dispute status (default "needs_response").
-            reason: The dispute reason, or None.
-            metadata: Optional structured metadata dict.
-        """
+    def upsert_billing_dispute(self, input: BillingDisputeUpsert) -> None:
+        """Attach a dispute to its persisted payment."""
         payment = self._payment_repo.get_for_refund(
             input.provider,
             input.provider_payment_id,
@@ -849,15 +692,7 @@ class PostgresBillingStore(BillingStore):
                     "provider_payment_id": input.provider_payment_id,
                 },
             )
-        self._dispute_repo.upsert(
-            input.provider,
-            input.provider_dispute_id,
-            str(payment.id),
-            input.status,
-            input.reason,
-            json.dumps(input.metadata or {}),
-            input.provider_updated_at,
-        )
+        self._dispute_repo.upsert(input, str(payment.id))
 
     def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult:
         rows = self._execute(
@@ -871,7 +706,8 @@ class PostgresBillingStore(BillingStore):
                 input.billing_event_id,
             ],
         )
-        return _billing_credit_posting_result(rows, "PostgresBillingStore.grant_billing_credit")
+        context = "PostgresBillingStore.grant_billing_credit"
+        return validate_row(BillingCreditPostingResult, require_mapping_row(rows, context), context, indeterminate=True)
 
     def get_billing_payment(
         self,
@@ -918,7 +754,7 @@ class PostgresBillingStore(BillingStore):
             List of BillingSubscriptionState (may be empty).
         """
         rows = self._subscription_repo.get_user_subscriptions(user_id)
-        return [s for r in rows if (s := self._row_to_subscription_state(r)) is not None]
+        return [self._row_to_subscription_state(row) for row in rows]
 
     def get_billing_preferences(self, user_id: str) -> BillingPreferences | None:
         """Get billing preferences for a user.
@@ -1037,13 +873,8 @@ class PostgresBillingStore(BillingStore):
         now: datetime,
         limit: int = 100,
     ) -> list[BillingSubscriptionState]:
-        result: list[BillingSubscriptionState] = []
-        for row in self._subscription_repo.list_expired_grace_subscriptions(now, limit):
-            mapped = self._row_to_subscription_state(row)
-            if mapped is None:  # pragma: no cover - repository rows are non-null
-                raise StoreError("expired grace subscription could not be mapped")
-            result.append(mapped)
-        return result
+        rows = self._subscription_repo.list_expired_grace_subscriptions(now, limit)
+        return [self._row_to_subscription_state(row) for row in rows]
 
     def reconcile_subscription_entitlement(
         self,

@@ -2,41 +2,48 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from bursar.billing.types import BillingSubscriptionStatus
 
 
-class _BillingRow(BaseModel):
+class ProjectedRow(BaseModel):
+    """Validate the selected columns of a wider PostgreSQL result."""
+
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+
+class BillingOfferRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-
-class BillingOfferRow(_BillingRow):
     id: UUID
     plan_id: UUID
+    catalog_revision_id: UUID
     offer_key: str = Field(min_length=1)
-    plan: str = Field(min_length=1)
-    interval: Literal["day", "week", "month", "year"]
-    interval_count: int = Field(gt=0)
-    grant_mode: Literal["cycle_grant"] | None
-    grant_credits: Decimal | None = Field(gt=0)
-    grant_bucket: str | None = Field(min_length=1)
-    grant_replace_prior: StrictBool
+    plan_key: str = Field(min_length=1)
+    billing_unit: Literal["day", "week", "month", "year"]
+    billing_count: int = Field(gt=0)
+    cycle_grant_amount: Decimal | None = Field(gt=0)
+    cycle_grant_bucket_key: str | None = Field(min_length=1)
+    cycle_grant_renewal: Literal["replace_previous", "accumulate"] | None
 
     @model_validator(mode="after")
     def validate_cycle_grant(self) -> Self:
-        grant_fields = (self.grant_mode, self.grant_credits, self.grant_bucket)
-        if any(value is None for value in grant_fields) != all(value is None for value in grant_fields):
+        fields = (
+            self.cycle_grant_amount,
+            self.cycle_grant_bucket_key,
+            self.cycle_grant_renewal,
+        )
+        if any(value is None for value in fields) != all(value is None for value in fields):
             raise ValueError("cycle grant fields must either all be set or all be null")
-        if self.grant_mode is None and self.grant_replace_prior:
-            raise ValueError("grant_replace_prior requires a cycle grant")
         return self
 
 
-class BillingTopupRow(_BillingRow):
+class BillingTopupRow(ProjectedRow):
     id: UUID
     topup_key: str = Field(min_length=1)
     credits_per_unit: Decimal = Field(gt=0)
@@ -57,7 +64,28 @@ class BillingTopupRow(_BillingRow):
         return self
 
 
-class CatalogOfferContextRow(_BillingRow):
+class PersistedSubscriptionRow(ProjectedRow):
+    id: UUID
+    subject_id: UUID
+    provider: str = Field(min_length=1)
+    provider_subscription_id: str = Field(min_length=1)
+    provider_customer_id: str | None = Field(min_length=1)
+    offer_id: UUID
+    catalog_revision_id: UUID
+    status: BillingSubscriptionStatus
+    current_period_start: AwareDatetime | None
+    current_period_end: AwareDatetime | None
+    trial_end: AwareDatetime | None
+    cancel_at: AwareDatetime | None
+    ended_at: AwareDatetime | None
+    cancel_at_period_end: StrictBool
+    grace_ends_at: AwareDatetime | None
+    grace_expired_at: AwareDatetime | None
+    provider_updated_at: AwareDatetime
+    metadata: dict[str, Any]
+
+
+class SubscriptionRow(PersistedSubscriptionRow):
     offer_key: str = Field(min_length=1)
     plan_id: UUID
     plan_key: str = Field(min_length=1)
@@ -66,106 +94,7 @@ class CatalogOfferContextRow(_BillingRow):
     cycle_grant_amount: Decimal | None = None
 
 
-class PersistedSubscriptionRow(_BillingRow):
-    id: UUID
-    subject_id: UUID
-    provider: str = Field(min_length=1)
-    provider_subscription_id: str = Field(min_length=1)
-    provider_customer_id: str | None = Field(min_length=1)
-    offer_id: UUID
-    catalog_revision_id: UUID
-    status: Literal[
-        "incomplete",
-        "incomplete_expired",
-        "trialing",
-        "active",
-        "past_due",
-        "canceled",
-        "unpaid",
-        "paused",
-        "expired",
-    ]
-    current_period_start: datetime | None
-    current_period_end: datetime | None
-    trial_end: datetime | None
-    cancel_at: datetime | None
-    ended_at: datetime | None
-    cancel_at_period_end: StrictBool
-    grace_ends_at: datetime | None
-    grace_expired_at: datetime | None
-    provider_updated_at: datetime
-    metadata: dict[str, Any]
-
-    @field_validator(
-        "current_period_start",
-        "current_period_end",
-        "trial_end",
-        "cancel_at",
-        "ended_at",
-        "grace_ends_at",
-        "grace_expired_at",
-        "provider_updated_at",
-    )
-    @classmethod
-    def validate_timestamps(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.utcoffset() is None:
-            raise ValueError("subscription timestamps must include a timezone")
-        return value
-
-
-class SubscriptionRow(_BillingRow):
-    cycle_grant_amount: Decimal | None = None
-    id: UUID
-    user_id: UUID
-    provider: str = Field(min_length=1)
-    provider_subscription_id: str = Field(min_length=1)
-    provider_customer_id: str | None
-    offer_id: UUID
-    offer_key: str = Field(min_length=1)
-    plan_id: UUID
-    plan: str = Field(min_length=1)
-    status: Literal[
-        "incomplete",
-        "incomplete_expired",
-        "trialing",
-        "active",
-        "past_due",
-        "canceled",
-        "unpaid",
-        "paused",
-        "expired",
-    ]
-    current_period_start: datetime | None
-    current_period_end: datetime | None
-    trial_end: datetime | None
-    cancel_at: datetime | None
-    ended_at: datetime | None
-    cancel_at_period_end: StrictBool
-    interval: Literal["day", "week", "month", "year"]
-    interval_count: int = Field(gt=0)
-    grace_ends_at: datetime | None
-    grace_expired_at: datetime | None
-    provider_updated_at: datetime
-    metadata: dict[str, Any]
-
-    @field_validator(
-        "current_period_start",
-        "current_period_end",
-        "trial_end",
-        "cancel_at",
-        "ended_at",
-        "grace_ends_at",
-        "grace_expired_at",
-        "provider_updated_at",
-    )
-    @classmethod
-    def validate_timestamps(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.utcoffset() is None:
-            raise ValueError("subscription timestamps must include a timezone")
-        return value
-
-
-class BillingEventRow(_BillingRow):
+class BillingEventRow(ProjectedRow):
     event_id: UUID | None
     status: Literal[
         "claimed",
@@ -174,7 +103,7 @@ class BillingEventRow(_BillingRow):
         "invalid_request",
         "idempotency_conflict",
         "max_retries_exceeded",
-    ]
+    ] = Field(validation_alias="result")
     claim_token: UUID | None
 
     @model_validator(mode="after")
@@ -191,7 +120,7 @@ class BillingEventRow(_BillingRow):
         return self
 
 
-class BillingPaymentRow(_BillingRow):
+class BillingPaymentRow(ProjectedRow):
     id: UUID
     provider: str = Field(min_length=1)
     provider_payment_id: str = Field(min_length=1)
@@ -202,12 +131,5 @@ class BillingPaymentRow(_BillingRow):
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     purpose: Literal["subscription", "credit_topup"]
     status: Literal["pending", "succeeded", "failed", "canceled"]
-    provider_updated_at: datetime
+    provider_updated_at: AwareDatetime
     metadata: dict[str, Any]
-
-    @field_validator("provider_updated_at")
-    @classmethod
-    def validate_provider_timestamp(cls, value: datetime) -> datetime:
-        if value.utcoffset() is None:
-            raise ValueError("payment provider timestamp must include a timezone")
-        return value

@@ -6,7 +6,8 @@ package bursar
 import (
 	"context"
 	"encoding/hex"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -220,7 +221,7 @@ func NewCommerceService(billing *BillingService, catalog *CatalogService, credit
 	}
 	if fallback := strings.TrimSpace(options.DefaultProvider); fallback != "" {
 		configured := options.Providers.Configured()
-		if !containsText(configured, fallback) {
+		if !slices.Contains(configured, fallback) {
 			return nil, NewError("commerce default provider is not configured", ErrorOptions{
 				Code:     ErrorCodeProviderSelectionFailed,
 				Category: ErrorCategoryInvalidRequest,
@@ -305,7 +306,7 @@ func (s *CommerceService) ProviderForAccount(ctx context.Context, accountID stri
 		compatible = s.compatibleProviderKeys(offer.Providers)
 	}
 	fallback := current
-	if fallback == "" && containsText(compatible, s.defaultProvider) {
+	if fallback == "" && slices.Contains(compatible, s.defaultProvider) {
 		fallback = s.defaultProvider
 	}
 	return s.providers.Select(ctx, "", fallback, compatible)
@@ -494,7 +495,7 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 		providerFallback = currentProvider
 	} else if accountCustomer != nil {
 		providerFallback = strings.TrimSpace(accountCustomer.Provider)
-	} else if containsText(compatible, s.defaultProvider) {
+	} else if slices.Contains(compatible, s.defaultProvider) {
 		providerFallback = s.defaultProvider
 	}
 	requestedProvider := input.Provider
@@ -800,7 +801,7 @@ func (s *CommerceService) compatibleProviderKeys(refs map[string]ProviderReferen
 	registered := s.providers.Configured()
 	result := make([]string, 0, len(refs))
 	for _, name := range sortedProviderKeys(refs) {
-		if !containsText(registered, name) {
+		if !slices.Contains(registered, name) {
 			continue
 		}
 		if _, err := ResolveProviderReference(refs[name], s.providers.Environment()); err == nil {
@@ -811,27 +812,11 @@ func (s *CommerceService) compatibleProviderKeys(refs map[string]ProviderReferen
 }
 
 func sortedProviderKeys(values map[string]ProviderReference) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func containsText(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
+	return slices.Sorted(maps.Keys(values))
 }
 
 func cloneStringMap(values map[string]string) map[string]string {
 	clone := make(map[string]string, len(values)+1)
-	for key, value := range values {
-		clone[key] = value
-	}
+	maps.Copy(clone, values)
 	return clone
 }

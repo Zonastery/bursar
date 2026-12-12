@@ -50,6 +50,33 @@ var dodoBursarMetadataKeys = map[string]struct{}{
 	"checkout_intent_id": {},
 }
 
+type dodoLifecycleEvent struct {
+	kind   bursar.BillingEventType
+	status string
+}
+
+var dodoSubscriptionEvents = map[string]dodoLifecycleEvent{
+	"subscription.active":       {bursar.BillingEventSubscriptionCreated, "active"},
+	"subscription.renewed":      {bursar.BillingEventSubscriptionRenewed, "active"},
+	"subscription.cancelled":    {bursar.BillingEventSubscriptionCanceled, "canceled"},
+	"subscription.expired":      {bursar.BillingEventSubscriptionExpired, "expired"},
+	"subscription.failed":       {bursar.BillingEventSubscriptionUpdated, "past_due"},
+	"subscription.on_hold":      {bursar.BillingEventSubscriptionUpdated, "past_due"},
+	"subscription.paused":       {bursar.BillingEventSubscriptionPaused, "paused"},
+	"subscription.updated":      {bursar.BillingEventSubscriptionUpdated, ""},
+	"subscription.plan_changed": {bursar.BillingEventSubscriptionPlanChanged, "active"},
+}
+
+var dodoDisputeEvents = map[string]dodoLifecycleEvent{
+	"dispute.opened":     {bursar.BillingEventDisputeCreated, "needs_response"},
+	"dispute.challenged": {bursar.BillingEventDisputeCreated, "under_review"},
+	"dispute.won":        {bursar.BillingEventDisputeClosed, "won"},
+	"dispute.lost":       {bursar.BillingEventDisputeClosed, "lost"},
+	"dispute.accepted":   {bursar.BillingEventDisputeClosed, "lost"},
+	"dispute.cancelled":  {bursar.BillingEventDisputeClosed, "closed"},
+	"dispute.expired":    {bursar.BillingEventDisputeClosed, "closed"},
+}
+
 func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data map[string]any) (*bursar.BillingEvent, error) {
 	if data == nil {
 		return nil, dodoWebhookMappingError("Dodo webhook data must be an object")
@@ -81,60 +108,40 @@ func mapDodoEvent(providerType string, occurredAt time.Time, raw []byte, data ma
 	}
 
 	var resourceID string
-	switch providerType {
-	case "subscription.active", "subscription.renewed", "subscription.cancelled", "subscription.expired", "subscription.failed", "subscription.on_hold", "subscription.paused", "subscription.updated", "subscription.plan_changed":
+	lifecycle, isSubscription := dodoSubscriptionEvents[providerType]
+	dispute, isDispute := dodoDisputeEvents[providerType]
+	switch {
+	case isSubscription:
 		resourceID, err = dodoRequiredText(data["subscription_id"], "Dodo subscription.subscription_id")
 		if err != nil {
 			return nil, err
 		}
-		status := ""
-		switch providerType {
-		case "subscription.active":
-			base.Type, status = bursar.BillingEventSubscriptionCreated, "active"
-			if value, exists := data["status"]; exists && value != nil {
-				status, err = dodoSubscriptionStatus(value)
+		base.Type = lifecycle.kind
+		status := lifecycle.status
+		if (providerType == "subscription.active" || providerType == "subscription.updated") && data["status"] != nil {
+			status, err = dodoSubscriptionStatus(data["status"])
+			if err != nil {
+				return nil, err
 			}
-		case "subscription.renewed":
-			base.Type, status = bursar.BillingEventSubscriptionRenewed, "active"
-		case "subscription.cancelled":
-			base.Type, status = bursar.BillingEventSubscriptionCanceled, "canceled"
-		case "subscription.expired":
-			base.Type, status = bursar.BillingEventSubscriptionExpired, "expired"
-		case "subscription.failed", "subscription.on_hold":
-			base.Type, status = bursar.BillingEventSubscriptionUpdated, "past_due"
-		case "subscription.paused":
-			base.Type, status = bursar.BillingEventSubscriptionPaused, "paused"
-		case "subscription.updated":
-			base.Type = bursar.BillingEventSubscriptionUpdated
-			if value, exists := data["status"]; exists && value != nil {
-				status, err = dodoSubscriptionStatus(value)
-			}
-		case "subscription.plan_changed":
-			base.Type, status = bursar.BillingEventSubscriptionPlanChanged, "active"
-		}
-		if err != nil {
-			return nil, err
 		}
 		base.Subscription, err = dodoSubscription(data, metadata, accountID, resourceID, status)
-	case "payment.succeeded":
-		base.Type = bursar.BillingEventPaymentSucceeded
-		resourceID, base.Payment, base.Subscription, err = dodoPayment(data, metadata, accountID, true, false)
-	case "payment.failed", "payment.cancelled":
+	case providerType == "payment.succeeded", providerType == "payment.failed", providerType == "payment.cancelled":
+		succeeded := providerType == "payment.succeeded"
 		base.Type = bursar.BillingEventPaymentFailed
-		resourceID, base.Payment, base.Subscription, err = dodoPayment(data, metadata, accountID, false, providerType == "payment.cancelled")
-	case "refund.succeeded", "refund.failed":
-		if providerType == "refund.succeeded" {
+		if succeeded {
+			base.Type = bursar.BillingEventPaymentSucceeded
+		}
+		resourceID, base.Payment, base.Subscription, err = dodoPayment(data, metadata, accountID, succeeded, providerType == "payment.cancelled")
+	case providerType == "refund.succeeded", providerType == "refund.failed":
+		succeeded := providerType == "refund.succeeded"
+		base.Type = bursar.BillingEventRefundFailed
+		if succeeded {
 			base.Type = bursar.BillingEventRefundCreated
-		} else {
-			base.Type = bursar.BillingEventRefundFailed
 		}
-		resourceID, base.Refund, err = dodoRefund(data, metadata, providerType == "refund.succeeded")
-	case "dispute.opened", "dispute.challenged", "dispute.won", "dispute.lost", "dispute.accepted", "dispute.cancelled", "dispute.expired":
-		base.Type = bursar.BillingEventDisputeCreated
-		if providerType != "dispute.opened" && providerType != "dispute.challenged" {
-			base.Type = bursar.BillingEventDisputeClosed
-		}
-		resourceID, base.Dispute, err = dodoDispute(data, metadata, providerType)
+		resourceID, base.Refund, err = dodoRefund(data, metadata, succeeded)
+	case isDispute:
+		base.Type = dispute.kind
+		resourceID, base.Dispute, err = dodoDispute(data, metadata, dispute.status)
 	default:
 		return nil, nil
 	}
@@ -473,7 +480,7 @@ func dodoRefund(data map[string]any, metadata map[string]string, succeeded bool)
 	}, nil
 }
 
-func dodoDispute(data map[string]any, metadata map[string]string, providerType string) (string, *bursar.BillingDispute, error) {
+func dodoDispute(data map[string]any, metadata map[string]string, status string) (string, *bursar.BillingDispute, error) {
 	disputeID, err := dodoFirstRequiredText("Dodo dispute.dispute_id", data["dispute_id"], data["id"])
 	if err != nil {
 		return "", nil, err
@@ -485,17 +492,6 @@ func dodoDispute(data map[string]any, metadata map[string]string, providerType s
 	reason, err := dodoOptionalText(data["reason"], "Dodo dispute.reason")
 	if err != nil {
 		return "", nil, err
-	}
-	status := "closed"
-	switch providerType {
-	case "dispute.opened":
-		status = "needs_response"
-	case "dispute.challenged":
-		status = "under_review"
-	case "dispute.won":
-		status = "won"
-	case "dispute.lost", "dispute.accepted":
-		status = "lost"
 	}
 	return disputeID, &bursar.BillingDispute{
 		ProviderDisputeID: disputeID,

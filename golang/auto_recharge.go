@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -813,7 +814,7 @@ func (s *AutoRechargeService) resolvePolicy(ctx context.Context, providerName st
 	if len(profiles) > 0 && profiles[0] != nil && profiles[0].Enabled {
 		topupKey, quantity = profiles[0].TopupKey, profiles[0].Quantity
 		threshold = profiles[0].Threshold
-		if topupKey == "" || !containsText(guardrails.EligibleTopups, topupKey) || quantity < int64(guardrails.Quantity.Minimum) || quantity > int64(guardrails.Quantity.Maximum) {
+		if topupKey == "" || !slices.Contains(guardrails.EligibleTopups, topupKey) || quantity < int64(guardrails.Quantity.Minimum) || quantity > int64(guardrails.Quantity.Maximum) {
 			return nil, nil
 		}
 	}

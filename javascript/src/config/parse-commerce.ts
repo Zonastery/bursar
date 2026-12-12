@@ -48,17 +48,14 @@ export function resolveProviderId(value: ProviderId, environment?: ProviderEnvir
   return value[environment];
 }
 
+const providerIdSchema = z.strictObject({
+  test: z.string().optional(),
+  live: z.string().optional(),
+  sandbox: z.string().optional(),
+});
+
 function parseProviderId(value: JsonValue | undefined): ProviderId {
-  if (typeof value === "string") return value;
-  const mapping = asObject(value);
-  return z
-    .object({
-      test: z.string().optional(),
-      live: z.string().optional(),
-      sandbox: z.string().optional(),
-    })
-    .strict()
-    .parse(mapping);
+  return typeof value === "string" ? value : providerIdSchema.parse(asObject(value));
 }
 
 const customObjectKindSchema = z.enum(["subscription", "one_time"]);
@@ -182,16 +179,17 @@ export function parseCommerce(
       }),
     );
 
+    const price = asObject(offer.price);
     const common: OfferCommon = {
       displayName: asString(offer.display_name),
       sortOrder: asInteger(offer.sort_order ?? 0),
       price: {
-        amountMinor: asInteger(asObject(offer.price).amount_minor),
+        amountMinor: asInteger(price.amount_minor),
         currency: validateCurrency(
-          asString(asObject(offer.price).currency),
+          asString(price.currency),
           `commerce.offers.${offerKey}.price.currency`,
         ),
-        taxBehavior: taxBehaviorSchema.parse(asObject(offer.price).tax_behavior ?? "unspecified"),
+        taxBehavior: taxBehaviorSchema.parse(price.tax_behavior ?? "unspecified"),
       },
       providers: references,
     };
@@ -334,18 +332,6 @@ function parseAutoRecharge(
     auto.eligible_topups,
     "commerce.auto_recharge.eligible_topups",
   );
-  const currencies = new Set(
-    eligibleTopups.map((key) => {
-      const offer = offers[key];
-      if (offer?.type !== "topup") {
-        semanticError(`commerce.auto_recharge references non-top-up offer '${key}'`);
-      }
-      return offer.price.currency;
-    }),
-  );
-  if (currencies.size !== 1) {
-    semanticError("commerce.auto_recharge eligible top-ups must use one currency");
-  }
   const parsedQuantity = {
     minimum: asInteger(quantity.minimum),
     maximum: asInteger(quantity.maximum),
@@ -371,11 +357,13 @@ function parseAutoRecharge(
   ) {
     semanticError("commerce.auto_recharge.balance_below requires minimum <= default <= maximum");
   }
+  const currencies = new Set<string>();
   for (const key of eligibleTopups) {
-    const offer = offers[key];
+    const offer = Object.hasOwn(offers, key) ? offers[key] : undefined;
     if (offer?.type !== "topup") {
       semanticError(`commerce.auto_recharge references non-top-up offer '${key}'`);
     }
+    currencies.add(offer.price.currency);
     if (
       parsedQuantity.minimum < offer.quantity.minimum ||
       parsedQuantity.maximum > offer.quantity.maximum
@@ -383,12 +371,15 @@ function parseAutoRecharge(
       semanticError(`commerce.auto_recharge.quantity must fit commerce.offers.${key}.quantity`);
     }
   }
+  if (currencies.size !== 1) {
+    semanticError("commerce.auto_recharge eligible top-ups must use one currency");
+  }
   const parsedRearmAbove = storedCredit(
     auto.rearm_above,
     "commerce.auto_recharge.rearm_above",
     true,
   );
-  if (parsedRearmAbove.toDecimalPlaces(6).lte(parsedMaximum.toDecimalPlaces(6))) {
+  if (parsedRearmAbove.lte(parsedMaximum)) {
     semanticError("commerce.auto_recharge.rearm_above must exceed balance_below.maximum");
   }
   const window = parseWindow(limits.window, "commerce.auto_recharge.limits.window");

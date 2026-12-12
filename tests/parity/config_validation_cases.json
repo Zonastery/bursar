@@ -467,6 +467,61 @@
       }
     },
     {
+      "name": "nested_sum_with_formulas_and_volume_pricing_accepted",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": { "tokens": { "unit": "token" } },
+              "charge": {
+                "type": "sum",
+                "components": [
+                  { "type": "expression", "formula": "tokens * 2" },
+                  {
+                    "type": "sum",
+                    "components": [
+                      { "type": "expression", "formula": "tokens + 1" },
+                      {
+                        "type": "volume",
+                        "measure": "tokens",
+                        "tiers": [{ "up_to": "10", "rate": "1" }, { "rate": "0.5" }]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "nested_sum_with_undeclared_measure_rejected",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": {
+            "completion": {
+              "measures": { "tokens": { "unit": "token" } },
+              "charge": {
+                "type": "sum",
+                "components": [
+                  { "type": "expression", "formula": "tokens * 2" },
+                  {
+                    "type": "sum",
+                    "components": [{ "type": "per_unit", "measure": "missing", "rate": "1" }]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "invalid_graduated_tiers_rejected",
       "expect": "reject",
       "config": {

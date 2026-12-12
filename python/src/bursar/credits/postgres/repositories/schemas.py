@@ -457,31 +457,22 @@ class AllowanceRow(BaseModel):
         return value
 
 
-class SpendByUserRow(BaseModel):
+class _SpendRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    user_id: str
     total_spend: str | Decimal
-    entry_count: int
+    charge_count: int = Field(ge=0)
 
 
-class SpendByModelRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    model: str
-    total_spend: str | Decimal
-    entry_count: int
+class SpendByUserRow(_SpendRow):
+    subject_id: str = Field(min_length=1)
 
 
-class TopUserRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    user_id: str
-    total_spend: str | Decimal
+class SpendByModelRow(_SpendRow):
+    model: str = Field(min_length=1)
 
 
-class DailySpendRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    date: str | date
-    total_spend: str | Decimal
-    entry_count: int
+class DailySpendRow(_SpendRow):
+    day: str | date
 
 
 class AggregateStatsRow(BaseModel):

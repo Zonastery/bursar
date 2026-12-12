@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { QueryFn } from "../../../shared/postgres-types.js";
-import type { PostgresValue } from "../../../shared/json.js";
+import type { BillingEventClaim } from "../../types/index.js";
 import {
   pgBoolean,
   postgresUuid,
@@ -9,58 +9,15 @@ import {
   safeParse,
 } from "../../../shared/postgres-validation.js";
 
-const BillingEventRowSchema = z
-  .object({
-    status: z.enum([
-      "claimed",
-      "duplicate",
-      "busy",
-      "invalid_request",
-      "idempotency_conflict",
-      "max_retries_exceeded",
-    ]),
-    event_id: postgresUuid.nullable(),
-    claim_token: postgresUuid.nullable(),
-  })
-  .strict()
-  .superRefine((row, ctx) => {
-    if (row.status === "claimed") {
-      if (row.event_id === null || row.claim_token === null) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "claimed billing event requires event_id and claim_token",
-        });
-      }
-      return;
-    }
-    if (row.claim_token !== null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "unclaimed billing event cannot expose a claim_token",
-      });
-    }
-    if (row.status === "invalid_request") {
-      if (row.event_id !== null) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "invalid billing event request cannot identify a stored event",
-        });
-      }
-      return;
-    }
-    if (row.event_id === null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "stored billing event outcome requires event_id",
-      });
-    }
-  });
-
-export type BillingEventRow = z.infer<typeof BillingEventRowSchema>;
-
-function booleanResult(rows: PostgresValue[], key: string, context: string): boolean {
-  return requireResultField(rows, key, pgBoolean, context);
-}
+const BillingEventRowSchema = z.discriminatedUnion("result", [
+  z.object({ result: z.literal("claimed"), event_id: postgresUuid, claim_token: postgresUuid }),
+  z.object({ result: z.literal("invalid_request"), event_id: z.null(), claim_token: z.null() }),
+  z.object({
+    result: z.enum(["duplicate", "busy", "idempotency_conflict", "max_retries_exceeded"]),
+    event_id: postgresUuid,
+    claim_token: z.null(),
+  }),
+]);
 
 /** Repository for billing event lifecycle operations. */
 export class BillingEventRepository {
@@ -72,20 +29,24 @@ export class BillingEventRepository {
     eventId: string,
     eventType: string,
     metadata: string,
-  ): Promise<BillingEventRow> {
+  ): Promise<BillingEventClaim> {
     const rows = await this.query("SELECT * FROM bursar.claim_billing_event($1, $2, $3, $4)", [
       provider,
       eventId,
       eventType,
       metadata,
     ]);
-    const row = requireRecordRow(rows, "BillingEventRepository.claim");
-    return safeParse(
-      BillingEventRowSchema,
-      { event_id: row.event_id, status: row.result, claim_token: row.claim_token },
-      "BillingEventRepository.claim",
-      { indeterminate: true },
-    );
+    const context = "BillingEventRepository.claim";
+    const row = safeParse(BillingEventRowSchema, requireRecordRow(rows, context), context, {
+      indeterminate: true,
+    });
+    const status = row.result;
+    if (status === "claimed")
+      return { status, claimToken: row.claim_token, billingEventId: row.event_id };
+    if (status === "idempotency_conflict" || status === "max_retries_exceeded") {
+      return { status, billingEventId: row.event_id };
+    }
+    return { status };
   }
 
   /** Mark a billing event as completed. */
@@ -94,7 +55,7 @@ export class BillingEventRepository {
       "SELECT bursar.finish_billing_event($1, $2, $3::uuid, 'completed') AS completed",
       [provider, eventId, claimToken],
     );
-    return booleanResult(rows, "completed", "BillingEventRepository.complete");
+    return requireResultField(rows, "completed", pgBoolean, "BillingEventRepository.complete");
   }
 
   /** Mark a billing event as failed. */
@@ -108,6 +69,6 @@ export class BillingEventRepository {
       "SELECT bursar.finish_billing_event($1, $2, $3::uuid, 'failed', $4) AS failed",
       [provider, eventId, claimToken, error ?? null],
     );
-    return booleanResult(rows, "failed", "BillingEventRepository.fail");
+    return requireResultField(rows, "failed", pgBoolean, "BillingEventRepository.fail");
   }
 }

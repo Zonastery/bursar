@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -296,11 +297,7 @@ func (id ProviderID) Resolve(environment ProviderEnvironment) (string, error) {
 }
 func (id ProviderID) canonical() any {
 	if bindings, ok := id.value.(map[string]string); ok {
-		result := make(map[string]string, len(bindings))
-		for key, value := range bindings {
-			result[key] = value
-		}
-		return result
+		return maps.Clone(bindings)
 	}
 	return id.value
 }
@@ -429,12 +426,6 @@ const (
 
 //go:embed internal/config/pricing-config.schema.json
 var pricingConfigSchemaJSON []byte
-
-var (
-	compiledConfigSchemaOnce sync.Once
-	compiledConfigSchema     *jsonschema.Schema
-	compiledConfigSchemaErr  error
-)
 
 // LoadConfigFromMap validates and parses a raw snake_case configuration map.
 func LoadConfigFromMap(data map[string]any) (*BursarConfig, error) {
@@ -604,28 +595,28 @@ func LoadConfigFile(filename string) (*BursarConfig, error) {
 	}
 }
 
-func validateConfigStructure(data map[string]any) error {
-	compiledConfigSchemaOnce.Do(func() {
-		decoder := json.NewDecoder(bytes.NewReader(pricingConfigSchemaJSON))
-		decoder.UseNumber()
-		var schemaDocument any
-		if err := decoder.Decode(&schemaDocument); err != nil {
-			compiledConfigSchemaErr = fmt.Errorf("decode embedded pricing config schema: %w", err)
-			return
-		}
-		compiler := jsonschema.NewCompiler()
-		compiler.UseRegexpEngine(compileSchemaRegexp)
-		compiler.AssertFormat()
-		if err := compiler.AddResource(configSchemaURL, schemaDocument); err != nil {
-			compiledConfigSchemaErr = fmt.Errorf("register embedded pricing config schema: %w", err)
-			return
-		}
-		compiledConfigSchema, compiledConfigSchemaErr = compiler.Compile(configSchemaURL)
-	})
-	if compiledConfigSchemaErr != nil {
-		return newConfigError("embedded pricing config schema is invalid", compiledConfigSchemaErr)
+var configSchema = sync.OnceValues(func() (*jsonschema.Schema, error) {
+	decoder := json.NewDecoder(bytes.NewReader(pricingConfigSchemaJSON))
+	decoder.UseNumber()
+	var schemaDocument any
+	if err := decoder.Decode(&schemaDocument); err != nil {
+		return nil, fmt.Errorf("decode embedded pricing config schema: %w", err)
 	}
-	if err := compiledConfigSchema.Validate(data); err != nil {
+	compiler := jsonschema.NewCompiler()
+	compiler.UseRegexpEngine(compileSchemaRegexp)
+	compiler.AssertFormat()
+	if err := compiler.AddResource(configSchemaURL, schemaDocument); err != nil {
+		return nil, fmt.Errorf("register embedded pricing config schema: %w", err)
+	}
+	return compiler.Compile(configSchemaURL)
+})
+
+func validateConfigStructure(data map[string]any) error {
+	schema, err := configSchema()
+	if err != nil {
+		return newConfigError("embedded pricing config schema is invalid", err)
+	}
+	if err := schema.Validate(data); err != nil {
 		return newConfigError("configuration does not match the Bursar schema", err)
 	}
 	return nil
@@ -662,7 +653,7 @@ func validateYAMLNode(node *yaml.Node) error {
 		return newConfigError("configuration must be an object", nil)
 	}
 	switch node.Kind {
-	case yaml.DocumentNode:
+	case yaml.DocumentNode, yaml.SequenceNode:
 		for _, child := range node.Content {
 			if err := validateYAMLNode(child); err != nil {
 				return err
@@ -693,12 +684,6 @@ func validateYAMLNode(node *yaml.Node) error {
 			}
 			keys[key.Value] = struct{}{}
 			if err := validateYAMLNode(node.Content[index+1]); err != nil {
-				return err
-			}
-		}
-	case yaml.SequenceNode:
-		for _, child := range node.Content {
-			if err := validateYAMLNode(child); err != nil {
 				return err
 			}
 		}
@@ -867,32 +852,27 @@ func validateConfigIdentifiers(values map[string]any, path string) error {
 }
 
 func sortedConfigKeys(values map[string]any) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.AppendSeq(make([]string, 0, len(values)), maps.Keys(values))
+	slices.Sort(keys)
 	return keys
 }
 
-func configOptionalString(raw map[string]any, key, path string) (*string, error) {
-	value, ok := raw[key]
-	if !ok || value == nil {
-		return nil, nil
+// Apply defaults only to omitted or null fields. Explicit zeroes and false
+// must still pass through the field parser.
+func configWithDefault[T any](raw map[string]any, path, key string, fallback T, parse func(any, string) (T, error)) (T, error) {
+	value := raw[key]
+	if value == nil {
+		return fallback, nil
 	}
-	parsed, err := configString(value, path)
-	if err != nil {
-		return nil, err
-	}
-	return &parsed, nil
+	return parse(value, path+"."+key)
 }
 
-func configOptionalInt(raw map[string]any, key, path string) (*int, error) {
-	value, ok := raw[key]
-	if !ok || value == nil {
+func configOptional[T any](raw map[string]any, path, key string, parse func(any, string) (T, error)) (*T, error) {
+	value := raw[key]
+	if value == nil {
 		return nil, nil
 	}
-	parsed, err := configInteger(value, path)
+	parsed, err := parse(value, path+"."+key)
 	if err != nil {
 		return nil, err
 	}
@@ -948,12 +928,9 @@ func parseBillingInterval(value any, path string) (BillingInterval, error) {
 	if err != nil {
 		return BillingInterval{}, err
 	}
-	count := 1
-	if input, ok := raw["count"]; ok && input != nil {
-		count, err = configInteger(input, path+".count")
-		if err != nil {
-			return BillingInterval{}, err
-		}
+	count, err := configWithDefault(raw, path, "count", 1, configInteger)
+	if err != nil {
+		return BillingInterval{}, err
 	}
 	return BillingInterval{Unit: unit, Count: count}, nil
 }
@@ -993,12 +970,7 @@ func parseWindow(value any, path string) (Window, error) {
 		if err != nil {
 			return Window{}, err
 		}
-		timezone := "UTC"
-		if input, ok := raw["timezone"]; ok && input != nil {
-			timezone, err = parseTimezone(input, path+".timezone")
-		} else {
-			_, err = time.LoadLocation(timezone)
-		}
+		timezone, err := configWithDefault(raw, path, "timezone", "UTC", parseTimezone)
 		if err != nil {
 			return Window{}, newConfigError(path+".timezone must be a valid IANA timezone", err)
 		}
@@ -1008,19 +980,13 @@ func parseWindow(value any, path string) (Window, error) {
 		if err != nil {
 			return Window{}, err
 		}
-		count := 1
-		if input, ok := raw["count"]; ok && input != nil {
-			count, err = configInteger(input, path+".count")
-			if err != nil {
-				return Window{}, err
-			}
+		count, err := configWithDefault(raw, path, "count", 1, configInteger)
+		if err != nil {
+			return Window{}, err
 		}
-		timezone := "UTC"
-		if input, ok := raw["timezone"]; ok && input != nil {
-			timezone, err = parseTimezone(input, path+".timezone")
-			if err != nil {
-				return Window{}, err
-			}
+		timezone, err := configWithDefault(raw, path, "timezone", "UTC", parseTimezone)
+		if err != nil {
+			return Window{}, err
 		}
 		return Window{Type: "calendar", Unit: unit, Count: count, Timezone: timezone}, nil
 	default:
@@ -1028,35 +994,40 @@ func parseWindow(value any, path string) (Window, error) {
 	}
 }
 
+func parseRegions(raw map[string]any, path string) ([]string, error) {
+	regions, err := configWithDefault(raw, path, "regions", []string{}, configSliceStrings)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(regions))
+	for _, region := range regions {
+		if !configRegionPattern.MatchString(region) {
+			return nil, newConfigError(path+".regions must contain uppercase ISO-style region codes", nil)
+		}
+		if _, exists := seen[region]; exists {
+			return nil, newConfigError(path+".regions must not contain duplicates", nil)
+		}
+		seen[region] = struct{}{}
+	}
+	return regions, nil
+}
+
 func parseAvailability(value any, path string) (Availability, error) {
 	raw, err := configObject(value, path)
 	if err != nil {
 		return Availability{}, err
 	}
-	startsAt, err := configOptionalString(raw, "starts_at", path+".starts_at")
+	startsAt, err := configOptional(raw, path, "starts_at", configString)
 	if err != nil {
 		return Availability{}, err
 	}
-	endsAt, err := configOptionalString(raw, "ends_at", path+".ends_at")
+	endsAt, err := configOptional(raw, path, "ends_at", configString)
 	if err != nil {
 		return Availability{}, err
 	}
-	regions := []string{}
-	if input, ok := raw["regions"]; ok && input != nil {
-		regions, err = configSliceStrings(input, path+".regions")
-		if err != nil {
-			return Availability{}, err
-		}
-	}
-	seen := make(map[string]struct{}, len(regions))
-	for _, region := range regions {
-		if !configRegionPattern.MatchString(region) {
-			return Availability{}, newConfigError(path+".regions must contain uppercase ISO-style region codes", nil)
-		}
-		if _, exists := seen[region]; exists {
-			return Availability{}, newConfigError(path+".regions must not contain duplicates", nil)
-		}
-		seen[region] = struct{}{}
+	regions, err := parseRegions(raw, path)
+	if err != nil {
+		return Availability{}, err
 	}
 	if startsAt != nil && endsAt != nil {
 		start, startErr := time.Parse(time.RFC3339, *startsAt)
@@ -1085,12 +1056,9 @@ func parseExpiry(value any, path string) (ExpiryPolicy, error) {
 		if err != nil {
 			return ExpiryPolicy{}, err
 		}
-		timezone := "UTC"
-		if input, ok := raw["timezone"]; ok && input != nil {
-			timezone, err = parseTimezone(input, path+".timezone")
-			if err != nil {
-				return ExpiryPolicy{}, err
-			}
+		timezone, err := configWithDefault(raw, path, "timezone", "UTC", parseTimezone)
+		if err != nil {
+			return ExpiryPolicy{}, err
 		}
 		return ExpiryPolicy{Type: typeValue, Interval: &interval, Timezone: timezone}, nil
 	case "end_of_window":
@@ -1126,12 +1094,12 @@ func parseBursarConfig(raw map[string]any) (*BursarConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	defaultPlan, err := configOptionalString(catalogRaw, "default_plan", "catalog.default_plan")
+	defaultPlan, err := configOptional(catalogRaw, "catalog", "default_plan", configString)
 	if err != nil {
 		return nil, err
 	}
 
-	subscriptionEndPlan, err := configOptionalString(catalogRaw, "subscription_end_plan", "catalog.subscription_end_plan")
+	subscriptionEndPlan, err := configOptional(catalogRaw, "catalog", "subscription_end_plan", configString)
 	if err != nil {
 		return nil, err
 	}
@@ -1244,11 +1212,7 @@ func parseCredits(value any) (CreditsConfig, error) {
 		if err != nil {
 			return CreditsConfig{}, err
 		}
-		expiryInput := any(map[string]any{"type": "never"})
-		if input, exists := bucket["expiry"]; exists && input != nil {
-			expiryInput = input
-		}
-		expiry, err := parseExpiry(expiryInput, "credits.buckets."+key+".expiry")
+		expiry, err := configWithDefault(bucket, "credits.buckets."+key, "expiry", ExpiryPolicy{Type: "never"}, parseExpiry)
 		if err != nil {
 			return CreditsConfig{}, err
 		}
@@ -1264,7 +1228,7 @@ func parseCredits(value any) (CreditsConfig, error) {
 		}
 		priorities[bucket.Priority] = key
 	}
-	defaultBucket, err := configOptionalString(raw, "default_bucket", "credits.default_bucket")
+	defaultBucket, err := configOptional(raw, "credits", "default_bucket", configString)
 	if err != nil {
 		return CreditsConfig{}, err
 	}
@@ -1347,12 +1311,9 @@ func parseGrantProgram(key string, value any, buckets map[string]BucketDefinitio
 		if err != nil {
 			return GrantProgram{}, err
 		}
-		recipient := "subject"
-		if input, exists := awardRaw["recipient"]; exists && input != nil {
-			recipient, err = configString(input, awardPath+".recipient")
-			if err != nil {
-				return GrantProgram{}, err
-			}
+		recipient, err := configWithDefault(awardRaw, awardPath, "recipient", "subject", configString)
+		if err != nil {
+			return GrantProgram{}, err
 		}
 		amount, err := configDecimal(awardRaw["amount"], awardPath+".amount")
 		if err != nil {
@@ -1365,16 +1326,12 @@ func parseGrantProgram(key string, value any, buckets map[string]BucketDefinitio
 		if _, exists := buckets[bucket]; !exists {
 			return GrantProgram{}, newConfigError(fmt.Sprintf("grant program '%s' references unknown bucket '%s'", key, bucket), nil)
 		}
-		var expiry *ExpiryPolicy
-		if input, exists := awardRaw["expiry"]; exists && input != nil {
-			parsed, err := parseExpiry(input, awardPath+".expiry")
-			if err != nil {
-				return GrantProgram{}, err
-			}
-			if parsed.Type == "subscription_end" {
-				return GrantProgram{}, newConfigError(fmt.Sprintf("grant program '%s' cannot use subscription_end expiry", key), nil)
-			}
-			expiry = &parsed
+		expiry, err := configOptional(awardRaw, awardPath, "expiry", parseExpiry)
+		if err != nil {
+			return GrantProgram{}, err
+		}
+		if expiry != nil && expiry.Type == "subscription_end" {
+			return GrantProgram{}, newConfigError(fmt.Sprintf("grant program '%s' cannot use subscription_end expiry", key), nil)
 		}
 		awards = append(awards, GrantAward{Recipient: recipient, Amount: amount, Bucket: bucket, Expiry: expiry})
 	}
@@ -1382,29 +1339,13 @@ func parseGrantProgram(key string, value any, buckets map[string]BucketDefinitio
 	if err != nil {
 		return GrantProgram{}, err
 	}
-	plans := []string{}
-	if input, exists := eligibilityRaw["plans"]; exists && input != nil {
-		plans, err = configSliceStrings(input, path+".eligibility.plans")
-		if err != nil {
-			return GrantProgram{}, err
-		}
+	plans, err := configWithDefault(eligibilityRaw, path+".eligibility", "plans", []string{}, configSliceStrings)
+	if err != nil {
+		return GrantProgram{}, err
 	}
-	regions := []string{}
-	if input, exists := eligibilityRaw["regions"]; exists && input != nil {
-		regions, err = configSliceStrings(input, path+".eligibility.regions")
-		if err != nil {
-			return GrantProgram{}, err
-		}
-	}
-	seenRegions := map[string]struct{}{}
-	for _, region := range regions {
-		if !configRegionPattern.MatchString(region) {
-			return GrantProgram{}, newConfigError(path+".eligibility.regions must contain uppercase ISO-style region codes", nil)
-		}
-		if _, exists := seenRegions[region]; exists {
-			return GrantProgram{}, newConfigError(path+".eligibility.regions must not contain duplicates", nil)
-		}
-		seenRegions[region] = struct{}{}
+	regions, err := parseRegions(eligibilityRaw, path+".eligibility")
+	if err != nil {
+		return GrantProgram{}, err
 	}
 	if trigger != "referral_completed" {
 		for _, award := range awards {
@@ -1413,27 +1354,17 @@ func parseGrantProgram(key string, value any, buckets map[string]BucketDefinitio
 			}
 		}
 	}
-	maxAwards := 1
-	if input, exists := raw["max_awards_per_subject"]; exists && input != nil {
-		maxAwards, err = configInteger(input, path+".max_awards_per_subject")
-		if err != nil {
-			return GrantProgram{}, err
-		}
+	maxAwards, err := configWithDefault(raw, path, "max_awards_per_subject", 1, configInteger)
+	if err != nil {
+		return GrantProgram{}, err
 	}
-	idempotencyScope := "subject"
-	if input, exists := raw["idempotency_scope"]; exists && input != nil {
-		idempotencyScope, err = configString(input, path+".idempotency_scope")
-		if err != nil {
-			return GrantProgram{}, err
-		}
+	idempotencyScope, err := configWithDefault(raw, path, "idempotency_scope", "subject", configString)
+	if err != nil {
+		return GrantProgram{}, err
 	}
-	var availability *Availability
-	if input, exists := raw["availability"]; exists && input != nil {
-		parsed, err := parseAvailability(input, path+".availability")
-		if err != nil {
-			return GrantProgram{}, err
-		}
-		availability = &parsed
+	availability, err := configOptional(raw, path, "availability", parseAvailability)
+	if err != nil {
+		return GrantProgram{}, err
 	}
 	return GrantProgram{
 		Trigger:             trigger,
@@ -1506,11 +1437,11 @@ func parseEntitlements(value any) (EntitlementsConfig, error) {
 				return EntitlementsConfig{}, err
 			}
 			definition.Default = defaultValue
-			minimum, err := configOptionalInt(rawFeature, "minimum", path+".minimum")
+			minimum, err := configOptional(rawFeature, path, "minimum", configInteger)
 			if err != nil {
 				return EntitlementsConfig{}, err
 			}
-			maximum, err := configOptionalInt(rawFeature, "maximum", path+".maximum")
+			maximum, err := configOptional(rawFeature, path, "maximum", configInteger)
 			if err != nil {
 				return EntitlementsConfig{}, err
 			}
@@ -1529,7 +1460,7 @@ func parseEntitlements(value any) (EntitlementsConfig, error) {
 			if err != nil {
 				return EntitlementsConfig{}, err
 			}
-			if pattern, err := configOptionalString(rawFeature, "pattern", path+".pattern"); err != nil {
+			if pattern, err := configOptional(rawFeature, path, "pattern", configString); err != nil {
 				return EntitlementsConfig{}, err
 			} else if pattern != nil {
 				matcher, err := regexp2.Compile(*pattern, regexp2.ECMAScript)
@@ -1572,7 +1503,7 @@ func parseAdmission(value any) (AdmissionConfig, error) {
 		if err != nil {
 			return AdmissionConfig{}, err
 		}
-		maxInFlight, err := configOptionalInt(policyRaw, "max_in_flight", path+".max_in_flight")
+		maxInFlight, err := configOptional(policyRaw, path, "max_in_flight", configInteger)
 		if err != nil {
 			return AdmissionConfig{}, err
 		}
@@ -1757,13 +1688,9 @@ func parseTiers(value any, path string) ([]GraduatedTier, error) {
 		if err != nil {
 			return nil, err
 		}
-		var upTo *Amount
-		if candidate, exists := raw["up_to"]; exists && candidate != nil {
-			parsed, err := configDecimal(candidate, tierPath+".up_to")
-			if err != nil {
-				return nil, err
-			}
-			upTo = &parsed
+		upTo, err := configOptional(raw, tierPath, "up_to", configDecimal)
+		if err != nil {
+			return nil, err
 		}
 		tiers = append(tiers, GraduatedTier{UpTo: upTo, Rate: rate})
 	}
@@ -1778,8 +1705,7 @@ func parseTiers(value any, path string) ([]GraduatedTier, error) {
 		if previous != nil && !previous.LessThan(*tier.UpTo) {
 			return nil, newConfigError("graduated and volume tier bounds must be strictly increasing", nil)
 		}
-		current := *tier.UpTo
-		previous = &current
+		previous = tier.UpTo
 	}
 	return tiers, nil
 }
@@ -1805,13 +1731,10 @@ func parseCharge(value any, path string, depth int) (Charge, error) {
 		if err == nil {
 			charge.Rate, err = configDecimal(raw["rate"], path+".rate")
 		}
-		charge.UnitSize = decimal.NewFromInt(1)
 		if err == nil {
-			if input, exists := raw["unit_size"]; exists && input != nil {
-				charge.UnitSize, err = configDecimal(input, path+".unit_size")
-			}
+			charge.UnitSize, err = configWithDefault(raw, path, "unit_size", decimal.NewFromInt(1), configDecimal)
 		}
-		if err == nil && (!charge.UnitSize.GreaterThan(decimal.Zero)) {
+		if err == nil && !charge.UnitSize.GreaterThan(decimal.Zero) {
 			err = newConfigError(path+".unit_size must be greater than zero", nil)
 		}
 	case "package":
@@ -1822,11 +1745,8 @@ func parseCharge(value any, path string, depth int) (Charge, error) {
 		if err == nil {
 			charge.Amount, err = configDecimal(raw["amount"], path+".amount")
 		}
-		charge.Rounding = "ceil"
 		if err == nil {
-			if input, exists := raw["rounding"]; exists && input != nil {
-				charge.Rounding, err = configString(input, path+".rounding")
-			}
+			charge.Rounding, err = configWithDefault(raw, path, "rounding", "ceil", configString)
 		}
 		if err == nil && !charge.Units.GreaterThan(decimal.Zero) {
 			err = newConfigError(path+".units must be greater than zero", nil)
@@ -1862,43 +1782,36 @@ func parseCharge(value any, path string, depth int) (Charge, error) {
 	return charge, nil
 }
 
-func chargeMeasures(charge Charge, result map[string]struct{}) {
-	if charge.Measure != "" {
-		result[charge.Measure] = struct{}{}
-	}
-	for _, component := range charge.Components {
-		chargeMeasures(component, result)
-	}
-}
-
 func validatePricingCharge(charge Charge, definition OperationDefinition, operationKey string) error {
-	measures := map[string]struct{}{}
-	chargeMeasures(charge, measures)
-	for measure := range measures {
-		if _, exists := definition.Measures[measure]; !exists {
-			return newConfigError(fmt.Sprintf("pricing for operation '%s' references undeclared measures %s", operationKey, measure), nil)
+	// Check all measures before parsing expressions, including nested sums.
+	var formulas []string
+	var visit func(Charge) error
+	visit = func(current Charge) error {
+		if current.Measure != "" {
+			if _, ok := definition.Measures[current.Measure]; !ok {
+				return newConfigError(fmt.Sprintf("pricing for operation '%s' references undeclared measures %s", operationKey, current.Measure), nil)
+			}
 		}
-	}
-	var validateExpressionCharge func(Charge) error
-	validateExpressionCharge = func(current Charge) error {
 		if current.Type == "expression" {
-			known := make([]string, 0, len(definition.Measures))
-			for name := range definition.Measures {
-				known = append(known, name)
-			}
-			sort.Strings(known)
-			if err := ValidateExpression(current.Formula, known); err != nil {
-				return err
-			}
+			formulas = append(formulas, current.Formula)
 		}
 		for _, component := range current.Components {
-			if err := validateExpressionCharge(component); err != nil {
+			if err := visit(component); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return validateExpressionCharge(charge)
+	if err := visit(charge); err != nil || len(formulas) == 0 {
+		return err
+	}
+	known := slices.AppendSeq(make([]string, 0, len(definition.Measures)), maps.Keys(definition.Measures))
+	for _, formula := range formulas {
+		if err := ValidateExpression(formula, known); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parsePricing(value any) (*PricingConfig, error) {
@@ -1979,12 +1892,9 @@ func parsePricing(value any) (*PricingConfig, error) {
 			if err != nil {
 				return nil, err
 			}
-			required := true
-			if input, exists := definition["required"]; exists && input != nil {
-				required, err = configBool(input, path+".dimensions."+name+".required")
-				if err != nil {
-					return nil, err
-				}
+			required, err := configWithDefault(definition, path+".dimensions."+name, "required", true, configBool)
+			if err != nil {
+				return nil, err
 			}
 			dimensions[name] = DimensionDefinition{Type: typeValue, Required: required}
 		}
@@ -1998,7 +1908,7 @@ func parsePricing(value any) (*PricingConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		extends, err := configOptionalString(cardRaw, "extends", path+".extends")
+		extends, err := configOptional(cardRaw, path, "extends", configString)
 		if err != nil {
 			return nil, err
 		}
@@ -2017,12 +1927,9 @@ func parsePricing(value any) (*PricingConfig, error) {
 			if err != nil {
 				return nil, err
 			}
-			rulesRaw := []any{}
-			if input, exists := operationRaw["rules"]; exists && input != nil {
-				rulesRaw, err = configArray(input, operationPath+".rules")
-				if err != nil {
-					return nil, err
-				}
+			rulesRaw, err := configWithDefault(operationRaw, operationPath, "rules", []any{}, configArray)
+			if err != nil {
+				return nil, err
 			}
 			rules := make([]PriceRule, 0, len(rulesRaw))
 			for index, ruleInput := range rulesRaw {
@@ -2146,6 +2053,16 @@ func ResolvesOperation(pricing *PricingConfig, cardKey, operation string) bool {
 	return false
 }
 
+func (commerce CommerceConfig) subscriptionPlans() map[string]struct{} {
+	subscriptionPlans := map[string]struct{}{}
+	for _, offer := range commerce.Offers {
+		if offer.Type == "subscription" && offer.Plan != nil {
+			subscriptionPlans[*offer.Plan] = struct{}{}
+		}
+	}
+	return subscriptionPlans
+}
+
 func parsePlans(
 	value any,
 	pricing *PricingConfig,
@@ -2164,12 +2081,8 @@ func parsePlans(
 	if err := validateConfigIdentifiers(raw, "plans"); err != nil {
 		return nil, err
 	}
-	subscriptionPlans := map[string]struct{}{}
-	for _, offer := range commerce.Offers {
-		if offer.Type == "subscription" && offer.Plan != nil {
-			subscriptionPlans[*offer.Plan] = struct{}{}
-		}
-	}
+	subscriptionPlans := commerce.subscriptionPlans()
+	var bucketPriorities map[int]struct{}
 	plans := make(map[string]PlanDefinition, len(raw))
 	for _, key := range sortedConfigKeys(raw) {
 		path := "plans." + key
@@ -2181,26 +2094,19 @@ func parsePlans(
 		if err != nil {
 			return nil, err
 		}
-		rank := 0
-		if input, exists := planRaw["rank"]; exists && input != nil {
-			rank, err = configInteger(input, path+".rank")
-			if err != nil {
-				return nil, err
-			}
-		}
-		tier := 0
-		if input, exists := planRaw["tier"]; exists && input != nil {
-			value, err := configInteger(input, path+".tier")
-			if err != nil {
-				return nil, err
-			}
-			tier = value
-		}
-		description, err := configOptionalString(planRaw, "description", path+".description")
+		rank, err := configWithDefault(planRaw, path, "rank", 0, configInteger)
 		if err != nil {
 			return nil, err
 		}
-		rateCard, err := configOptionalString(planRaw, "rate_card", path+".rate_card")
+		tier, err := configWithDefault(planRaw, path, "tier", 0, configInteger)
+		if err != nil {
+			return nil, err
+		}
+		description, err := configOptional(planRaw, path, "description", configString)
+		if err != nil {
+			return nil, err
+		}
+		rateCard, err := configOptional(planRaw, path, "rate_card", configString)
 		if err != nil {
 			return nil, err
 		}
@@ -2294,7 +2200,7 @@ func parsePlans(
 			}
 			quotas[quotaKey] = quota
 		}
-		creditPolicy, err := configOptionalString(planRaw, "credit_policy", path+".credit_policy")
+		creditPolicy, err := configOptional(planRaw, path, "credit_policy", configString)
 		if err != nil {
 			return nil, err
 		}
@@ -2303,7 +2209,7 @@ func parsePlans(
 				return nil, newConfigError(path+".credit_policy references unknown policy", nil)
 			}
 		}
-		admissionPolicy, err := configOptionalString(planRaw, "admission_policy", path+".admission_policy")
+		admissionPolicy, err := configOptional(planRaw, path, "admission_policy", configString)
 		if err != nil {
 			return nil, err
 		}
@@ -2312,22 +2218,24 @@ func parsePlans(
 				return nil, newConfigError(path+".admission_policy references unknown policy", nil)
 			}
 		}
-		var allowance *CreditAllowance
-		if input, exists := planRaw["credit_allowance"]; exists && input != nil {
-			parsed, err := parseCreditAllowance(input, path+".credit_allowance")
-			if err != nil {
-				return nil, err
+		allowance, err := configOptional(planRaw, path, "credit_allowance", parseCreditAllowance)
+		if err != nil {
+			return nil, err
+		}
+		if allowance != nil {
+			if bucketPriorities == nil {
+				bucketPriorities = mapBucketPriorities(credits.Buckets)
 			}
-			if _, priorityExists := mapBucketPriorities(credits.Buckets)[parsed.Priority]; priorityExists {
-				return nil, newConfigError(fmt.Sprintf("plans.%s.credit_allowance.priority conflicts with credit bucket priority %d", key, parsed.Priority), nil)
+			if _, priorityExists := bucketPriorities[allowance.Priority]; priorityExists {
+				return nil, newConfigError(fmt.Sprintf("plans.%s.credit_allowance.priority conflicts with credit bucket priority %d", key, allowance.Priority), nil)
 			}
 			if credits.DefaultBucket == nil {
 				return nil, newConfigError(fmt.Sprintf("plans.%s.credit_allowance requires credits.default_bucket", key), nil)
 			}
-			allowance = &parsed
 		}
 		defaultRollout := "immediate"
-		if _, subscriptionBacked := subscriptionPlans[key]; subscriptionBacked {
+		_, subscriptionBacked := subscriptionPlans[key]
+		if subscriptionBacked {
 			defaultRollout = "next_renewal"
 		}
 		if input, exists := planRaw["evolution"]; exists && input != nil {
@@ -2343,10 +2251,8 @@ func parsePlans(
 		if defaultRollout != "immediate" && defaultRollout != "next_renewal" && defaultRollout != "new_assignments_only" {
 			return nil, newConfigError(path+".evolution.default_rollout is invalid", nil)
 		}
-		if defaultRollout == "next_renewal" {
-			if _, subscriptionBacked := subscriptionPlans[key]; !subscriptionBacked {
-				return nil, newConfigError(path+".evolution.default_rollout=next_renewal requires a subscription offer", nil)
-			}
+		if defaultRollout == "next_renewal" && !subscriptionBacked {
+			return nil, newConfigError(path+".evolution.default_rollout=next_renewal requires a subscription offer", nil)
 		}
 		plans[key] = PlanDefinition{
 			DisplayName:       displayName,
@@ -2396,12 +2302,10 @@ func validatePlanFeatureValue(value any, definition FeatureDefinition, path stri
 		if err != nil {
 			return nil, err
 		}
-		for _, allowed := range definition.Values {
-			if stringValue == allowed {
-				return stringValue, nil
-			}
+		if !slices.Contains(definition.Values, stringValue) {
+			return nil, newConfigError(path+" has an invalid enum value", nil)
 		}
-		return nil, newConfigError(path+" has an invalid enum value", nil)
+		return stringValue, nil
 	case "string":
 		stringValue, err := configString(value, path)
 		if err != nil {
@@ -2670,24 +2574,17 @@ func parseCommerceOffer(
 	if err != nil {
 		return CommerceOffer{}, err
 	}
-	description, err := configOptionalString(raw, "description", path+".description")
+	description, err := configOptional(raw, path, "description", configString)
 	if err != nil {
 		return CommerceOffer{}, err
 	}
-	sortOrder := 0
-	if input, exists := raw["sort_order"]; exists && input != nil {
-		sortOrder, err = configInteger(input, path+".sort_order")
-		if err != nil {
-			return CommerceOffer{}, err
-		}
+	sortOrder, err := configWithDefault(raw, path, "sort_order", 0, configInteger)
+	if err != nil {
+		return CommerceOffer{}, err
 	}
-	var availability *Availability
-	if input, exists := raw["availability"]; exists && input != nil {
-		parsed, err := parseAvailability(input, path+".availability")
-		if err != nil {
-			return CommerceOffer{}, err
-		}
-		availability = &parsed
+	availability, err := configOptional(raw, path, "availability", parseAvailability)
+	if err != nil {
+		return CommerceOffer{}, err
 	}
 	priceRaw, err := configObject(raw["price"], path+".price")
 	if err != nil {
@@ -2701,15 +2598,12 @@ func parseCommerceOffer(
 	if err != nil {
 		return CommerceOffer{}, err
 	}
-	if !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(currency) {
+	if !isCurrencyCode(currency) {
 		return CommerceOffer{}, newConfigError(path+".price.currency must be an uppercase ISO-4217 currency code", nil)
 	}
-	taxBehavior := "unspecified"
-	if input, exists := priceRaw["tax_behavior"]; exists && input != nil {
-		taxBehavior, err = configString(input, path+".price.tax_behavior")
-		if err != nil {
-			return CommerceOffer{}, err
-		}
+	taxBehavior, err := configWithDefault(priceRaw, path+".price", "tax_behavior", "unspecified", configString)
+	if err != nil {
+		return CommerceOffer{}, err
 	}
 	referencesRaw, err := configObject(raw["providers"], path+".providers")
 	if err != nil {
@@ -2757,12 +2651,9 @@ func parseCommerceOffer(
 			return CommerceOffer{}, err
 		}
 		offer.Plan, offer.BillingInterval = &plan, &billingInterval
-		if input, exists := raw["trial"]; exists && input != nil {
-			trial, err := parseBillingInterval(input, path+".trial")
-			if err != nil {
-				return CommerceOffer{}, err
-			}
-			offer.Trial = &trial
+		offer.Trial, err = configOptional(raw, path, "trial", parseBillingInterval)
+		if err != nil {
+			return CommerceOffer{}, err
 		}
 		if input, exists := raw["cycle_grant"]; exists && input != nil {
 			grant, err := parseCycleGrant(input, path+".cycle_grant", credits)
@@ -2788,23 +2679,16 @@ func parseCommerceOffer(
 			return CommerceOffer{}, err
 		}
 		offer.CreditsPerUnit, offer.Bucket, offer.Quantity = &creditsPerUnit, &bucket, &quantity
-		lotBehavior := "separate_lots"
-		if input, exists := raw["lot_behavior"]; exists && input != nil {
-			lotBehavior, err = configString(input, path+".lot_behavior")
-			if err != nil {
-				return CommerceOffer{}, err
-			}
+		offer.LotBehavior, err = configWithDefault(raw, path, "lot_behavior", "separate_lots", configString)
+		if err != nil {
+			return CommerceOffer{}, err
 		}
-		offer.LotBehavior = lotBehavior
-		if input, exists := raw["expiry"]; exists && input != nil {
-			expiry, err := parseExpiry(input, path+".expiry")
-			if err != nil {
-				return CommerceOffer{}, err
-			}
-			if expiry.Type == "subscription_end" {
-				return CommerceOffer{}, newConfigError(path+" top-up cannot use subscription_end expiry", nil)
-			}
-			offer.Expiry = &expiry
+		offer.Expiry, err = configOptional(raw, path, "expiry", parseExpiry)
+		if err != nil {
+			return CommerceOffer{}, err
+		}
+		if offer.Expiry != nil && offer.Expiry.Type == "subscription_end" {
+			return CommerceOffer{}, newConfigError(path+" top-up cannot use subscription_end expiry", nil)
 		}
 	default:
 		return CommerceOffer{}, newConfigError(path+".type is invalid", nil)
@@ -2820,24 +2704,17 @@ func parseOfferQuantity(value any, path string) (OfferQuantity, error) {
 	if err != nil {
 		return OfferQuantity{}, err
 	}
-	minimum, maximum, defaultValue := 1, 1, 1
-	if input, exists := raw["minimum"]; exists && input != nil {
-		minimum, err = configInteger(input, path+".minimum")
-		if err != nil {
-			return OfferQuantity{}, err
-		}
+	minimum, err := configWithDefault(raw, path, "minimum", 1, configInteger)
+	if err != nil {
+		return OfferQuantity{}, err
 	}
-	if input, exists := raw["maximum"]; exists && input != nil {
-		maximum, err = configInteger(input, path+".maximum")
-		if err != nil {
-			return OfferQuantity{}, err
-		}
+	maximum, err := configWithDefault(raw, path, "maximum", 1, configInteger)
+	if err != nil {
+		return OfferQuantity{}, err
 	}
-	if input, exists := raw["default"]; exists && input != nil {
-		defaultValue, err = configInteger(input, path+".default")
-		if err != nil {
-			return OfferQuantity{}, err
-		}
+	defaultValue, err := configWithDefault(raw, path, "default", 1, configInteger)
+	if err != nil {
+		return OfferQuantity{}, err
 	}
 	if minimum > maximum || defaultValue < minimum || defaultValue > maximum {
 		return OfferQuantity{}, newConfigError(path+" requires minimum <= default <= maximum", nil)
@@ -2865,11 +2742,7 @@ func parseCycleGrant(value any, path string, credits CreditsConfig) (CycleGrant,
 	if err != nil {
 		return CycleGrant{}, err
 	}
-	expiryInput := any(map[string]any{"type": "subscription_end"})
-	if input, exists := raw["expiry"]; exists && input != nil {
-		expiryInput = input
-	}
-	expiry, err := parseExpiry(expiryInput, path+".expiry")
+	expiry, err := configWithDefault(raw, path, "expiry", ExpiryPolicy{Type: "subscription_end"}, parseExpiry)
 	if err != nil {
 		return CycleGrant{}, err
 	}
@@ -2903,12 +2776,9 @@ func parseSubscriptionChanges(value any) (map[string]SubscriptionChangePolicy, e
 		if err != nil {
 			return nil, err
 		}
-		paymentFailure := "prevent_change"
-		if candidate, exists := policyRaw["payment_failure"]; exists && candidate != nil {
-			paymentFailure, err = configString(candidate, path+".payment_failure")
-			if err != nil {
-				return nil, err
-			}
+		paymentFailure, err := configWithDefault(policyRaw, path, "payment_failure", "prevent_change", configString)
+		if err != nil {
+			return nil, err
 		}
 		result[classification] = SubscriptionChangePolicy{Effective: effective, Proration: proration, PaymentFailure: paymentFailure}
 	}
@@ -2995,12 +2865,9 @@ func parseAutoRecharge(value any, offers map[string]CommerceOffer) (AutoRecharge
 	if err != nil {
 		return AutoRechargeGuardrails{}, err
 	}
-	maxConsecutiveFailures := 3
-	if input, exists := limitsRaw["max_consecutive_failures"]; exists && input != nil {
-		maxConsecutiveFailures, err = configInteger(input, "commerce.auto_recharge.limits.max_consecutive_failures")
-		if err != nil {
-			return AutoRechargeGuardrails{}, err
-		}
+	maxConsecutiveFailures, err := configWithDefault(limitsRaw, "commerce.auto_recharge.limits", "max_consecutive_failures", 3, configInteger)
+	if err != nil {
+		return AutoRechargeGuardrails{}, err
 	}
 	return AutoRechargeGuardrails{
 		EligibleTopups: eligibleTopups,
@@ -3018,9 +2885,6 @@ func parseAutoRecharge(value any, offers map[string]CommerceOffer) (AutoRecharge
 // catalog activation. It accepts either snake_case or Go-style includePinned
 // for interoperability with programmatic callers.
 func LoadCatalogRollout(value map[string]any) (CatalogRollout, error) {
-	if value == nil {
-		return CatalogRollout{Plans: map[string]PlanRollout{}}, nil
-	}
 	for key := range value {
 		if key != "plans" {
 			return CatalogRollout{}, newConfigError("rollout contains unknown field '"+key+"'", nil)
@@ -3057,17 +2921,13 @@ func LoadCatalogRollout(value map[string]any) (CatalogRollout, error) {
 		if hasSnake && hasCamel {
 			return CatalogRollout{}, newConfigError(path+" must not set both include_pinned and includePinned", nil)
 		}
-		includePinned := false
-		if input, exists := raw["include_pinned"]; exists && input != nil {
-			includePinned, err = configBool(input, path+".include_pinned")
-			if err != nil {
-				return CatalogRollout{}, err
-			}
-		} else if input, exists := raw["includePinned"]; exists && input != nil {
-			includePinned, err = configBool(input, path+".includePinned")
-			if err != nil {
-				return CatalogRollout{}, err
-			}
+		pinnedKey := "include_pinned"
+		if hasCamel {
+			pinnedKey = "includePinned"
+		}
+		includePinned, err := configWithDefault(raw, path, pinnedKey, false, configBool)
+		if err != nil {
+			return CatalogRollout{}, err
 		}
 		plans[key] = PlanRollout{Effective: effective, IncludePinned: includePinned}
 	}
@@ -3079,12 +2939,7 @@ func ValidateCatalogRollout(config *BursarConfig, rollout CatalogRollout) (Catal
 	if config == nil {
 		return CatalogRollout{}, newConfigError("catalog configuration is required", nil)
 	}
-	subscriptionPlans := map[string]struct{}{}
-	for _, offer := range config.Commerce.Offers {
-		if offer.Type == "subscription" && offer.Plan != nil {
-			subscriptionPlans[*offer.Plan] = struct{}{}
-		}
-	}
+	subscriptionPlans := config.Commerce.subscriptionPlans()
 	for key, policy := range rollout.Plans {
 		if _, exists := config.Plans[key]; !exists {
 			return CatalogRollout{}, newConfigError("rollout.plans references unknown plan '"+key+"'", nil)

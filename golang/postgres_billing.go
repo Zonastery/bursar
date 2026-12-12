@@ -107,15 +107,8 @@ func (s *PostgresStore) finishBillingEvent(ctx context.Context, provider, eventI
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "finish_billing_event", provider, eventID, typedClaimToken, status, nullableText(diagnostic))
-		if callErr != nil {
-			return callErr
-		}
-		finished, callErr = billingRequiredBoolResult(rows, "finish_billing_event")
-		return callErr
-	})
-	return finished, err
+	return rpcScalar(ctx, s, "finish_billing_event", scalarBool,
+		provider, eventID, typedClaimToken, status, nullableText(diagnostic))
 }
 
 func postgresUUID(value, label string) (pgtype.UUID, error) {

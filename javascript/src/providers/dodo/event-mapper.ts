@@ -20,16 +20,31 @@ import {
   requireProviderString,
 } from "../_shared.js";
 
-// Dodo dispute statuses that indicate the dispute is closed (resolved).
-// Maps to the internal "dispute.closed" event type.
-const DISPUTE_CLOSED_TYPES = new Set([
-  "dispute.won",
-  "dispute.lost",
-  "dispute.accepted",
-  "dispute.cancelled",
-  "dispute.expired",
+const SUBSCRIPTION_EVENTS = new Map<
+  string,
+  [BillingEvent["eventType"], BillingSubscriptionStatus | null]
+>([
+  ["subscription.active", ["subscription.created", "active"]],
+  ["subscription.renewed", ["subscription.renewed", "active"]],
+  ["subscription.cancelled", ["subscription.canceled", "canceled"]],
+  ["subscription.expired", ["subscription.expired", "expired"]],
+  ["subscription.failed", ["subscription.updated", "past_due"]],
+  ["subscription.on_hold", ["subscription.updated", "past_due"]],
+  ["subscription.paused", ["subscription.paused", "paused"]],
+  ["subscription.updated", ["subscription.updated", null]],
+  ["subscription.plan_changed", ["subscription.plan_changed", "active"]],
 ]);
-const DISPUTE_OPEN_TYPES = new Set(["dispute.opened", "dispute.challenged"]);
+
+const DISPUTE_EVENTS = new Map<string, [BillingEvent["eventType"], BillingDisputeInfo["status"]]>([
+  ["dispute.opened", ["dispute.created", "needs_response"]],
+  ["dispute.challenged", ["dispute.created", "under_review"]],
+  ["dispute.won", ["dispute.closed", "won"]],
+  ["dispute.lost", ["dispute.closed", "lost"]],
+  ["dispute.accepted", ["dispute.closed", "lost"]],
+  ["dispute.cancelled", ["dispute.closed", "closed"]],
+  ["dispute.expired", ["dispute.closed", "closed"]],
+]);
+
 type DodoDateInput = ExternalValue;
 
 const DODO_DATE_ZONE_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2}|GMT(?:[+-]\d{4})?)$/i;
@@ -46,24 +61,6 @@ const DODO_SUBSCRIPTION_STATUS = new Map<string, BillingSubscriptionStatus>([
   ["failed", "past_due"],
   ["expired", "expired"],
 ]);
-
-function disputeStatus(
-  type: string,
-): "needs_response" | "under_review" | "won" | "lost" | "closed" {
-  switch (type) {
-    case "dispute.opened":
-      return "needs_response";
-    case "dispute.challenged":
-      return "under_review";
-    case "dispute.won":
-      return "won";
-    case "dispute.lost":
-    case "dispute.accepted":
-      return "lost";
-    default:
-      return "closed";
-  }
-}
 
 function normalizeInterval(
   value: ExternalValue,
@@ -230,15 +227,6 @@ function subscriptionRefs(data: ExternalObject, metadata: Record<string, string>
   return lookupKey ? { lookupKey } : undefined;
 }
 
-function optionalSubscriptionRefs(data: ExternalObject, metadata: Record<string, string>) {
-  const refs = subscriptionRefs(data, metadata);
-  return refs ? { refs } : {};
-}
-
-function subscriptionId(data: ExternalObject): string {
-  return requireProviderString(data.subscription_id, "Dodo subscription.subscription_id");
-}
-
 function paymentSubscriptionId(data: ExternalObject): string | undefined {
   if (data.is_multi_subscription === true)
     throw new TypeError("Dodo payment must identify at most one subscription");
@@ -385,248 +373,112 @@ export async function handleDodoBillingEvent<TData>(
     return event;
   }
 
-  switch (type) {
-    case "subscription.active": {
-      const subId = subscriptionId(data);
-
-      const refs = subscriptionRefs(data, metadata);
+  let event: BillingEvent;
+  const lifecycle = SUBSCRIPTION_EVENTS.get(type);
+  const dispute = DISPUTE_EVENTS.get(type);
+  if (lifecycle) {
+    const [eventType, defaultStatus] = lifecycle;
+    const subId = requireProviderString(data.subscription_id, "Dodo subscription.subscription_id");
+    const refs = subscriptionRefs(data, metadata);
+    if (type === "subscription.active") {
       log.debug("Dodo subscription.active mapped", {
         subscriptionId: subId,
-        productId: productId(data),
+        productId: refs?.productId,
         planSlug: metadata.plan_slug,
         hasAccountId: Boolean(accountId),
         refs,
       });
-      const subscription: BillingSubscriptionInfo = {
-        providerSubscriptionId: subId,
-        status:
-          data.status === null || data.status === undefined
-            ? "active"
-            : subscriptionStatus(data.status, log),
-        periodEnd: optionalDate(data.next_billing_date, "Dodo subscription.next_billing_date"),
-        ...subscriptionFields(data, metadata),
-      };
-      if (refs) subscription.refs = refs;
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.created"),
-        subscription,
-      });
-      return;
     }
-
-    case "subscription.renewed": {
-      const subId = subscriptionId(data);
-
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.renewed"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "active",
-          periodEnd: optionalDate(data.next_billing_date, "Dodo subscription.next_billing_date"),
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
+    const subscription: BillingSubscriptionInfo = {
+      providerSubscriptionId: subId,
+      status: defaultStatus,
+      ...subscriptionFields(data, metadata),
+    };
+    if (
+      (type === "subscription.active" || type === "subscription.updated") &&
+      data.status != null
+    ) {
+      subscription.status = subscriptionStatus(data.status, log);
     }
-
-    case "subscription.cancelled": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.canceled"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "canceled",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "subscription.expired": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.expired"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "expired",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "subscription.failed": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.updated"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "past_due",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "subscription.on_hold": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.updated"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "past_due",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "subscription.paused": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.paused"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "paused",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "subscription.updated": {
-      const subId = subscriptionId(data);
+    if (
+      type === "subscription.active" ||
+      type === "subscription.renewed" ||
+      type === "subscription.updated"
+    ) {
       const periodEnd = optionalDate(data.next_billing_date, "Dodo subscription.next_billing_date");
-      const subscription: BillingSubscriptionInfo = {
-        providerSubscriptionId: subId,
-        status: subscriptionStatus(data.status, log),
-        ...subscriptionFields(data, metadata),
-        ...optionalSubscriptionRefs(data, metadata),
-      };
-      if (periodEnd) subscription.periodEnd = periodEnd;
-      const event = baseEvent("subscription.updated");
+      if (periodEnd || type !== "subscription.updated") subscription.periodEnd = periodEnd;
+    }
+    if (refs) subscription.refs = refs;
+    event = baseEvent(eventType);
+    event.subscription = subscription;
+  } else if (
+    type === "payment.succeeded" ||
+    type === "payment.failed" ||
+    type === "payment.cancelled"
+  ) {
+    const succeeded = type === "payment.succeeded";
+    const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
+    const subscriptionId = paymentSubscriptionId(data);
+    const providerProductId = productId(data);
+    const payment: BillingPaymentInfo = {
+      providerPaymentId: paymentId,
+      ...paymentAmounts(data),
+      purpose: subscriptionId ? "subscription" : "credit_topup",
+      status: succeeded ? "succeeded" : type === "payment.cancelled" ? "canceled" : "failed",
+    };
+    if (providerProductId) payment.refs = { productId: providerProductId };
+    event = baseEvent(succeeded ? "payment.succeeded" : "payment.failed");
+    if (subscriptionId) {
+      const subscription: BillingSubscriptionInfo = { providerSubscriptionId: subscriptionId };
+      const cyclePayment = paymentCycle(data, subscriptionId, succeeded);
+      if (cyclePayment !== undefined) subscription.cyclePayment = cyclePayment;
+      if (succeeded) {
+        subscription.status =
+          data.subscription_status == null
+            ? "active"
+            : subscriptionStatus(data.subscription_status, log);
+        subscription.periodStart = optionalDate(
+          data.previous_billing_date,
+          "Dodo payment.previous_billing_date",
+        );
+        subscription.periodEnd = optionalDate(
+          data.next_billing_date,
+          "Dodo payment.next_billing_date",
+        );
+        if (providerProductId) subscription.refs = { productId: providerProductId };
+      }
       event.subscription = subscription;
-      await callBillingEventSink(sink, event);
-      return;
     }
-
-    case "subscription.plan_changed": {
-      const subId = subscriptionId(data);
-      await callBillingEventSink(sink, {
-        ...baseEvent("subscription.plan_changed"),
-        subscription: {
-          providerSubscriptionId: subId,
-          status: "active",
-          ...subscriptionFields(data, metadata),
-          ...optionalSubscriptionRefs(data, metadata),
-        },
-      });
-      return;
-    }
-
-    case "payment.succeeded": {
-      const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
-      const subscriptionId = paymentSubscriptionId(data);
-      const providerProductId = productId(data);
-      const payment: BillingPaymentInfo = {
-        providerPaymentId: paymentId,
-        ...paymentAmounts(data),
-        purpose: subscriptionId ? "subscription" : "credit_topup",
-        status: "succeeded",
-      };
-      if (providerProductId) payment.refs = { productId: providerProductId };
-
-      const event = baseEvent("payment.succeeded");
-      if (subscriptionId) {
-        event.subscription = {
-          providerSubscriptionId: subscriptionId,
-          status:
-            data.subscription_status === null || data.subscription_status === undefined
-              ? "active"
-              : subscriptionStatus(data.subscription_status, log),
-          periodStart: optionalDate(
-            data.previous_billing_date,
-            "Dodo payment.previous_billing_date",
-          ),
-          periodEnd: optionalDate(data.next_billing_date, "Dodo payment.next_billing_date"),
-        };
-        const cyclePayment = paymentCycle(data, subscriptionId, true);
-        if (cyclePayment !== undefined) event.subscription.cyclePayment = cyclePayment;
-        if (providerProductId) event.subscription.refs = { productId: providerProductId };
-      }
-      event.payment = payment;
-      await callBillingEventSink(sink, event);
-      return;
-    }
-
-    case "payment.failed":
-    case "payment.cancelled": {
-      const subId = paymentSubscriptionId(data);
-      const paymentId = requireProviderString(data.payment_id, "Dodo payment.payment_id");
-      const providerProductId = productId(data);
-      const event = baseEvent("payment.failed");
-      if (subId) {
-        event.subscription = { providerSubscriptionId: subId };
-        const cyclePayment = paymentCycle(data, subId, false);
-        if (cyclePayment !== undefined) event.subscription.cyclePayment = cyclePayment;
-      }
-      event.payment = {
-        providerPaymentId: paymentId,
-        ...paymentAmounts(data),
-        purpose: subId ? "subscription" : "credit_topup",
-        status: type === "payment.cancelled" ? "canceled" : "failed",
-      };
-      if (providerProductId) event.payment.refs = { productId: providerProductId };
-      await callBillingEventSink(sink, event);
-      return;
-    }
-
-    case "refund.succeeded":
-    case "refund.failed": {
-      const refund: BillingRefundInfo = {
-        providerRefundId: requireProviderString(data.refund_id ?? data.id, "Dodo refund.refund_id"),
-        providerPaymentId: requireProviderString(data.payment_id, "Dodo refund.payment_id"),
-        amountMinor: requireMinorUnits(
-          data.refund_amount ?? data.amount,
-          "Dodo refund.amount",
-          true,
-        ),
-        currency: requireCurrency(data.currency, "Dodo refund.currency"),
-        reason: optionalProviderString(data.reason, "Dodo refund.reason") ?? null,
-        status: type === "refund.succeeded" ? "succeeded" : "failed",
-      };
-      await callBillingEventSink(sink, {
-        ...baseEvent(type === "refund.succeeded" ? "refund.created" : "refund.failed"),
-        refund,
-      });
-      return;
-    }
-
-    default: {
-      if (DISPUTE_OPEN_TYPES.has(type) || DISPUTE_CLOSED_TYPES.has(type)) {
-        const dispute: BillingDisputeInfo = {
-          providerDisputeId: requireProviderString(
-            data.dispute_id ?? data.id,
-            "Dodo dispute.dispute_id",
-          ),
-          providerPaymentId: requireProviderString(data.payment_id, "Dodo dispute.payment_id"),
-          status: disputeStatus(type),
-          reason: optionalProviderString(data.reason, "Dodo dispute.reason") ?? null,
-        };
-        const eventType = DISPUTE_CLOSED_TYPES.has(type) ? "dispute.closed" : "dispute.created";
-        await callBillingEventSink(sink, {
-          ...baseEvent(eventType),
-          dispute,
-        });
-        return;
-      }
-      log.debug("Unhandled Dodo webhook event type", { type });
-    }
+    event.payment = payment;
+  } else if (type === "refund.succeeded" || type === "refund.failed") {
+    const succeeded = type === "refund.succeeded";
+    const refund: BillingRefundInfo = {
+      providerRefundId: requireProviderString(data.refund_id ?? data.id, "Dodo refund.refund_id"),
+      providerPaymentId: requireProviderString(data.payment_id, "Dodo refund.payment_id"),
+      amountMinor: requireMinorUnits(data.refund_amount ?? data.amount, "Dodo refund.amount", true),
+      currency: requireCurrency(data.currency, "Dodo refund.currency"),
+      reason: optionalProviderString(data.reason, "Dodo refund.reason") ?? null,
+      status: succeeded ? "succeeded" : "failed",
+    };
+    event = baseEvent(succeeded ? "refund.created" : "refund.failed");
+    event.refund = refund;
+  } else if (dispute) {
+    const [eventType, status] = dispute;
+    const info: BillingDisputeInfo = {
+      providerDisputeId: requireProviderString(
+        data.dispute_id ?? data.id,
+        "Dodo dispute.dispute_id",
+      ),
+      providerPaymentId: requireProviderString(data.payment_id, "Dodo dispute.payment_id"),
+      status,
+      reason: optionalProviderString(data.reason, "Dodo dispute.reason") ?? null,
+    };
+    event = baseEvent(eventType);
+    event.dispute = info;
+  } else {
+    log.debug("Unhandled Dodo webhook event type", { type });
+    return;
   }
+
+  await callBillingEventSink(sink, event);
 }

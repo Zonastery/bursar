@@ -58,7 +58,7 @@ import {
   requireResultField,
   safeParse,
 } from "../../shared/postgres-validation.js";
-import { BillingOfferRepository, type BillingOfferRow } from "./repositories/offer.js";
+import { BillingOfferRepository } from "./repositories/offer.js";
 import { BillingTopupRepository, type BillingTopupRow } from "./repositories/topup.js";
 import { BillingCustomerRepository } from "./repositories/customer.js";
 import {
@@ -72,11 +72,7 @@ import { BillingDisputeRepository } from "./repositories/dispute.js";
 import { BillingPreferencesRepository } from "./repositories/preferences.js";
 import { BillingAutoRechargeRepository } from "./repositories/auto-recharge.js";
 import { BillingSubscriptionChangeRepository } from "./repositories/subscription-change.js";
-
-const PgSafeMinorUnitsSchema = z
-  .union([z.string().regex(/^\d+$/), z.number().int().nonnegative().safe()])
-  .transform(Number)
-  .refine(Number.isSafeInteger, "minor-unit amount exceeds JavaScript's safe integer range");
+import { SafeMinorUnitsSchema, BillingTimestamp } from "./repositories/schemas.js";
 
 const BillingRefundActionSchema = z.enum([
   "refund_recorded",
@@ -95,7 +91,6 @@ const BillingCreditPostingRowSchema = z
     replayed: pgBoolean,
     error_code: z.string().min(1).nullable(),
   })
-  .strict()
   .superRefine((row, ctx) => {
     if (row.error_code === null && (row.ledger_entry_id === null || row.balance_after === null)) {
       ctx.addIssue({
@@ -105,38 +100,26 @@ const BillingCreditPostingRowSchema = z
     }
   });
 
-const CheckoutIntentRowSchema = z
-  .object({
-    id: postgresUuid,
-    subject_id: postgresUuid,
-    provider: z.string().min(1),
-    checkout_kind: z.enum(["subscription", "credit_topup"]),
-    product_key: z.string().min(1),
-    request_digest: z.instanceof(Uint8Array).refine((value) => value.byteLength === 32),
-    status: z.enum(["open", "completed", "failed", "expired"]),
-    provider_session_id: z.string().min(1).nullable(),
-    provider_customer_id: z.string().min(1).nullable(),
-    checkout_url: z.string().min(1).nullable(),
-    expires_at: z.union([z.string().datetime({ offset: true }), z.date()]),
-  })
-  .strict();
+const CheckoutIntentRowSchema = z.object({
+  id: postgresUuid,
+  subject_id: postgresUuid,
+  provider: z.string().min(1),
+  checkout_kind: z.enum(["subscription", "credit_topup"]),
+  product_key: z.string().min(1),
+  request_digest: z.instanceof(Uint8Array).refine((value) => value.byteLength === 32),
+  status: z.enum(["open", "completed", "failed", "expired"]),
+  provider_session_id: z.string().min(1).nullable(),
+  provider_customer_id: z.string().min(1).nullable(),
+  checkout_url: z.string().min(1).nullable(),
+  expires_at: BillingTimestamp,
+});
 
 function billingCreditPostingResult(
   rows: readonly PostgresValue[] | null | undefined,
   context: string,
 ): BillingCreditPostingResult {
   const raw = requireRecordRow(rows, context);
-  const row = safeParse(
-    BillingCreditPostingRowSchema,
-    {
-      ledger_entry_id: raw.ledger_entry_id,
-      balance_after: raw.balance_after,
-      replayed: raw.replayed,
-      error_code: raw.error_code,
-    },
-    context,
-    { indeterminate: true },
-  );
+  const row = safeParse(BillingCreditPostingRowSchema, raw, context, { indeterminate: true });
   return {
     ledgerEntryId: row.ledger_entry_id,
     balanceAfter: row.balance_after,
@@ -347,29 +330,8 @@ export class PostgresBillingStore extends BillingStore {
     return row === null ? null : this.parseCheckoutIntent(row);
   }
 
-  private parseCheckoutIntent(row: PostgresRow): CheckoutIntent {
-    return this.rowToCheckoutIntent(
-      safeParse(
-        CheckoutIntentRowSchema,
-        {
-          id: row.id,
-          subject_id: row.subject_id,
-          provider: row.provider,
-          checkout_kind: row.checkout_kind,
-          product_key: row.product_key,
-          request_digest: row.request_digest,
-          status: row.status,
-          provider_session_id: row.provider_session_id,
-          provider_customer_id: row.provider_customer_id,
-          checkout_url: row.checkout_url,
-          expires_at: row.expires_at,
-        },
-        "PostgresBillingStore.getCheckoutIntent",
-      ),
-    );
-  }
-
-  private rowToCheckoutIntent(row: z.infer<typeof CheckoutIntentRowSchema>): CheckoutIntent {
+  private parseCheckoutIntent(raw: PostgresRow): CheckoutIntent {
+    const row = safeParse(CheckoutIntentRowSchema, raw, "PostgresBillingStore.getCheckoutIntent");
     return {
       id: row.id,
       subjectId: row.subject_id,
@@ -381,28 +343,7 @@ export class PostgresBillingStore extends BillingStore {
       providerSessionId: row.provider_session_id,
       providerCustomerId: row.provider_customer_id,
       checkoutUrl: row.checkout_url,
-      expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at,
-    };
-  }
-
-  private rowToOffer(row: BillingOfferRow | null): BillingOfferResult | null {
-    if (!row) return null;
-    return {
-      offerId: row.id,
-      offerKey: row.offerKey,
-      planId: row.planId,
-      plan: row.plan,
-      interval: row.interval,
-      intervalCount: row.intervalCount,
-      grant:
-        row.grantCredits === null
-          ? null
-          : {
-              mode: "cycle_grant",
-              credits: row.grantCredits,
-              bucket: row.grantBucket,
-              replacePrior: row.grantReplacePrior,
-            },
+      expiresAt: row.expires_at,
     };
   }
 
@@ -416,21 +357,14 @@ export class PostgresBillingStore extends BillingStore {
       lookupKey?: string | null;
     },
   ): Promise<BillingOfferResult | null> {
-    const r = await this.billingOffer.resolveByPrice(
-      provider,
-      priceId ?? null,
-      productId ?? null,
-      checkout,
-    );
-    return this.rowToOffer(r);
+    return this.billingOffer.resolveByPrice(provider, priceId ?? null, productId ?? null, checkout);
   }
 
   async resolveBillingOfferByLookup(
     provider: string,
     lookupKey: string,
   ): Promise<BillingOfferResult | null> {
-    const r = await this.billingOffer.resolveByLookup(provider, lookupKey);
-    return this.rowToOffer(r);
+    return this.billingOffer.resolveByLookup(provider, lookupKey);
   }
 
   async claimBillingEvent(
@@ -439,38 +373,12 @@ export class PostgresBillingStore extends BillingStore {
     eventType: string,
     envelope?: JsonObject,
   ): Promise<BillingEventClaim> {
-    const result = await this.billingEvent.claim(
+    return this.billingEvent.claim(
       provider,
       eventId,
       eventType,
       JSON.stringify(envelope ?? { eventType }),
     );
-    if (result.status === "claimed") {
-      if (result.claim_token === null || result.event_id === null) {
-        throw new StoreError("Billing event claim returned no claim identifiers", {
-          details: { provider, eventId },
-        });
-      }
-      return {
-        status: "claimed" as const,
-        claimToken: result.claim_token,
-        billingEventId: result.event_id,
-      };
-    }
-    if (result.status === "duplicate") return { status: "duplicate" as const };
-    if (result.status === "busy") return { status: "busy" as const };
-    if (result.status === "invalid_request") return { status: "invalid_request" as const };
-    if (result.status === "idempotency_conflict" || result.status === "max_retries_exceeded") {
-      if (result.event_id === null) {
-        throw new StoreError("Billing event terminal claim returned no event identifier", {
-          details: { provider, eventId, status: result.status },
-        });
-      }
-      return { status: result.status, billingEventId: result.event_id };
-    }
-    throw new StoreError("Billing event claim returned an unsupported status", {
-      details: { provider, eventId, status: result.status },
-    });
   }
 
   async completeBillingEvent(
@@ -627,12 +535,12 @@ export class PostgresBillingStore extends BillingStore {
   private rowToTopup(r: BillingTopupRow | null): BillingTopupResult | null {
     if (!r) return null;
     const minAmountMinor = safeParse(
-      PgSafeMinorUnitsSchema,
+      SafeMinorUnitsSchema,
       r.amount_minor * r.min_quantity,
       "PostgresBillingStore.rowToTopup.minAmountMinor",
     );
     const maxAmountMinor = safeParse(
-      PgSafeMinorUnitsSchema,
+      SafeMinorUnitsSchema,
       r.amount_minor * r.max_quantity,
       "PostgresBillingStore.rowToTopup.maxAmountMinor",
     );
@@ -750,20 +658,7 @@ export class PostgresBillingStore extends BillingStore {
         },
       });
     }
-    await this.billingInvoice.upsert(
-      options.userId,
-      options.provider,
-      options.providerInvoiceId,
-      subscription?.id ? String(subscription.id) : null,
-      options.status,
-      options.amountDueMinor,
-      options.amountPaidMinor,
-      options.currency,
-      options.periodStart ?? null,
-      options.periodEnd ?? null,
-      options.metadata ?? {},
-      options.providerUpdatedAt,
-    );
+    await this.billingInvoice.upsert(options, subscription?.id ?? null);
   }
 
   async listBillingInvoices(userId: string, options?: ListBillingInvoicesOptions) {
@@ -789,15 +684,7 @@ export class PostgresBillingStore extends BillingStore {
         },
       });
     }
-    await this.billingDispute.upsert(
-      options.provider,
-      options.providerDisputeId,
-      String(payment.id),
-      options.status,
-      options.reason ?? null,
-      options.metadata ?? {},
-      options.providerUpdatedAt,
-    );
+    await this.billingDispute.upsert(options, payment.id);
   }
 
   async getBillingPayment(
@@ -812,23 +699,12 @@ export class PostgresBillingStore extends BillingStore {
       providerPaymentId: row.provider_payment_id,
       providerInvoiceId: row.provider_invoice_id,
       userId: row.subject_id,
-      amountMinor: safeParse(
-        PgSafeMinorUnitsSchema,
-        row.amount_minor,
-        "PostgresBillingStore.getBillingPayment.amountMinor",
-      ),
-      taxMinor: safeParse(
-        PgSafeMinorUnitsSchema,
-        row.tax_minor,
-        "PostgresBillingStore.getBillingPayment.taxMinor",
-      ),
+      amountMinor: row.amount_minor,
+      taxMinor: row.tax_minor,
       currency: row.currency,
       purpose: row.purpose,
       status: row.status,
-      providerUpdatedAt:
-        row.provider_updated_at instanceof Date
-          ? row.provider_updated_at.toISOString()
-          : row.provider_updated_at,
+      providerUpdatedAt: row.provider_updated_at,
       metadata: row.metadata,
     };
   }
@@ -838,14 +714,14 @@ export class PostgresBillingStore extends BillingStore {
       cycleGrantCredits:
         r.cycle_grant_amount == null ? null : new PricingDecimal(r.cycle_grant_amount),
       subscriptionId: r.id,
-      userId: r.user_id,
+      userId: r.subject_id,
       provider: r.provider,
       providerSubscriptionId: r.provider_subscription_id,
       providerCustomerId: r.provider_customer_id,
       offerId: r.offer_id,
       offerKey: r.offer_key,
       planId: r.plan_id,
-      plan: r.plan,
+      plan: r.plan_key,
       status: r.status,
       currentPeriodStart: r.current_period_start,
       currentPeriodEnd: r.current_period_end,
@@ -856,8 +732,8 @@ export class PostgresBillingStore extends BillingStore {
       graceExpiredAt: r.grace_expired_at,
       providerUpdatedAt: r.provider_updated_at,
       cancelAtPeriodEnd: r.cancel_at_period_end,
-      interval: r.interval,
-      intervalCount: r.interval_count,
+      interval: r.billing_unit,
+      intervalCount: r.billing_count,
       metadata: r.metadata,
     };
   }
@@ -952,11 +828,6 @@ export class PostgresBillingStore extends BillingStore {
     userId: string,
     provider?: string | null,
   ): Promise<BillingCustomerRecord | null> {
-    const result = await this.billingCustomer.getByUserId(userId, provider ?? null);
-    if (!result) return null;
-    return {
-      provider: result.provider,
-      providerCustomerId: result.providerCustomerId,
-    };
+    return this.billingCustomer.getByUserId(userId, provider ?? null);
   }
 }
