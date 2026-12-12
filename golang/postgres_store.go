@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -250,22 +250,14 @@ func textValue(value any) (string, bool) {
 	case []byte:
 		return string(typed), true
 	case pgtype.UUID:
-		if !typed.Valid {
-			return "", false
-		}
-		return formatUUID(typed.Bytes), true
+		return typed.String(), typed.Valid
 	case [16]byte:
-		return formatUUID(typed), true
+		return pgtype.UUID{Bytes: typed, Valid: true}.String(), true
 	case fmt.Stringer:
 		return typed.String(), true
 	default:
 		return fmt.Sprint(typed), true
 	}
-}
-
-func formatUUID(bytes [16]byte) string {
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
-		bytes[0:4], bytes[4:6], bytes[6:8], bytes[8:10], bytes[10:16])
 }
 
 func rowBool(row map[string]any, key, operation string) (bool, error) {
@@ -307,13 +299,19 @@ func rowInt(row map[string]any, key, operation string) (int, error) {
 			return int(typed), nil
 		}
 	case uint:
-		if uint64(typed) <= uint64(^uint(0)>>1) {
+		if typed <= math.MaxInt {
 			return int(typed), nil
 		}
-	case uint32:
+	case uint8:
 		return int(typed), nil
+	case uint16:
+		return int(typed), nil
+	case uint32:
+		if uint64(typed) <= math.MaxInt {
+			return int(typed), nil
+		}
 	case uint64:
-		if typed <= uint64(^uint(0)>>1) {
+		if typed <= math.MaxInt {
 			return int(typed), nil
 		}
 	case string:
@@ -364,27 +362,27 @@ func parseAmount(value any, field string) (Amount, error) {
 		if !typed.Valid || typed.Int == nil || typed.NaN || typed.InfinityModifier != pgtype.Finite {
 			return DecimalZero, NewStoreError("PostgreSQL returned a null "+field, ErrorOptions{})
 		}
-		text = numericText(typed.Int, typed.Exp)
+		return decimal.NewFromBigInt(typed.Int, typed.Exp), nil
 	case int:
-		text = strconv.Itoa(typed)
+		return decimal.NewFromInt(int64(typed)), nil
 	case int8:
-		text = strconv.FormatInt(int64(typed), 10)
+		return decimal.NewFromInt(int64(typed)), nil
 	case int16:
-		text = strconv.FormatInt(int64(typed), 10)
+		return decimal.NewFromInt(int64(typed)), nil
 	case int32:
-		text = strconv.FormatInt(int64(typed), 10)
+		return decimal.NewFromInt32(typed), nil
 	case int64:
-		text = strconv.FormatInt(typed, 10)
+		return decimal.NewFromInt(typed), nil
 	case uint:
-		text = strconv.FormatUint(uint64(typed), 10)
+		return decimal.NewFromUint64(uint64(typed)), nil
 	case uint8:
-		text = strconv.FormatUint(uint64(typed), 10)
+		return decimal.NewFromUint64(uint64(typed)), nil
 	case uint16:
-		text = strconv.FormatUint(uint64(typed), 10)
+		return decimal.NewFromUint64(uint64(typed)), nil
 	case uint32:
-		text = strconv.FormatUint(uint64(typed), 10)
+		return decimal.NewFromUint64(uint64(typed)), nil
 	case uint64:
-		text = strconv.FormatUint(typed, 10)
+		return decimal.NewFromUint64(typed), nil
 	default:
 		return DecimalZero, NewStoreError("PostgreSQL returned an invalid "+field, ErrorOptions{})
 	}
@@ -393,30 +391,6 @@ func parseAmount(value any, field string) (Amount, error) {
 		return DecimalZero, NewStoreError("PostgreSQL returned an invalid "+field, ErrorOptions{Cause: err})
 	}
 	return amount, nil
-}
-
-func numericText(integer *big.Int, exponent int32) string {
-	text := integer.String()
-	negative := strings.HasPrefix(text, "-")
-	digits := strings.TrimPrefix(text, "-")
-	if exponent >= 0 {
-		result := digits + strings.Repeat("0", int(exponent))
-		if negative {
-			return "-" + result
-		}
-		return result
-	}
-	point := len(digits) + int(exponent)
-	var result string
-	if point > 0 {
-		result = digits[:point] + "." + digits[point:]
-	} else {
-		result = "0." + strings.Repeat("0", -point) + digits
-	}
-	if negative {
-		return "-" + result
-	}
-	return result
 }
 
 func rowAmount(row map[string]any, key, operation string) (Amount, error) {
