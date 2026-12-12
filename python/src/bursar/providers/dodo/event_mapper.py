@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from bursar.billing.contracts import BillingEventSink
 from bursar.billing.types import (
@@ -30,10 +29,29 @@ from bursar.providers.types import ProviderLogger, StdlibProviderLogger
 
 _log = StdlibProviderLogger(logging.getLogger(__name__))
 
-DodoEventHandler = Callable[
-    [str, dict[str, Any], str | None, dict[str, str], object, BillingEventSink, ProviderLogger],
-    Awaitable[None],
-]
+_SUBSCRIPTION_EVENTS: dict[str, tuple[BillingEventType, BillingSubscriptionStatus | None]] = {
+    "subscription.active": (BillingEventType.subscription_created, BillingSubscriptionStatus.active),
+    "subscription.renewed": (BillingEventType.subscription_renewed, BillingSubscriptionStatus.active),
+    "subscription.cancelled": (BillingEventType.subscription_canceled, BillingSubscriptionStatus.canceled),
+    "subscription.expired": (BillingEventType.subscription_expired, BillingSubscriptionStatus.expired),
+    "subscription.failed": (BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
+    "subscription.on_hold": (BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
+    "subscription.paused": (BillingEventType.subscription_paused, BillingSubscriptionStatus.paused),
+    "subscription.updated": (BillingEventType.subscription_updated, None),
+    "subscription.plan_changed": (BillingEventType.subscription_plan_changed, BillingSubscriptionStatus.active),
+}
+
+_DISPUTE_EVENTS: dict[
+    str, tuple[BillingEventType, Literal["needs_response", "under_review", "won", "lost", "closed"]]
+] = {
+    "dispute.opened": (BillingEventType.dispute_created, "needs_response"),
+    "dispute.challenged": (BillingEventType.dispute_created, "under_review"),
+    "dispute.won": (BillingEventType.dispute_closed, "won"),
+    "dispute.lost": (BillingEventType.dispute_closed, "lost"),
+    "dispute.accepted": (BillingEventType.dispute_closed, "lost"),
+    "dispute.cancelled": (BillingEventType.dispute_closed, "closed"),
+    "dispute.expired": (BillingEventType.dispute_closed, "closed"),
+}
 
 _DODO_SUBSCRIPTION_STATUS: dict[str, BillingSubscriptionStatus] = {
     "pending": BillingSubscriptionStatus.incomplete,
@@ -72,22 +90,6 @@ def _exact_submicro_timestamp(raw: object) -> tuple[str, str] | None:
         micros += 1
     rounded = (base + timedelta(microseconds=micros)).isoformat()
     return exact, rounded
-
-
-def _dispute_status(
-    event_type: str,
-) -> Literal["needs_response", "under_review", "won", "lost", "closed"]:
-    match event_type:
-        case "dispute.opened":
-            return "needs_response"
-        case "dispute.challenged":
-            return "under_review"
-        case "dispute.won":
-            return "won"
-        case "dispute.lost" | "dispute.accepted":
-            return "lost"
-        case _:
-            return "closed"
 
 
 def _normalize_interval(value: object, field: str) -> Literal["day", "week", "month", "year"] | None:
@@ -231,13 +233,6 @@ def _subscription_refs(data: dict[str, Any], metadata: dict[str, str]) -> Provid
     return ProviderRef(lookup_key=lookup_key) if lookup_key else None
 
 
-def _subscription_id(data: dict[str, Any]) -> str:
-    return require_provider_string(
-        data.get("subscription_id"),
-        "Dodo subscription.subscription_id",
-    )
-
-
 def _subscription_fields(data: dict[str, Any], metadata: dict[str, str]) -> dict[str, Any]:
     interval = (
         _normalize_interval(
@@ -362,462 +357,35 @@ def _base_event(
     return result
 
 
-def _with_account(kw: dict, account_id: str | None) -> dict:
-    if account_id:
-        kw["account_id"] = account_id
-    return kw
+class _EventPayload(TypedDict, total=False):
+    subscription: BillingSubscriptionInfo
+    payment: BillingPaymentInfo
+    refund: BillingRefundInfo
+    dispute: BillingDisputeInfo
 
 
-async def _handle_subscription_active(
-    event_type: str,
+def _payment_subscription(
+    succeeded: bool,
     data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
+    subscription_id: str,
+    refs: ProviderRef | None,
     logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_created,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=(
-                BillingSubscriptionStatus.active
-                if data.get("status") is None
-                else _subscription_status(data.get("status"), logger)
-            ),
-            period_end=_optional_date(
-                data.get("next_billing_date"),
-                "Dodo subscription.next_billing_date",
-            ),
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_renewed(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_renewed,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.active,
-            period_end=_optional_date(
-                data.get("next_billing_date"),
-                "Dodo subscription.next_billing_date",
-            ),
-            **_subscription_fields(data, metadata),
-            refs=_subscription_refs(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_cancelled(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_canceled,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.canceled,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_expired(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_expired,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.expired,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_failed(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_updated,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.past_due,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_on_hold(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_updated,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.past_due,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_paused(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_paused,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.paused,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_updated_event(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_updated,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=_subscription_status(data.get("status"), logger),
-            period_end=_optional_date(
-                data.get("next_billing_date"),
-                "Dodo subscription.next_billing_date",
-            ),
-            **_subscription_fields(data, metadata),
-            refs=_subscription_refs(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_subscription_plan_changed(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    sub_id = _subscription_id(data)
-    customer_info = _make_customer_info(data)
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.subscription_plan_changed,
-        "subscription": BillingSubscriptionInfo(
-            provider_subscription_id=sub_id,
-            status=BillingSubscriptionStatus.active,
-            refs=_subscription_refs(data, metadata),
-            **_subscription_fields(data, metadata),
-        ),
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_payment_succeeded(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    logger: ProviderLogger,
-) -> None:
-    customer_info = _make_customer_info(data)
-    payment_id = require_provider_string(data.get("payment_id"), "Dodo payment.payment_id")
-    subscription_id = _payment_subscription_id(data)
-    product_id = _product_id(data)
-    refs = ProviderRef(product_id=product_id) if product_id else None
-    amount, tax, currency = _payment_amounts(data)
-
-    payment_info = BillingPaymentInfo(
-        provider_payment_id=payment_id,
-        amount_minor=amount,
-        tax_minor=tax,
-        currency=currency,
-        purpose="subscription" if subscription_id else "credit_topup",
-        status="succeeded",
+) -> BillingSubscriptionInfo:
+    cycle = _payment_cycle(data, subscription_id, succeeded=succeeded)
+    if not succeeded:
+        return BillingSubscriptionInfo(provider_subscription_id=subscription_id, cycle_payment=cycle)
+    return BillingSubscriptionInfo(
+        provider_subscription_id=subscription_id,
+        cycle_payment=cycle,
         refs=refs,
-    )
-
-    kw: dict[str, Any] = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.payment_succeeded,
-        "payment": payment_info,
-    }
-    if subscription_id:
-        kw["subscription"] = BillingSubscriptionInfo(
-            provider_subscription_id=subscription_id,
-            cycle_payment=_payment_cycle(data, subscription_id, succeeded=True),
-            refs=refs,
-            status=(
-                BillingSubscriptionStatus.active
-                if data.get("subscription_status") is None
-                else _subscription_status(data.get("subscription_status"), logger)
-            ),
-            period_start=_optional_date(
-                data.get("previous_billing_date"),
-                "Dodo payment.previous_billing_date",
-            ),
-            period_end=_optional_date(
-                data.get("next_billing_date"),
-                "Dodo payment.next_billing_date",
-            ),
-        )
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_payment_failed(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    customer_info = _make_customer_info(data)
-    payment_id = require_provider_string(data.get("payment_id"), "Dodo payment.payment_id")
-    subscription_id = _payment_subscription_id(data)
-
-    kw: dict[str, Any] = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.payment_failed,
-    }
-    if subscription_id:
-        kw["subscription"] = BillingSubscriptionInfo(
-            provider_subscription_id=subscription_id,
-            cycle_payment=_payment_cycle(data, subscription_id, succeeded=False),
-        )
-    product_id = _product_id(data)
-    amount, tax, currency = _payment_amounts(data)
-    kw["payment"] = BillingPaymentInfo(
-        provider_payment_id=payment_id,
-        amount_minor=amount,
-        tax_minor=tax,
-        currency=currency,
-        purpose="subscription" if subscription_id else "credit_topup",
-        status="canceled" if event_type == "payment.cancelled" else "failed",
-        refs=ProviderRef(product_id=product_id) if product_id else None,
-    )
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_refund(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    customer_info = _make_customer_info(data)
-    refund_id_value = data.get("refund_id")
-    if refund_id_value is None:
-        refund_id_value = data.get("id")
-    refund_id = require_provider_string(refund_id_value, "Dodo refund.refund_id")
-    payment_id = require_provider_string(data.get("payment_id"), "Dodo refund.payment_id")
-    reason = data.get("reason")
-
-    refund_info = BillingRefundInfo(
-        provider_refund_id=refund_id,
-        provider_payment_id=payment_id,
-        amount_minor=require_minor_units(
-            data.get("refund_amount", data.get("amount")),
-            "Dodo refund.amount",
-            positive=True,
+        status=(
+            BillingSubscriptionStatus.active
+            if data.get("subscription_status") is None
+            else _subscription_status(data.get("subscription_status"), logger)
         ),
-        currency=require_currency(data.get("currency"), "Dodo refund.currency"),
-        reason=optional_provider_string(reason, "Dodo refund.reason"),
-        status="succeeded" if event_type == "refund.succeeded" else "failed",
+        period_start=_optional_date(data.get("previous_billing_date"), "Dodo payment.previous_billing_date"),
+        period_end=_optional_date(data.get("next_billing_date"), "Dodo payment.next_billing_date"),
     )
-
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": (
-            BillingEventType.refund_created if event_type == "refund.succeeded" else BillingEventType.refund_failed
-        ),
-        "refund": refund_info,
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_dispute_created(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    customer_info = _make_customer_info(data)
-    dispute_id_value = data.get("dispute_id")
-    if dispute_id_value is None:
-        dispute_id_value = data.get("id")
-    dispute_id = require_provider_string(dispute_id_value, "Dodo dispute.dispute_id")
-    payment_id = require_provider_string(data.get("payment_id"), "Dodo dispute.payment_id")
-    reason = data.get("reason")
-
-    dispute_info = BillingDisputeInfo(
-        provider_dispute_id=dispute_id,
-        provider_payment_id=payment_id,
-        status=_dispute_status(event_type),
-        reason=optional_provider_string(reason, "Dodo dispute.reason"),
-    )
-
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.dispute_created,
-        "dispute": dispute_info,
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-async def _handle_dispute_closed(
-    event_type: str,
-    data: dict[str, Any],
-    account_id: str | None,
-    metadata: dict[str, str],
-    event_timestamp: object,
-    sink: BillingEventSink,
-    _logger: ProviderLogger,
-) -> None:
-    customer_info = _make_customer_info(data)
-    dispute_id_value = data.get("dispute_id")
-    if dispute_id_value is None:
-        dispute_id_value = data.get("id")
-    dispute_id = require_provider_string(dispute_id_value, "Dodo dispute.dispute_id")
-    payment_id = require_provider_string(data.get("payment_id"), "Dodo dispute.payment_id")
-    reason = data.get("reason")
-
-    dispute_info = BillingDisputeInfo(
-        provider_dispute_id=dispute_id,
-        provider_payment_id=payment_id,
-        status=_dispute_status(event_type),
-        reason=optional_provider_string(reason, "Dodo dispute.reason"),
-    )
-
-    kw = {
-        **_base_event(data, customer_info, event_type, event_timestamp, metadata),
-        "event_type": BillingEventType.dispute_closed,
-        "dispute": dispute_info,
-    }
-    call_billing_event_sink(sink, BillingEvent(**_with_account(kw, account_id)))
-
-
-_EVENT_HANDLERS: dict[str, DodoEventHandler] = {
-    "subscription.active": _handle_subscription_active,
-    "subscription.renewed": _handle_subscription_renewed,
-    "subscription.cancelled": _handle_subscription_cancelled,
-    "subscription.expired": _handle_subscription_expired,
-    "subscription.failed": _handle_subscription_failed,
-    "subscription.on_hold": _handle_subscription_on_hold,
-    "subscription.paused": _handle_subscription_paused,
-    "subscription.updated": _handle_subscription_updated_event,
-    "subscription.plan_changed": _handle_subscription_plan_changed,
-    "payment.succeeded": _handle_payment_succeeded,
-    "payment.failed": _handle_payment_failed,
-    "payment.cancelled": _handle_payment_failed,
-    "refund.succeeded": _handle_refund,
-    "refund.failed": _handle_refund,
-    "dispute.opened": _handle_dispute_created,
-    "dispute.won": _handle_dispute_closed,
-    "dispute.lost": _handle_dispute_closed,
-    "dispute.accepted": _handle_dispute_closed,
-    "dispute.cancelled": _handle_dispute_closed,
-    "dispute.challenged": _handle_dispute_created,
-    "dispute.expired": _handle_dispute_closed,
-}
 
 
 async def handle_dodo_billing_event(
@@ -833,9 +401,70 @@ async def handle_dodo_billing_event(
     if logger is None:
         logger = _log
 
-    handler = _EVENT_HANDLERS.get(event_type)
-    if handler is None:
+    payload: _EventPayload = {}
+    if event_type in _SUBSCRIPTION_EVENTS:
+        kind, status = _SUBSCRIPTION_EVENTS[event_type]
+        sub_id = require_provider_string(data.get("subscription_id"), "Dodo subscription.subscription_id")
+        if event_type in ("subscription.active", "subscription.updated") and data.get("status") is not None:
+            status = _subscription_status(data["status"], logger)
+        fields = _subscription_fields(data, metadata)
+        if event_type in ("subscription.active", "subscription.renewed", "subscription.updated"):
+            fields["period_end"] = _optional_date(data.get("next_billing_date"), "Dodo subscription.next_billing_date")
+        payload["subscription"] = BillingSubscriptionInfo(
+            provider_subscription_id=sub_id, status=status, refs=_subscription_refs(data, metadata), **fields
+        )
+    elif event_type in ("payment.succeeded", "payment.failed", "payment.cancelled"):
+        succeeded = event_type == "payment.succeeded"
+        kind = BillingEventType.payment_succeeded if succeeded else BillingEventType.payment_failed
+        payment_id = require_provider_string(data.get("payment_id"), "Dodo payment.payment_id")
+        subscription_id = _payment_subscription_id(data)
+        product_id = _product_id(data)
+        refs = ProviderRef(product_id=product_id) if product_id else None
+        amount, tax, currency = _payment_amounts(data)
+        payload["payment"] = BillingPaymentInfo(
+            provider_payment_id=payment_id,
+            amount_minor=amount,
+            tax_minor=tax,
+            currency=currency,
+            purpose="subscription" if subscription_id else "credit_topup",
+            status="succeeded" if succeeded else "canceled" if event_type == "payment.cancelled" else "failed",
+            refs=refs,
+        )
+        if subscription_id:
+            payload["subscription"] = _payment_subscription(succeeded, data, subscription_id, refs, logger)
+    elif event_type in ("refund.succeeded", "refund.failed"):
+        succeeded = event_type == "refund.succeeded"
+        kind = BillingEventType.refund_created if succeeded else BillingEventType.refund_failed
+        refund_id = data.get("refund_id")
+        payload["refund"] = BillingRefundInfo(
+            provider_refund_id=require_provider_string(
+                data.get("id") if refund_id is None else refund_id, "Dodo refund.refund_id"
+            ),
+            provider_payment_id=require_provider_string(data.get("payment_id"), "Dodo refund.payment_id"),
+            amount_minor=require_minor_units(
+                data.get("refund_amount", data.get("amount")), "Dodo refund.amount", positive=True
+            ),
+            currency=require_currency(data.get("currency"), "Dodo refund.currency"),
+            reason=optional_provider_string(data.get("reason"), "Dodo refund.reason"),
+            status="succeeded" if succeeded else "failed",
+        )
+    elif event_type in _DISPUTE_EVENTS:
+        kind, dispute_status = _DISPUTE_EVENTS[event_type]
+        dispute_id = data.get("dispute_id")
+        payload["dispute"] = BillingDisputeInfo(
+            provider_dispute_id=require_provider_string(
+                data.get("id") if dispute_id is None else dispute_id, "Dodo dispute.dispute_id"
+            ),
+            provider_payment_id=require_provider_string(data.get("payment_id"), "Dodo dispute.payment_id"),
+            status=dispute_status,
+            reason=optional_provider_string(data.get("reason"), "Dodo dispute.reason"),
+        )
+    else:
         logger.debug("Unhandled Dodo webhook event type", {"type": event_type})
         return
 
-    await handler(event_type, data, account_id, metadata, event_timestamp, sink, logger)
+    base = _base_event(data, _make_customer_info(data), event_type, event_timestamp, metadata)
+    if account_id:
+        base["account_id"] = account_id
+    base.update(payload)
+    call_billing_event_sink(sink, BillingEvent(event_type=kind, **base))
