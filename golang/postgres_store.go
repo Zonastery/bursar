@@ -759,12 +759,47 @@ func operationPayload(options OperationUsageOptions, metadata CreditMetadata) (m
 	return metadataJSON, measuresJSON, dimensionsJSON, nil
 }
 
-func (s *PostgresStore) creditState(ctx context.Context, tx *PostgresTransaction, userID string) (map[string]any, error) {
-	rows, err := tx.Call(ctx, "get_credit_state", userID)
-	if err != nil {
-		return nil, err
-	}
-	return rowOptional(rows), nil
+// Decode inside the tenant transaction. A malformed receipt must roll back
+// the RPC just like a database error, including when the store joins a caller's transaction.
+func rpcRows[T any](ctx context.Context, store *PostgresStore, name string, decode func([]map[string]any) (T, error), args ...any) (result T, err error) {
+	err = store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Call(ctx, name, args...)
+		if err != nil {
+			return err
+		}
+		result, err = decode(rows)
+		return err
+	})
+	return result, err
+}
+
+func rpcRow[T any](ctx context.Context, store *PostgresStore, name string, decode func(map[string]any) (T, error), args ...any) (T, error) {
+	return rpcRows(ctx, store, name, func(rows []map[string]any) (T, error) {
+		row, err := rowRequired(rows, name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return decode(row)
+	}, args...)
+}
+
+// Missing records and all-NULL projections are both passed to decode as nil.
+func rpcOptionalRow[T any](ctx context.Context, store *PostgresStore, name string, decode func(map[string]any) (T, error), args ...any) (T, error) {
+	return rpcRows(ctx, store, name, func(rows []map[string]any) (T, error) {
+		return decode(rowOptional(rows))
+	}, args...)
+}
+
+func rpcScalar[T any](ctx context.Context, store *PostgresStore, name string, decode func(any, string) (T, error), args ...any) (T, error) {
+	return rpcRow(ctx, store, name, func(row map[string]any) (T, error) {
+		value, err := firstScalar(row, name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return decode(value, name)
+	}, args...)
 }
 
 func balanceFromState(userID string, state map[string]any, operation string) (BalanceResult, error) {
@@ -807,15 +842,9 @@ func (s *PostgresStore) GetBalance(ctx context.Context, userID string) (result B
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		state, err := s.creditState(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		result, err = balanceFromState(userID, state, "get_credit_state")
-		return err
-	})
-	return result, err
+	return rpcOptionalRow(ctx, s, "get_credit_state", func(row map[string]any) (BalanceResult, error) {
+		return balanceFromState(userID, row, "get_credit_state")
+	}, userID)
 }
 
 // GetAvailable returns a tenant-scoped advisory balance net of active leases.
@@ -824,15 +853,9 @@ func (s *PostgresStore) GetAvailable(ctx context.Context, userID string) (result
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		state, err := s.creditState(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		result, err = availableFromState(userID, state, "get_credit_state")
-		return err
-	})
-	return result, err
+	return rpcOptionalRow(ctx, s, "get_credit_state", func(row map[string]any) (AvailableResult, error) {
+		return availableFromState(userID, row, "get_credit_state")
+	}, userID)
 }
 
 // AddCredits posts an idempotent grant or adjustment through the authoritative
@@ -860,32 +883,12 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 	} else if entryType == "purchase" {
 		entryKind = "purchase"
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(
-			ctx,
-			"post_credit",
-			userID,
-			entryKind,
-			amountArgument(amount),
-			entryType,
-			idempotencyKey,
-			metadataJSON,
-			nullableText(options.Bucket),
-			nil,
-			nullableTime(options.ExpiresAt),
-			"0",
-		)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "post_credit")
-		if err != nil {
-			return err
-		}
-		result, err = addCreditsResultFromRow(userID, amount, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "post_credit", func(row map[string]any) (AddCreditsResult, error) {
+		return addCreditsResultFromRow(userID, amount, row)
+	},
+		userID, entryKind, amountArgument(amount), entryType, idempotencyKey, metadataJSON,
+		nullableText(options.Bucket), nil, nullableTime(options.ExpiresAt), "0",
+	)
 }
 
 func addCreditsResultFromRow(userID string, amount Amount, row map[string]any) (AddCreditsResult, error) {
@@ -961,21 +964,14 @@ func postUsage[T any](ctx context.Context, store *PostgresStore, userID, operati
 	if err != nil {
 		return result, err
 	}
-	err = store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "post_usage", userID, operation, amountArgument(amount), key, string(disposition),
-			nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region),
-			metadata, measures, dimensions, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "post_usage")
-		if err != nil {
-			return err
-		}
-		result, err = parse(userID, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, store, "post_usage", func(row map[string]any) (T, error) {
+		return parse(userID, row)
+	},
+		userID, operation, amountArgument(amount), key, string(disposition),
+		nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region),
+		metadata, measures, dimensions, expectedPlanID(options.ExpectedPricing),
+		expectedCatalogVersion(options.ExpectedPricing),
+	)
 }
 
 func deductionResultFromRow(userID string, row map[string]any) (DeductionResult, error) {
@@ -1111,34 +1107,14 @@ func (s *PostgresStore) CreateLease(ctx context.Context, userID string, amount A
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(
-			ctx,
-			"create_lease_for_operation",
-			userID,
-			operationType,
-			amountArgument(amount),
-			idempotencyKey,
-			fmt.Sprintf("%d seconds", int64(ttl/time.Second)),
-			metadataJSON,
-			nullableText(options.Feature),
-			measuresJSON,
-			dimensionsJSON,
-			amountArgument(options.Floor),
-			options.MaxConcurrent,
-			expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
-		)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "create_lease_for_operation")
-		if err != nil {
-			return err
-		}
-		result, err = leaseResultFromRow(userID, mode, "create_lease_for_operation", row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "create_lease_for_operation", func(row map[string]any) (LeaseResult, error) {
+		return leaseResultFromRow(userID, mode, "create_lease_for_operation", row)
+	},
+		userID, operationType, amountArgument(amount), idempotencyKey,
+		fmt.Sprintf("%d seconds", int64(ttl/time.Second)), metadataJSON, nullableText(options.Feature), measuresJSON,
+		dimensionsJSON, amountArgument(options.Floor), options.MaxConcurrent,
+		expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
+	)
 }
 
 func leaseResultFromRow(userID string, mode BillingMode, operation string, row map[string]any) (LeaseResult, error) {
@@ -1221,32 +1197,13 @@ func (s *PostgresStore) SettleLease(ctx context.Context, userID, leaseID string,
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(
-			ctx,
-			"settle_lease",
-			userID,
-			leaseID,
-			amountArgument(amount),
-			idempotencyKey,
-			nullableText(options.Feature),
-			nullableText(options.Model),
-			nullableText(options.Region),
-			measuresJSON,
-			dimensionsJSON,
-			metadataJSON,
-		)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "settle_lease")
-		if err != nil {
-			return err
-		}
-		result, err = settlementResultFromRow(userID, amount, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "settle_lease", func(row map[string]any) (DeductionResult, error) {
+		return settlementResultFromRow(userID, amount, row)
+	},
+		userID, leaseID, amountArgument(amount), idempotencyKey, nullableText(options.Feature),
+		nullableText(options.Model), nullableText(options.Region), measuresJSON, dimensionsJSON,
+		metadataJSON,
+	)
 }
 
 func settlementResultFromRow(userID string, expected Amount, row map[string]any) (DeductionResult, error) {
@@ -1282,19 +1239,7 @@ func (s *PostgresStore) GetLeasePricingContext(ctx context.Context, userID, leas
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_credit_lease_pricing_context", userID, leaseID)
-		if err != nil {
-			return err
-		}
-		row := rowOptional(rows)
-		if row == nil {
-			return nil
-		}
-		result, err = leasePricingContextFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcOptionalRow(ctx, s, "get_credit_lease_pricing_context", leasePricingContextFromRow, userID, leaseID)
 }
 
 func leasePricingContextFromRow(row map[string]any) (*LeasePricingContext, error) {
@@ -1319,19 +1264,9 @@ func (s *PostgresStore) ReleaseLease(ctx context.Context, userID, leaseID string
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "change_lease", userID, leaseID, "release")
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "change_lease")
-		if err != nil {
-			return err
-		}
-		result, err = releaseResultFromRow(userID, leaseID, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "change_lease", func(row map[string]any) (ReleaseResult, error) {
+		return releaseResultFromRow(userID, leaseID, row)
+	}, userID, leaseID, "release")
 }
 
 func releaseResultFromRow(userID, leaseID string, row map[string]any) (ReleaseResult, error) {
@@ -1368,19 +1303,9 @@ func (s *PostgresStore) RenewLease(ctx context.Context, userID, leaseID string, 
 	if ttl, err = requirePositiveDuration(ttl, "lease TTL"); err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "change_lease", userID, leaseID, "renew", fmt.Sprintf("%d seconds", int64(ttl/time.Second)))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "change_lease")
-		if err != nil {
-			return err
-		}
-		result, err = leaseResultFromRow(userID, "", "change_lease", row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "change_lease", func(row map[string]any) (LeaseResult, error) {
+		return leaseResultFromRow(userID, "", "change_lease", row)
+	}, userID, leaseID, "renew", fmt.Sprintf("%d seconds", int64(ttl/time.Second)))
 }
 
 // ExpireLeases runs a bounded server-side expiration batch.
@@ -1389,23 +1314,7 @@ func (s *PostgresStore) ExpireLeases(ctx context.Context, limit int) (result int
 	if err != nil {
 		return 0, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "expire_leases", limit)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "expire_leases")
-		if err != nil {
-			return err
-		}
-		value, err := firstScalar(row, "expire_leases")
-		if err != nil {
-			return err
-		}
-		result, err = scalarInt(value, "expire_leases")
-		return err
-	})
-	return result, err
+	return rpcScalar(ctx, s, "expire_leases", scalarInt, limit)
 }
 
 // GetBucketBalances retrieves the server-calculated bucket breakdown ordered
@@ -1415,15 +1324,9 @@ func (s *PostgresStore) GetBucketBalances(ctx context.Context, userID string) (r
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_credit_bucket_balances", userID)
-		if err != nil {
-			return err
-		}
-		result, err = bucketBalancesFromRows(userID, rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "get_credit_bucket_balances", func(rows []map[string]any) (BucketBalancesResult, error) {
+		return bucketBalancesFromRows(userID, rows)
+	}, userID)
 }
 
 func bucketBalancesFromRows(userID string, rows []map[string]any) (BucketBalancesResult, error) {
@@ -1479,15 +1382,10 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "execute_grant_program", request.Trigger, request.ProgramKey, request.SubjectID, request.EventKey, nullableText(request.ReferrerSubjectID), nullableText(request.Region), metadata)
-		if err != nil {
-			return err
-		}
-		result, err = grantProgramAwardsFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "execute_grant_program", grantProgramAwardsFromRows,
+		request.Trigger, request.ProgramKey, request.SubjectID, request.EventKey,
+		nullableText(request.ReferrerSubjectID), nullableText(request.Region), metadata,
+	)
 }
 
 // ProvisionSubjectAccount applies the active signup policy in one transaction.
@@ -1496,56 +1394,50 @@ func (s *PostgresStore) ProvisionSubjectAccount(ctx context.Context, input Accou
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "provision_subject_account", input.AccountID, input.EventKey, nullableText(input.Region), metadata)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "provision_subject_account")
-		if err != nil {
-			return err
-		}
-		switch code := optionalRowText(row, "error_code"); code {
-		case "missing_active_catalog":
-			return NewError("no active Bursar catalog is available", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
-		case "missing_default_plan":
-			return NewError("active catalog has no default account plan", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
-		case "":
-		default:
-			return NewStoreError("account provisioning failed: "+code, ErrorOptions{})
-		}
-		plan, err := requiredRowText(row, "plan_key", "provision_subject_account")
-		if err != nil {
-			return err
-		}
-		assigned, err := rowBool(row, "plan_assigned", "provision_subject_account")
-		if err != nil {
-			return err
-		}
-		var raw []byte
-		switch value := rowValue(row, "grants").(type) {
-		case []byte:
-			raw = value
-		case string:
-			raw = []byte(value)
-		default:
-			raw, err = json.Marshal(value)
-		}
-		if err != nil {
-			return err
-		}
-		var grantRows []map[string]any
-		if err = json.Unmarshal(raw, &grantRows); err != nil || grantRows == nil {
-			return NewStoreError("account provisioning returned malformed grants", ErrorOptions{Cause: err})
-		}
-		grants, err := grantProgramAwardsFromRows(grantRows)
-		if err != nil {
-			return err
-		}
-		result = AccountCreatedResult{AccountID: input.AccountID, PlanKey: plan, PlanAssigned: assigned, Grants: grants}
-		return nil
-	})
-	return result, err
+	return rpcRow(ctx, s, "provision_subject_account", func(row map[string]any) (AccountCreatedResult, error) {
+		return accountCreatedFromRow(input.AccountID, row)
+	}, input.AccountID, input.EventKey, nullableText(input.Region), metadata)
+}
+
+func accountCreatedFromRow(accountID string, row map[string]any) (AccountCreatedResult, error) {
+	switch code := optionalRowText(row, "error_code"); code {
+	case "missing_active_catalog":
+		return AccountCreatedResult{}, NewError("no active Bursar catalog is available", ErrorOptions{Code: ErrorCodeCatalogNotLoaded, Category: ErrorCategoryNotFound})
+	case "missing_default_plan":
+		return AccountCreatedResult{}, NewError("active catalog has no default account plan", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest})
+	case "":
+	default:
+		return AccountCreatedResult{}, NewStoreError("account provisioning failed: "+code, ErrorOptions{})
+	}
+	plan, err := requiredRowText(row, "plan_key", "provision_subject_account")
+	if err != nil {
+		return AccountCreatedResult{}, err
+	}
+	assigned, err := rowBool(row, "plan_assigned", "provision_subject_account")
+	if err != nil {
+		return AccountCreatedResult{}, err
+	}
+	var raw []byte
+	switch value := rowValue(row, "grants").(type) {
+	case []byte:
+		raw = value
+	case string:
+		raw = []byte(value)
+	default:
+		raw, err = json.Marshal(value)
+	}
+	if err != nil {
+		return AccountCreatedResult{}, err
+	}
+	var grantRows []map[string]any
+	if err = json.Unmarshal(raw, &grantRows); err != nil || grantRows == nil {
+		return AccountCreatedResult{}, NewStoreError("account provisioning returned malformed grants", ErrorOptions{Cause: err})
+	}
+	grants, err := grantProgramAwardsFromRows(grantRows)
+	if err != nil {
+		return AccountCreatedResult{}, err
+	}
+	return AccountCreatedResult{AccountID: accountID, PlanKey: plan, PlanAssigned: assigned, Grants: grants}, nil
 }
 
 func grantProgramAwardsFromRows(rows []map[string]any) ([]GrantProgramAwardResult, error) {
@@ -1592,19 +1484,9 @@ func (s *PostgresStore) SweepExpiredCredits(ctx context.Context, dryRun bool, us
 			return result, err
 		}
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "sweep_expired_lots", limit, nullableText(userID), dryRun)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "sweep_expired_lots")
-		if err != nil {
-			return err
-		}
-		result, err = sweepResultFromRow(row, dryRun)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "sweep_expired_lots", func(row map[string]any) (SweepResult, error) {
+		return sweepResultFromRow(row, dryRun)
+	}, limit, nullableText(userID), dryRun)
 }
 
 func sweepResultFromRow(row map[string]any, dryRun bool) (SweepResult, error) {
@@ -1634,19 +1516,9 @@ func (s *PostgresStore) RevokeCreditsByEntryType(ctx context.Context, userID, en
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "revoke_subject_credits_by_operation", userID, entryType)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "revoke_subject_credits_by_operation")
-		if err != nil {
-			return err
-		}
-		result, err = revokeCreditsResultFromRow(userID, entryType, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "revoke_subject_credits_by_operation", func(row map[string]any) (RevokeCreditsResult, error) {
+		return revokeCreditsResultFromRow(userID, entryType, row)
+	}, userID, entryType)
 }
 
 func revokeCreditsResultFromRow(userID, entryType string, row map[string]any) (RevokeCreditsResult, error) {
@@ -1696,84 +1568,49 @@ func defaultCatalogRollout(rollout CatalogRollout) map[string]any {
 
 // GetActiveCatalog returns the tenant's active catalog revision, if any.
 func (s *PostgresStore) GetActiveCatalog(ctx context.Context) (result *CatalogRevision, err error) {
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "active_catalog_revision")
-		if err != nil {
-			return err
-		}
-		row := rowOptional(rows)
+	return rpcOptionalRow(ctx, s, "active_catalog_revision", func(row map[string]any) (*CatalogRevision, error) {
 		if row == nil {
-			return nil
+			return nil, nil
 		}
-		revision, err := catalogRevisionFromRow(row, "active_catalog_revision")
+		item, err := catalogRevisionFromRow(row, "active_catalog_revision")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		result = &revision
-		return nil
+		return &item, nil
 	})
-	return result, err
 }
 
 // PublishAndActivateCatalog stores a validated catalog document and atomically
 // moves the tenant's active revision to it.
-func (s *PostgresStore) PublishAndActivateCatalog(ctx context.Context, config map[string]any, label string, rollout CatalogRollout) (result string, err error) {
-	if config == nil {
-		return "", errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "catalog config is required")
-	}
-	parsed, parseErr := LoadConfigFromMapWithEnvironment(config, string(s.providerEnvironment))
-	if parseErr != nil {
-		return "", parseErr
-	}
-	config = scopeScalarProviderBindings(CanonicalParsedBursarConfigDict(parsed), string(s.providerEnvironment))
-	if _, err = json.Marshal(config); err != nil {
-		return "", NewError("catalog config must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
-	}
-	if _, err = json.Marshal(defaultCatalogRollout(rollout)); err != nil {
-		return "", NewError("catalog rollout must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "publish_and_activate_catalog", 1, config, nullableText(label), true, defaultCatalogRollout(rollout))
-		if err != nil {
-			return err
-		}
-		published, err := rowRequired(rows, "publish_and_activate_catalog")
-		if err != nil {
-			return err
-		}
-		result, err = requiredRowText(published, "revision_id", "publish_and_activate_catalog")
-		return err
-	})
-	return result, err
+func (s *PostgresStore) PublishAndActivateCatalog(ctx context.Context, config map[string]any, label string, rollout CatalogRollout) (string, error) {
+	return s.publishCatalog(ctx, config, label, true, rollout)
 }
 
 // PublishCatalogDraft stores an inactive catalog revision without changing the
 // active catalog.
-func (s *PostgresStore) PublishCatalogDraft(ctx context.Context, config map[string]any, label string) (result string, err error) {
+func (s *PostgresStore) PublishCatalogDraft(ctx context.Context, config map[string]any, label string) (string, error) {
+	return s.publishCatalog(ctx, config, label, false, CatalogRollout{})
+}
+
+func (s *PostgresStore) publishCatalog(ctx context.Context, config map[string]any, label string, activate bool, rollout CatalogRollout) (string, error) {
 	if config == nil {
 		return "", errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "catalog config is required")
 	}
-	parsed, parseErr := LoadConfigFromMapWithEnvironment(config, string(s.providerEnvironment))
-	if parseErr != nil {
-		return "", parseErr
+	parsed, err := LoadConfigFromMapWithEnvironment(config, string(s.providerEnvironment))
+	if err != nil {
+		return "", err
 	}
 	config = scopeScalarProviderBindings(CanonicalParsedBursarConfigDict(parsed), string(s.providerEnvironment))
-	if _, err = json.Marshal(config); err != nil {
+	if _, err := json.Marshal(config); err != nil {
 		return "", NewError("catalog config must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "publish_and_activate_catalog", 1, config, nullableText(label), false, map[string]any{"plans": map[string]any{}})
-		if err != nil {
-			return err
-		}
-		published, err := rowRequired(rows, "publish_and_activate_catalog")
-		if err != nil {
-			return err
-		}
-		result, err = requiredRowText(published, "revision_id", "publish_and_activate_catalog")
-		return err
-	})
-	return result, err
+	document := defaultCatalogRollout(rollout)
+	if _, err := json.Marshal(document); err != nil {
+		return "", NewError("catalog rollout must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
+	}
+	return rpcRow(ctx, s, "publish_and_activate_catalog", func(row map[string]any) (string, error) {
+		return requiredRowText(row, "revision_id", "publish_and_activate_catalog")
+	}, 1, config, nullableText(label), activate, document)
 }
 
 // GetCatalogHistory lists catalog revision summaries newest first.
@@ -1840,26 +1677,14 @@ func (s *PostgresStore) ActivateCatalogRevision(ctx context.Context, version int
 	if version < 1 {
 		return "", errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "catalog version must be positive")
 	}
-	if _, err = json.Marshal(defaultCatalogRollout(rollout)); err != nil {
+	document := defaultCatalogRollout(rollout)
+	if _, err = json.Marshal(document); err != nil {
 		return "", NewError("catalog rollout must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "activate_catalog_revision", version, defaultCatalogRollout(rollout))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "activate_catalog_revision")
-		if err != nil {
-			return err
-		}
+	return rpcRow(ctx, s, "activate_catalog_revision", func(row map[string]any) (string, error) {
 		revision, err := catalogRevisionFromRow(row, "activate_catalog_revision")
-		if err != nil {
-			return err
-		}
-		result = revision.ID
-		return nil
-	})
-	return result, err
+		return revision.ID, err
+	}, version, document)
 }
 
 func optionalRowInt(row map[string]any, key, operation string) (*int, error) {
@@ -2025,18 +1850,13 @@ func (s *PostgresStore) GetUserPlan(ctx context.Context, userID string) (result 
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_subject_plan", userID)
-		if err != nil {
-			return err
-		}
-		result, err = userPlanFromRow(userID, rowOptional(rows))
+	return rpcOptionalRow(ctx, s, "get_subject_plan", func(row map[string]any) (GetUserPlanResult, error) {
+		result, err := userPlanFromRow(userID, row)
 		if result.UserID == "" {
 			result.UserID = userID
 		}
-		return err
-	})
-	return result, err
+		return result, err
+	}, userID)
 }
 
 // CheckFeature asks the public entitlement projection rather than inspecting
@@ -2050,33 +1870,22 @@ func (s *PostgresStore) CheckFeature(ctx context.Context, userID, feature string
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_subject_entitlements", userID)
-		if err != nil {
-			return err
-		}
-		result = CheckFeatureResult{UserID: userID, Feature: feature}
+	return rpcRows(ctx, s, "get_subject_entitlements", func(rows []map[string]any) (CheckFeatureResult, error) {
+		result := CheckFeatureResult{UserID: userID, Feature: feature}
 		for _, row := range rows {
 			if optionalRowText(row, "feature_key") != feature {
 				continue
 			}
-			value, valueErr := jsonValue(rowValue(row, "feature_value"), "get_subject_entitlements.feature_value")
-			if valueErr != nil {
-				return valueErr
+			value, err := jsonValue(row["feature_value"], "get_subject_entitlements.feature_value")
+			if err != nil {
+				return result, err
 			}
 			result.Value = value
-			if value == nil {
-				return nil
-			}
-			if boolean, ok := value.(bool); ok && !boolean {
-				return nil
-			}
-			result.HasFeature = true
-			return nil
+			result.HasFeature = value != nil && value != false
+			break
 		}
-		return nil
-	})
-	return result, err
+		return result, nil
+	}, userID)
 }
 
 // SetUserPlan assigns a tenant subject to a catalog plan.
@@ -2089,19 +1898,9 @@ func (s *PostgresStore) SetUserPlan(ctx context.Context, userID, planKey string,
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "set_subject_plan", userID, planKey, nullableTime(options.PlanAssignedAt))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "set_subject_plan")
-		if err != nil {
-			return err
-		}
-		result, err = setUserPlanResultFromRow(userID, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "set_subject_plan", func(row map[string]any) (SetUserPlanResult, error) {
+		return setUserPlanResultFromRow(userID, row)
+	}, userID, planKey, nullableTime(options.PlanAssignedAt))
 }
 
 func setUserPlanResultFromRow(userID string, row map[string]any) (SetUserPlanResult, error) {
@@ -2118,30 +1917,16 @@ func (s *PostgresStore) UnsetUserPlan(ctx context.Context, userID string) (resul
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "unassign_plan", userID, "sdk_unassignment")
+	return rpcScalar(ctx, s, "unassign_plan", func(value any, name string) (UnsetUserPlanResult, error) {
+		removed, err := scalarBool(value, name)
 		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "unassign_plan")
-		if err != nil {
-			return err
-		}
-		value, err := firstScalar(row, "unassign_plan")
-		if err != nil {
-			return err
-		}
-		removed, err := scalarBool(value, "unassign_plan")
-		if err != nil {
-			return err
+			return UnsetUserPlanResult{}, err
 		}
 		if !removed {
-			return NewStoreError("unassign_plan returned false", ErrorOptions{})
+			return UnsetUserPlanResult{}, NewStoreError("unassign_plan returned false", ErrorOptions{})
 		}
-		result = UnsetUserPlanResult{UserID: userID}
-		return nil
-	})
-	return result, err
+		return UnsetUserPlanResult{UserID: userID}, nil
+	}, userID, "sdk_unassignment")
 }
 
 // SetPlanRevisionPin pins or unpins the current assignment's catalog revision.
@@ -2150,23 +1935,7 @@ func (s *PostgresStore) SetPlanRevisionPin(ctx context.Context, userID string, p
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "set_plan_revision_pin", userID, pinned)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "set_plan_revision_pin")
-		if err != nil {
-			return err
-		}
-		value, err := firstScalar(row, "set_plan_revision_pin")
-		if err != nil {
-			return err
-		}
-		result, err = scalarBool(value, "set_plan_revision_pin")
-		return err
-	})
-	return result, err
+	return rpcScalar(ctx, s, "set_plan_revision_pin", scalarBool, userID, pinned)
 }
 
 // ApplyDuePlanChanges advances a bounded batch of scheduled plan changes.
@@ -2175,23 +1944,7 @@ func (s *PostgresStore) ApplyDuePlanChanges(ctx context.Context, limit int) (res
 	if err != nil {
 		return 0, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "apply_due_plan_assignment_changes", limit)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "apply_due_plan_assignment_changes")
-		if err != nil {
-			return err
-		}
-		value, err := firstScalar(row, "apply_due_plan_assignment_changes")
-		if err != nil {
-			return err
-		}
-		result, err = scalarInt(value, "apply_due_plan_assignment_changes")
-		return err
-	})
-	return result, err
+	return rpcScalar(ctx, s, "apply_due_plan_assignment_changes", scalarInt, limit)
 }
 
 // StartPlanMigration creates a resumable server-side migration.
@@ -2206,19 +1959,7 @@ func (s *PostgresStore) StartPlanMigration(ctx context.Context, fromPlanID, toPl
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "start_plan_migration", nullableText(fromPlanID), toPlanID)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "start_plan_migration")
-		if err != nil {
-			return err
-		}
-		result, err = planMigrationStartFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "start_plan_migration", planMigrationStartFromRow, nullableText(fromPlanID), toPlanID)
 }
 
 func planMigrationStartFromRow(row map[string]any) (PlanMigrationStartResult, error) {
@@ -2247,19 +1988,7 @@ func (s *PostgresStore) MigratePlanBatch(ctx context.Context, migrationID string
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "migrate_plan_batch", migrationID, batchSize)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "migrate_plan_batch")
-		if err != nil {
-			return err
-		}
-		result, err = planMigrationBatchFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "migrate_plan_batch", planMigrationBatchFromRow, migrationID, batchSize)
 }
 
 func planMigrationBatchFromRow(row map[string]any) (PlanMigrationBatchResult, error) {
@@ -2280,15 +2009,7 @@ func (s *PostgresStore) GetQuotaState(ctx context.Context, userID, quotaKey stri
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_subject_quota_state", userID, nullableText(quotaKey))
-		if err != nil {
-			return err
-		}
-		result, err = quotaStatesFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "get_subject_quota_state", quotaStatesFromRows, userID, nullableText(quotaKey))
 }
 
 func quotaStatesFromRows(rows []map[string]any) ([]QuotaState, error) {
@@ -2337,19 +2058,7 @@ func (s *PostgresStore) CheckAllowance(ctx context.Context, userID string) (resu
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_subject_allowance", userID)
-		if err != nil {
-			return err
-		}
-		row := rowOptional(rows)
-		if row == nil {
-			return nil
-		}
-		result, err = allowanceFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcOptionalRow(ctx, s, "get_subject_allowance", allowanceFromRow, userID)
 }
 
 func allowanceFromRow(row map[string]any) (*AllowanceResult, error) {
@@ -2384,15 +2093,10 @@ func (s *PostgresStore) ListQuotaEvents(ctx context.Context, userID string, opti
 	if options.AfterID != "" && options.After == nil {
 		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "quota event after ID requires an after timestamp")
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "list_subject_quota_events", userID, nullableTime(options.After), limit, nullableText(options.IdempotencyKey), nullableText(options.AfterID))
-		if err != nil {
-			return err
-		}
-		result, err = quotaEventsFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "list_subject_quota_events", quotaEventsFromRows,
+		userID, nullableTime(options.After), limit, nullableText(options.IdempotencyKey),
+		nullableText(options.AfterID),
+	)
 }
 
 func quotaEventsFromRows(rows []map[string]any) ([]QuotaEvent, error) {
@@ -2434,23 +2138,13 @@ func (s *PostgresStore) RefundCredits(ctx context.Context, entryID string, amoun
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		amountValue := any(nil)
-		if amount != nil {
-			amountValue = amountArgument(*amount)
-		}
-		rows, err := tx.Call(ctx, "refund_credit_by_entry", entryID, amountValue, idempotencyKey, nullableText(reason), metadataJSON)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "refund_credit_by_entry")
-		if err != nil {
-			return err
-		}
-		result, err = refundResultFromRow(entryID, row)
-		return err
-	})
-	return result, err
+	var amountValue any
+	if amount != nil {
+		amountValue = amountArgument(*amount)
+	}
+	return rpcRow(ctx, s, "refund_credit_by_entry", func(row map[string]any) (RefundResult, error) {
+		return refundResultFromRow(entryID, row)
+	}, entryID, amountValue, idempotencyKey, nullableText(reason), metadataJSON)
 }
 
 func refundResultFromRow(originalEntryID string, row map[string]any) (RefundResult, error) {
@@ -2480,28 +2174,12 @@ func requireTimeRange(start, end time.Time, operation string) error {
 	return nil
 }
 
-func rowTextFallback(row map[string]any, primary, fallback string) string {
-	value := optionalRowText(row, primary)
-	if value == "" && fallback != "" {
-		return optionalRowText(row, fallback)
-	}
-	return value
-}
-
 // SpendByUser aggregates spend for a tenant-scoped time range.
 func (s *PostgresStore) SpendByUser(ctx context.Context, start, end time.Time) (result []SpendByUserRow, err error) {
 	if err = requireTimeRange(start, end, "spend by user"); err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "spend_by_user", start.UTC(), end.UTC())
-		if err != nil {
-			return err
-		}
-		result, err = spendByUserFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "spend_by_user", spendByUserFromRows, start.UTC(), end.UTC())
 }
 
 func spendByUserFromRows(rows []map[string]any) ([]SpendByUserRow, error) {
@@ -2513,12 +2191,13 @@ func spendByUserFromRows(rows []map[string]any) ([]SpendByUserRow, error) {
 		}
 		count, err := rowInt(row, "charge_count", "spend_by_user")
 		if err != nil {
-			count, err = rowInt(row, "entry_count", "spend_by_user")
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
-		result = append(result, SpendByUserRow{UserID: rowTextFallback(row, "subject_id", "user_id"), TotalSpend: amount, EntryCount: count})
+		identity, err := requiredRowText(row, "subject_id", "spend_by_user")
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, SpendByUserRow{UserID: identity, TotalSpend: amount, EntryCount: count})
 	}
 	return result, nil
 }
@@ -2528,15 +2207,7 @@ func (s *PostgresStore) SpendByModel(ctx context.Context, start, end time.Time) 
 	if err = requireTimeRange(start, end, "spend by model"); err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "spend_by_model", start.UTC(), end.UTC())
-		if err != nil {
-			return err
-		}
-		result, err = spendByModelFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "spend_by_model", spendByModelFromRows, start.UTC(), end.UTC())
 }
 
 func spendByModelFromRows(rows []map[string]any) ([]SpendByModelRow, error) {
@@ -2548,12 +2219,13 @@ func spendByModelFromRows(rows []map[string]any) ([]SpendByModelRow, error) {
 		}
 		count, err := rowInt(row, "charge_count", "spend_by_model")
 		if err != nil {
-			count, err = rowInt(row, "entry_count", "spend_by_model")
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
-		result = append(result, SpendByModelRow{Model: optionalRowText(row, "model"), TotalSpend: amount, EntryCount: count})
+		identity, err := requiredRowText(row, "model", "spend_by_model")
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, SpendByModelRow{Model: identity, TotalSpend: amount, EntryCount: count})
 	}
 	return result, nil
 }
@@ -2568,15 +2240,7 @@ func (s *PostgresStore) TopUsers(ctx context.Context, limit int, start, end time
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "spend_by_user", start.UTC(), end.UTC(), limit)
-		if err != nil {
-			return err
-		}
-		result, err = topUsersFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "spend_by_user", topUsersFromRows, start.UTC(), end.UTC(), limit)
 }
 
 func topUsersFromRows(rows []map[string]any) ([]TopUserRow, error) {
@@ -2586,7 +2250,11 @@ func topUsersFromRows(rows []map[string]any) ([]TopUserRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, TopUserRow{UserID: rowTextFallback(row, "subject_id", "user_id"), TotalSpend: amount})
+		identity, err := requiredRowText(row, "subject_id", "spend_by_user")
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, TopUserRow{UserID: identity, TotalSpend: amount})
 	}
 	return result, nil
 }
@@ -2612,15 +2280,7 @@ func (s *PostgresStore) DailySpend(ctx context.Context, start, end time.Time) (r
 	if err = requireTimeRange(start, end, "daily spend"); err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "daily_spend", start.UTC(), end.UTC())
-		if err != nil {
-			return err
-		}
-		result, err = dailySpendFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "daily_spend", dailySpendFromRows, start.UTC(), end.UTC())
 }
 
 func dailySpendFromRows(rows []map[string]any) ([]DailySpendRow, error) {
@@ -2628,10 +2288,7 @@ func dailySpendFromRows(rows []map[string]any) ([]DailySpendRow, error) {
 	for _, row := range rows {
 		date, err := rowCalendarDate(row, "day", "daily_spend")
 		if err != nil {
-			date, err = rowCalendarDate(row, "date", "daily_spend")
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
 		amount, err := rowAmount(row, "total_spend", "daily_spend")
 		if err != nil {
@@ -2639,10 +2296,7 @@ func dailySpendFromRows(rows []map[string]any) ([]DailySpendRow, error) {
 		}
 		count, err := rowInt(row, "charge_count", "daily_spend")
 		if err != nil {
-			count, err = rowInt(row, "entry_count", "daily_spend")
-			if err != nil {
-				return nil, err
-			}
+			return nil, err
 		}
 		result = append(result, DailySpendRow{Date: date, TotalSpend: amount, EntryCount: count})
 	}
@@ -2654,19 +2308,7 @@ func (s *PostgresStore) AggregateStats(ctx context.Context, start, end time.Time
 	if err = requireTimeRange(start, end, "aggregate usage stats"); err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "aggregate_usage_stats", start.UTC(), end.UTC())
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "aggregate_usage_stats")
-		if err != nil {
-			return err
-		}
-		result, err = aggregateStatsFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "aggregate_usage_stats", aggregateStatsFromRow, start.UTC(), end.UTC())
 }
 
 func aggregateStatsFromRow(row map[string]any) (AggregateStats, error) {
@@ -2920,25 +2562,19 @@ func (s *PostgresStore) GetOperationReceipt(ctx context.Context, userID, key str
 	if kind != OperationReceiptCharge && kind != OperationReceiptLease {
 		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "receipt kind must be charge or lease")
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_operation_receipt", userID, key, string(kind))
-		if err != nil {
-			return err
-		}
+	return rpcRows(ctx, s, "get_operation_receipt", func(rows []map[string]any) (*OperationReceipt, error) {
 		if len(rows) == 0 {
-			return nil
+			return nil, nil
 		}
 		if len(rows) != 1 {
-			return NewStoreError("get_operation_receipt returned multiple rows", ErrorOptions{})
+			return nil, NewStoreError("get_operation_receipt returned multiple rows", ErrorOptions{})
 		}
 		receipt, err := operationReceiptFromRow(rows[0], kind)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		result = &receipt
-		return nil
-	})
-	return result, err
+		return &receipt, nil
+	}, userID, key, string(kind))
 }
 
 func operationReceiptFromRow(row map[string]any, kind OperationReceiptKind) (OperationReceipt, error) {
@@ -2993,23 +2629,16 @@ func (s *PostgresStore) GetLedgerEntry(ctx context.Context, userID, entryID stri
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_ledger_entry", userID, entryID)
-		if err != nil {
-			return err
-		}
-		row := rowOptional(rows)
+	return rpcOptionalRow(ctx, s, "get_ledger_entry", func(row map[string]any) (*LedgerEntry, error) {
 		if row == nil {
-			return nil
+			return nil, nil
 		}
-		entry, err := ledgerEntryFromRow(row, "get_ledger_entry")
+		item, err := ledgerEntryFromRow(row, "get_ledger_entry")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		result = &entry
-		return nil
-	})
-	return result, err
+		return &item, nil
+	}, userID, entryID)
 }
 
 // CreateTeam creates an idempotent shared balance owned by ownerUserID.
@@ -3029,19 +2658,7 @@ func (s *PostgresStore) CreateTeam(ctx context.Context, ownerUserID, name string
 	if _, err = requireNonNegativeAmount(options.InitialBalance, "team initial balance"); err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "create_team", ownerUserID, name, idempotencyKey, amountArgument(options.InitialBalance))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "create_team")
-		if err != nil {
-			return err
-		}
-		result, err = createTeamResultFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "create_team", createTeamResultFromRow, ownerUserID, name, idempotencyKey, amountArgument(options.InitialBalance))
 }
 
 func createTeamResultFromRow(row map[string]any) (CreateTeamResult, error) {
@@ -3066,19 +2683,7 @@ func (s *PostgresStore) GetTeamBalance(ctx context.Context, teamID string) (resu
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "get_team_balance", teamID)
-		if err != nil {
-			return err
-		}
-		row := rowOptional(rows)
-		if row == nil {
-			return nil
-		}
-		result, err = teamBalanceFromRow(row)
-		return err
-	})
-	return result, err
+	return rpcOptionalRow(ctx, s, "get_team_balance", teamBalanceFromRow, teamID)
 }
 
 func teamBalanceFromRow(row map[string]any) (*TeamBalanceResult, error) {
@@ -3116,23 +2721,13 @@ func (s *PostgresStore) AddTeamMember(ctx context.Context, teamID, userID string
 	if options.SpendCap != nil && options.SpendCap.IsNegative() {
 		return result, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "team spend cap must not be negative")
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		spendCap := any(nil)
-		if options.SpendCap != nil {
-			spendCap = amountArgument(*options.SpendCap)
-		}
-		rows, err := tx.Call(ctx, "change_team_member", teamID, userID, "set", string(role), spendCap)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "change_team_member")
-		if err != nil {
-			return err
-		}
-		result, err = addTeamMemberResultFromRow(teamID, userID, role, row)
-		return err
-	})
-	return result, err
+	var spendCap any
+	if options.SpendCap != nil {
+		spendCap = amountArgument(*options.SpendCap)
+	}
+	return rpcRow(ctx, s, "change_team_member", func(row map[string]any) (AddTeamMemberResult, error) {
+		return addTeamMemberResultFromRow(teamID, userID, role, row)
+	}, teamID, userID, "set", string(role), spendCap)
 }
 
 func addTeamMemberResultFromRow(teamID, userID string, role TeamRole, row map[string]any) (AddTeamMemberResult, error) {
@@ -3156,15 +2751,7 @@ func (s *PostgresStore) GetTeamMembers(ctx context.Context, teamID string) (resu
 	if err != nil {
 		return nil, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "list_team_members", teamID)
-		if err != nil {
-			return err
-		}
-		result, err = teamMembersFromRows(rows)
-		return err
-	})
-	return result, err
+	return rpcRows(ctx, s, "list_team_members", teamMembersFromRows, teamID)
 }
 
 func teamMembersFromRows(rows []map[string]any) ([]TeamMember, error) {
@@ -3197,23 +2784,7 @@ func (s *PostgresStore) RemoveTeamMember(ctx context.Context, teamID, userID str
 	if err != nil {
 		return false, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "change_team_member", teamID, userID, "remove")
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "change_team_member")
-		if err != nil {
-			return err
-		}
-		value, err := firstScalar(row, "change_team_member")
-		if err != nil {
-			return err
-		}
-		result, err = scalarBool(value, "change_team_member")
-		return err
-	})
-	return result, err
+	return rpcScalar(ctx, s, "change_team_member", scalarBool, teamID, userID, "remove")
 }
 
 // DeductTeam atomically charges a team balance on behalf of a member.
@@ -3255,19 +2826,12 @@ func (s *PostgresStore) DeductTeam(ctx context.Context, teamID, userID string, a
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "deduct_team", teamID, userID, amountArgument(amount), idempotencyKey, operation, metadata, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "deduct_team")
-		if err != nil {
-			return err
-		}
-		result, err = teamDeductionResultFromRow(amount, row)
-		return err
-	})
-	return result, err
+	return rpcRow(ctx, s, "deduct_team", func(row map[string]any) (TeamDeductionResult, error) {
+		return teamDeductionResultFromRow(amount, row)
+	},
+		teamID, userID, amountArgument(amount), idempotencyKey, operation, metadata,
+		expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
+	)
 }
 
 func teamDeductionResultFromRow(requested Amount, row map[string]any) (TeamDeductionResult, error) {

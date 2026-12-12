@@ -105,7 +105,7 @@ it("preserves the PostgreSQL DATE calendar day in a positive timezone", async ()
       vi.fn().mockResolvedValue([{ day: date, total_spend: "1", charge_count: "1" }]),
     );
     await expect(repository.dailySpend("start", "end")).resolves.toEqual([
-      { date: "2026-01-01", total_spend: "1", entry_count: 1 },
+      { day: "2026-01-01", total_spend: "1", charge_count: 1 },
     ]);
   } finally {
     if (previous === undefined) delete process.env.TZ;
@@ -146,13 +146,13 @@ it("pushes the top users limit into the analytics RPC", async () => {
     .fn()
     .mockResolvedValue([{ subject_id: TEST_USER_ID, total_spend: "12.5", charge_count: "1" }]);
   const repository = new AnalyticsRepository(callproc);
-  const rows = await repository.topUsers(2, "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+  const rows = await repository.spendByUser("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z", 2);
   expect(callproc).toHaveBeenCalledWith("spend_by_user", [
     "2026-01-01T00:00:00Z",
     "2026-02-01T00:00:00Z",
     2,
   ]);
-  expect(rows).toEqual([{ user_id: TEST_USER_ID, total_spend: "12.5" }]);
+  expect(rows).toEqual([{ subject_id: TEST_USER_ID, total_spend: "12.5", charge_count: 1 }]);
 });
 
 function isTestPoolConstructor(

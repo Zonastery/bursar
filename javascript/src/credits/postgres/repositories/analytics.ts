@@ -1,8 +1,6 @@
 import { z } from "zod";
-import { StoreError } from "../../../errors.js";
 import { utcTimestamp } from "../../../shared/timestamp.js";
 import type { CallProc } from "../../../shared/postgres-types.js";
-import { isPostgresRow, type PostgresRow, type PostgresValue } from "../../../shared/json.js";
 import { optionalRecordRow, requireRow, safeParse } from "../../../shared/postgres-validation.js";
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
@@ -24,31 +22,19 @@ const calendarDate = z.union([
     ),
 ]);
 
-const SpendByUserRowSchema = z
-  .object({
-    user_id: z.string().min(1),
-    total_spend: decimal,
-    entry_count: count,
-  })
-  .strict();
-
-const SpendByModelRowSchema = z
-  .object({
-    model: z.string().min(1),
-    total_spend: decimal,
-    entry_count: count,
-  })
-  .strict();
-
-const TopUserRowSchema = z.object({ user_id: z.string().min(1), total_spend: decimal }).strict();
-
-const DailySpendRowSchema = z
-  .object({
-    date: calendarDate,
-    total_spend: decimal,
-    entry_count: count,
-  })
-  .strict();
+const spendFields = { total_spend: decimal, charge_count: count };
+const SpendByUserRowSchema = z.strictObject({
+  subject_id: z.string().min(1),
+  ...spendFields,
+});
+const SpendByModelRowSchema = z.strictObject({
+  model: z.string().min(1),
+  ...spendFields,
+});
+const DailySpendRowSchema = z.strictObject({
+  day: calendarDate,
+  ...spendFields,
+});
 
 const AggregateStatsRowSchema = z
   .object({
@@ -97,80 +83,35 @@ const UsageChargeRowSchema = z
 
 export type SpendByUserRow = z.infer<typeof SpendByUserRowSchema>;
 export type SpendByModelRow = z.infer<typeof SpendByModelRowSchema>;
-export type TopUserRow = z.infer<typeof TopUserRowSchema>;
 export type DailySpendRow = z.infer<typeof DailySpendRowSchema>;
 export type AggregateStatsRow = z.infer<typeof AggregateStatsRowSchema>;
 export type LedgerEntryRow = z.infer<typeof LedgerEntryRowSchema>;
 export type UsageChargeRow = z.infer<typeof UsageChargeRowSchema>;
 
-function requireAnalyticsRow(value: PostgresValue, context: string): PostgresRow {
-  if (!isPostgresRow(value)) {
-    throw new StoreError(`${context}: expected an object result row`);
-  }
-  return value;
-}
-
 export class AnalyticsRepository {
   constructor(private readonly callproc: CallProc) {}
 
-  async spendByUser(start: string, end: string): Promise<SpendByUserRow[]> {
-    const rows = await this.callproc("spend_by_user", [start, end]);
-    return (rows ?? []).map((raw) => {
-      const row = requireAnalyticsRow(raw, "AnalyticsRepository.spendByUser");
-      return safeParse(
-        SpendByUserRowSchema,
-        {
-          user_id: row.subject_id,
-          total_spend: row.total_spend,
-          entry_count: row.charge_count,
-        },
-        "AnalyticsRepository.spendByUser",
-      );
-    });
+  async spendByUser(
+    start: string,
+    end: string,
+    limit: number | null = null,
+  ): Promise<SpendByUserRow[]> {
+    const rows = await this.callproc("spend_by_user", [start, end, limit]);
+    return rows.map((row) =>
+      safeParse(SpendByUserRowSchema, row, "AnalyticsRepository.spendByUser"),
+    );
   }
 
   async spendByModel(start: string, end: string): Promise<SpendByModelRow[]> {
     const rows = await this.callproc("spend_by_model", [start, end]);
-    return (rows ?? []).map((raw) => {
-      const row = requireAnalyticsRow(raw, "AnalyticsRepository.spendByModel");
-      return safeParse(
-        SpendByModelRowSchema,
-        {
-          model: row.model,
-          total_spend: row.total_spend,
-          entry_count: row.charge_count,
-        },
-        "AnalyticsRepository.spendByModel",
-      );
-    });
-  }
-
-  async topUsers(limit: number, start: string, end: string): Promise<TopUserRow[]> {
-    const rows = await this.callproc("spend_by_user", [start, end, limit]);
-    return (rows ?? []).map((raw) => {
-      const row = requireAnalyticsRow(raw, "AnalyticsRepository.topUsers");
-      return safeParse(
-        TopUserRowSchema,
-        { user_id: row.subject_id, total_spend: row.total_spend },
-        "AnalyticsRepository.topUsers",
-      );
-    });
+    return rows.map((row) =>
+      safeParse(SpendByModelRowSchema, row, "AnalyticsRepository.spendByModel"),
+    );
   }
 
   async dailySpend(start: string, end: string): Promise<DailySpendRow[]> {
     const rows = await this.callproc("daily_spend", [start, end]);
-    return (rows ?? []).map((raw) => {
-      const row = requireAnalyticsRow(raw, "AnalyticsRepository.dailySpend");
-      return safeParse(
-        DailySpendRowSchema,
-        {
-          date: row.day,
-          total_spend: row.total_spend,
-          entry_count: row.charge_count,
-        },
-        "AnalyticsRepository.dailySpend",
-      );
-    });
+    return rows.map((row) => safeParse(DailySpendRowSchema, row, "AnalyticsRepository.dailySpend"));
   }
 
   async aggregateStats(start: string, end: string): Promise<AggregateStatsRow> {
@@ -205,7 +146,7 @@ export class AnalyticsRepository {
       toDate,
       usageOnly,
     ]);
-    return (rows ?? []).map((row) =>
+    return rows.map((row) =>
       safeParse(LedgerEntryRowSchema, row, "AnalyticsRepository.listLedgerEntries"),
     );
   }
@@ -239,7 +180,7 @@ export class AnalyticsRepository {
       toDate,
       includeRecordOnly,
     ]);
-    return (rows ?? []).map((row) =>
+    return rows.map((row) =>
       safeParse(UsageChargeRowSchema, row, "AnalyticsRepository.listUsageCharges"),
     );
   }

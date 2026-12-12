@@ -87,55 +87,72 @@ def test_usage_metadata_preserves_typed_dimensions() -> None:
     }
 
 
-def test_analytics_repository_mirrors_canonical_rpc_shapes_and_aliases() -> None:
+def test_top_users_rejects_unbounded_limits_before_querying() -> None:
+    store = object.__new__(PostgresStore)
+    now = datetime.now(UTC)
+    assert store.top_users(0, now, now) == []
+    for invalid in (-1, True, None):
+        with pytest.raises(ValueError, match="limit"):
+            store.top_users(cast(Any, invalid), now, now)
+
+
+def test_analytics_repository_mirrors_canonical_rpc_shapes() -> None:
     calls: list[tuple[str, list[object]]] = []
 
     def callproc(name: str, params: list[object]) -> list[object]:
         calls.append((name, params))
         if name == "aggregate_usage_stats":
-            return [("12.5", 3, "4.1", "gpt-5", USER_ID)]
+            return [
+                {
+                    "total_credits_consumed": "12.5",
+                    "active_users": 3,
+                    "avg_daily_spend": "4.1",
+                    "top_model": "gpt-5",
+                    "top_user": USER_ID,
+                }
+            ]
         if name == "spend_by_user":
-            return [(USER_ID, "8.5", 2)]
+            return [{"subject_id": USER_ID, "total_spend": "8.5", "charge_count": 2}]
         if name == "list_ledger":
             return [
-                (
-                    ENTRY_ID,
-                    USER_ID,
-                    None,
-                    "-8.5",
-                    "usage",
-                    "completion",
-                    None,
-                    "usage-1",
-                    {"operation": "completion"},
-                    "2030-01-01T00:00:00+00:00",
-                )
+                {
+                    "entry_id": ENTRY_ID,
+                    "account_id": USER_ID,
+                    "actor_user_id": None,
+                    "amount": "-8.5",
+                    "entry_type": "usage",
+                    "operation": "completion",
+                    "reference_entry_id": None,
+                    "idempotency_key": "usage-1",
+                    "metadata": {"operation": "completion"},
+                    "created_at": "2030-01-01T00:00:00+00:00",
+                }
             ]
         if name == "list_usage_charges":
             return [
-                (
-                    USAGE_ID,
-                    USER_ID,
-                    "completion",
-                    "10",
-                    "8.5",
-                    "10",
-                    "1.5",
-                    "billable",
-                    "chat",
-                    "gpt-5",
-                    "in-west",
-                    "2030-01-01T00:00:00+00:00",
-                    "usage-1",
-                    {"request": "one"},
-                    "2030-01-01T00:00:00+00:00",
-                )
+                {
+                    "usage_id": USAGE_ID,
+                    "account_id": USER_ID,
+                    "operation": "completion",
+                    "requested": "10",
+                    "charged": "8.5",
+                    "allowance_requested": "10",
+                    "allowance_covered": "1.5",
+                    "billing_disposition": "billable",
+                    "feature": "chat",
+                    "model": "gpt-5",
+                    "region": "in-west",
+                    "event_at": "2030-01-01T00:00:00+00:00",
+                    "idempotency_key": "usage-1",
+                    "metadata": {"request": "one"},
+                    "created_at": "2030-01-01T00:00:00+00:00",
+                }
             ]
         raise AssertionError(f"unexpected RPC: {name}")
 
     repository = AnalyticsRepository(callproc)
     aggregate = repository.aggregate_stats("2029-01-01", "2030-01-01")
-    top = repository.top_users(1, "2029-01-01", "2030-01-01")
+    top = repository.spend_by_user("2029-01-01", "2030-01-01", 1)
     ledger = repository.list_ledger_entries(
         USER_ID,
         ["usage"],
@@ -158,7 +175,8 @@ def test_analytics_repository_mirrors_canonical_rpc_shapes_and_aliases() -> None
 
     assert aggregate.active_users == 3
     assert calls[1] == ("spend_by_user", ["2029-01-01", "2030-01-01", 1])
-    assert top[0].user_id == USER_ID
+    assert top[0].subject_id == USER_ID
+    assert top[0].charge_count == 2
     assert top[0].total_spend == "8.5"
     assert ledger[0].entry_id == ENTRY_ID
     assert ledger[0].operation == "completion"
