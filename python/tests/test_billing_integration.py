@@ -3059,6 +3059,47 @@ class TestEventIdempotency:
 
 
 class TestTopup:
+    @pytest.mark.concurrency
+    def test_concurrent_grant_calls_post_one_payment_once(self, pg_database_url: str, pg_store: object) -> None:
+        store, credits, _ = _make_components(pg_database_url, pg_store)
+        topup = store.resolve_credit_topup(PROVIDER, price_id=PRICE_ID_TOPUP)
+        assert topup is not None
+        payment_id = store.upsert_billing_payment(
+            BillingPaymentUpsert(
+                provider=PROVIDER,
+                provider_payment_id="pay_direct_grant",
+                user_id=USER_ID,
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                provider_updated_at=_now(),
+            )
+        )
+        grant = BillingCreditGrantCreate(
+            payment_id=payment_id, topup_id=topup.topup_id, configured_credits=Decimal("1000"), quantity=1
+        )
+        # Bypass webhook claim serialization and race the posting RPC itself.
+        barrier = Barrier(4)
+
+        def post(_: int):
+            worker = PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test")
+            try:
+                barrier.wait(timeout=30)
+                return worker.grant_billing_credit(grant)
+            finally:
+                worker.close()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            receipts = list(executor.map(post, range(4)))
+        assert all(receipt.error_code is None for receipt in receipts)
+        assert len({receipt.ledger_entry_id for receipt in receipts}) == 1
+        assert sum(receipt.replayed for receipt in receipts) == 3
+        with pytest.raises(StoreError):
+            store.grant_billing_credit(grant.model_copy(update={"quantity": 2}))
+        assert credits.get_balance(USER_ID).balance == Decimal("1000")
+
     def test_compute_topup_credits(self, pg_database_url: str, pg_store: object) -> None:
         bs, _cm, _sink = _make_components(pg_database_url, pg_store)
         topup = bs.resolve_credit_topup(PROVIDER, price_id=PRICE_ID_TOPUP)
