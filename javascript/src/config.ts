@@ -18,7 +18,7 @@ import type {
   BursarConfigData,
   CatalogRollout,
   ParsedBursarConfig,
-  SubscriptionOffer,
+  CommerceConfig,
 } from "./config/types.js";
 
 export type * from "./config/types.js";
@@ -34,6 +34,8 @@ const ajv = new Ajv2020({
 addFormats(ajv, { mode: "full" });
 // Compile the same standard JSON Schema that is published to consumers.
 const validateStructure = ajv.compile<BursarConfigData>(schema);
+const jsonConfigSchema = z.record(z.string(), z.json());
+const primitiveSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
 function formatAjvErrors(errors: ErrorObject[] | null | undefined): string {
   if (!errors?.length) return "configuration does not match the Bursar schema";
@@ -94,6 +96,14 @@ function rejectPrototypeKeys(data: object): void {
   }
 }
 
+function subscriptionPlanKeys(commerce: CommerceConfig): Set<string> {
+  const plans = new Set<string>();
+  for (const offer of Object.values(commerce.offers)) {
+    if (offer.type === "subscription") plans.add(offer.plan);
+  }
+  return plans;
+}
+
 export function loadConfigFromDict<T extends object>(
   data: T,
   environment?: ProviderEnvironment,
@@ -107,7 +117,7 @@ export function loadConfigFromDict<T extends object>(
   }
   // Zod checks JSON-only values and returns an owned deep copy. Normalization
   // can modify that copy without mutating the caller or cloning it again.
-  const json = z.record(z.string(), z.json()).safeParse(data);
+  const json = jsonConfigSchema.safeParse(data);
   if (!json.success) throw new ConfigError("configuration must contain only JSON values");
   const raw = normalizeValidatedConfig(json.data, environment);
   const pricing = raw.pricing == null ? undefined : parsePricing(raw.pricing);
@@ -127,11 +137,7 @@ export function loadConfigFromDict<T extends object>(
   }
 
   const commerce = parseCommerce(raw.commerce, credits);
-  const subscriptionPlans = new Set(
-    Object.values(commerce.offers)
-      .filter((offer): offer is SubscriptionOffer => offer.type === "subscription")
-      .map((offer) => offer.plan),
-  );
+  const subscriptionPlans = subscriptionPlanKeys(commerce);
   const plans = parsePlans(raw.plans, pricing, credits, entitlements, admission, subscriptionPlans);
 
   for (const [offerKey, offer] of Object.entries(commerce.offers)) {
@@ -183,7 +189,7 @@ function isSnakeCaseObject(value: SnakeCaseValue): value is SnakeCaseObject {
 
 function toSnakeCase(value: SnakeCaseValue): JsonValue {
   if (value instanceof Decimal) return value.toFixed();
-  const primitive = z.union([z.string(), z.number(), z.boolean(), z.null()]).safeParse(value);
+  const primitive = primitiveSchema.safeParse(value);
   if (primitive.success) return primitive.data;
   if (Array.isArray(value)) return value.map((child) => toSnakeCase(child));
   if (!isSnakeCaseObject(value))
@@ -222,12 +228,11 @@ export function canonicalParsedBursarConfigDict(
 }
 
 const rolloutPlanSchema = z
-  .object({
+  .strictObject({
     effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
     include_pinned: z.boolean().nullable().optional(),
     includePinned: z.boolean().nullable().optional(),
   })
-  .strict()
   .superRefine((plan, context) => {
     if (plan.include_pinned !== undefined && plan.includePinned !== undefined) {
       context.addIssue({
@@ -242,7 +247,7 @@ const rolloutPlanSchema = z
   }));
 
 const catalogRolloutSchema = z
-  .object({
+  .strictObject({
     plans: z
       .record(
         z.string().regex(/^[a-z][a-z0-9_]*$/, "must be a snake_case identifier"),
@@ -251,7 +256,6 @@ const catalogRolloutSchema = z
       .nullable()
       .optional(),
   })
-  .strict()
   .transform((rollout) => ({ plans: rollout.plans ?? {} }));
 
 /** Parse one strict rollout manifest, accepting wire and JavaScript field names. */
@@ -279,11 +283,7 @@ export function validateCatalogRollout(
   config: ParsedBursarConfig,
   rollout: CatalogRollout,
 ): CatalogRollout {
-  const subscriptionPlans = new Set(
-    Object.values(config.commerce.offers)
-      .filter((offer): offer is SubscriptionOffer => offer.type === "subscription")
-      .map((offer) => offer.plan),
-  );
+  const subscriptionPlans = subscriptionPlanKeys(config.commerce);
   for (const [planKey, policy] of Object.entries(rollout.plans)) {
     if (!Object.hasOwn(config.plans, planKey)) {
       throw new ConfigError(`rollout.plans references unknown plan '${planKey}'`);

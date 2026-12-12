@@ -8,6 +8,7 @@ from bursar.config.types import (
     CustomProvider,
     DodoProductReference,
     DodoProvider,
+    ProviderId,
     ProviderReference,
     StripePriceReference,
     StripeProvider,
@@ -15,14 +16,17 @@ from bursar.config.types import (
 )
 
 
+def _provider_external_id(reference: ProviderReference) -> ProviderId:
+    if isinstance(reference, StripePriceReference):
+        return reference.price_id
+    if isinstance(reference, DodoProductReference):
+        return reference.product_id
+    return reference.external_id
+
+
 def has_provider_binding(reference: ProviderReference, environment: str) -> bool:
     """Return whether a reference has an ID in the selected environment."""
-    if isinstance(reference, StripePriceReference):
-        value = reference.price_id
-    elif isinstance(reference, DodoProductReference):
-        value = reference.product_id
-    else:
-        value = reference.external_id
+    value = _provider_external_id(reference)
     return isinstance(value, str) or environment in value
 
 
@@ -44,12 +48,7 @@ def _validate_commerce(commerce: CommerceConfig) -> CommerceConfig:
                 raise ValueError(
                     f"commerce.offers.{offer_key}.providers.{provider_key} has an incompatible provider reference"
                 )
-            if isinstance(reference, StripePriceReference):
-                external_id = reference.price_id
-            elif isinstance(reference, DodoProductReference):
-                external_id = reference.product_id
-            else:
-                external_id = reference.external_id
+            external_id = _provider_external_id(reference)
             bindings = {"*": external_id} if isinstance(external_id, str) else external_id
             for environment, value in bindings.items():
                 object_key = (provider_key, environment, value)

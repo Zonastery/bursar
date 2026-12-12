@@ -72,13 +72,15 @@ def load_catalog_rollout(data: CatalogRollout | dict[str, Any] | None) -> Catalo
         raise ConfigError(validation_error=exc) from exc
 
 
+def _subscription_plans(commerce: CommerceConfig) -> set[str]:
+    return {offer.plan for offer in commerce.offers.values() if isinstance(offer, SubscriptionOffer)}
+
+
 def validate_catalog_rollout(
     config: BursarConfig,
     rollout: CatalogRollout,
 ) -> CatalogRollout:
-    subscription_plans = {
-        offer.plan for offer in config.commerce.offers.values() if isinstance(offer, SubscriptionOffer)
-    }
+    subscription_plans = _subscription_plans(config.commerce)
     for plan_key, policy in rollout.plans.items():
         if plan_key not in config.plans:
             raise ConfigError(f"rollout.plans references unknown plan '{plan_key}'")
@@ -125,9 +127,9 @@ def _validate_plan_pricing(config: BursarConfig, plan_key: str, plan: PlanDefini
         return
     if pricing is None:
         raise ValueError(f"plans.{plan_key}.allowed_operations requires pricing")
-    operations = list(pricing.operations) if access == "all" else access
+    operations = pricing.operations.keys() if access == "all" else access
     for operation in operations:
-        if pricing is None or operation not in pricing.operations:
+        if operation not in pricing.operations:
             raise ValueError(f"plans.{plan_key} references unknown operation '{operation}'")
         if plan.rate_card is None or not pricing.resolves_operation(plan.rate_card, operation):
             raise ValueError(f"plans.{plan_key} enables operation '{operation}' without pricing in its rate card")
@@ -147,12 +149,14 @@ def _validate_plan_entitlements(config: BursarConfig, plan_key: str, plan: PlanD
             raise ValueError(f"plans.{plan_key}.quotas.{quota_key} references unknown measure '{quota.measure}'")
 
 
-def _validate_plan_credit_policies(config: BursarConfig, plan_key: str, plan: PlanDefinition) -> None:
+def _validate_plan_credit_policies(
+    config: BursarConfig, plan_key: str, plan: PlanDefinition, bucket_priorities: set[int]
+) -> None:
     if plan.credit_allowance is not None:
         if config.credits.default_bucket is None:
             raise ValueError(f"plans.{plan_key}.credit_allowance requires credits.default_bucket")
         allowance_priority = plan.credit_allowance.priority
-        if any(bucket.priority == allowance_priority for bucket in config.credits.buckets.values()):
+        if allowance_priority in bucket_priorities:
             raise ValueError(
                 f"plans.{plan_key}.credit_allowance.priority conflicts with credit bucket priority {allowance_priority}"
             )
@@ -167,6 +171,7 @@ def _validate_configured_plan(
     plan_key: str,
     plan: PlanDefinition,
     subscription_plans: set[str],
+    bucket_priorities: set[int],
 ) -> None:
     _validate_plan(plan)
     if plan.evolution is None:
@@ -177,13 +182,7 @@ def _validate_configured_plan(
         raise ValueError(f"plans.{plan_key}.evolution.default_rollout=next_renewal requires a subscription offer")
     _validate_plan_pricing(config, plan_key, plan)
     _validate_plan_entitlements(config, plan_key, plan)
-    _validate_plan_credit_policies(config, plan_key, plan)
-
-
-def _validate_bucket_priorities(config: BursarConfig) -> None:
-    priorities = list(config.credits.buckets.values())
-    if len({b.priority for b in priorities}) != len(priorities):
-        raise ValueError("bucket priorities must be unique")
+    _validate_plan_credit_policies(config, plan_key, plan, bucket_priorities)
 
 
 def _validate_admission_operations(config: BursarConfig) -> None:
@@ -198,16 +197,11 @@ def _validate_admission_operations(config: BursarConfig) -> None:
 
 def _validate_grant_programs(config: BursarConfig) -> None:
     for program_key, program in config.credits.grant_programs.items():
-        unknown_plans = set(program.eligibility.plans) - set(config.plans)
+        unknown_plans = set(program.eligibility.plans).difference(config.plans)
         if unknown_plans:
             raise ValueError(
                 f"credits.grant_programs.{program_key}.eligibility references unknown plans {sorted(unknown_plans)}"
             )
-        for award in program.awards:
-            if award.bucket not in config.credits.buckets:
-                raise ValueError(
-                    f"credits.grant_programs.{program_key}.awards bucket '{award.bucket}' references unknown bucket"
-                )
 
 
 def _validate_commerce_offers(config: BursarConfig) -> None:
@@ -259,7 +253,7 @@ def _validate_auto_recharge(config: BursarConfig) -> None:
 def validate_bursar_config(config: BursarConfig) -> BursarConfig:
     if config.pricing is not None:
         _validate_pricing(config.pricing)
-    _validate_credits(config.credits)
+    bucket_priorities = _validate_credits(config.credits)
     _validate_entitlements(config.entitlements)
     _validate_admission(config.admission)
     _validate_commerce(config.commerce)
@@ -272,12 +266,9 @@ def validate_bursar_config(config: BursarConfig) -> BursarConfig:
         raise ValueError(
             f"catalog.subscription_end_plan references unknown plan '{config.catalog.subscription_end_plan}'"
         )
-    subscription_plans = {
-        offer.plan for offer in config.commerce.offers.values() if isinstance(offer, SubscriptionOffer)
-    }
+    subscription_plans = _subscription_plans(config.commerce)
     for plan_key, plan in config.plans.items():
-        _validate_configured_plan(config, plan_key, plan, subscription_plans)
-    _validate_bucket_priorities(config)
+        _validate_configured_plan(config, plan_key, plan, subscription_plans, bucket_priorities)
     _validate_admission_operations(config)
     _validate_grant_programs(config)
     _validate_commerce_offers(config)
@@ -290,9 +281,7 @@ def load_config_from_dict(data: dict[str, Any], environment: str | None = None) 
         from bursar.config.authoring import normalize_config
 
         data = normalize_config(data, environment)
-        config = BursarConfig.model_validate(data)
-        validate_bursar_config(config)
-        return config
+        return validate_bursar_config(BursarConfig.model_validate(data))
     except ConfigError:
         raise
     except ValidationError as exc:
@@ -312,8 +301,7 @@ def resolve_provider_id(value: ProviderId, environment: str | None) -> str:
 
 def canonical_bursar_config_dict(data: BursarConfigData, environment: str | None = None) -> dict[str, Any]:
     raw = data.model_dump(mode="json", exclude_unset=True) if isinstance(data, BursarConfig) else data
-    config = load_config_from_dict(raw, environment)
-    return config.model_dump(mode="json", exclude_none=True)
+    return canonical_parsed_bursar_config_dict(load_config_from_dict(raw, environment))
 
 
 def canonical_catalog_rollout_dict(

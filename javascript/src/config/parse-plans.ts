@@ -30,62 +30,49 @@ interface PlanCatalog {
   [planKey: string]: PlanDefinition;
 }
 
-function parseFeatureValue(value: JsonValue, path: string): FeatureValue {
-  const parsed = z.union([z.boolean(), z.number().finite(), z.string()]).safeParse(value);
-  if (!parsed.success) semanticError(`${path} must be a boolean, number, or string`);
-  return parsed.data;
-}
+const booleanFeature = z.boolean();
+const integerFeature = z.int();
+const stringFeature = z.string();
 
-function validateFeatureValue(
+function parseFeatureValue(
   planKey: string,
   featureKey: string,
-  featureValue: FeatureValue,
+  value: JsonValue,
   entitlements: EntitlementsConfig,
-): void {
+): FeatureValue {
   const definition = Object.hasOwn(entitlements.features, featureKey)
     ? entitlements.features[featureKey]
     : undefined;
-  if (!definition) {
-    semanticError(`plans.${planKey} references unknown feature '${featureKey}'`);
-  }
-  if (definition.type === "boolean" && !z.boolean().safeParse(featureValue).success) {
-    semanticError(`plans.${planKey}.features.${featureKey} must be boolean`);
-  }
-  const integerValue = z.number().int().safeParse(featureValue);
-  if (definition.type === "integer" && !integerValue.success) {
-    semanticError(`plans.${planKey}.features.${featureKey} must be integer`);
-  }
-  if (
-    definition.type === "integer" &&
-    definition.minimum != null &&
-    integerValue.success &&
-    integerValue.data < definition.minimum
-  ) {
-    semanticError(`plans.${planKey}.features.${featureKey} is below the feature minimum`);
-  }
-  if (
-    definition.type === "integer" &&
-    definition.maximum != null &&
-    integerValue.success &&
-    integerValue.data > definition.maximum
-  ) {
-    semanticError(`plans.${planKey}.features.${featureKey} exceeds the feature maximum`);
-  }
-  if (definition.type === "enum") {
-    const stringValue = z.string().safeParse(featureValue);
-    if (!stringValue.success || !definition.values.includes(stringValue.data)) {
-      semanticError(`plans.${planKey}.features.${featureKey} has an invalid enum value`);
+  if (!definition) semanticError(`plans.${planKey} references unknown feature '${featureKey}'`);
+  const path = `plans.${planKey}.features.${featureKey}`;
+  switch (definition.type) {
+    case "boolean": {
+      const parsed = booleanFeature.safeParse(value);
+      if (!parsed.success) semanticError(`${path} must be boolean`);
+      return parsed.data;
     }
-  }
-  if (definition.type === "string" && !z.string().safeParse(featureValue).success) {
-    semanticError(`plans.${planKey}.features.${featureKey} must be string`);
-  }
-  if (
-    definition.type === "string" &&
-    definition.pattern != null &&
-    !new RegExp(definition.pattern).test(String(featureValue))
-  ) {
-    semanticError(`plans.${planKey}.features.${featureKey} does not match the feature pattern`);
+    case "integer": {
+      const parsed = integerFeature.safeParse(value);
+      if (!parsed.success) semanticError(`${path} must be integer`);
+      if (definition.minimum != null && parsed.data < definition.minimum)
+        semanticError(`${path} is below the feature minimum`);
+      if (definition.maximum != null && parsed.data > definition.maximum)
+        semanticError(`${path} exceeds the feature maximum`);
+      return parsed.data;
+    }
+    case "enum": {
+      const parsed = stringFeature.safeParse(value);
+      if (!parsed.success || !definition.values.includes(parsed.data))
+        semanticError(`${path} has an invalid enum value`);
+      return parsed.data;
+    }
+    case "string": {
+      const parsed = stringFeature.safeParse(value);
+      if (!parsed.success) semanticError(`${path} must be string`);
+      if (definition.pattern != null && !new RegExp(definition.pattern).test(parsed.data))
+        semanticError(`${path} does not match the feature pattern`);
+      return parsed.data;
+    }
   }
 }
 
@@ -100,6 +87,7 @@ export function parsePlans(
   const raw = asObject(value ?? {});
   validateIdentifiers(raw, "plans");
   const plans: PlanCatalog = {};
+  let bucketPriorities: Set<number> | undefined;
 
   for (const [planKey, input] of Object.entries(raw)) {
     const plan = asObject(input);
@@ -149,59 +137,45 @@ export function parsePlans(
       }
     }
 
+    const featuresRaw = asObject(plan.features ?? {});
+    validateIdentifiers(featuresRaw, `plans.${planKey}.features`);
     const features: PlanDefinition["features"] = Object.fromEntries(
-      Object.entries(asObject(plan.features ?? {})).map(([featureKey, featureValue]) => [
-        featureKey,
-        parseFeatureValue(featureValue, `plans.${planKey}.features.${featureKey}`),
+      Object.entries(featuresRaw).map(([key, value]) => [
+        key,
+        parseFeatureValue(planKey, key, value, entitlements),
       ]),
     );
-    validateIdentifiers(features, `plans.${planKey}.features`);
-    for (const [featureKey, featureValue] of Object.entries(features)) {
-      validateFeatureValue(planKey, featureKey, featureValue, entitlements);
-    }
 
     const quotasRaw = asObject(plan.quotas ?? {});
     validateIdentifiers(quotasRaw, `plans.${planKey}.quotas`);
     const quotas: Record<string, QuotaDefinition> = {};
     for (const [quotaKey, quotaInput] of Object.entries(quotasRaw)) {
       const quota = asObject(quotaInput);
+      const path = `plans.${planKey}.quotas.${quotaKey}`;
       const operation = asString(quota.operation);
       const measure = asString(quota.measure);
-      const emitAtPercent =
-        quota.emit_at_percent == null
-          ? [100]
-          : asArray(quota.emit_at_percent, `${planKey}.${quotaKey}.emit_at_percent`).map(
-              (threshold, index) =>
-                asInteger(
-                  threshold,
-                  `plans.${planKey}.quotas.${quotaKey}.emit_at_percent[${index}]`,
-                ),
-            );
+      const emitAtPercent = asArray(quota.emit_at_percent ?? [100], `${path}.emit_at_percent`).map(
+        (threshold, index) => asInteger(threshold, `${path}.emit_at_percent[${index}]`),
+      );
       if (
-        emitAtPercent.some((threshold) => threshold < 1 || threshold > 100) ||
-        emitAtPercent.some((threshold, index) => {
-          const previous = emitAtPercent[index - 1];
-          return index > 0 && previous !== undefined && threshold <= previous;
-        })
+        emitAtPercent.some(
+          (threshold, index) => threshold > 100 || threshold <= (emitAtPercent[index - 1] ?? 0),
+        )
       ) {
-        semanticError(
-          `plans.${planKey}.quotas.${quotaKey}.emit_at_percent must be unique, increasing, and between 1 and 100`,
-        );
+        semanticError(`${path}.emit_at_percent must be unique, increasing, and between 1 and 100`);
       }
       if (
         !pricing ||
         !Object.hasOwn(pricing.operations, operation) ||
         !Object.hasOwn(pricing.operations[operation]?.measures ?? {}, measure)
       ) {
-        semanticError(
-          `plans.${planKey}.quotas.${quotaKey} references an unknown operation measure`,
-        );
+        semanticError(`${path} references an unknown operation measure`);
       }
       quotas[quotaKey] = {
         operation,
         measure,
-        limit: storedCredit(quota.limit, `plans.${planKey}.quotas.${quotaKey}.limit`),
-        window: parseWindow(quota.window, `plans.${planKey}.quotas.${quotaKey}.window`),
+        limit: storedCredit(quota.limit, `${path}.limit`),
+        window: parseWindow(quota.window, `${path}.window`),
         enforcement: enforcementSchema.parse(quota.enforcement),
         emitAtPercent,
       };
@@ -216,26 +190,23 @@ export function parsePlans(
     if (admissionPolicy != null && !Object.hasOwn(admission.policies, admissionPolicy)) {
       semanticError(`plans.${planKey}.admission_policy references unknown policy`);
     }
-    const allowanceInput =
-      plan.credit_allowance == null ? undefined : asObject(plan.credit_allowance);
-    const creditAllowance =
-      allowanceInput == null
-        ? undefined
-        : {
-            amount: storedCredit(allowanceInput.amount, `plans.${planKey}.credit_allowance.amount`),
-            priority: asInteger(allowanceInput.priority),
-            window: parseWindow(allowanceInput.window, `plans.${planKey}.credit_allowance.window`),
-          };
-    if (creditAllowance != null && creditAllowance.priority < 0) {
-      semanticError(`plans.${planKey}.credit_allowance.priority must be non-negative`);
-    }
-    if (
-      creditAllowance != null &&
-      Object.values(credits.buckets).some((bucket) => bucket.priority === creditAllowance.priority)
-    ) {
-      semanticError(
-        `plans.${planKey}.credit_allowance.priority conflicts with credit bucket priority ${creditAllowance.priority}`,
-      );
+    let creditAllowance: PlanDefinition["creditAllowance"];
+    if (plan.credit_allowance != null) {
+      const allowance = asObject(plan.credit_allowance);
+      const path = `plans.${planKey}.credit_allowance`;
+      creditAllowance = {
+        amount: storedCredit(allowance.amount, `${path}.amount`),
+        priority: asInteger(allowance.priority),
+        window: parseWindow(allowance.window, `${path}.window`),
+      };
+      if (creditAllowance.priority < 0) semanticError(`${path}.priority must be non-negative`);
+      bucketPriorities ??= new Set(Object.values(credits.buckets).map((bucket) => bucket.priority));
+      if (bucketPriorities.has(creditAllowance.priority)) {
+        semanticError(
+          `${path}.priority conflicts with credit bucket priority ${creditAllowance.priority}`,
+        );
+      }
+      if (credits.defaultBucket == null) semanticError(`${path} requires credits.default_bucket`);
     }
 
     const parsedPlan: PlanDefinition = {
@@ -253,9 +224,6 @@ export function parsePlans(
     if (creditPolicy != null) parsedPlan.creditPolicy = creditPolicy;
     if (admissionPolicy != null) parsedPlan.admissionPolicy = admissionPolicy;
     plans[planKey] = parsedPlan;
-    if (plans[planKey].creditAllowance != null && credits.defaultBucket == null) {
-      semanticError(`plans.${planKey}.credit_allowance requires credits.default_bucket`);
-    }
   }
   return plans;
 }

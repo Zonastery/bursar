@@ -116,20 +116,17 @@ function parseTiers(value: JsonValue | undefined, path: string): GraduatedTier[]
   if (tiers.at(-1)?.upTo != null || tiers.slice(0, -1).some((tier) => tier.upTo == null)) {
     semanticError("graduated and volume tiers must end with exactly one open-ended tier");
   }
-  const finite = tiers.flatMap((tier) => (tier.upTo == null ? [] : [tier.upTo]));
-  if (
-    finite.some((bound, index) => {
-      const previous = finite[index - 1];
-      return index > 0 && previous !== undefined && bound.lte(previous);
-    })
-  ) {
-    semanticError("graduated and volume tier bounds must be strictly increasing");
+  let previous: GraduatedTier["upTo"];
+  for (const { upTo } of tiers) {
+    if (upTo != null && previous != null && upTo.lte(previous))
+      semanticError("graduated and volume tier bounds must be strictly increasing");
+    previous = upTo;
   }
   return tiers;
 }
 
-function parseCharge(value: JsonValue, path: string): Charge {
-  const raw = asObject(value);
+function parseCharge(value: JsonValue | undefined, path: string): Charge {
+  const raw = asObject(value, path);
   switch (raw.type) {
     case "flat":
       return {
@@ -172,36 +169,28 @@ function parseCharge(value: JsonValue, path: string): Charge {
   }
 }
 
-function chargeMeasures(value: Charge): Set<string> {
-  if ("measure" in value) return new Set([value.measure]);
-  if (value.type === "sum") {
-    return new Set(value.components.flatMap((component) => [...chargeMeasures(component)]));
-  }
-  return new Set();
-}
-
-function expressionCharges(value: Charge): Extract<Charge, { type: "expression" }>[] {
-  if (value.type === "expression") return [value];
-  if (value.type === "sum") return value.components.flatMap(expressionCharges);
-  return [];
-}
-
 function validateCharge(
-  parsed: Charge,
+  charge: Charge,
   definition: OperationDefinition,
   operationKey: string,
 ): void {
-  const unknownMeasures = [...chargeMeasures(parsed)].filter(
-    (name) => !Object.hasOwn(definition.measures, name),
-  );
-  if (unknownMeasures.length) {
+  const unknown = new Set<string>();
+  const formulas: string[] = [];
+  function visit(current: Charge): void {
+    if (current.type === "sum") current.components.forEach(visit);
+    else if (current.type === "expression") formulas.push(current.formula);
+    else if ("measure" in current && !Object.hasOwn(definition.measures, current.measure))
+      unknown.add(current.measure);
+  }
+  visit(charge);
+  if (unknown.size) {
     semanticError(
-      `pricing for operation '${operationKey}' references undeclared measures ${unknownMeasures.join(", ")}`,
+      `pricing for operation '${operationKey}' references undeclared measures ${[...unknown].join(", ")}`,
     );
   }
-  for (const expression of expressionCharges(parsed)) {
-    validateExpression(expression.formula, new Set(Object.keys(definition.measures)));
-  }
+  if (!formulas.length) return;
+  const measures = new Set(Object.keys(definition.measures));
+  for (const formula of formulas) validateExpression(formula, measures);
 }
 
 function validateRateCardInheritance(rateCards: Record<string, RateCard>): void {
@@ -240,21 +229,21 @@ export function parsePricing(value: JsonValue): PricingConfig {
     const dimensionsRaw = asObject(operation.dimensions ?? {});
     validateIdentifiers(measuresRaw, `pricing.operations.${operationKey}.measures`);
     validateIdentifiers(dimensionsRaw, `pricing.operations.${operationKey}.dimensions`);
-    const overlap = Object.keys(measuresRaw).filter((key) =>
-      Object.prototype.hasOwnProperty.call(dimensionsRaw, key),
-    );
-    if (overlap.length) {
+    if (Object.keys(measuresRaw).some((key) => Object.hasOwn(dimensionsRaw, key))) {
       semanticError(`operation '${operationKey}' reuses names as measures and dimensions`);
     }
     operations[operationKey] = {
       measures: Object.fromEntries(
-        Object.entries(measuresRaw).map(([key, definition]) => [
-          key,
-          {
-            unit: identifier(asString(asObject(definition).unit), `${operationKey}.${key}.unit`),
-            required: asBoolean(asObject(definition).required ?? true),
-          },
-        ]),
+        Object.entries(measuresRaw).map(([key, definition]) => {
+          const item = asObject(definition);
+          return [
+            key,
+            {
+              unit: identifier(asString(item.unit), `${operationKey}.${key}.unit`),
+              required: asBoolean(item.required ?? true),
+            },
+          ];
+        }),
       ),
       dimensions: Object.fromEntries(
         Object.entries(dimensionsRaw).map(([key, definition]) => {
@@ -283,9 +272,16 @@ export function parsePricing(value: JsonValue): PricingConfig {
       if (!definition) {
         semanticError(`rate card '${cardKey}' references unknown operation '${operationKey}'`);
       }
+      const operationPath = `pricing.rate_cards.${cardKey}.operations.${operationKey}`;
       const operationPriceRaw = asObject(operationInput);
+      const checkedCharge = (input: JsonValue | undefined, path: string): Charge => {
+        const charge = parseCharge(input, path);
+        validateCharge(charge, definition, operationKey);
+        return charge;
+      };
       const rules = asArray(operationPriceRaw.rules ?? [], "pricing.rules").map(
         (ruleInput, index) => {
+          const rulePath = `${operationPath}.rules[${index}]`;
           const ruleRaw = asObject(ruleInput);
           const whenRaw = asObject(ruleRaw.when);
           const unknownDimensions = Object.keys(whenRaw).filter(
@@ -293,54 +289,30 @@ export function parsePricing(value: JsonValue): PricingConfig {
           );
           if (unknownDimensions.length) {
             semanticError(
-              `pricing.rate_cards.${cardKey}.operations.${operationKey}.rules[${index}] matches undeclared dimensions ${unknownDimensions.join(", ")}`,
+              `${rulePath} matches undeclared dimensions ${unknownDimensions.join(", ")}`,
             );
           }
-          const parsedCharge = parseCharge(
-            asObject(
-              ruleRaw.charge,
-              `pricing.rate_cards.${cardKey}.operations.${operationKey}.rules[${index}].charge`,
-            ),
-            `pricing.rate_cards.${cardKey}.operations.${operationKey}.rules[${index}].charge`,
-          );
-          validateCharge(parsedCharge, definition, operationKey);
+          const parsedCharge = checkedCharge(ruleRaw.charge, `${rulePath}.charge`);
           return {
             when: Object.fromEntries(
-              Object.entries(whenRaw).map(([key, item]) => {
-                const dimension = definition.dimensions[key];
-                if (!dimension) {
-                  semanticError(
-                    `pricing.rate_cards.${cardKey}.operations.${operationKey}.rules[${index}] matches undeclared dimension '${key}'`,
-                  );
-                }
-                return [
-                  key,
-                  parseMatcher(
-                    item,
-                    dimension,
-                    `pricing.rate_cards.${cardKey}.operations.${operationKey}.rules[${index}].when.${key}`,
-                  ),
-                ];
-              }),
+              // All own keys were checked against the declared dimensions above.
+              Object.entries(whenRaw).map(([key, item]) => [
+                key,
+                parseMatcher(item, definition.dimensions[key]!, `${rulePath}.when.${key}`),
+              ]),
             ),
             charge: parsedCharge,
           };
         },
       );
       const unmatchedRaw = asObject(operationPriceRaw.unmatched);
-      const unmatched =
+      const unmatched: OperationPricing["unmatched"] =
         unmatchedRaw.action === "charge"
-          ? ({
+          ? {
               action: "charge",
-              charge: parseCharge(
-                asObject(unmatchedRaw.charge),
-                `pricing.rate_cards.${cardKey}.operations.${operationKey}.unmatched.charge`,
-              ),
-            } as const)
-          : ({ action: "reject" } as const);
-      if (unmatched.action === "charge") {
-        validateCharge(unmatched.charge, definition, operationKey);
-      }
+              charge: checkedCharge(unmatchedRaw.charge, `${operationPath}.unmatched.charge`),
+            }
+          : { action: "reject" };
       operationPrices[operationKey] = { rules, unmatched };
     }
     const rateCard: RateCard = { operations: operationPrices };
@@ -360,7 +332,7 @@ export function resolvesOperation(
   const card = Object.hasOwn(pricing.rateCards, cardKey) ? pricing.rateCards[cardKey] : undefined;
   if (!card) return false;
   return (
-    Object.prototype.hasOwnProperty.call(card.operations, operation) ||
+    Object.hasOwn(card.operations, operation) ||
     (card.extends != null && resolvesOperation(pricing, card.extends, operation))
   );
 }

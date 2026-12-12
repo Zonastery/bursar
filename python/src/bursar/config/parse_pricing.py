@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from bursar.config.parse_utils import _charge_measure_names, _expression_charges
 from bursar.config.types import (
+    Charge,
     ChargeUnmatched,
     DimensionDefinition,
     EqualMatcher,
+    ExpressionCharge,
+    FlatCharge,
     InMatcher,
     MatcherScalar,
     NotInMatcher,
@@ -17,6 +19,7 @@ from bursar.config.types import (
     PrefixMatcher,
     PricingConfig,
     RangeMatcher,
+    SumCharge,
     _parse_decimal_string,
     _validate_map_keys,
 )
@@ -37,7 +40,7 @@ def _validate_matcher(
             raise ValueError(f"{path} range matcher requires a number dimension")
         return
 
-    values = [matcher.value] if isinstance(matcher, EqualMatcher) else list(matcher.values)
+    values = [matcher.value] if isinstance(matcher, EqualMatcher) else matcher.values
     if dimension.type == "string":
         if any(not isinstance(value, str) for value in values):
             raise ValueError(f"{path} matcher values must be strings")
@@ -70,7 +73,7 @@ def _validate_price_rules(
     definition: OperationDefinition,
 ) -> None:
     for index, rule in enumerate(operation_price.rules):
-        unknown_dimensions = set(rule.when) - set(definition.dimensions)
+        unknown_dimensions = rule.when.keys() - definition.dimensions.keys()
         if unknown_dimensions:
             raise ValueError(
                 f"pricing.rate_cards.{card_key}.operations.{operation}.rules[{index}] "
@@ -84,23 +87,35 @@ def _validate_price_rules(
             )
 
 
+def _collect_charge_inputs(charge: Charge, measures: set[str], formulas: list[str]) -> None:
+    if isinstance(charge, SumCharge):
+        for component in charge.components:
+            _collect_charge_inputs(component, measures, formulas)
+    elif isinstance(charge, ExpressionCharge):
+        formulas.append(charge.formula)
+    elif not isinstance(charge, FlatCharge):
+        measures.add(charge.measure)
+
+
 def _validate_price_charges(
     operation: str,
     operation_price: OperationPricing,
     definition: OperationDefinition,
 ) -> None:
+    known = set(definition.measures)
     charges = [rule.charge for rule in operation_price.rules]
     if isinstance(operation_price.unmatched, ChargeUnmatched):
         charges.append(operation_price.unmatched.charge)
     for charge in charges:
-        unknown_measures = _charge_measure_names(charge) - set(definition.measures)
-        if unknown_measures:
-            raise ValueError(
-                f"pricing for operation '{operation}' references undeclared measures {sorted(unknown_measures)}"
-            )
-        for expression in _expression_charges(charge):
+        measures: set[str] = set()
+        formulas: list[str] = []
+        _collect_charge_inputs(charge, measures, formulas)
+        unknown = measures - known
+        if unknown:
+            raise ValueError(f"pricing for operation '{operation}' references undeclared measures {sorted(unknown)}")
+        for formula in formulas:
             try:
-                validate_expression(expression.formula, known_variables=set(definition.measures))
+                validate_expression(formula, known_variables=known)
             except ExpressionError as exc:
                 raise ValueError(f"invalid expression charge for operation '{operation}': {exc}") from exc
 

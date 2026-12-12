@@ -10,7 +10,7 @@ import {
   parseExpiry,
   semanticError,
   validateIdentifiers,
-  validateRegions,
+  parseRegions,
 } from "./parse-utils.js";
 import type { JsonValue } from "../shared/json.js";
 import type { CreditPolicy, CreditsConfig, GrantProgram } from "./types.js";
@@ -71,43 +71,28 @@ export function parseCredits(value: JsonValue): CreditsConfig {
 
   const grantPrograms: Record<string, GrantProgram> = {};
   for (const [key, input] of Object.entries(programsRaw)) {
+    const path = `credits.grant_programs.${key}`;
     const program = asObject(input);
-    const awards = asArray(program.awards, `credits.grant_programs.${key}.awards`).map(
-      (awardInput, index) => {
-        const award = asObject(awardInput);
-        const bucket = asString(award.bucket);
-        if (!Object.hasOwn(buckets, bucket)) {
-          semanticError(`grant program '${key}' references unknown bucket '${bucket}'`);
-        }
-        const parsedExpiry =
-          award.expiry == null
-            ? undefined
-            : parseExpiry(award.expiry, `credits.grant_programs.${key}`);
-        if (parsedExpiry?.type === "subscription_end") {
-          semanticError(`grant program '${key}' cannot use subscription_end expiry`);
-        }
-        const parsedAward: GrantProgram["awards"][number] = {
-          recipient: recipientSchema.parse(award.recipient ?? "subject"),
-          amount: storedCredit(
-            award.amount,
-            `credits.grant_programs.${key}.awards[${index}].amount`,
-            true,
-          ),
-          bucket,
-        };
-        if (parsedExpiry) parsedAward.expiry = parsedExpiry;
-        return parsedAward;
-      },
-    );
+    const awards = asArray(program.awards, `${path}.awards`).map((awardInput, index) => {
+      const award = asObject(awardInput);
+      const bucket = asString(award.bucket);
+      if (!Object.hasOwn(buckets, bucket)) {
+        semanticError(`grant program '${key}' references unknown bucket '${bucket}'`);
+      }
+      const parsedExpiry = award.expiry == null ? undefined : parseExpiry(award.expiry, path);
+      if (parsedExpiry?.type === "subscription_end") {
+        semanticError(`grant program '${key}' cannot use subscription_end expiry`);
+      }
+      const parsedAward: GrantProgram["awards"][number] = {
+        recipient: recipientSchema.parse(award.recipient ?? "subject"),
+        amount: storedCredit(award.amount, `${path}.awards[${index}].amount`, true),
+        bucket,
+      };
+      if (parsedExpiry) parsedAward.expiry = parsedExpiry;
+      return parsedAward;
+    });
     const eligibilityRaw = asObject(program.eligibility ?? {});
-    const eligibilityRegions =
-      eligibilityRaw.regions == null
-        ? []
-        : asStringArray(
-            eligibilityRaw.regions,
-            `credits.grant_programs.${key}.eligibility.regions`,
-          );
-    validateRegions(eligibilityRegions, `credits.grant_programs.${key}.eligibility.regions`);
+    const eligibilityRegions = parseRegions(eligibilityRaw.regions, `${path}.eligibility.regions`);
     if (
       program.trigger !== "referral_completed" &&
       awards.some((award) => award.recipient === "referrer")
@@ -118,13 +103,7 @@ export function parseCredits(value: JsonValue): CreditsConfig {
       trigger: grantTriggerSchema.parse(program.trigger),
       awards,
       eligibility: {
-        plans:
-          eligibilityRaw.plans == null
-            ? []
-            : asStringArray(
-                eligibilityRaw.plans,
-                `credits.grant_programs.${key}.eligibility.plans`,
-              ),
+        plans: asStringArray(eligibilityRaw.plans ?? [], `${path}.eligibility.plans`),
         regions: eligibilityRegions,
       },
       maxAwardsPerSubject: asInteger(program.max_awards_per_subject ?? 1),

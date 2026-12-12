@@ -9,12 +9,12 @@ from bursar.config.types import (
 )
 
 
-def _validate_credits(credits: CreditsConfig) -> CreditsConfig:
+def _validate_credits(credits: CreditsConfig) -> set[int]:
     _validate_map_keys(credits.buckets, "credits.buckets")
     _validate_map_keys(credits.policies, "credits.policies")
     _validate_map_keys(credits.grant_programs, "credits.grant_programs")
-    priorities = [bucket.priority for bucket in credits.buckets.values()]
-    if len(priorities) != len(set(priorities)):
+    priorities = {bucket.priority for bucket in credits.buckets.values()}
+    if len(priorities) != len(credits.buckets):
         raise ValueError("credits bucket priorities must be unique")
     if credits.default_bucket is not None and credits.default_bucket not in credits.buckets:
         raise ValueError("credits.default_bucket must reference a configured bucket")
@@ -31,4 +31,4 @@ def _validate_credits(credits: CreditsConfig) -> CreditsConfig:
                 )
             if isinstance(award.expiry, SubscriptionEndExpiry):
                 raise ValueError(f"credits.grant_programs.{program_key} cannot use subscription_end expiry")
-    return credits
+    return priorities
