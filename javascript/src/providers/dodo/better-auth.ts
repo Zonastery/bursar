@@ -37,7 +37,9 @@ export interface DodoBetterAuthWebhookOptions extends DodoWebhookBridgeOptions {
 }
 
 /** Build a Better Auth Dodo webhook plugin backed by Bursar ingestion. */
-export function dodoBetterAuthWebhooks(options: DodoBetterAuthWebhookOptions) {
+export function dodoBetterAuthWebhooks(
+  options: DodoBetterAuthWebhookOptions,
+): DodoBetterAuthWebhookPlugin {
   const { adapter, ...coreOptions } = options;
   const createPlugin: DodoBetterAuthWebhookAdapter =
     adapter ??

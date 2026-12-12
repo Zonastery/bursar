@@ -1262,7 +1262,7 @@ func stripePaymentBehavior(value string) (string, error) {
 }
 
 func stripeSubscriptionItem(subscription *stripego.Subscription, operation string) (*stripego.SubscriptionItem, error) {
-	if subscription == nil || subscription.Items == nil || len(subscription.Items.Data) != 1 || subscription.Items.Data[0] == nil {
+	if subscription == nil || subscription.Items == nil || subscription.Items.HasMore || len(subscription.Items.Data) != 1 || subscription.Items.Data[0] == nil {
 		return nil, stripeResponseError(operation, "subscription.items")
 	}
 	item := subscription.Items.Data[0]
