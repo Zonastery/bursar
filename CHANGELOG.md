@@ -6,7 +6,18 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 3.1.0](https://github.com/Zonastery/bursar/compare/v3.1.0...HEAD).
+See the [comparison with 3.1.1](https://github.com/Zonastery/bursar/compare/v3.1.1...HEAD).
+
+## [3.1.1] - 2026-12-12
+
+### Changed
+
+- Simplified credit transactions, billing row validation, pricing configuration,
+  and Stripe and Dodo event handling across the Python, TypeScript, and Go SDKs.
+
+### Fixed
+
+- Preserved distinct amounts due and paid when the TypeScript SDK writes invoices.
 
 ## [3.1.0] - 2026-12-12
 
@@ -266,7 +277,8 @@ See the [comparison with 3.1.0](https://github.com/Zonastery/bursar/compare/v3.1
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
-[Unreleased]: https://github.com/Zonastery/bursar/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v3.1.1...HEAD
+[3.1.1]: https://github.com/Zonastery/bursar/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/Zonastery/bursar/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Zonastery/bursar/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Zonastery/bursar/compare/v2.1.1...v2.2.0
