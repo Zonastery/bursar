@@ -335,15 +335,36 @@ func TestOutboxWorkerBackgroundRunDoesNotReplaceManualSnapshot(t *testing.T) {
 	}
 }
 
+func TestOutboxWorkerDeduplicatesTopicsPerHandler(t *testing.T) {
+	var calls atomic.Int32
+	handler := &outboxHandlerStub{topics: []string{"usage", "usage"}, handle: func(context.Context, OutboxEvent) error {
+		calls.Add(1)
+		return nil
+	}}
+	store := &outboxStoreStub{claim: func(context.Context, []string, int, int) ([]OutboxEvent, error) {
+		return []OutboxEvent{{Topic: "usage", AttemptCount: 1}}, nil
+	}}
+	worker, err := NewOutboxWorker(store, []OutboxHandler{handler}, OutboxWorkerOptions{BatchSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("handler ran %d times", calls.Load())
+	}
+}
+
 func TestOutboxWorkerCloseDrainsActiveRun(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var claimed atomic.Bool
+	var claims atomic.Int32
 	var completed atomic.Bool
 	var handlerCanceled atomic.Bool
 	store := &outboxStoreStub{
 		claim: func(context.Context, []string, int, int) ([]OutboxEvent, error) {
-			if claimed.Swap(true) {
+			if claims.Add(1) > 1 {
 				return nil, nil
 			}
 			return []OutboxEvent{{EventID: "drain", Topic: "drain", AttemptCount: 1}}, nil
@@ -365,7 +386,7 @@ func TestOutboxWorkerCloseDrainsActiveRun(t *testing.T) {
 				return ctx.Err()
 			}
 		},
-	}}, OutboxWorkerOptions{BatchSize: 1, Concurrency: 1, PollInterval: time.Hour})
+	}}, OutboxWorkerOptions{BatchSize: 2, Concurrency: 1, PollInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,6 +405,9 @@ func TestOutboxWorkerCloseDrainsActiveRun(t *testing.T) {
 	close(release)
 	if err := <-closeResult; err != nil {
 		t.Fatalf("Close() error = %v", err)
+	}
+	if got := claims.Load(); got != 1 {
+		t.Fatalf("worker continued claiming during shutdown: %d calls", got)
 	}
 	if !completed.Load() {
 		t.Fatal("active event was not completed")

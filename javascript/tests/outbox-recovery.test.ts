@@ -80,6 +80,25 @@ const handler = (handle: (outboxEvent: OutboxEvent) => Promise<void> | void) => 
 });
 
 describe("OutboxWorker correctness", () => {
+  it("deduplicates each handler's topics and validates the PostgreSQL claim limits", async () => {
+    const store = new FakeStore([event(1)]);
+    const handle = vi.fn();
+    const worker = new OutboxWorker(store, [
+      { ...handler(handle), topics: [event(1).topic, event(1).topic] },
+    ]);
+    await worker.runOnce();
+    expect(handle).toHaveBeenCalledTimes(1);
+    for (const topics of [
+      ["x".repeat(256)],
+      Array.from({ length: 65 }, (_, index) => String(index)),
+    ]) {
+      expect(() => new OutboxWorker(store, [{ ...handler(handle), topics }])).toThrow(/topics/);
+    }
+    await worker.start();
+    await worker.stop();
+    await expect(worker.start()).rejects.toThrow(/restarted/);
+  });
+
   it("requires claim renewal support at construction", () => {
     const store = new FakeStore([]);
     Object.defineProperty(store, "renew", { value: undefined });
@@ -150,7 +169,7 @@ describe("OutboxWorker correctness", () => {
   it("keeps the claim and heartbeat until all topic handlers settle, including concurrent stops", async () => {
     vi.useFakeTimers();
     try {
-      const store = new FakeStore([event(1)]);
+      const store = new FakeStore([event(1), event(2)]);
       const deferred = Promise.withResolvers<void>();
       const worker = new OutboxWorker(
         store,
@@ -160,7 +179,7 @@ describe("OutboxWorker correctness", () => {
           }),
           handler(() => deferred.promise),
         ],
-        { leaseSeconds: 1 },
+        { leaseSeconds: 1, concurrency: 1 },
       );
       const run = worker.runOnce();
       await vi.advanceTimersByTimeAsync(334);
@@ -179,6 +198,7 @@ describe("OutboxWorker correctness", () => {
       await Promise.all([firstStop, secondStop]);
       expect(stopped).toBe(2);
       await expect(run).resolves.toMatchObject({ failed: 1 });
+      expect(store.claimLimits).toEqual([1]);
       expect(store.failed).toHaveLength(1);
       expect(store.completed).toHaveLength(0);
     } finally {

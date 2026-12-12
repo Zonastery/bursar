@@ -195,6 +195,7 @@ reportMissingModuleSource = "warning"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: requires a real Postgres (real DSN or a testcontainers-managed one)",
     "concurrency: exercises thread/connection races; slower, may be timeout-sensitive",

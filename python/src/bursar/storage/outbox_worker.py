@@ -129,11 +129,12 @@ class OutboxWorker:
             if not handler.topics:
                 msg = "Outbox handlers must declare at least one topic"
                 raise ValueError(msg)
-            for topic in handler.topics:
-                if not topic.strip():
-                    msg = "Outbox topics must not be empty"
-                    raise ValueError(msg)
+            for topic in dict.fromkeys(name.strip() for name in handler.topics):
+                if not 1 <= len(topic) <= 255:
+                    raise ValueError("Outbox topics must contain between 1 and 255 characters")
                 self._handlers.setdefault(topic, []).append(handler)
+        if len(self._handlers) > 64:
+            raise ValueError("OutboxWorker supports at most 64 topics")
         self._topics = sorted(self._handlers)
         self._options = options or OutboxWorkerOptions()
         self._stop_event = threading.Event()
@@ -141,49 +142,41 @@ class OutboxWorker:
         self._active_future: Future[OutboxRunResult] | None = None
         self._active_thread_id: int | None = None
         self._thread: threading.Thread | None = None
-        self._started = False
-        self._stopped = False
 
     def start(self) -> None:
-        if self._started:
-            return
-        if self._stopped:
-            msg = "OutboxWorker cannot be restarted after stop"
-            raise RuntimeError(msg)
-        self._started = True
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name="bursar-outbox-worker",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._run_lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("OutboxWorker cannot be restarted after stop")
+            if self._thread is not None:
+                return
+            thread = threading.Thread(target=self._run_loop, name="bursar-outbox-worker", daemon=True)
+            thread.start()
+            self._thread = thread
 
     def stop(self) -> None:
-        self._stopped = True
-        self._stop_event.set()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join()
-        self._thread = None
         with self._run_lock:
+            self._stop_event.set()
+            thread = self._thread
             active_future = self._active_future
             active_thread_id = self._active_thread_id
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
         if active_future is not None and active_thread_id != threading.get_ident():
             active_future.result()
 
     def run_once(self) -> OutboxRunResult:
-        if self._stopped:
-            msg = "OutboxWorker has been stopped"
-            raise RuntimeError(msg)
         with self._run_lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("OutboxWorker has been stopped")
             future = self._active_future
             owns_run = future is None
             if future is None:
                 future = Future()
                 self._active_future = future
-            if not owns_run:
-                return future.result()
-            self._active_thread_id = threading.get_ident()
+                self._active_thread_id = threading.get_ident()
 
+        if not owns_run:
+            return future.result()
         try:
             result = self._dispatch_once()
         except BaseException as error:
@@ -205,32 +198,31 @@ class OutboxWorker:
         claim_lost_count = 0
         remaining_budget = self._options.batch_size
 
-        while remaining_budget > 0:
-            available_slots = min(self._options.concurrency, remaining_budget)
-            events = self._store.claim(
-                self._topics,
-                available_slots,
-                self._options.lease_seconds,
-            )
-            if not events:
-                break
-            if len(events) > available_slots:
-                msg = f"Outbox store returned {len(events)} events for {available_slots} available slots"
-                raise RuntimeError(msg)
+        with ThreadPoolExecutor(max_workers=self._options.concurrency) as executor:
+            while remaining_budget > 0 and not self._stop_event.is_set():
+                available_slots = min(self._options.concurrency, remaining_budget)
+                events = self._store.claim(
+                    self._topics,
+                    available_slots,
+                    self._options.lease_seconds,
+                )
+                if not events:
+                    break
+                if len(events) > available_slots:
+                    msg = f"Outbox store returned {len(events)} events for {available_slots} available slots"
+                    raise RuntimeError(msg)
 
-            claimed_count += len(events)
-            remaining_budget -= len(events)
-            with ThreadPoolExecutor(max_workers=len(events)) as executor:
-                outcomes = list(executor.map(self._dispatch_event, events))
-            for outcome in outcomes:
-                if outcome == "delivered":
-                    delivered_count += 1
-                else:
-                    failed_count += 1
-                    if outcome == "claim_lost":
-                        claim_lost_count += 1
-            if len(events) < available_slots:
-                break
+                claimed_count += len(events)
+                remaining_budget -= len(events)
+                for outcome in executor.map(self._dispatch_event, events):
+                    if outcome == "delivered":
+                        delivered_count += 1
+                    else:
+                        failed_count += 1
+                        if outcome == "claim_lost":
+                            claim_lost_count += 1
+                if len(events) < available_slots:
+                    break
 
         return OutboxRunResult(
             claimed=claimed_count,
@@ -315,7 +307,8 @@ class OutboxWorker:
         started_at: float,
     ) -> OutboxEventOutcomeStatus:
         summary = persisted_diagnostic_summary(error, "outbox_delivery_failed")
-        exponential_delay = self._options.retry_delay_seconds * 2 ** max(event.attempt_count - 1, 0)
+        exponent = min(max(event.attempt_count - 1, 0), self._options.max_retry_delay_seconds.bit_length())
+        exponential_delay = self._options.retry_delay_seconds << exponent
         retry_delay = min(exponential_delay, self._options.max_retry_delay_seconds)
         try:
             if not self._store.fail(
