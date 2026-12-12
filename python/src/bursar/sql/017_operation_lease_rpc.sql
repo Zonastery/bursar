@@ -56,8 +56,8 @@ DECLARE
     v_global_max_concurrent integer;
     v_active_count bigint;
     v_operation_count bigint;
-    v_expires_at timestamptz;
     v_at timestamptz;
+    v_expires_at timestamptz;
     v_negative_estimate boolean := p_estimate < 0;
 BEGIN
     status := 'active';
@@ -107,18 +107,9 @@ BEGIN
         ));
     END IF;
     v_account := bursar.account_for_subject(p_subject_id);
-
     v_at := clock_timestamp();
-    BEGIN
-        v_expires_at := v_at + p_ttl;
-    EXCEPTION
-        WHEN datetime_field_overflow THEN
-            error_code := 'invalid_request';
-            RETURN NEXT;
-            RETURN;
-    END;
-
-    IF NOT pg_catalog.isfinite(v_expires_at) OR v_expires_at <= v_at THEN
+    v_expires_at := bursar.lease_deadline(v_at, p_ttl);
+    IF v_expires_at IS NULL THEN
         error_code := 'invalid_request';
         RETURN NEXT;
         RETURN;
@@ -315,6 +306,7 @@ BEGIN
         minimum_balance,
         max_concurrent,
         created_at,
+        updated_at,
         expires_at,
         idempotency_key,
         request_digest
@@ -333,6 +325,7 @@ BEGIN
         v_allowance_window_id,
         p_minimum_balance,
         v_max_concurrent,
+        v_at,
         v_at,
         v_expires_at,
         p_idempotency_key,

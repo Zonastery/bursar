@@ -56,9 +56,11 @@ COMMENT ON TABLE bursar.credit_usage_charges IS
 'Common idempotent usage journal for permanent billable receipts and retention-bound record-only workflow telemetry.';
 COMMENT ON COLUMN bursar.credit_usage_charges.billing_disposition IS
 'Whether the usage event affected billing or was retained only for cost attribution.';
+COMMENT ON COLUMN bursar.credit_usage_charges.zero_charge_balance IS
+'Balance at posting for a billable charge without a debit. Other debits use the ledger balance.';
 COMMENT ON TABLE bursar.usage_charge_payloads IS
-'Retention-bounded usage details, pricing snapshot, dimensions, and application metadata, partitioned by event time.';
-COMMENT ON TABLE bursar.usage_daily_rollups IS 'Bounded exact daily usage aggregates for PostgreSQL-only analytics.';
+'Retention-bounded usage details, dimensions and metadata. Pricing comes from the immutable charge.';
+COMMENT ON TABLE bursar.usage_daily_rollups IS 'Sharded daily spend and charge counts by account and model in UTC.';
 -- ---------------------------------------------------------------------------
 -- 2. Shared validation and schema helpers
 -- ---------------------------------------------------------------------------
@@ -134,6 +136,8 @@ COMMENT ON TABLE bursar.billing_auto_recharge_attempts IS 'Claimable auto-rechar
 COMMENT ON TABLE bursar.catalog_auto_recharge_policies IS
 'Auto-recharge policy projections from catalog configuration.';
 COMMENT ON TABLE bursar.billing_checkout_intents IS 'Idempotent checkout intents and provider references.';
+COMMENT ON COLUMN bursar.billing_checkout_intents.account_id IS
+'Host subject UUID sent to providers as bursar_account_id. References subjects.id.';
 COMMENT ON TABLE bursar.billing_invoices IS 'Provider invoice records associated with billing state.';
 COMMENT ON TABLE bursar.billing_disputes IS 'Provider dispute records and linked payment context.';
 COMMENT ON TABLE bursar.billing_preferences IS 'Subject-level billing notification and payment preferences.';

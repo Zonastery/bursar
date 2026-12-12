@@ -36,7 +36,7 @@ erDiagram
         text plan_key FK
         boolean catalog_revision_pinned
         text source_type
-        uuid source_id
+        uuid source_id FK
         timestamp_with_time_zone starts_at
         timestamp_with_time_zone ends_at PK
         timestamp_with_time_zone replaced_at
@@ -51,7 +51,7 @@ erDiagram
         text plan_key FK
         boolean catalog_revision_pinned
         text source_type
-        uuid source_id
+        uuid source_id FK
         timestamp_with_time_zone starts_at
         timestamp_with_time_zone ends_at
         timestamp_with_time_zone created_at
@@ -255,7 +255,6 @@ erDiagram
         uuid tenant_id PK,FK
         uuid refund_id PK,FK
         uuid grant_id FK
-        bigint amount_minor
         bursar_credit_numeric credit_amount
         uuid ledger_entry_id FK
     }
@@ -347,8 +346,8 @@ erDiagram
         uuid tenant_id PK,FK
         uuid catalog_revision_id PK,FK
         text policy_key PK
-        integer max_in_flight
         jsonb definition
+        integer max_in_flight
     }
     catalog_auto_recharge_policies {
         uuid tenant_id PK,FK
@@ -397,7 +396,7 @@ erDiagram
         jsonb default_value
     }
     catalog_grant_awards {
-        uuid tenant_id FK
+        uuid tenant_id PK,FK
         uuid id PK
         uuid catalog_revision_id FK
         uuid grant_program_id FK
@@ -408,7 +407,7 @@ erDiagram
         jsonb expiry_policy
     }
     catalog_grant_programs {
-        uuid tenant_id FK
+        uuid tenant_id PK,FK
         uuid id PK
         uuid catalog_revision_id FK
         text program_key
@@ -419,7 +418,7 @@ erDiagram
         text idempotency_scope
     }
     catalog_offers {
-        uuid tenant_id FK
+        uuid tenant_id PK,FK
         uuid id PK
         uuid catalog_revision_id FK
         text offer_key
@@ -567,10 +566,7 @@ erDiagram
         bursar_lease_status status
         text idempotency_key
         bytea request_digest
-        bursar_credit_numeric settled_amount
-        text settlement_idempotency_key
         bytea settlement_request_digest
-        uuid ledger_entry_id FK
         uuid usage_charge_id FK
         timestamp_with_time_zone created_at
         timestamp_with_time_zone updated_at
@@ -705,7 +701,7 @@ erDiagram
         uuid plan_id FK
         text rate_card_key
         uuid ledger_entry_id FK
-        bursar_credit_numeric balance_without_debit
+        bursar_credit_numeric zero_charge_balance
         uuid correction_of_charge_id
         text idempotency_key
         bytea request_digest
@@ -724,7 +720,6 @@ erDiagram
         integer attempt_count
         timestamp_with_time_zone available_at
         uuid claim_token
-        timestamp_with_time_zone claim_expires_at
         text last_error
         timestamp_with_time_zone delivered_at
         timestamp_with_time_zone created_at
@@ -761,7 +756,6 @@ erDiagram
         uuid to_plan_id FK
         text change_kind
         boolean pin_overridden
-        text strategy
         timestamp_with_time_zone effective_at
         text state
         text reason
@@ -772,6 +766,7 @@ erDiagram
     quota_events {
         uuid tenant_id FK
         uuid id PK
+        uuid account_id FK
         uuid quota_window_id FK
         uuid usage_charge_id FK
         text event_type
@@ -872,19 +867,15 @@ erDiagram
         text region
         jsonb dimensions
         jsonb metadata
-        jsonb pricing_snapshot
         timestamp_with_time_zone created_at
     }
     usage_daily_rollups {
         uuid tenant_id FK
         date usage_day PK
         uuid account_id PK,FK
-        text operation PK
         text model_key PK
-        text region_key PK
         smallint rollup_shard PK
         bursar_credit_total charged
-        bursar_credit_total allowance_covered
         bigint charge_count
     }
     usage_rollup_contributions {
@@ -894,8 +885,10 @@ erDiagram
     }
     catalog_plans ||--o{ account_plan_assignment_history : "tenant_id, plan_id, catalog_revision_id, plan_key to tenant_id, id, catalog_revision_id, plan_key"
     credit_accounts ||--o{ account_plan_assignment_history : "tenant_id, account_id to tenant_id, id"
+    billing_subscriptions |o--o{ account_plan_assignment_history : "tenant_id, source_id to tenant_id, id"
     credit_accounts ||--o| account_plan_assignments : "tenant_id, account_id to tenant_id, id"
     catalog_plans ||--o{ account_plan_assignments : "tenant_id, plan_id, catalog_revision_id, plan_key to tenant_id, id, catalog_revision_id, plan_key"
+    billing_subscriptions |o--o{ account_plan_assignments : "tenant_id, source_id to tenant_id, id"
     credit_accounts ||--o{ allowance_windows : "tenant_id, account_id to tenant_id, id"
     catalog_plans ||--o{ allowance_windows : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     catalog_topups ||--o{ billing_auto_recharge_attempts : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
@@ -913,9 +906,8 @@ erDiagram
     billing_subscriptions |o--o{ billing_credit_grants : "tenant_id, subject_id, subscription_id to tenant_id, subject_id, id"
     catalog_topups |o--o{ billing_credit_grants : "tenant_id, topup_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     subjects ||--o{ billing_customers : "tenant_id, subject_id to tenant_id, id"
-    subjects ||--o{ billing_disputes : "tenant_id, subject_id to tenant_id, id"
     billing_payments ||--o{ billing_disputes : "tenant_id, subject_id, payment_id, provider, provider_environment to tenant_id, subject_id, id, provider, provider_environment"
-    billing_events ||--o| billing_event_payloads : "tenant_id, event_id, received_at to tenant_id, id, payload_received_at"
+    billing_events ||--o| billing_event_payloads : "received_at, event_id, tenant_id to payload_received_at, id, tenant_id"
     tenants ||--o{ billing_events : "tenant_id to id"
     catalog_topups |o--o{ billing_events : "tenant_id, resolved_topup_id to tenant_id, id"
     subjects |o--o{ billing_events : "tenant_id, subject_id to tenant_id, id"
@@ -970,8 +962,7 @@ erDiagram
     allowance_windows |o--o{ credit_leases : "tenant_id, allowance_window_id to tenant_id, id"
     catalog_revisions ||--o{ credit_leases : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_plans |o--o{ credit_leases : "tenant_id, catalog_revision_id, plan_id to tenant_id, catalog_revision_id, id"
-    credit_ledger_entries |o--o{ credit_leases : "tenant_id, ledger_entry_id to tenant_id, id"
-    credit_usage_charges |o--o| credit_leases : "tenant_id, usage_charge_id to tenant_id, id"
+    credit_usage_charges |o--o| credit_leases : "tenant_id, usage_charge_id, account_id to tenant_id, id, account_id"
     credit_accounts ||--o{ credit_ledger_entries : "tenant_id, account_id to tenant_id, id"
     catalog_revisions |o--o{ credit_ledger_entries : "tenant_id, catalog_revision_id to tenant_id, id"
     credit_ledger_entries |o--o{ credit_ledger_entries : "tenant_id, reference_entry_id to tenant_id, id"
@@ -1011,18 +1002,18 @@ erDiagram
     credit_accounts ||--o{ plan_assignment_changes : "tenant_id, account_id to tenant_id, id"
     catalog_plans ||--o{ plan_assignment_changes : "tenant_id, from_plan_id to tenant_id, id"
     catalog_plans ||--o{ plan_assignment_changes : "tenant_id, to_plan_id to tenant_id, id"
-    quota_windows ||--o{ quota_events : "tenant_id, quota_window_id to tenant_id, id"
-    credit_usage_charges |o--o{ quota_events : "tenant_id, usage_charge_id to tenant_id, id"
+    quota_windows ||--o{ quota_events : "tenant_id, account_id, quota_window_id to tenant_id, account_id, id"
+    credit_usage_charges |o--o{ quota_events : "tenant_id, usage_charge_id, account_id to tenant_id, id, account_id"
     credit_accounts ||--o{ quota_usage_events : "tenant_id, account_id to tenant_id, id"
     catalog_plan_quotas ||--o{ quota_usage_events : "tenant_id, catalog_quota_id to tenant_id, id"
     quota_usage_events |o--o{ quota_usage_events : "tenant_id, correction_of_event_id to tenant_id, id"
     catalog_plans ||--o{ quota_usage_events : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
-    credit_usage_charges |o--o{ quota_usage_events : "tenant_id, usage_charge_id to tenant_id, id"
+    credit_usage_charges |o--o{ quota_usage_events : "tenant_id, usage_charge_id, account_id to tenant_id, id, account_id"
     credit_accounts ||--o{ quota_windows : "tenant_id, account_id to tenant_id, id"
     catalog_plans ||--o{ quota_windows : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     tenants ||--o{ subjects : "tenant_id to id"
     credit_usage_charges ||--o| usage_backend_cutover_items : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
     credit_usage_charges ||--o| usage_charge_payloads : "event_at, charge_id, tenant_id to event_at, id, tenant_id"
     credit_accounts ||--o{ usage_daily_rollups : "tenant_id, account_id to tenant_id, id"
-    credit_usage_charges ||--o| usage_rollup_contributions : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
+    credit_usage_charges ||--o| usage_rollup_contributions : "event_at, tenant_id, charge_id to event_at, tenant_id, id"
 ```

@@ -148,7 +148,8 @@ SET search_path TO ''
 SET plan_cache_mode TO 'force_custom_plan'
 AS $$
 DECLARE
-    v_token uuid := gen_random_uuid();
+    -- Sample once for an indexable queue cutoff, even in a long transaction.
+    v_now timestamptz := clock_timestamp();
 BEGIN
     -- Global workers can drain events even after tenant deactivation.
     IF p_scope_tenant IS NOT NULL THEN
@@ -188,25 +189,22 @@ BEGIN
               SELECT 1 FROM bursar.tenants WHERE id = p_scope_tenant AND status = 'active'
           ))
           AND outbox.status IN ('pending', 'processing')
-          AND CASE outbox.status
-              WHEN 'pending' THEN outbox.available_at
-              WHEN 'processing' THEN outbox.claim_expires_at
-          END <= now()
-          AND (p_topics IS NULL OR outbox.topic = ANY(p_topics))
-        ORDER BY
-            CASE outbox.status
-                WHEN 'pending' THEN outbox.available_at
-                WHEN 'processing' THEN outbox.claim_expires_at
-            END,
-            outbox.created_at,
-            outbox.id
+          AND outbox.available_at <= v_now
+          -- With one topic, equality lets the index provide the queue order
+          -- and stop at the batch limit without sorting the entire backlog.
+          AND CASE
+              WHEN p_topics IS NULL THEN true
+              WHEN cardinality(p_topics) = 1 THEN outbox.topic = p_topics[array_lower(p_topics, 1)]
+              ELSE outbox.topic = ANY(p_topics)
+          END
+        ORDER BY outbox.available_at, outbox.created_at, outbox.id
         FOR UPDATE SKIP LOCKED
         LIMIT p_limit
     )
     UPDATE bursar.event_outbox AS outbox
     SET status = 'processing',
-        claim_token = v_token,
-        claim_expires_at = now() + make_interval(secs => p_lease_seconds),
+        claim_token = gen_random_uuid(),
+        available_at = clock_timestamp() + make_interval(secs => p_lease_seconds),
         attempt_count = outbox.attempt_count + 1,
         last_error = NULL
     FROM claimed
@@ -268,15 +266,15 @@ BEGIN
     END IF;
 
     UPDATE bursar.event_outbox
-    SET claim_expires_at = GREATEST(
-            claim_expires_at,
-            now() + make_interval(secs => p_lease_seconds)
+    SET available_at = GREATEST(
+            available_at,
+            clock_timestamp() + make_interval(secs => p_lease_seconds)
         )
     WHERE tenant_id = p_tenant_id
       AND id = p_event_id
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now();
+      AND available_at > clock_timestamp();
 
     RETURN FOUND;
 END
@@ -306,13 +304,12 @@ BEGIN
     UPDATE bursar.event_outbox
     SET status = 'delivered',
         claim_token = NULL,
-        claim_expires_at = NULL,
-        delivered_at = now()
+        delivered_at = clock_timestamp()
     WHERE id = p_event_id
       AND (p_scope_tenant IS NULL OR tenant_id = p_scope_tenant)
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now();
+      AND available_at > clock_timestamp();
 
     RETURN FOUND;
 END
@@ -373,14 +370,13 @@ BEGIN
             ELSE 'pending'
         END,
         claim_token = NULL,
-        claim_expires_at = NULL,
-        available_at = now() + make_interval(secs => p_retry_delay_seconds),
+        available_at = clock_timestamp() + make_interval(secs => p_retry_delay_seconds),
         last_error = p_error
     WHERE id = p_event_id
       AND (p_scope_tenant IS NULL OR tenant_id = p_scope_tenant)
       AND status = 'processing'
       AND claim_token = p_claim_token
-      AND claim_expires_at > now();
+      AND available_at > clock_timestamp();
 
     RETURN FOUND;
 END
@@ -440,9 +436,8 @@ BEGIN
     UPDATE bursar.event_outbox
     SET status = 'pending',
         attempt_count = 0,
-        available_at = now(),
+        available_at = clock_timestamp(),
         claim_token = NULL,
-        claim_expires_at = NULL,
         last_error = NULL,
         delivered_at = NULL
     WHERE tenant_id = p_tenant_id
@@ -572,7 +567,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path TO '' AS $$
             ELSE bursar.digest_numeric_text((charge).allowance_covered) END,
         'billing_disposition', (charge).billing_disposition,
         'catalog_revision_id', (charge).catalog_revision_id, 'plan_id', (charge).plan_id,
-        'rate_card_key', (charge).rate_card_key, 'pricing_snapshot', (payload).pricing_snapshot,
+        'rate_card_key', (charge).rate_card_key,
+        'pricing_snapshot', CASE WHEN (payload).charge_id IS NOT NULL THEN bursar.usage_pricing_snapshot(charge) END,
         'ledger_entry_id', (charge).ledger_entry_id, 'correction_of_charge_id', (charge).correction_of_charge_id,
         'idempotency_key', (charge).idempotency_key,
         'request_digest', encode((charge).request_digest, 'hex'),
@@ -659,14 +655,12 @@ BEGIN
             decode(p_item->>'request_digest', 'hex'), (p_item->>'created_at')::timestamptz
         );
     END IF;
-    PERFORM set_config('bursar.usage_backend', 'postgres', true);
     INSERT INTO bursar.usage_charge_payloads (
         tenant_id, charge_id, event_at, measures, feature, model, region,
-        dimensions, metadata, pricing_snapshot
+        dimensions, metadata
     ) VALUES (
         p_tenant, v_id, v_event, p_item->'measures', p_item->>'feature',
-        p_item->>'model', p_item->>'region', p_item->'dimensions', p_item->'metadata',
-        p_item->'pricing_snapshot'
+        p_item->>'model', p_item->>'region', p_item->'dimensions', p_item->'metadata'
     ) ON CONFLICT (event_at, charge_id) DO NOTHING;
     SELECT bursar.usage_charge_export_json(charge, account.subject_id, payload, false)
     INTO v_result
@@ -1276,8 +1270,7 @@ BEGIN
 
     PERFORM set_config('bursar.mutation_context', 'internal', true);
 
-    -- Only the partial boundary month needs row deletion. Fully expired
-    -- monthly partitions above were removed in constant catalog work.
+    -- Whole months are retired separately by partition maintenance.
     WITH candidates AS MATERIALIZED (
         SELECT payload.event_at, payload.charge_id
         FROM bursar.usage_charge_payloads AS payload
@@ -1344,8 +1337,8 @@ BEGIN
     WHERE event.id = candidates.id;
     GET DIAGNOSTICS v_quota_notifications = ROW_COUNT;
 
-    -- Corrections are selected before originals. An original still referenced
-    -- by a correction becomes eligible on a later bounded pass.
+    -- Skip originals with corrections until the next pass. Ordering strictly
+    -- by the expiry index avoids sorting the entire backlog for each batch.
     WITH candidates AS MATERIALIZED (
         SELECT event.tenant_id, event.id
         FROM bursar.quota_usage_events AS event
@@ -1362,10 +1355,7 @@ BEGIN
                     AND correction.correction_of_event_id = event.id
               )
           )
-        ORDER BY
-            (event.correction_of_event_id IS NULL),
-            event.event_at,
-            event.id
+        ORDER BY event.event_at, event.id
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
     )
@@ -1402,9 +1392,7 @@ BEGIN
         SELECT
             rollup.usage_day,
             rollup.account_id,
-            rollup.operation,
             rollup.model_key,
-            rollup.region_key,
             rollup.rollup_shard
         FROM bursar.usage_daily_rollups AS rollup
         WHERE rollup.usage_day
@@ -1418,9 +1406,7 @@ BEGIN
         ORDER BY
             rollup.usage_day,
             rollup.account_id,
-            rollup.operation,
             rollup.model_key,
-            rollup.region_key,
             rollup.rollup_shard
         LIMIT v_settings.maintenance_batch_size
         FOR UPDATE SKIP LOCKED
@@ -1429,9 +1415,7 @@ BEGIN
     USING candidates
     WHERE rollup.usage_day = candidates.usage_day
       AND rollup.account_id = candidates.account_id
-      AND rollup.operation = candidates.operation
       AND rollup.model_key = candidates.model_key
-      AND rollup.region_key = candidates.region_key
       AND rollup.rollup_shard = candidates.rollup_shard;
     GET DIAGNOSTICS v_rollups = ROW_COUNT;
 

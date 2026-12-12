@@ -302,7 +302,6 @@ CREATE TABLE bursar.catalog_admission_policies (
     catalog_revision_id uuid NOT NULL,
     policy_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(policy_key, 255)),
-    max_in_flight integer CHECK (max_in_flight IS null OR max_in_flight > 0),
     definition jsonb NOT NULL
     CHECK (
         bursar.is_bounded_json_object(definition, 262144)
@@ -311,7 +310,8 @@ CREATE TABLE bursar.catalog_admission_policies (
             'AdmissionPolicy'
         )
     ),
-    CHECK (max_in_flight IS NOT DISTINCT FROM (definition ->> 'max_in_flight')::integer),
+    max_in_flight integer GENERATED ALWAYS AS ((definition ->> 'max_in_flight')::integer) STORED
+    CHECK (max_in_flight > 0),
     PRIMARY KEY (tenant_id, catalog_revision_id, policy_key),
     FOREIGN KEY (tenant_id, catalog_revision_id)
     REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
@@ -388,28 +388,14 @@ CREATE TABLE bursar.catalog_plans (
     CHECK (default_rollout IN (
         'immediate', 'next_renewal', 'new_assignments_only'
     )),
-    credit_allowance_amount bursar.credit_numeric
-    CHECK (
-        credit_allowance_amount IS null
-        OR (
-            credit_allowance_amount >= 0
-        )
-    ),
-    credit_allowance_priority integer
-    CHECK (
-        credit_allowance_priority IS null
-        OR credit_allowance_priority >= 0
-    ),
+    credit_allowance_amount bursar.credit_numeric CHECK (credit_allowance_amount >= 0),
+    credit_allowance_priority integer CHECK (credit_allowance_priority >= 0),
     credit_allowance_bucket text,
     credit_allowance_reset_unit text
     CHECK (credit_allowance_reset_unit IN (
         'second', 'minute', 'hour', 'day', 'week', 'month', 'year'
     )),
-    credit_allowance_reset_count integer
-    CHECK (
-        credit_allowance_reset_count IS null
-        OR credit_allowance_reset_count > 0
-    ),
+    credit_allowance_reset_count integer CHECK (credit_allowance_reset_count > 0),
     credit_allowance_reset_anchor text
     CHECK (
         credit_allowance_reset_anchor
@@ -428,25 +414,11 @@ CREATE TABLE bursar.catalog_plans (
     CHECK ((definition ->> 'rank')::numeric >= 0),
     UNIQUE (tenant_id, catalog_revision_id, plan_key),
     CHECK (
-        (
-            credit_allowance_amount IS null
-            AND credit_allowance_priority IS null
-            AND credit_allowance_bucket IS null
-            AND credit_allowance_reset_unit IS null
-            AND credit_allowance_reset_count IS null
-            AND credit_allowance_reset_anchor IS null
-            AND credit_allowance_reset_timezone IS null
-        )
-        OR
-        (
-            credit_allowance_amount IS NOT null
-            AND credit_allowance_priority IS NOT null
-            AND credit_allowance_bucket IS NOT null
-            AND credit_allowance_reset_unit IS NOT null
-            AND credit_allowance_reset_count IS NOT null
-            AND credit_allowance_reset_anchor IS NOT null
-            AND credit_allowance_reset_timezone IS NOT null
-        )
+        num_nonnulls(
+            credit_allowance_amount, credit_allowance_priority, credit_allowance_bucket,
+            credit_allowance_reset_unit, credit_allowance_reset_count,
+            credit_allowance_reset_anchor, credit_allowance_reset_timezone
+        ) IN (0, 7)
     ),
     UNIQUE (tenant_id, id, catalog_revision_id),
     UNIQUE (tenant_id, id, catalog_revision_id, plan_key),
@@ -494,6 +466,8 @@ CREATE TABLE bursar.catalog_plan_quotas (
     window_policy jsonb NOT NULL
     CHECK (
         bursar.is_bounded_json_object(window_policy, 32768)
+        AND coalesce(window_policy ->> 'count', window_policy #>> '{interval,count}', '1')::integer > 0
+        AND bursar.is_valid_timezone(coalesce(window_policy ->> 'timezone', 'UTC'))
         AND bursar.matches_catalog_fragment(
             window_policy,
             bursar.catalog_document_shape_schema()
@@ -521,7 +495,7 @@ CREATE TABLE bursar.catalog_plan_quotas (
 -- idempotency scope so repeated business events cannot multiply grants.
 CREATE TABLE bursar.catalog_grant_programs (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    id uuid DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     program_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(program_key, 255)),
@@ -558,6 +532,7 @@ CREATE TABLE bursar.catalog_grant_programs (
     CHECK (idempotency_scope IN ('subject', 'event')),
     CONSTRAINT catalog_grant_programs_signup_policy_check
     CHECK (trigger_type <> 'account_created' OR (idempotency_scope = 'subject' AND max_awards_per_subject = 1)),
+    PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, catalog_revision_id, program_key),
     UNIQUE (tenant_id, id, catalog_revision_id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
@@ -568,7 +543,7 @@ CREATE TABLE bursar.catalog_grant_programs (
 -- is excluded because these grants need a standalone lifetime anchor.
 CREATE TABLE bursar.catalog_grant_awards (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    id uuid DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     grant_program_id uuid NOT NULL,
     award_index integer NOT NULL CHECK (award_index >= 0),
@@ -588,6 +563,7 @@ CREATE TABLE bursar.catalog_grant_awards (
             )
         )
     ),
+    PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, grant_program_id, catalog_revision_id, award_index),
     CHECK (
         expiry_policy IS null
@@ -604,7 +580,7 @@ CREATE TABLE bursar.catalog_grant_awards (
 -- cycle grant, pinned to the plan and bucket in the same catalog revision.
 CREATE TABLE bursar.catalog_offers (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    id uuid DEFAULT bursar.uuid_v7(),
     catalog_revision_id uuid NOT NULL,
     offer_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(offer_key, 255)),
@@ -646,13 +622,7 @@ CREATE TABLE bursar.catalog_offers (
             )
         )
     ),
-    cycle_grant_amount bursar.credit_numeric
-    CHECK (
-        cycle_grant_amount IS null
-        OR (
-            cycle_grant_amount > 0
-        )
-    ),
+    cycle_grant_amount bursar.credit_numeric CHECK (cycle_grant_amount > 0),
     cycle_grant_bucket_key text,
     cycle_grant_renewal text
     CHECK (cycle_grant_renewal IN ('replace_previous', 'accumulate')),
@@ -676,21 +646,13 @@ CREATE TABLE bursar.catalog_offers (
             'SubscriptionOffer'
         )
     ),
+    PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, catalog_revision_id, offer_key),
     CHECK (
-        (
-            cycle_grant_amount IS null
-            AND cycle_grant_bucket_key IS null
-            AND cycle_grant_renewal IS null
-            AND cycle_grant_expiry_policy IS null
-        )
-        OR
-        (
-            cycle_grant_amount IS NOT null
-            AND cycle_grant_bucket_key IS NOT null
-            AND cycle_grant_renewal IS NOT null
-            AND cycle_grant_expiry_policy IS NOT null
-        )
+        num_nonnulls(
+            cycle_grant_amount, cycle_grant_bucket_key,
+            cycle_grant_renewal, cycle_grant_expiry_policy
+        ) IN (0, 4)
     ),
     UNIQUE (tenant_id, id, catalog_revision_id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
@@ -737,11 +699,10 @@ CREATE TABLE bursar.catalog_topups (
     bucket_key text NOT NULL,
     min_quantity integer NOT NULL DEFAULT 1 CHECK (min_quantity > 0),
     max_quantity integer NOT NULL DEFAULT 1 CHECK (max_quantity >= min_quantity),
-    default_quantity integer NOT NULL DEFAULT 1
-    CHECK (
-        default_quantity >= min_quantity
-        AND default_quantity <= max_quantity
-    ),
+    default_quantity integer NOT NULL DEFAULT 1 CHECK (default_quantity BETWEEN min_quantity AND max_quantity),
+    -- Every selectable quantity must be payable and fulfillable in one posting.
+    CHECK (bursar.is_nonnegative_safe_integer(amount_minor * max_quantity)),
+    CHECK (bursar.is_credit_numeric(credits_per_unit * max_quantity)),
     expiry_policy jsonb CHECK (
         expiry_policy IS null
         OR (

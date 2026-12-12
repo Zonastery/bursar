@@ -22,23 +22,21 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_charge bursar.credit_usage_charges;
+    v_charge record;
 BEGIN
-    SELECT *
+    SELECT charge.account_id, charge.charged
     INTO v_charge
     FROM bursar.credit_usage_charges AS charge
     WHERE charge.tenant_id = NEW.tenant_id
       AND charge.id = NEW.charge_id
-      AND charge.event_at = NEW.event_at;
+      AND charge.event_at = NEW.event_at
+      AND charge.billing_disposition = 'billable';
 
-    IF NOT FOUND OR v_charge.billing_disposition = 'record_only' THEN
+    IF NOT FOUND THEN
         RETURN NEW;
     END IF;
 
-    IF COALESCE(NULLIF(current_setting('bursar.usage_backend', true), ''), 'postgres') <> 'postgres' THEN
-        RETURN NEW;
-    END IF;
-
+    -- Only PostgreSQL-backed writes and cutover imports insert payload rows.
     INSERT INTO bursar.usage_rollup_contributions (tenant_id, charge_id, event_at)
     VALUES (NEW.tenant_id, NEW.charge_id, NEW.event_at)
     ON CONFLICT DO NOTHING;
@@ -47,18 +45,15 @@ BEGIN
     END IF;
 
     INSERT INTO bursar.usage_daily_rollups (
-        tenant_id, usage_day, account_id, operation, model_key, region_key,
-        rollup_shard, charged, allowance_covered, charge_count
+        tenant_id, usage_day, account_id, model_key, rollup_shard, charged, charge_count
     )
     VALUES (
         NEW.tenant_id, (NEW.event_at AT TIME ZONE 'UTC')::date,
-        v_charge.account_id, v_charge.operation, COALESCE(NEW.model, ''),
-        COALESCE(NEW.region, ''), (get_byte(uuid_send(NEW.charge_id), 15) & 31)::smallint,
-        v_charge.charged, v_charge.allowance_covered, 1
+        v_charge.account_id, COALESCE(NEW.model, ''),
+        (get_byte(uuid_send(NEW.charge_id), 15) & 31)::smallint, v_charge.charged, 1
     )
-    ON CONFLICT (usage_day, account_id, operation, model_key, region_key, rollup_shard)
+    ON CONFLICT ON CONSTRAINT usage_daily_rollups_pkey
     DO UPDATE SET charged = bursar.usage_daily_rollups.charged + EXCLUDED.charged,
-        allowance_covered = bursar.usage_daily_rollups.allowance_covered + EXCLUDED.allowance_covered,
         charge_count = bursar.usage_daily_rollups.charge_count + 1;
 
     RETURN NEW;
@@ -207,7 +202,7 @@ BEGIN
     SET armed = true
     WHERE tenant_id = NEW.tenant_id
       AND subject_id = NEW.subject_id
-      AND enabled AND NOT armed
+      AND NOT armed
       AND state = 'active'
       AND NEW.balance >= rearm_above;
 
@@ -321,7 +316,7 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
-    NEW.updated_at := now();
+    NEW.updated_at := clock_timestamp();
     RETURN NEW;
 END
 $$;
@@ -744,20 +739,6 @@ BEGIN
            NEW.operation_key,
            NEW.measure_key
        )
-       OR NOT EXISTS (
-           SELECT 1
-           FROM bursar.credit_accounts AS account
-           WHERE account.tenant_id = NEW.tenant_id AND account.id = NEW.account_id
-       )
-       OR (
-           NEW.usage_charge_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1
-               FROM bursar.credit_usage_charges AS charge
-               WHERE charge.tenant_id = NEW.tenant_id AND charge.id = NEW.usage_charge_id
-                 AND charge.account_id = NEW.account_id
-           )
-       )
     THEN
         RAISE EXCEPTION 'invalid quota usage event'
             USING ERRCODE = '23514';
@@ -773,6 +754,7 @@ BEGIN
         IF NOT FOUND
            OR v_original.correction_of_event_id IS NOT NULL
            OR v_original.account_id <> NEW.account_id
+           OR v_original.usage_charge_id IS DISTINCT FROM NEW.usage_charge_id
            OR v_original.catalog_quota_id <> NEW.catalog_quota_id
            OR v_original.event_at <> NEW.event_at
         THEN
@@ -876,6 +858,12 @@ BEGIN
     END IF;
 
     IF TG_OP = 'DELETE' THEN
+        -- Unassignment revokes only changes scheduled from this exact plan.
+        -- Reassigning it later must not resurrect the old entitlement.
+        UPDATE bursar.plan_assignment_changes
+        SET state = 'canceled', error_message = NULL
+        WHERE tenant_id = OLD.tenant_id AND account_id = OLD.account_id
+          AND from_plan_id = OLD.plan_id AND state = 'scheduled';
         RETURN OLD;
     END IF;
 
@@ -1220,157 +1208,94 @@ $$;
 
 -- 6. Refund bounds
 
--- Serialize payment/refund grants, prevent money or clawbacks exceeding their
--- source, and derive proportional credit clawback at the canonical six decimals.
+-- Check only the winning row of an upsert. A stale observation of a failed
+-- refund must not reserve the same funds as a subsequent successful refund.
 CREATE FUNCTION bursar.check_refund_bounds()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_payment uuid;
-    v_grant_payment uuid;
     v_original bigint;
-    v_refund_amount bigint;
-    -- sum(bigint) returns numeric. Keep the accumulator widened so adversarial
-    -- row counts reach the intended business-bound exception, not bigint 22003.
-    v_refunded numeric;
-    v_payment_provider text;
-    v_payment_environment text;
-    v_payment_currency text;
-    v_grant_credits numeric;
-    v_clawed_back numeric;
-    v_allocated_minor numeric;
+    v_reserved numeric;
 BEGIN
-    IF TG_TABLE_NAME = 'billing_refunds' THEN
-        SELECT
-            amount_minor::numeric + tax_minor::numeric,
-            provider,
-            provider_environment,
-            currency
-        INTO
-            v_original,
-            v_payment_provider,
-            v_payment_environment,
-            v_payment_currency
-        FROM bursar.billing_payments
-        WHERE tenant_id = NEW.tenant_id AND id = NEW.payment_id
-        FOR UPDATE;
-
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'refund payment missing'
-                USING ERRCODE = '23503';
-        END IF;
-
-        IF NEW.provider <> v_payment_provider
-           OR NEW.provider_environment <> v_payment_environment
-           OR NEW.currency <> v_payment_currency
-        THEN
-            RAISE EXCEPTION 'refund payment mismatch'
-                USING ERRCODE = '23514';
-        END IF;
-
-        SELECT COALESCE(sum(amount_minor), 0)
-        INTO v_refunded
-        FROM bursar.billing_refunds
-        WHERE tenant_id = NEW.tenant_id AND payment_id = NEW.payment_id
-          AND status NOT IN ('failed', 'canceled')
-          AND (
-              (
-                  TG_OP = 'UPDATE'
-                  AND id <> NEW.id
-              )
-              OR (
-                  -- BEFORE INSERT runs before ON CONFLICT. Exclude the
-                  -- provider identity that the atomic upsert will reconcile,
-                  -- while still counting every independent refund.
-                  TG_OP = 'INSERT'
-                  AND ROW(
-                      provider,
-                      provider_environment,
-                      provider_refund_id
-                  ) IS DISTINCT FROM ROW(
-                      NEW.provider,
-                      NEW.provider_environment,
-                      NEW.provider_refund_id
-                  )
-              )
-          );
-
-        IF NEW.status NOT IN ('failed', 'canceled')
-           AND v_refunded + NEW.amount_minor > v_original THEN
-            RAISE EXCEPTION 'refund exceeds payment'
-                USING ERRCODE = '23514';
-        END IF;
-    ELSE
-        IF TG_OP = 'UPDATE' THEN
-            IF ROW(NEW.refund_id, NEW.grant_id, NEW.amount_minor, NEW.credit_amount)
-               IS DISTINCT FROM ROW(OLD.refund_id, OLD.grant_id, OLD.amount_minor, OLD.credit_amount)
-            THEN
-                RAISE EXCEPTION 'refund allocation is immutable' USING ERRCODE = '23514';
-            END IF;
-            RETURN NEW;
-        END IF;
-        SELECT payment_id, amount_minor
-        INTO v_payment, v_refund_amount
-        FROM bursar.billing_refunds
-        WHERE tenant_id = NEW.tenant_id AND id = NEW.refund_id
-        FOR UPDATE;
-
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'refund missing' USING ERRCODE = '23503';
-        END IF;
-
-        SELECT payment_id, configured_credits * quantity
-        INTO v_grant_payment, v_grant_credits
-        FROM bursar.billing_credit_grants
-        WHERE tenant_id = NEW.tenant_id AND id = NEW.grant_id;
-
-        IF NOT FOUND OR v_grant_payment IS DISTINCT FROM v_payment THEN
-            RAISE EXCEPTION 'refund grant payment mismatch'
-                USING ERRCODE = '23514';
-        END IF;
-
-        -- One immutable grant per payment. Serialize cumulative rounding
-        -- on the same payment lock as the refund bounds check above.
-        SELECT amount_minor::numeric + tax_minor::numeric
-        INTO v_original
-        FROM bursar.billing_payments
-        WHERE tenant_id = NEW.tenant_id AND id = v_payment
-        FOR UPDATE;
-
-        IF v_original <= 0 THEN
-            RAISE EXCEPTION 'refund credit rate unavailable'
-                USING ERRCODE = '23514';
-        END IF;
-
-        IF NEW.amount_minor > v_refund_amount THEN
-            RAISE EXCEPTION 'refund grant exceeds refund'
-                USING ERRCODE = '23514';
-        END IF;
-
-        SELECT COALESCE(sum(amount_minor), 0), COALESCE(sum(credit_amount), 0)
-        INTO v_allocated_minor, v_clawed_back
-        FROM bursar.billing_refund_grants
-        WHERE tenant_id = NEW.tenant_id AND grant_id = NEW.grant_id
-          AND refund_id <> NEW.refund_id;
-
-        NEW.credit_amount := round(
-            (v_allocated_minor + NEW.amount_minor) * v_grant_credits / v_original,
-            6
-        ) - v_clawed_back;
-
-        IF NEW.credit_amount < 0 THEN
-            RAISE EXCEPTION 'refund credit amount is negative'
-                USING ERRCODE = '23514';
-        END IF;
-
-        IF v_clawed_back + NEW.credit_amount > v_grant_credits THEN
-            RAISE EXCEPTION 'refund grant exceeds original grant'
-                USING ERRCODE = '23514';
-        END IF;
+    -- Serialize refunds for this payment without upgrading the FK key-share lock.
+    SELECT amount_minor + tax_minor INTO v_original
+    FROM bursar.billing_payments
+    WHERE tenant_id = NEW.tenant_id AND id = NEW.payment_id
+      AND provider = NEW.provider AND provider_environment = NEW.provider_environment
+      AND currency = NEW.currency
+    FOR NO KEY UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'refund payment mismatch' USING ERRCODE = '23514';
     END IF;
 
+    IF NEW.status IN ('pending', 'succeeded') THEN
+        SELECT sum(amount_minor) INTO v_reserved
+        FROM bursar.billing_refunds
+        WHERE tenant_id = NEW.tenant_id AND payment_id = NEW.payment_id
+          AND status IN ('pending', 'succeeded');
+
+        IF v_reserved > v_original THEN
+            RAISE EXCEPTION 'refund exceeds payment' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- Allocate each successful refund once. Round the cumulative share, then
+-- subtract previous allocations so splitting a refund cannot change its total.
+CREATE FUNCTION bursar.allocate_refund_credits()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_original bigint;
+    v_refund_amount bigint;
+    v_grant_credits numeric;
+    v_allocated_minor numeric;
+    v_clawed_back numeric;
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF ROW(NEW.tenant_id, NEW.refund_id, NEW.grant_id, NEW.credit_amount)
+           IS DISTINCT FROM ROW(OLD.tenant_id, OLD.refund_id, OLD.grant_id, OLD.credit_amount)
+           OR (OLD.ledger_entry_id IS NOT NULL AND NEW.ledger_entry_id IS DISTINCT FROM OLD.ledger_entry_id)
+        THEN
+            RAISE EXCEPTION 'refund allocation is immutable' USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    SELECT payment.amount_minor + payment.tax_minor, refund.amount_minor,
+           credit_grant.configured_credits * credit_grant.quantity
+    INTO v_original, v_refund_amount, v_grant_credits
+    FROM bursar.billing_refunds AS refund
+    JOIN bursar.billing_payments AS payment
+      ON payment.tenant_id = refund.tenant_id AND payment.id = refund.payment_id
+    JOIN bursar.billing_credit_grants AS credit_grant
+      ON credit_grant.tenant_id = refund.tenant_id AND credit_grant.payment_id = refund.payment_id
+    WHERE refund.tenant_id = NEW.tenant_id AND refund.id = NEW.refund_id
+      AND refund.status = 'succeeded' AND credit_grant.id = NEW.grant_id
+    FOR NO KEY UPDATE OF payment;
+    IF NOT FOUND OR v_original <= 0 THEN
+        RAISE EXCEPTION 'refund requires a matching settled grant' USING ERRCODE = '23514';
+    END IF;
+
+    SELECT COALESCE(sum(refund.amount_minor), 0), COALESCE(sum(allocation.credit_amount), 0)
+    INTO v_allocated_minor, v_clawed_back
+    FROM bursar.billing_refund_grants AS allocation
+    JOIN bursar.billing_refunds AS refund
+      ON refund.tenant_id = allocation.tenant_id AND refund.id = allocation.refund_id
+    WHERE allocation.tenant_id = NEW.tenant_id AND allocation.grant_id = NEW.grant_id;
+
+    NEW.credit_amount := round(
+        (v_allocated_minor + v_refund_amount) * v_grant_credits / v_original, 6
+    ) - v_clawed_back;
+    IF v_clawed_back + NEW.credit_amount > v_grant_credits THEN
+        RAISE EXCEPTION 'refund grant exceeds original grant' USING ERRCODE = '23514';
+    END IF;
     RETURN NEW;
 END
 $$;

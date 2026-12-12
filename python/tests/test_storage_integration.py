@@ -137,7 +137,7 @@ class ExpiringClaimUsageSink(RecordingUsageSink):
                 cursor.execute(
                     """
                     UPDATE bursar.event_outbox
-                    SET claim_expires_at = now() - interval '1 second'
+                    SET available_at = now() - interval '1 second'
                     WHERE id = %s::bigint AND status = 'processing'
                     """,
                     (events[0][1],),

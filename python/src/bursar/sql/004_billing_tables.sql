@@ -119,11 +119,9 @@ CREATE TABLE bursar.billing_subscriptions (
         provider_environment,
         provider_subscription_id
     ),
-    CHECK (
-        current_period_end IS NULL
-        OR current_period_start IS NULL
-        OR current_period_end > current_period_start
-    ),
+    CHECK (current_period_end > current_period_start),
+    CHECK (status_changed_at <= provider_updated_at),
+    CHECK (entitlement_provider_updated_at <= provider_updated_at),
     CHECK (
         ended_at IS NULL
         OR status IN ('incomplete_expired', 'canceled', 'expired')
@@ -150,6 +148,14 @@ CREATE TABLE bursar.billing_subscriptions (
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id)
 );
+
+-- Subscription-backed assignments retain their source after reassignment.
+-- Both relations are defined before the billing tables in migration 003.
+ALTER TABLE bursar.account_plan_assignments
+ADD FOREIGN KEY (tenant_id, source_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
+
+ALTER TABLE bursar.account_plan_assignment_history
+ADD FOREIGN KEY (tenant_id, source_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
 
 -- 2. Payments and webhook ingestion
 
@@ -194,6 +200,7 @@ CREATE TABLE bursar.billing_payments (
         provider_payment_id
     ),
     CHECK (topup_id IS NULL OR purpose = 'credit_topup'),
+    CHECK (status_changed_at <= provider_updated_at),
     PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, subject_id, id),
     UNIQUE (tenant_id, id, subject_id, provider, provider_environment),
@@ -257,33 +264,13 @@ CREATE TABLE bursar.billing_events (
     completed_at timestamptz CHECK (pg_catalog.isfinite(completed_at)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
-    CHECK (
-        (
-            status = 'processing'
-            AND claim_token IS NOT NULL
-            AND claim_expires_at IS NOT NULL
-        )
-        OR
-        (
-            status <> 'processing'
-            AND claim_token IS NULL
-            AND claim_expires_at IS NULL
-        )
-    ),
-    CHECK (
-        (status IN ('completed', 'ignored') AND completed_at IS NOT NULL)
-        OR
-        (status NOT IN ('completed', 'ignored') AND completed_at IS NULL)
-    ),
-    CHECK (
-        (
-            payload_archived_at IS NULL
-            AND payload_object_key IS NULL
-            AND payload_object_version IS NULL
-        )
-        OR
-        (payload_archived_at IS NOT NULL AND payload_object_key IS NOT NULL)
-    ),
+    CHECK ((status = 'processing') = (claim_token IS NOT NULL)),
+    CHECK ((status = 'processing') = (claim_expires_at IS NOT NULL)),
+    CHECK ((status IN ('completed', 'ignored')) = (completed_at IS NOT NULL)),
+    CHECK ((payload_archived_at IS NULL) = (payload_object_key IS NULL)),
+    CHECK (payload_object_version IS NULL OR payload_archived_at IS NOT NULL),
+    CHECK (dodo_precise_identity IS NULL OR provider = 'dodo'),
+    CHECK (dodo_identity_version IS NULL OR dodo_precise_identity IS NOT NULL),
     UNIQUE (tenant_id, id),
     UNIQUE (tenant_id, id, payload_received_at),
     FOREIGN KEY (tenant_id, resolved_topup_id)
@@ -309,8 +296,9 @@ CREATE TABLE bursar.billing_event_payloads (
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     PRIMARY KEY (received_at, event_id),
-    FOREIGN KEY (tenant_id, event_id, received_at)
-    REFERENCES bursar.billing_events (tenant_id, id, payload_received_at) ON DELETE CASCADE
+    -- The primary key already locates at most one payload for this FK.
+    FOREIGN KEY (received_at, event_id, tenant_id)
+    REFERENCES bursar.billing_events (payload_received_at, id, tenant_id) ON DELETE CASCADE
 ) PARTITION BY RANGE (received_at);
 
 -- Preserve duplicate-subscription conflicts as operator-visible evidence rather
@@ -468,18 +456,17 @@ CREATE TABLE bursar.billing_refund_grants (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     refund_id uuid NOT NULL,
     grant_id uuid NOT NULL,
-    amount_minor bigint NOT NULL
-    CHECK (bursar.is_positive_safe_integer(amount_minor)),
     credit_amount bursar.credit_numeric NOT NULL
     CHECK (credit_amount >= 0),
     ledger_entry_id uuid,
+    CHECK (credit_amount > 0 OR ledger_entry_id IS NULL),
     PRIMARY KEY (tenant_id, refund_id),
     FOREIGN KEY (tenant_id, grant_id)
     REFERENCES bursar.billing_credit_grants (tenant_id, id),
     FOREIGN KEY (tenant_id, ledger_entry_id)
     REFERENCES bursar.credit_ledger_entries (tenant_id, id),
     FOREIGN KEY (tenant_id, refund_id)
-    REFERENCES bursar.billing_refunds (tenant_id, id) ON DELETE CASCADE
+    REFERENCES bursar.billing_refunds (tenant_id, id)
 );
 
 -- 4. Subscription changes
@@ -541,7 +528,7 @@ CREATE TABLE bursar.billing_subscription_changes (
 CREATE TABLE bursar.billing_auto_recharge_profiles (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     subject_id uuid NOT NULL,
-    enabled boolean NOT NULL DEFAULT FALSE,
+    enabled boolean GENERATED ALWAYS AS (state <> 'disabled') STORED NOT NULL,
     armed boolean NOT NULL DEFAULT TRUE,
     state text NOT NULL DEFAULT 'disabled'
     CHECK (state IN ('active', 'paused', 'disabled')),
@@ -567,7 +554,6 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     CHECK (pg_catalog.isfinite(updated_at)),
     PRIMARY KEY (tenant_id, subject_id, provider_environment),
     CHECK (NOT enabled OR (provider IS NOT NULL AND topup_id IS NOT NULL)),
-    CHECK (enabled = (state <> 'disabled')),
     CHECK (enabled OR armed),
     CHECK (rearm_above > threshold OR NOT enabled),
     CHECK ((topup_id IS NULL) = (catalog_revision_id IS NULL)),
@@ -600,11 +586,8 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
     CHECK (pg_catalog.isfinite(window_start)),
     window_end timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(window_end)),
-    quoted_amount_minor bigint CHECK (
-        quoted_amount_minor IS NULL
-        OR bursar.is_nonnegative_safe_integer(quoted_amount_minor)
-    ),
-    currency text,
+    quoted_amount_minor bigint NOT NULL CHECK (bursar.is_nonnegative_safe_integer(quoted_amount_minor)),
+    currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
     provider_attempt_id text CHECK (
         provider_attempt_id IS NULL
         OR bursar.is_nonempty_bounded_text(provider_attempt_id, 255)
@@ -630,8 +613,6 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
         idempotency_key
     ),
     CHECK (window_end > window_start),
-    CHECK ((quoted_amount_minor IS NULL) = (currency IS NULL)),
-    CHECK (currency IS NULL OR currency ~ '^[A-Z]{3}$'),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
     FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
@@ -793,11 +774,7 @@ CREATE TABLE bursar.billing_invoices (
         provider_environment,
         provider_invoice_id
     ),
-    CHECK (
-        period_end IS NULL
-        OR period_start IS NULL
-        OR period_end > period_start
-    ),
+    CHECK (period_end > period_start),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
     FOREIGN KEY (tenant_id, subscription_id, subject_id, provider, provider_environment)
@@ -839,9 +816,7 @@ CREATE TABLE bursar.billing_disputes (
         provider_dispute_id
     ),
     FOREIGN KEY (tenant_id, subject_id, payment_id, provider, provider_environment)
-    REFERENCES bursar.billing_payments (tenant_id, subject_id, id, provider, provider_environment),
-    FOREIGN KEY (tenant_id, subject_id)
-    REFERENCES bursar.subjects (tenant_id, id)
+    REFERENCES bursar.billing_payments (tenant_id, subject_id, id, provider, provider_environment)
 );
 
 -- Keep one tenant-subject notification and protection preference row; billing

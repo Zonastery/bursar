@@ -112,6 +112,7 @@ bursar.matches_catalog_definitions(jsonb, text[]),
 bursar.policy_duration_seconds(jsonb),
 bursar.current_tenant_id(),
 bursar.usage_charge_export_json(bursar.credit_usage_charges, uuid, bursar.usage_charge_payloads, boolean),
+bursar.usage_pricing_snapshot(bursar.credit_usage_charges),
 bursar.digest_numeric_text(numeric),
 bursar.is_bounded_json_object(jsonb, integer),
 bursar.is_bounded_text(text, integer),
@@ -152,7 +153,7 @@ GRANT SELECT (account_id, bucket_key, granted, consumed, expires_at)
 ON bursar.credit_lots TO bursar_client;
 GRANT SELECT (
     id, account_id, operation, catalog_revision_id, plan_id, reserved_amount, reserved_allowance,
-    expires_at, status, idempotency_key, settled_amount, ledger_entry_id, usage_charge_id, allowance_window_id
+    expires_at, status, idempotency_key, usage_charge_id, allowance_window_id
 ) ON bursar.credit_leases TO bursar_client;
 GRANT SELECT (
     id, account_id, amount, kind, operation, reference_entry_id, idempotency_key, metadata, created_at
@@ -190,8 +191,9 @@ GRANT SELECT (
     id, account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key,
     window_start, window_end, consumed, reserved
 ) ON bursar.quota_windows TO bursar_client;
-GRANT SELECT (id, quota_window_id, event_type, threshold_percent, idempotency_key, usage_charge_id, created_at)
-ON bursar.quota_events TO bursar_client;
+GRANT SELECT (
+    id, account_id, quota_window_id, event_type, threshold_percent, idempotency_key, usage_charge_id, created_at
+) ON bursar.quota_events TO bursar_client;
 GRANT SELECT (account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key, event_at, amount)
 ON bursar.quota_usage_events TO bursar_client;
 GRANT SELECT (lease_id, catalog_quota_id, quota_window_id, amount, released_at, created_at)
@@ -315,20 +317,19 @@ GRANT UPDATE (cursor_account_id, migrated_count, status) ON bursar.credit_plan_m
 GRANT UPDATE (
     catalog_revision_id, catalog_revision_pinned, ends_at, plan_id, plan_key, source_id, source_type, starts_at
 ) ON bursar.account_plan_assignments TO bursar_runtime;
+-- Queue entries store one effective time for both manual and renewal changes.
 GRANT UPDATE (
-    applied_at, effective_at, error_message, from_plan_id, pin_overridden, reason, state, strategy, to_plan_id
+    applied_at, effective_at, error_message, from_plan_id, pin_overridden, reason, state, to_plan_id
 ) ON bursar.plan_assignment_changes TO bursar_runtime;
 GRANT UPDATE (allowance, catalog_revision_id, consumed, plan_id, reserved)
 ON bursar.allowance_windows TO bursar_runtime;
 GRANT UPDATE (
     catalog_revision_id, consumed, enforcement, measure_key, operation_key, plan_id, quota_limit, reserved
 ) ON bursar.quota_windows TO bursar_runtime;
-GRANT UPDATE (
-    expires_at, ledger_entry_id, settled_amount, settlement_idempotency_key,
-    settlement_request_digest, status, usage_charge_id
-) ON bursar.credit_leases TO bursar_runtime;
+GRANT UPDATE (expires_at, settlement_request_digest, status, usage_charge_id)
+ON bursar.credit_leases TO bursar_runtime;
 GRANT UPDATE (released_at) ON bursar.credit_lease_quota_reservations TO bursar_runtime;
-GRANT UPDATE (allowance_covered, charge_count, charged) ON bursar.usage_daily_rollups TO bursar_runtime;
+GRANT UPDATE (charge_count, charged) ON bursar.usage_daily_rollups TO bursar_runtime;
 
 -- PostgreSQL requires UPDATE on one column for SELECT ... FOR UPDATE/SHARE.
 -- The internal mutation guard still rejects direct edits to these facts.
@@ -362,8 +363,8 @@ TO bursar_runtime;
 GRANT UPDATE (ledger_entry_id) ON bursar.billing_refund_grants TO bursar_runtime;
 GRANT UPDATE (error_message, provider_operation_id, state) ON bursar.billing_subscription_changes TO bursar_runtime;
 GRANT UPDATE (
-    armed, catalog_revision_id, consecutive_failures, enabled, last_attempt_at, max_consecutive_failures,
-    provider, provider_environment, quantity, rearm_above, state, threshold, topup_id
+    armed, catalog_revision_id, consecutive_failures, last_attempt_at, max_consecutive_failures,
+    provider, quantity, rearm_above, state, threshold, topup_id
 ) ON bursar.billing_auto_recharge_profiles TO bursar_runtime;
 GRANT UPDATE (failure_code, failure_message, metadata, provider_attempt_id, state)
 ON bursar.billing_auto_recharge_attempts TO bursar_runtime;

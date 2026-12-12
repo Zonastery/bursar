@@ -10,9 +10,10 @@ Bursar records monetary state in one tenant-isolated PostgreSQL schema. This pag
 
 ## Accounts
 
-A personal account belongs to one subject, typically a user. A team has its
-own shared account. PostgreSQL locks the account before updating its stored
-balance. Readers can use the balance without replaying the ledger.
+Each tenant can have at most one `credit_accounts` row per subject and
+account kind. A team has its own subject. Each account carries a locked
+balance and a `version` so posting a charge can update the balance without
+replaying the ledger.
 
 ## The append-only ledger
 
@@ -32,12 +33,13 @@ post debits for the affected remaining value.
 
 ## Leases
 
-`credit_leases` are the atomic admission gate for long-running work:
-`reserve` captures a worst-case hold, a policy snapshot, and the
-`minimum_balance` at reservation; `settle` charges the actual cost and
-finalizes; `release` returns the hold. Entitlement, quota, and
-`max_in_flight` checks all happen in the same transaction as the reserve, so
-nothing drifts between "can I afford this?" and "you are billed".
+For long-running work, `reserve` checks entitlement, quota and
+`max_in_flight` in the same transaction that creates a `credit_leases` row.
+The lease records a worst-case hold, a policy snapshot and the minimum
+balance. Use `settle` to charge the actual cost or `release` to return the hold.
+
+Settlement links the lease to a usage receipt for the same tenant and
+account. That receipt supplies the final cost and any ledger entry on retry.
 
 ## Plans as state
 
@@ -48,28 +50,29 @@ allowance offsets qualifying charges without increasing the account balance.
 
 ## Usage charges
 
-Each metered charge writes a compact `credit_usage_charges` receipt. For
-billable usage, `charged + allowance_covered = requested`. A positive debit
-links to the ledger entry. Free or fully covered usage has no debit, so the
-receipt saves the balance in `balance_without_debit`. Replaying the charge
-returns the original balance even after subsequent spending or grants.
+Each `credit_usage_charges` receipt records the operation, amounts, billing
+disposition and applicable catalog revision, plan and rate card. For billable
+usage the database enforces `charged + allowance_covered = requested`. A
+zero-debit billable receipt stores the balance at posting time because there
+is no ledger entry to replay. Record-only usage preserves the requested
+amount and consumes no credits, allowance or quota.
 
-A `record_only` receipt stores the priced request without consuming allowance
-or debiting the account. Detailed measures, dimensions and metadata have a
-separate retention policy. See [Storage backends](../guides/storage-backends.mdx).
+In PostgreSQL mode, `usage_charge_payloads` holds the measures, model,
+region, dimensions and metadata. Exports reconstruct the pricing snapshot
+from the receipt. Daily reports aggregate charges by UTC day, account and model.
 
 ## Core tables
 
-| Table                      | Purpose                                                         |
-| -------------------------- | --------------------------------------------------------------- |
-| `credit_accounts`          | One locked balance and version per account (personal or team)   |
-| `credit_ledger_entries`    | Append-only money history with `balance_after` per entry        |
-| `credit_lots`              | Funded lots with bucket, priority, expiry and consumption       |
-| `credit_lot_allocations`   | Which lots a debit consumed, in priority order                  |
-| `credit_leases`            | Temporary holds and policy snapshots for admission control      |
-| `credit_usage_charges`     | Metered charges: operation, amounts, allowance split, rate card |
-| `usage_charge_payloads`    | Retained measures, model, dimensions and metadata per charge    |
-| `account_plan_assignments` | Current plan per account, pinned to a catalog revision          |
+| Table                      | Purpose                                                              |
+| -------------------------- | -------------------------------------------------------------------- |
+| `credit_accounts`          | One locked balance and version per account (personal or team)        |
+| `credit_ledger_entries`    | Append-only money history with `balance_after` per entry             |
+| `credit_lots`              | Each positive entry as a spendable lot with bucket, priority, expiry |
+| `credit_lot_allocations`   | Which lots a debit consumed, in priority order                       |
+| `credit_leases`            | Temporary holds and policy snapshots for admission control           |
+| `credit_usage_charges`     | Metered charges: operation, amounts, allowance split, rate card      |
+| `usage_charge_payloads`    | Measures, model, region, dimensions and metadata per charge          |
+| `account_plan_assignments` | Current plan per account, pinned to a catalog revision               |
 
 ## The three money invariants
 

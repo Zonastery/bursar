@@ -160,6 +160,22 @@ def test_analytics_counts_partial_and_complete_utc_days_once(pg_database_url: st
             assert cursor.fetchone() == (expected,), (first, end)
 
 
+def test_rollup_accepts_full_width_utf8_dimensions_and_preserves_details(pg_database_url: str) -> None:
+    # Three distinct, incompressible 255-character values exceed one B-tree entry.
+    operation, model, region = ("".join(chr(base + i) for i in range(255)) for base in (0x20000, 0x20100, 0x20200))
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        subject_id, account_id = _create_account(cursor)
+        cursor.execute(
+            "SELECT error_code FROM bursar.charge_usage(%s, %s, 0, 'wide', p_model => %s, p_region => %s)",
+            (subject_id, operation, model, region),
+        )
+        assert cursor.fetchone() == (None,)
+        cursor.execute("SELECT operation, model, region FROM bursar.list_usage_charges(%s)", (subject_id,))
+        assert cursor.fetchone() == (operation, model, region)
+        cursor.execute("SELECT account_id, model_key, charge_count FROM bursar.usage_daily_rollups")
+        assert cursor.fetchall() == [(account_id, model, 1)]
+
+
 def test_usage_payload_cleanup_is_batched_and_keeps_recent_data(
     pg_database_url: str,
 ) -> None:
@@ -215,7 +231,6 @@ def test_usage_payload_cleanup_is_batched_and_keeps_recent_data(
                 sum(charge_count)
             FROM bursar.usage_daily_rollups
             WHERE account_id = %s::uuid
-              AND operation = 'completion'
               AND model_key = 'small-model'
             """,
             (account_id,),

@@ -5,6 +5,18 @@
 -- Security: Private helpers run under the caller's tenant policy. SDKs can only
 --   reach these writes through the usage and lease RPCs.
 
+-- Pricing is a projection of the immutable receipt. Build the wire format
+-- only for delivery or export, never as a second source of accounting data.
+CREATE FUNCTION bursar.usage_pricing_snapshot(p_charge bursar.credit_usage_charges)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path TO '' AS $$
+    SELECT jsonb_build_object(
+        'requested', bursar.digest_numeric_text((p_charge).requested),
+        'allowance_covered', bursar.digest_numeric_text((p_charge).allowance_covered),
+        'charged', bursar.digest_numeric_text((p_charge).charged),
+        'billing_disposition', (p_charge).billing_disposition
+    )
+$$;
+
 -- The receipt supplies all accounting fields for both billable and record-only
 -- usage. PostgreSQL keeps a local payload. ClickHouse needs the full payload
 -- in the outbox because it is the only copy until delivery.
@@ -24,12 +36,7 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_pricing jsonb := jsonb_build_object(
-        'requested', bursar.digest_numeric_text(p_charge.requested),
-        'allowance_covered', bursar.digest_numeric_text(p_charge.allowance_covered),
-        'charged', bursar.digest_numeric_text(p_charge.charged),
-        'billing_disposition', p_charge.billing_disposition
-    );
+    v_pricing jsonb;
     v_payload jsonb := jsonb_build_object(
         'delivery_required', p_backend = 'clickhouse',
         'tenant_id', p_charge.tenant_id,
@@ -44,12 +51,13 @@ BEGIN
 
     IF p_backend = 'postgres' THEN
         INSERT INTO bursar.usage_charge_payloads(
-            charge_id, event_at, measures, feature, model, region, dimensions, metadata, pricing_snapshot
+            charge_id, event_at, measures, feature, model, region, dimensions, metadata
         )
         VALUES (
-            p_charge.id, p_charge.event_at, p_measures, p_feature, p_model, p_region, p_dimensions, p_metadata, v_pricing
+            p_charge.id, p_charge.event_at, p_measures, p_feature, p_model, p_region, p_dimensions, p_metadata
         );
     ELSE
+        v_pricing := bursar.usage_pricing_snapshot(p_charge);
         v_payload := v_payload || v_pricing || jsonb_build_object(
             'subject_id', p_subject_id,
             'operation', p_charge.operation,
@@ -122,7 +130,7 @@ DECLARE
     v_post record;
     v_id uuid;
     v_ledger_entry uuid;
-    v_balance_without_debit numeric;
+    v_zero_charge_balance numeric;
     v_revision uuid;
     v_plan uuid;
     v_rate_card text;
@@ -326,7 +334,7 @@ BEGIN
 
         v_ledger_entry := v_post.entry_id;
     ELSE
-        SELECT state.balance INTO STRICT v_balance_without_debit
+        SELECT state.balance INTO STRICT v_zero_charge_balance
         FROM bursar.get_credit_state(p_subject_id) AS state;
     END IF;
 
@@ -335,14 +343,14 @@ BEGIN
     INSERT INTO bursar.credit_usage_charges(
         id,account_id,operation,event_at,requested,charged,
         allowance_requested,allowance_covered,billing_disposition,
-        catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,balance_without_debit,idempotency_key,
-        request_digest
+        catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,zero_charge_balance,
+        idempotency_key,request_digest
     )
     VALUES(
         v_id,v_account,p_operation,p_event_at,
         p_requested,p_requested-p_allowance,
         p_allowance_requested,p_allowance,'billable',v_revision,v_plan,v_rate_card,
-        v_ledger_entry,v_balance_without_debit,p_idempotency_key,v_digest
+        v_ledger_entry,v_zero_charge_balance,p_idempotency_key,v_digest
     )
     RETURNING * INTO v_receipt;
 

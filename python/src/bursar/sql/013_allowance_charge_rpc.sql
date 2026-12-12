@@ -46,7 +46,8 @@ $$;
 
 -- Charges and leases share one policy decision under the caller's account
 -- lock. A planless subject can use catalog feature defaults, but has no
--- allowance or quota. Pin quota and allowance to the same post-lock instant.
+-- allowance or quota. Sample p_at after taking the account lock and use it
+-- for the receipt or lease, expiry checks, and both policy windows.
 CREATE FUNCTION bursar.admit_operation(
     p_account_id uuid,
     p_plan bursar.catalog_plans,
@@ -93,6 +94,7 @@ BEGIN
         RETURN;
     END IF;
 
+    PERFORM bursar.expire_account_leases(p_account_id, p_at);
     IF p_plan.id IS NULL THEN
         RETURN NEXT;
         RETURN;

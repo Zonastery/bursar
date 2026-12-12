@@ -289,8 +289,8 @@ CREATE TABLE bursar.credit_usage_charges (
         rate_card_key IS NULL OR bursar.is_nonempty_bounded_text(rate_card_key)
     ),
     ledger_entry_id uuid,
-    -- Only a billable receipt without a ledger entry needs its own replay balance.
-    balance_without_debit bursar.credit_numeric,
+    -- A billable receipt without a debit has no ledger balance to replay.
+    zero_charge_balance bursar.credit_numeric,
     correction_of_charge_id uuid,
     idempotency_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
@@ -315,9 +315,9 @@ CREATE TABLE bursar.credit_usage_charges (
     CHECK (plan_id IS NULL OR catalog_revision_id IS NOT NULL),
     CHECK (rate_card_key IS NULL OR plan_id IS NOT NULL),
     CHECK ((charged > 0) = (ledger_entry_id IS NOT NULL)),
-    CHECK ((billing_disposition = 'billable' AND charged = 0) = (balance_without_debit IS NOT NULL)),
+    CHECK ((billing_disposition = 'billable' AND charged = 0) = (zero_charge_balance IS NOT NULL)),
     UNIQUE (tenant_id, id, event_at),
-    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
@@ -352,42 +352,6 @@ CREATE TABLE bursar.usage_charge_payloads (
     -- Provider reconciliation receipts and other high-cardinality details are
     -- retained only here (or in ClickHouse), never in permanent ledger rows.
     CHECK (bursar.is_bounded_json_object(metadata, 1048576)),
-    pricing_snapshot jsonb NOT NULL
-    CHECK (
-        bursar.is_bounded_json_object(pricing_snapshot, 32768)
-        AND extensions.jsonb_matches_schema(
-            $schema$
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "requested": {
-                      "type": "string",
-                      "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$"
-                    },
-                    "allowance_covered": {
-                      "type": "string",
-                      "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$"
-                    },
-                    "charged": {
-                      "type": "string",
-                      "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$"
-                    },
-                    "billing_disposition": {
-                      "enum": ["billable", "record_only"]
-                    }
-                  },
-                  "required": [
-                    "requested",
-                    "allowance_covered",
-                    "charged",
-                    "billing_disposition"
-                  ]
-                }
-                $schema$::json,
-            pricing_snapshot
-        )
-    ),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     PRIMARY KEY (event_at, charge_id),
@@ -397,31 +361,20 @@ CREATE TABLE bursar.usage_charge_payloads (
 
 -- 3. Usage projections and transactional outbox
 
--- Materialize daily reporting totals with deterministic 32-way sharding to
--- reduce contention on popular account/operation dimensions.
+-- Group by the dimensions the reports actually read. Operation and region
+-- live on the receipt and payload. Including both here can exceed the B-tree
+-- key limit with three valid 255-character UTF-8 values.
 CREATE TABLE bursar.usage_daily_rollups (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     usage_day date NOT NULL CHECK (pg_catalog.isfinite(usage_day)),
     account_id uuid NOT NULL,
-    operation text NOT NULL
-    CHECK (bursar.is_bounded_text(operation, 255)),
     model_key text NOT NULL DEFAULT ''
     CHECK (bursar.is_bounded_text(model_key, 255)),
-    region_key text NOT NULL DEFAULT ''
-    CHECK (bursar.is_bounded_text(region_key, 255)),
     rollup_shard smallint NOT NULL
     CHECK (rollup_shard BETWEEN 0 AND 31),
     charged bursar.credit_total NOT NULL DEFAULT 0,
-    allowance_covered bursar.credit_total NOT NULL DEFAULT 0,
-    charge_count bigint NOT NULL DEFAULT 0 CHECK (charge_count >= 0),
-    PRIMARY KEY (
-        usage_day,
-        account_id,
-        operation,
-        model_key,
-        region_key,
-        rollup_shard
-    ),
+    charge_count bigint NOT NULL CHECK (charge_count > 0),
+    PRIMARY KEY (usage_day, account_id, model_key, rollup_shard),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id)
 );
@@ -446,10 +399,10 @@ CREATE TABLE bursar.event_outbox (
     status text NOT NULL DEFAULT 'pending'
     CHECK (status IN ('pending', 'processing', 'delivered', 'dead_letter')),
     attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    -- Next claim time. While processing, this is the current lease deadline.
     available_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(available_at)),
     claim_token uuid,
-    claim_expires_at timestamptz CHECK (pg_catalog.isfinite(claim_expires_at)),
     last_error text CHECK (
         last_error IS NULL
         OR bursar.is_nonempty_bounded_text(last_error, 8192)
@@ -460,24 +413,8 @@ CREATE TABLE bursar.event_outbox (
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
     UNIQUE (tenant_id, idempotency_key),
-    CHECK (
-        (
-            status = 'processing'
-            AND claim_token IS NOT NULL
-            AND claim_expires_at IS NOT NULL
-        )
-        OR
-        (
-            status <> 'processing'
-            AND claim_token IS NULL
-            AND claim_expires_at IS NULL
-        )
-    ),
-    CHECK (
-        (status = 'delivered' AND delivered_at IS NOT NULL)
-        OR
-        (status <> 'delivered' AND delivered_at IS NULL)
-    )
+    CHECK ((status = 'processing') = (claim_token IS NOT NULL)),
+    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL))
 );
 
 -- 4. Plan assignments and policy windows
@@ -496,6 +433,7 @@ CREATE TABLE bursar.account_plan_assignments (
     source_type text NOT NULL DEFAULT 'manual'
     CHECK (source_type IN ('manual', 'subscription', 'migration', 'system')),
     source_id uuid,
+    CHECK ((source_type = 'subscription') = (source_id IS NOT NULL)),
     starts_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(starts_at)),
     ends_at timestamptz CHECK (pg_catalog.isfinite(ends_at)),
@@ -518,8 +456,9 @@ CREATE TABLE bursar.account_plan_assignment_history (
     catalog_revision_id uuid NOT NULL,
     plan_key text NOT NULL,
     catalog_revision_pinned boolean NOT NULL,
-    source_type text NOT NULL,
+    source_type text NOT NULL CHECK (source_type IN ('manual', 'subscription', 'migration', 'system')),
     source_id uuid,
+    CHECK ((source_type = 'subscription') = (source_id IS NOT NULL)),
     starts_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(starts_at)),
     ends_at timestamptz NOT NULL
@@ -536,8 +475,8 @@ CREATE TABLE bursar.account_plan_assignment_history (
     REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id, plan_key)
 );
 
--- Queue immediate or renewal-bound plan transitions with explicit terminal
--- states, retaining failures instead of silently mutating current assignment.
+-- Immediate transitions apply directly. Queue only future manual assignments
+-- and renewal-bound catalog changes, with one effective time per request.
 CREATE TABLE bursar.plan_assignment_changes (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -546,8 +485,7 @@ CREATE TABLE bursar.plan_assignment_changes (
     to_plan_id uuid NOT NULL,
     change_kind text NOT NULL DEFAULT 'manual'
     CHECK (change_kind IN ('manual', 'catalog_revision')),
-    pin_overridden boolean NOT NULL DEFAULT FALSE,
-    strategy text NOT NULL CHECK (strategy IN ('immediate', 'next_renewal')),
+    pin_overridden boolean NOT NULL DEFAULT FALSE CHECK (NOT pin_overridden OR change_kind = 'catalog_revision'),
     effective_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(effective_at)),
     state text NOT NULL DEFAULT 'scheduled'
@@ -643,6 +581,7 @@ CREATE TABLE bursar.quota_windows (
         window_end
     ),
     PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, account_id, id),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
@@ -694,8 +633,8 @@ CREATE TABLE bursar.quota_usage_events (
     REFERENCES bursar.quota_usage_events (tenant_id, id),
     FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
     REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id),
-    FOREIGN KEY (tenant_id, usage_charge_id)
-    REFERENCES bursar.credit_usage_charges (tenant_id, id)
+    FOREIGN KEY (tenant_id, usage_charge_id, account_id)
+    REFERENCES bursar.credit_usage_charges (tenant_id, id, account_id)
 );
 
 -- Deduplicate threshold and blocked notifications per quota window so retries
@@ -703,6 +642,7 @@ CREATE TABLE bursar.quota_usage_events (
 CREATE TABLE bursar.quota_events (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    account_id uuid NOT NULL,
     quota_window_id uuid NOT NULL,
     usage_charge_id uuid,
     event_type text NOT NULL CHECK (event_type IN ('threshold', 'blocked')),
@@ -711,12 +651,10 @@ CREATE TABLE bursar.quota_events (
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
-    UNIQUE NULLS NOT DISTINCT (
-        tenant_id,
-        quota_window_id,
-        idempotency_key,
-        event_type,
-        threshold_percent
+    -- Only blocked events have a null threshold. The account joins the
+    -- window and receipt so a notification cannot mix two subjects.
+    CONSTRAINT quota_event_identity UNIQUE NULLS NOT DISTINCT (
+        tenant_id, account_id, quota_window_id, idempotency_key, threshold_percent
     ),
     CHECK (
         (
@@ -728,10 +666,10 @@ CREATE TABLE bursar.quota_events (
         OR
         (event_type = 'blocked' AND usage_charge_id IS NULL AND threshold_percent IS NULL)
     ),
-    FOREIGN KEY (tenant_id, quota_window_id)
-    REFERENCES bursar.quota_windows (tenant_id, id),
-    FOREIGN KEY (tenant_id, usage_charge_id)
-    REFERENCES bursar.credit_usage_charges (tenant_id, id)
+    FOREIGN KEY (tenant_id, account_id, quota_window_id)
+    REFERENCES bursar.quota_windows (tenant_id, account_id, id),
+    FOREIGN KEY (tenant_id, usage_charge_id, account_id)
+    REFERENCES bursar.credit_usage_charges (tenant_id, id, account_id)
 );
 
 -- 6. Credit leases and quota reservations
@@ -771,52 +709,22 @@ CREATE TABLE bursar.credit_leases (
     idempotency_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
     request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
-    settled_amount bursar.credit_numeric,
-    settlement_idempotency_key text CHECK (
-        settlement_idempotency_key IS NULL
-        OR bursar.is_nonempty_bounded_text(settlement_idempotency_key, 255)
-    ),
+    -- The linked receipt owns the settlement key, gross amount and ledger
+    -- entry. Only the digest of settlement-specific input belongs here.
     settlement_request_digest bytea
     CHECK (
         settlement_request_digest IS NULL
         OR octet_length(settlement_request_digest) = 32
     ),
-    ledger_entry_id uuid,
     usage_charge_id uuid,
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
     UNIQUE (tenant_id, account_id, idempotency_key),
-    CHECK (
-        settled_amount IS NULL
-        OR settled_amount >= 0
-    ),
-    CHECK (
-        (
-            status = 'settled'
-            AND settled_amount IS NOT NULL
-            AND settlement_idempotency_key IS NOT NULL
-            AND settlement_request_digest IS NOT NULL
-            AND usage_charge_id IS NOT NULL
-        )
-        OR (
-            status <> 'settled'
-            AND settled_amount IS NULL
-            AND settlement_idempotency_key IS NULL
-            AND settlement_request_digest IS NULL
-            AND ledger_entry_id IS NULL
-            AND usage_charge_id IS NULL
-        )
-    ),
-    CHECK (
-        reserved_allowance = 0
-        OR plan_id IS NOT NULL
-    ),
-    CHECK (
-        allowance_window_id IS NULL
-        OR plan_id IS NOT NULL
-    ),
+    CHECK ((status = 'settled') = (settlement_request_digest IS NOT NULL)),
+    CHECK ((status = 'settled') = (usage_charge_id IS NOT NULL)),
+    CHECK (plan_id IS NOT NULL OR (reserved_allowance = 0 AND allowance_window_id IS NULL)),
     CHECK (expires_at > created_at),
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, account_id)
@@ -825,12 +733,10 @@ CREATE TABLE bursar.credit_leases (
     REFERENCES bursar.allowance_windows (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
     REFERENCES bursar.catalog_revisions (tenant_id, id),
-    FOREIGN KEY (tenant_id, ledger_entry_id)
-    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id, plan_id)
     REFERENCES bursar.catalog_plans (tenant_id, catalog_revision_id, id),
-    FOREIGN KEY (tenant_id, usage_charge_id)
-    REFERENCES bursar.credit_usage_charges (tenant_id, id)
+    FOREIGN KEY (tenant_id, usage_charge_id, account_id)
+    REFERENCES bursar.credit_usage_charges (tenant_id, id, account_id)
 );
 
 -- A lease can reserve several independently metered plan quotas. Fixed
@@ -1019,9 +925,10 @@ CREATE TABLE bursar.usage_rollup_contributions (
     tenant_id uuid NOT NULL,
     charge_id uuid NOT NULL,
     event_at timestamptz NOT NULL CHECK (pg_catalog.isfinite(event_at)),
-    PRIMARY KEY (tenant_id, charge_id, event_at),
-    FOREIGN KEY (tenant_id, charge_id, event_at)
-    REFERENCES bursar.credit_usage_charges (tenant_id, id, event_at)
+    -- The same key supports exact receipt lookups and global expiry batches.
+    PRIMARY KEY (event_at, tenant_id, charge_id),
+    FOREIGN KEY (event_at, tenant_id, charge_id)
+    REFERENCES bursar.credit_usage_charges (event_at, tenant_id, id)
 );
 
 -- Ephemeral, tenant-scoped verification receipts for an in-progress cutover.

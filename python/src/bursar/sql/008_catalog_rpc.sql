@@ -64,6 +64,7 @@ DECLARE
     v_no bigint;
     v_digest bytea;
     v_default_bucket text;
+    v_plans jsonb := COALESCE(p_source_document->'plans', '{}'::jsonb);
     v_operations jsonb := COALESCE(p_source_document #> '{pricing,operations}', '{}'::jsonb);
     v_cards jsonb := COALESCE(p_source_document #> '{pricing,rate_cards}', '{}'::jsonb);
     v_provider_environment text := bursar.current_provider_environment();
@@ -88,6 +89,22 @@ BEGIN
     END IF;
 
     PERFORM bursar.require_catalog_document_shape(p_source_document);
+
+    -- These plan references stay in JSON, so ordinary foreign keys cannot
+    -- protect signup, subscription termination or grant eligibility.
+    IF EXISTS (
+        WITH plan_refs AS (
+            SELECT value AS plan_key FROM jsonb_each_text(p_source_document->'catalog')
+            WHERE key IN ('default_plan', 'subscription_end_plan')
+            UNION ALL
+            SELECT jsonb_array_elements_text(program.value #> '{eligibility,plans}')
+            FROM jsonb_each(p_source_document #> '{credits,grant_programs}') AS program
+        )
+        SELECT 1 FROM plan_refs WHERE NOT v_plans ? plan_key
+    ) THEN
+        RAISE EXCEPTION 'invalid_catalog: catalog or grant eligibility references an unknown plan'
+            USING ERRCODE = '22023';
+    END IF;
 
     -- The schema fixes each provider's ID field and discriminator. Check that
     -- the reference belongs to the declared provider and bind bare IDs to
@@ -154,7 +171,7 @@ BEGIN
 
     IF EXISTS (
         SELECT 1
-        FROM jsonb_each(p_source_document->'plans') AS plan
+        FROM jsonb_each(v_plans) AS plan
         JOIN jsonb_each(p_source_document #> '{credits,buckets}') AS bucket
           ON (bucket.value->>'priority')::integer =
              (plan.value #>> '{credit_allowance,priority}')::integer
@@ -164,14 +181,14 @@ BEGIN
     END IF;
 
     IF v_default_bucket IS NULL AND EXISTS (
-        SELECT 1 FROM jsonb_each(p_source_document->'plans') WHERE value #> '{credit_allowance,window}' IS NOT NULL
+        SELECT 1 FROM jsonb_each(v_plans) WHERE value #> '{credit_allowance,window}' IS NOT NULL
     ) THEN
         RAISE EXCEPTION 'credit allowance requires credits.default_bucket' USING ERRCODE = '22023';
     END IF;
 
     -- An omitted rollout already defaults to immediate without an offer.
     IF EXISTS (
-        SELECT 1 FROM jsonb_each(p_source_document->'plans') AS plan
+        SELECT 1 FROM jsonb_each(v_plans) AS plan
         WHERE plan.value #>> '{evolution,default_rollout}' = 'next_renewal'
           AND NOT EXISTS (
               SELECT 1 FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer
@@ -317,30 +334,11 @@ BEGIN
             WHEN 'credit_line'
                 THEN (policy_entry.value->>'limit')::numeric
         END
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{credits,policies}',
-            '{}'::jsonb
-        )
-    ) AS policy_entry(key, value);
+    FROM jsonb_each(p_source_document #> '{credits,policies}') AS policy_entry;
 
-    INSERT INTO bursar.catalog_admission_policies(
-        catalog_revision_id,
-        policy_key,
-        max_in_flight,
-        definition
-    )
-    SELECT
-        v_revision,
-        policy_entry.key,
-        (policy_entry.value->>'max_in_flight')::integer,
-        policy_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{admission,policies}',
-            '{}'::jsonb
-        )
-    ) AS policy_entry(key, value);
+    INSERT INTO bursar.catalog_admission_policies(catalog_revision_id, policy_key, definition)
+    SELECT v_revision, policy_entry.key, policy_entry.value
+    FROM jsonb_each(p_source_document #> '{admission,policies}') AS policy_entry;
 
     INSERT INTO bursar.catalog_entitlement_features(catalog_revision_id, feature_key, definition)
     SELECT v_revision, feature.key, feature.value
@@ -383,12 +381,7 @@ BEGIN
             plan_entry.value #>> '{evolution,default_rollout}',
             CASE WHEN EXISTS (
                 SELECT 1
-                FROM jsonb_each(
-                    COALESCE(
-                        p_source_document #> '{commerce,offers}',
-                        '{}'::jsonb
-                    )
-                ) AS subscription_offer(key, value)
+                FROM jsonb_each(p_source_document #> '{commerce,offers}') AS subscription_offer
                 WHERE subscription_offer.value->>'type' = 'subscription'
                   AND subscription_offer.value->>'plan' = plan_entry.key
             )
@@ -413,26 +406,13 @@ BEGIN
         allowance.period->>'type',
         CASE WHEN allowance.period IS NOT NULL THEN COALESCE(allowance.period->>'timezone', 'UTC') END,
         plan_entry.value
-    FROM jsonb_each(p_source_document->'plans') AS plan_entry
+    FROM jsonb_each(v_plans) AS plan_entry
     CROSS JOIN LATERAL (SELECT plan_entry.value #> '{credit_allowance,window}' AS period) AS allowance;
 
-    INSERT INTO bursar.catalog_plan_features(
-        catalog_revision_id,
-        plan_key,
-        feature_key,
-        feature_value
-    )
-    SELECT
-        v_revision,
-        plan_entry.key,
-        feature_entry.key,
-        feature_entry.value
-    FROM jsonb_each(
-        COALESCE(p_source_document->'plans', '{}'::jsonb)
-    ) AS plan_entry(key, value)
-    CROSS JOIN LATERAL jsonb_each(
-        COALESCE(plan_entry.value->'features', '{}'::jsonb)
-    ) AS feature_entry(key, value);
+    INSERT INTO bursar.catalog_plan_features(catalog_revision_id, plan_key, feature_key, feature_value)
+    SELECT v_revision, plan_entry.key, feature_entry.key, feature_entry.value
+    FROM jsonb_each(v_plans) AS plan_entry
+    CROSS JOIN LATERAL jsonb_each(plan_entry.value->'features') AS feature_entry;
 
     INSERT INTO bursar.catalog_plan_quotas(
         catalog_revision_id,
@@ -455,22 +435,10 @@ BEGIN
         (quota_entry.value->>'limit')::numeric,
         quota_entry.value->'window',
         quota_entry.value->>'enforcement',
-        ARRAY(
-            SELECT value::integer
-            FROM jsonb_array_elements_text(
-                COALESCE(
-                    quota_entry.value->'emit_at_percent',
-                    '[]'::jsonb
-                )
-            )
-        ),
+        ARRAY(SELECT value::integer FROM jsonb_array_elements_text(quota_entry.value->'emit_at_percent')),
         quota_entry.value
-    FROM jsonb_each(
-        COALESCE(p_source_document->'plans', '{}'::jsonb)
-    ) AS plan_entry(key, value)
-    CROSS JOIN LATERAL jsonb_each(
-        COALESCE(plan_entry.value->'quotas', '{}'::jsonb)
-    ) AS quota_entry(key, value);
+    FROM jsonb_each(v_plans) AS plan_entry
+    CROSS JOIN LATERAL jsonb_each(plan_entry.value->'quotas') AS quota_entry;
 
     INSERT INTO bursar.catalog_grant_programs(
         catalog_revision_id,
@@ -485,22 +453,11 @@ BEGIN
         v_revision,
         program_entry.key,
         program_entry.value->>'trigger',
-        program_entry.value->'availability',
+        NULLIF(program_entry.value->'availability', 'null'::jsonb),
         COALESCE(program_entry.value->'eligibility', '{}'::jsonb),
-        COALESCE(
-            (program_entry.value->>'max_awards_per_subject')::integer,
-            1
-        ),
-        COALESCE(
-            program_entry.value->>'idempotency_scope',
-            'subject'
-        )
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{credits,grant_programs}',
-            '{}'::jsonb
-        )
-    ) AS program_entry(key, value);
+        COALESCE((program_entry.value->>'max_awards_per_subject')::integer, 1),
+        COALESCE(program_entry.value->>'idempotency_scope', 'subject')
+    FROM jsonb_each(p_source_document #> '{credits,grant_programs}') AS program_entry;
 
     INSERT INTO bursar.catalog_grant_awards(
         catalog_revision_id,
@@ -519,12 +476,7 @@ BEGIN
         (award.value->>'amount')::numeric,
         award.value->>'bucket',
         NULLIF(award.value->'expiry', 'null'::jsonb)
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{credits,grant_programs}',
-            '{}'::jsonb
-        )
-    ) AS program_entry(key, value)
+    FROM jsonb_each(p_source_document #> '{credits,grant_programs}') AS program_entry
     JOIN bursar.catalog_grant_programs AS program
       ON program.catalog_revision_id = v_revision
      AND program.program_key = program_entry.key
@@ -558,36 +510,20 @@ BEGIN
         offer_entry.value->>'display_name',
         offer_entry.value->>'description',
         COALESCE((offer_entry.value->>'sort_order')::integer, 0),
-        offer_entry.value->'availability',
+        NULLIF(offer_entry.value->'availability', 'null'::jsonb),
         (offer_entry.value #>> '{price,amount_minor}')::bigint,
         upper(offer_entry.value #>> '{price,currency}'),
-        COALESCE(
-            offer_entry.value #>> '{price,tax_behavior}',
-            'unspecified'
-        ),
+        COALESCE(offer_entry.value #>> '{price,tax_behavior}', 'unspecified'),
         offer_entry.value->>'plan',
         offer_entry.value #>> '{billing_interval,unit}',
-        COALESCE(
-            (
-                offer_entry.value
-                    #>> '{billing_interval,count}'
-            )::integer,
-            1
-        ),
-        offer_entry.value->'trial',
-        (
-            offer_entry.value #>> '{cycle_grant,amount}'
-        )::numeric,
+        COALESCE((offer_entry.value #>> '{billing_interval,count}')::integer, 1),
+        NULLIF(offer_entry.value->'trial', 'null'::jsonb),
+        (offer_entry.value #>> '{cycle_grant,amount}')::numeric,
         offer_entry.value #>> '{cycle_grant,bucket}',
         offer_entry.value #>> '{cycle_grant,renewal}',
         offer_entry.value #> '{cycle_grant,expiry}',
         offer_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{commerce,offers}',
-            '{}'::jsonb
-        )
-    ) AS offer_entry(key, value)
+    FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer_entry
     WHERE offer_entry.value->>'type' = 'subscription';
 
     INSERT INTO bursar.catalog_topups(
@@ -615,39 +551,19 @@ BEGIN
         offer_entry.value->>'display_name',
         offer_entry.value->>'description',
         COALESCE((offer_entry.value->>'sort_order')::integer, 0),
-        offer_entry.value->'availability',
+        NULLIF(offer_entry.value->'availability', 'null'::jsonb),
         (offer_entry.value #>> '{price,amount_minor}')::bigint,
         upper(offer_entry.value #>> '{price,currency}'),
-        COALESCE(
-            offer_entry.value #>> '{price,tax_behavior}',
-            'unspecified'
-        ),
+        COALESCE(offer_entry.value #>> '{price,tax_behavior}', 'unspecified'),
         (offer_entry.value->>'credits_per_unit')::numeric,
         offer_entry.value->>'bucket',
-        COALESCE(
-            (offer_entry.value #>> '{quantity,minimum}')::integer,
-            1
-        ),
-        COALESCE(
-            (offer_entry.value #>> '{quantity,maximum}')::integer,
-            1
-        ),
-        COALESCE(
-            (offer_entry.value #>> '{quantity,default}')::integer,
-            1
-        ),
+        COALESCE((offer_entry.value #>> '{quantity,minimum}')::integer, 1),
+        COALESCE((offer_entry.value #>> '{quantity,maximum}')::integer, 1),
+        COALESCE((offer_entry.value #>> '{quantity,default}')::integer, 1),
         NULLIF(offer_entry.value->'expiry', 'null'::jsonb),
-        COALESCE(
-            offer_entry.value->>'lot_behavior',
-            'separate_lots'
-        ),
+        COALESCE(offer_entry.value->>'lot_behavior', 'separate_lots'),
         offer_entry.value
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{commerce,offers}',
-            '{}'::jsonb
-        )
-    ) AS offer_entry(key, value)
+    FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer_entry
     WHERE offer_entry.value->>'type' = 'topup';
 
     INSERT INTO bursar.catalog_provider_refs(
@@ -675,15 +591,8 @@ BEGIN
             ELSE 'topup'
         END,
         offer_entry.key
-    FROM jsonb_each(
-        COALESCE(
-            p_source_document #> '{commerce,offers}',
-            '{}'::jsonb
-        )
-    ) AS offer_entry(key, value)
-    CROSS JOIN LATERAL jsonb_each(
-        COALESCE(offer_entry.value->'providers', '{}'::jsonb)
-    ) AS provider_entry(key, value)
+    FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer_entry
+    CROSS JOIN LATERAL jsonb_each(offer_entry.value->'providers') AS provider_entry
     CROSS JOIN LATERAL jsonb_each_text(CASE provider_entry.value->>'type'
         WHEN 'stripe_price' THEN provider_entry.value->'price_id'
         WHEN 'dodo_product' THEN provider_entry.value->'product_id'

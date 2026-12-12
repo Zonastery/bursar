@@ -852,10 +852,11 @@ LANGUAGE sql STABLE SET search_path TO '' AS $$
       AND bursar.is_nonempty_bounded_text(p_key, 255)
     UNION ALL
     SELECT 'lease'::text, lease.id, lease.operation, lease.reserved_amount::numeric,
-           lease.settled_amount::numeric, lease.reserved_allowance::numeric,
-           lease.status::text, lease.expires_at, lease.ledger_entry_id, lease.usage_charge_id
+           charge.requested::numeric, lease.reserved_allowance::numeric,
+           lease.status::text, lease.expires_at, charge.ledger_entry_id, lease.usage_charge_id
     FROM bursar.credit_leases AS lease
     JOIN bursar.credit_accounts AS account ON account.id = lease.account_id
+    LEFT JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id
     WHERE p_kind = 'lease' AND account.subject_id = p_subject_id
       AND account.account_kind = 'personal' AND lease.idempotency_key = p_key
       AND bursar.is_nonempty_bounded_text(p_key, 255)
@@ -1194,8 +1195,8 @@ AS $$
     ORDER BY state.quota_key
 $$;
 
--- Page persisted subject quota notifications with a stable time/ID cursor and
--- optional idempotency-key narrowing.
+-- The notification key starts with the account. Page that account's events
+-- before fetching quota details so empty and old windows need no lookup.
 CREATE FUNCTION bursar.list_subject_quota_events(
     p_subject_id uuid,
     p_after timestamptz DEFAULT NULL,
@@ -1218,6 +1219,31 @@ LANGUAGE sql
 STABLE
 SET search_path TO ''
 AS $$
+    WITH page AS (
+        SELECT event.id, event.quota_window_id, event.event_type, event.threshold_percent,
+               event.idempotency_key, event.usage_charge_id, event.created_at
+        FROM bursar.quota_events AS event
+        JOIN bursar.credit_accounts AS account ON account.id = event.account_id
+        WHERE account.subject_id = p_subject_id
+          AND account.account_kind = 'personal'
+          AND p_limit BETWEEN 1 AND 500
+          AND (
+              (p_after IS NULL AND p_after_id IS NULL)
+              OR (
+                  pg_catalog.isfinite(p_after) IS TRUE
+                  AND (event.created_at, event.id) < (p_after, p_after_id)
+              )
+          )
+          AND (
+              p_idempotency_key IS NULL
+              OR (
+                  bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+                  AND event.idempotency_key = p_idempotency_key
+              )
+          )
+        ORDER BY event.created_at DESC, event.id DESC
+        LIMIT p_limit
+    )
     SELECT
         event.id,
         quota_window.quota_key,
@@ -1228,35 +1254,10 @@ AS $$
         event.idempotency_key,
         event.usage_charge_id,
         event.created_at
-    FROM bursar.quota_events AS event
+    FROM page AS event
     JOIN bursar.quota_windows AS quota_window
       ON quota_window.id = event.quota_window_id
-    JOIN bursar.credit_accounts AS account
-      ON account.id = quota_window.account_id
-    WHERE account.subject_id = p_subject_id
-      AND account.account_kind = 'personal'
-      AND p_limit BETWEEN 1 AND 500
-      AND (
-          (p_after IS NULL AND p_after_id IS NULL)
-          OR (
-              pg_catalog.isfinite(p_after) IS TRUE
-              AND p_after_id IS NULL
-              AND event.created_at < p_after
-          )
-          OR (
-              pg_catalog.isfinite(p_after) IS TRUE
-              AND (event.created_at, event.id) < (p_after, p_after_id)
-          )
-      )
-      AND (
-          p_idempotency_key IS NULL
-          OR (
-              bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
-              AND event.idempotency_key = p_idempotency_key
-          )
-      )
     ORDER BY event.created_at DESC, event.id DESC
-    LIMIT p_limit
 $$;
 
 -- ---------------------------------------------------------------------------
