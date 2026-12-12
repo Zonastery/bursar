@@ -6,7 +6,24 @@ page after the Python and TypeScript packages are published successfully.
 
 ## [Unreleased]
 
-See the [comparison with 3.0.0](https://github.com/Zonastery/bursar/compare/v3.0.0...HEAD).
+See the [comparison with 3.1.0](https://github.com/Zonastery/bursar/compare/v3.1.0...HEAD).
+
+## [3.1.0] - 2026-12-12
+
+### Changed
+
+- The Python, TypeScript, and Go SDKs group accounts, catalog, credits, billing,
+  and commerce under the `Bursar` facade. Update callers that use the previous
+  facade methods.
+- Simplified the PostgreSQL schema and tenant access rules. The SDKs read
+  tenant data directly where grants allow and use atomic database operations
+  for usage charging, grants, refunds, leases, and outbox claims.
+
+### Database rollout
+
+- Install the revised migration baseline on a fresh database and deploy the
+  matching SDK versions together. Existing installations need a separate
+  upgrade plan.
 
 ## [3.0.0] - 2026-12-11
 
@@ -249,7 +266,8 @@ See the [comparison with 3.0.0](https://github.com/Zonastery/bursar/compare/v3.0
 - [0.0.2](https://github.com/Zonastery/bursar/compare/v0.0.1...v0.0.2)
 - [0.0.1](https://github.com/Zonastery/bursar/releases/tag/v0.0.1)
 
-[Unreleased]: https://github.com/Zonastery/bursar/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/Zonastery/bursar/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/Zonastery/bursar/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/Zonastery/bursar/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/Zonastery/bursar/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/Zonastery/bursar/compare/v2.1.0...v2.1.1

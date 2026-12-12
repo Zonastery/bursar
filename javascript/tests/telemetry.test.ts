@@ -336,7 +336,7 @@ describe("instrumented Bursar boundaries", () => {
         },
       },
     ) as CreditStore;
-    const credits = new CreditsService(throwingStore, null, null, { instrumentation });
+    const credits = new CreditsService(throwingStore, { options: { instrumentation } });
     const ignoreFailure = async <T>(callback: () => Promise<T>): Promise<void> => {
       await expect(callback()).rejects.toBeInstanceOf(Error);
     };

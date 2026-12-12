@@ -65,7 +65,7 @@ class BillingEventRepository:
             event_id: The provider event ID.
         """
         rows = self._execute(
-            "SELECT bursar.complete_billing_event(%s, %s, %s::uuid) AS completed",
+            "SELECT bursar.finish_billing_event(%s, %s, %s::uuid, 'completed') AS completed",
             [provider, event_id, claim_token],
         )
         return require_boolean_result(rows, "completed", "BillingEventRepository.complete")
@@ -78,7 +78,7 @@ class BillingEventRepository:
             event_id: The provider event ID.
         """
         rows = self._execute(
-            "SELECT bursar.fail_billing_event(%s, %s, %s::uuid, %s) AS failed",
+            "SELECT bursar.finish_billing_event(%s, %s, %s::uuid, 'failed', %s) AS failed",
             [provider, event_id, claim_token, error],
         )
         return require_boolean_result(rows, "failed", "BillingEventRepository.fail")

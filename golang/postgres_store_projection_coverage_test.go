@@ -43,18 +43,24 @@ func TestPostgresStorePureProjections(t *testing.T) {
 	})
 
 	t.Run("usage record", func(t *testing.T) {
-		valid := map[string]any{"requested": "1.25", "charge_id": "charge", "replayed": false}
+		valid := map[string]any{
+			"requested": "1.25", "charge_id": "charge", "replayed": false, "charged": "0",
+			"allowance_covered": "0", "ledger_entry_id": nil, "balance_after": nil, "bucket_breakdown": []byte(nil),
+		}
 		if got, err := usageRecordFromRow("user", valid); err != nil || got.UsageID != "charge" {
 			t.Fatalf("usage record = %+v, %v", got, err)
 		}
-		if got, err := usageRecordFromRow("user", map[string]any{"requested": "1", "error_code": "denied"}); err != nil || got.ErrorCode != "denied" {
+		denied := cloneAnyMap(valid)
+		denied["charge_id"], denied["error_code"] = nil, "denied"
+		if got, err := usageRecordFromRow("user", denied); err != nil || got.ErrorCode != "denied" {
 			t.Fatalf("usage denial = %+v, %v", got, err)
 		}
-		for _, row := range []map[string]any{
-			{"requested": nil},
-			{"requested": "1", "replayed": false},
-			{"requested": "1", "charge_id": "charge", "replayed": "invalid"},
+		for key, value := range map[string]any{
+			"requested": nil, "charge_id": nil, "replayed": "invalid", "error_code": "denied", "charged": "1",
+			"allowance_covered": "1", "ledger_entry_id": "entry", "balance_after": "2", "bucket_breakdown": "{}",
 		} {
+			row := cloneAnyMap(valid)
+			row[key] = value
 			if _, err := usageRecordFromRow("user", row); err == nil {
 				t.Errorf("invalid usage row accepted: %#v", row)
 			}
@@ -81,120 +87,109 @@ func TestPostgresStorePureProjections(t *testing.T) {
 	})
 
 	t.Run("lease projections", func(t *testing.T) {
-		available := AvailableResult{UserID: "user", Available: MustAmount("8"), Reserved: MustAmount("2")}
-		created := map[string]any{"lease_id": "lease", "reserved_amount": "2"}
-		lease := map[string]any{"expires_at": now.Add(time.Hour), "minimum_balance": "0"}
-		if got, err := createLeaseResultFromRows("user", BillingModeStrict, created, available, lease); err != nil || got.LeaseID != "lease" || got.BillingMode != BillingModeStrict {
-			t.Fatalf("created lease = %+v, %v", got, err)
+		lease := map[string]any{
+			"lease_id": "lease", "status": "active", "reserved_amount": "2",
+			"expires_at": now.Add(time.Hour), "minimum_balance": "0",
+			"available": "8.000001", "reserved_total": "3.000002",
 		}
-		overdraft := cloneAnyMap(lease)
-		overdraft["minimum_balance"] = "-5"
-		if got, err := createLeaseResultFromRows("user", BillingModeStrict, created, available, overdraft); err != nil || got.BillingMode != BillingModeOverdraft {
-			t.Fatalf("overdraft lease = %+v, %v", got, err)
+		for _, operation := range []string{"create_lease_for_operation", "change_lease"} {
+			got, err := leaseResultFromRow("user", BillingModeStrict, operation, lease)
+			if err != nil || got.LeaseID != "lease" || got.BillingMode != BillingModeStrict ||
+				got.ExpiresAt == nil || !got.ExpiresAt.Equal(now.Add(time.Hour)) ||
+				got.MinimumBalance == nil || !got.MinimumBalance.IsZero() ||
+				got.Amount == nil || !got.Amount.Equal(MustAmount("2")) ||
+				!got.Available.Equal(MustAmount("8.000001")) || !got.ReservedTotal.Equal(MustAmount("3.000002")) {
+				t.Fatalf("%s lease = %+v, %v", operation, got, err)
+			}
+			overdraft := cloneAnyMap(lease)
+			overdraft["minimum_balance"] = "-5"
+			got, err = leaseResultFromRow("user", BillingModeStrict, operation, overdraft)
+			if err != nil || got.BillingMode != BillingModeOverdraft || got.MinimumBalance == nil || !got.MinimumBalance.Equal(MustAmount("-5")) {
+				t.Fatalf("%s overdraft lease = %+v, %v", operation, got, err)
+			}
+			for field := range lease {
+				row := cloneAnyMap(lease)
+				row[field] = nil
+				if _, err := leaseResultFromRow("user", BillingModeStrict, operation, row); err == nil {
+					t.Errorf("%s accepted a missing %s", operation, field)
+				}
+			}
 		}
-		if got, err := createLeaseResultFromRows("user", BillingModeStrict, map[string]any{"error_code": "insufficient", "reserved_amount": "1"}, available, nil); err != nil || got.ErrorCode != "insufficient" {
+		denied := map[string]any{"error_code": "insufficient", "reserved_amount": "1"}
+		if got, err := leaseResultFromRow("user", BillingModeStrict, "create_lease_for_operation", denied); err != nil || got.ErrorCode != "insufficient" || got.Amount == nil || !got.Amount.Equal(MustAmount("1")) {
 			t.Fatalf("lease denial = %+v, %v", got, err)
 		}
-		invalidCreates := []struct {
-			row   map[string]any
-			lease map[string]any
-		}{
-			{map[string]any{"error_code": "denied", "reserved_amount": "bad"}, nil},
-			{map[string]any{"reserved_amount": "2"}, lease},
-			{map[string]any{"lease_id": "lease", "reserved_amount": "bad"}, lease},
-			{created, nil},
-			{created, map[string]any{"expires_at": nil, "minimum_balance": "0"}},
-			{created, map[string]any{"expires_at": now, "minimum_balance": nil}},
+		denied["reserved_amount"] = "bad"
+		if _, err := leaseResultFromRow("user", BillingModeStrict, "create_lease_for_operation", denied); err == nil {
+			t.Fatal("invalid denied reservation accepted")
 		}
-		for index, test := range invalidCreates {
-			if _, err := createLeaseResultFromRows("user", BillingModeStrict, test.row, available, test.lease); err == nil {
-				t.Errorf("invalid created lease %d accepted", index)
-			}
-		}
-
-		settled := map[string]any{"settled_amount": "1.5", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": false}
-		details := map[string]any{"balance_after": "6.5", "allowance_covered": "0.5", "bucket_breakdown": `{"general":1}`}
-		if got, err := settlementResultFromRows("user", settled, details); err != nil || got.EntryID != "entry" || got.BalanceAfter == nil || !got.Amount.Equal(MustAmount("1")) {
-			t.Fatalf("settlement = %+v, %v", got, err)
-		}
-		covered := map[string]any{"settled_amount": "1", "ledger_entry_id": nil, "charge_id": "charge", "replayed": false}
-		coveredDetails := map[string]any{"balance_after": "8", "allowance_covered": "1", "bucket_breakdown": `{}`}
-		if got, err := settlementResultFromRows("user", covered, coveredDetails); err != nil || !got.Amount.IsZero() || got.EntryID != "" {
-			t.Fatalf("fully covered settlement = %+v, %v", got, err)
-		}
-		if got, err := settlementResultFromRows("user", map[string]any{"settled_amount": "0", "error_code": "missing", "balance_after": "8"}, nil); err != nil || got.ErrorCode != "missing" {
-			t.Fatalf("settlement denial = %+v, %v", got, err)
-		}
-		invalidSettlements := []struct {
-			row     map[string]any
-			details map[string]any
-		}{
-			{map[string]any{"settled_amount": nil}, nil},
-			{map[string]any{"settled_amount": "0", "error_code": "missing", "balance_after": "bad"}, nil},
-			{map[string]any{"settled_amount": "1", "charge_id": "charge", "replayed": false}, details},
-			{map[string]any{"settled_amount": "1", "ledger_entry_id": "entry", "replayed": false}, details},
-			{map[string]any{"settled_amount": "1", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": "bad"}, details},
-			{settled, nil},
-			{settled, map[string]any{"balance_after": nil, "allowance_covered": "0", "bucket_breakdown": `{}`}},
-			{settled, map[string]any{"balance_after": "1", "allowance_covered": nil, "bucket_breakdown": `{}`}},
-			{settled, map[string]any{"balance_after": "1", "allowance_covered": "0", "bucket_breakdown": `bad`}},
-		}
-		for index, test := range invalidSettlements {
-			if _, err := settlementResultFromRows("user", test.row, test.details); err == nil {
-				t.Errorf("invalid settlement %d accepted", index)
-			}
-		}
-
-		charged := map[string]any{"charged": "1.5", "allowance_covered": "0.5", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": false}
-		chargeDetails := map[string]any{"balance_after": "6.5", "bucket_breakdown": `{"general":1}`}
-		if got, err := deductionResultFromRows("user", charged, chargeDetails); err != nil || got.EntryID != "entry" {
-			t.Fatalf("deduction = %+v, %v", got, err)
-		}
-		if got, err := deductionResultFromRows("user", map[string]any{"charged": "0", "allowance_covered": "0", "error_code": "insufficient"}, nil); err != nil || got.ErrorCode != "insufficient" {
-			t.Fatalf("deduction denial = %+v, %v", got, err)
-		}
-		invalidDeductions := []struct {
-			row     map[string]any
-			details map[string]any
-		}{
-			{map[string]any{"charged": nil}, nil},
-			{map[string]any{"charged": "1", "allowance_covered": nil}, nil},
-			{map[string]any{"charged": "1", "allowance_covered": "0", "charge_id": "charge", "replayed": false}, chargeDetails},
-			{map[string]any{"charged": "1", "allowance_covered": "0", "ledger_entry_id": "entry", "replayed": false}, chargeDetails},
-			{map[string]any{"charged": "1", "allowance_covered": "0", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": "bad"}, chargeDetails},
-			{charged, nil},
-			{charged, map[string]any{"balance_after": nil, "bucket_breakdown": `{}`}},
-			{charged, map[string]any{"balance_after": "1", "bucket_breakdown": `bad`}},
-		}
-		for index, test := range invalidDeductions {
-			if _, err := deductionResultFromRows("user", test.row, test.details); err == nil {
-				t.Errorf("invalid deduction %d accepted", index)
-			}
-		}
-
-		renewed := map[string]any{"lease_id": "lease", "reserved_amount": "2"}
-		if got, err := renewedLeaseResultFromRows("user", renewed, available, lease); err != nil || got.LeaseID != "lease" {
-			t.Fatalf("renewed lease = %+v, %v", got, err)
-		}
-		if got, err := renewedLeaseResultFromRows("user", map[string]any{"error_code": "expired"}, available, nil); err != nil || got.ErrorCode != "expired" {
+		if got, err := leaseResultFromRow("user", "", "change_lease", map[string]any{"error_code": "expired", "reserved_amount": "0"}); err != nil || got.ErrorCode != "expired" || got.Amount != nil {
 			t.Fatalf("renewal denial = %+v, %v", got, err)
 		}
-		if got, err := renewedLeaseResultFromRows("user", renewed, available, overdraft); err != nil || got.BillingMode != BillingModeOverdraft {
-			t.Fatalf("overdraft renewal = %+v, %v", got, err)
+
+		settled := map[string]any{
+			"settled_amount": "1.5", "ledger_entry_id": "entry", "charge_id": "charge", "replayed": true,
+			"balance_after": "6.500001", "allowance_covered": "0.5", "bucket_breakdown": `{"general":"1"}`,
 		}
-		invalidRenewals := []struct {
-			row   map[string]any
-			lease map[string]any
-		}{
-			{map[string]any{"reserved_amount": "2"}, lease},
-			{map[string]any{"lease_id": "lease", "reserved_amount": "bad"}, lease},
-			{renewed, nil},
-			{renewed, map[string]any{"expires_at": nil, "minimum_balance": "0"}},
-			{renewed, map[string]any{"expires_at": now, "minimum_balance": nil}},
+		actual := MustAmount("1.5")
+		got, err := settlementResultFromRow("user", actual, settled)
+		if err != nil || got.EntryID != "entry" || !got.Idempotent || got.BalanceAfter == nil ||
+			!got.BalanceAfter.Equal(MustAmount("6.500001")) || !got.AllowanceConsumed.Equal(MustAmount("0.5")) ||
+			!got.Amount.Equal(MustAmount("1")) || !got.BucketBreakdown["general"].Equal(MustAmount("1")) {
+			t.Fatalf("settlement = %+v, %v", got, err)
 		}
-		for index, test := range invalidRenewals {
-			if _, err := renewedLeaseResultFromRows("user", test.row, available, test.lease); err == nil {
-				t.Errorf("invalid renewal %d accepted", index)
+		covered := cloneAnyMap(settled)
+		covered["ledger_entry_id"], covered["allowance_covered"], covered["bucket_breakdown"] = nil, "1.5", `{}`
+		if got, err := settlementResultFromRow("user", actual, covered); err != nil || !got.Amount.IsZero() || got.EntryID != "" {
+			t.Fatalf("fully covered settlement = %+v, %v", got, err)
+		}
+		denied = map[string]any{"settled_amount": "0", "error_code": "missing", "balance_after": nil}
+		if got, err := settlementResultFromRow("user", actual, denied); err != nil || got.ErrorCode != "missing" || got.BalanceAfter != nil {
+			t.Fatalf("settlement denial = %+v, %v", got, err)
+		}
+		denied["balance_after"] = "bad"
+		if _, err := settlementResultFromRow("user", actual, denied); err == nil {
+			t.Fatal("invalid denial balance accepted")
+		}
+		if _, err := settlementResultFromRow("user", MustAmount("2"), settled); err == nil {
+			t.Fatal("incorrect settlement total accepted")
+		}
+		for _, allowance := range []string{"-0.1", "2"} {
+			row := cloneAnyMap(settled)
+			row["allowance_covered"] = allowance
+			if _, err := settlementResultFromRow("user", actual, row); err == nil {
+				t.Errorf("settlement accepted allowance %s", allowance)
+			}
+		}
+
+		charged := cloneAnyMap(settled)
+		delete(charged, "settled_amount")
+		charged["charged"], charged["requested"], charged["replayed"] = "1", "1.5", false
+		if got, err := deductionResultFromRow("user", charged); err != nil || got.EntryID != "entry" || got.Idempotent || !got.Amount.Equal(MustAmount("1")) {
+			t.Fatalf("deduction = %+v, %v", got, err)
+		}
+		if got, err := deductionResultFromRow("user", map[string]any{"charged": "0", "allowance_covered": "0", "error_code": "insufficient"}); err != nil || got.ErrorCode != "insufficient" {
+			t.Fatalf("deduction denial = %+v, %v", got, err)
+		}
+		for _, valid := range []map[string]any{settled, charged} {
+			for field := range valid {
+				row := cloneAnyMap(valid)
+				row[field] = nil
+				if _, ok := valid["charged"]; ok {
+					_, err = deductionResultFromRow("user", row)
+				} else {
+					_, err = settlementResultFromRow("user", actual, row)
+				}
+				if err == nil {
+					t.Errorf("missing %s accepted in debit result", field)
+				}
+			}
+		}
+		for _, value := range []string{"bad", "null", `{"general":"bad"}`} {
+			row := cloneAnyMap(charged)
+			row["bucket_breakdown"] = value
+			if _, err := deductionResultFromRow("user", row); err == nil {
+				t.Errorf("invalid bucket breakdown accepted: %s", value)
 			}
 		}
 
@@ -214,7 +209,10 @@ func TestPostgresStorePureProjections(t *testing.T) {
 		if got, err := releaseResultFromRow("user", "lease", map[string]any{"status": "expired"}); err != nil || got.Released || got.Reason != "expired" {
 			t.Fatalf("expired lease release = %+v, %v", got, err)
 		}
-		for _, row := range []map[string]any{{}, {"a": 1, "b": 2}, {"status": nil}} {
+		if got, err := releaseResultFromRow("user", "lease", map[string]any{"status": "active", "error_code": "missing_lease"}); err != nil || got.Released || got.Reason != "missing_lease" {
+			t.Fatalf("missing lease release = %+v, %v", got, err)
+		}
+		for _, row := range []map[string]any{{}, {"status": "unknown"}, {"status": nil}, {"status": "released", "error_code": "invalid_request"}} {
 			if _, err := releaseResultFromRow("user", "lease", row); err == nil {
 				t.Errorf("invalid release accepted: %#v", row)
 			}

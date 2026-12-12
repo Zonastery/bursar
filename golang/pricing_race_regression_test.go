@@ -161,3 +161,41 @@ func TestPostgresAmountsRejectLossyFloatAndPreserveHistoricalJSON(t *testing.T) 
 		t.Fatal("already-decoded float accepted")
 	}
 }
+
+func TestAdmissionUsesOneEffectivePlanPerRequest(t *testing.T) {
+	ctx := context.Background()
+	store := &quoteRaceStore{pricedCreditsStoreStub: &pricedCreditsStoreStub{
+		active: &CatalogRevision{ID: "one", Version: 1, Config: pricedCreditsCatalog("pro", "1")},
+		plan: GetUserPlanResult{
+			PlanID: "pro", RateCard: "pro",
+			CreditPolicy: &PlanCreditPolicy{Type: "credit_line", CreditLimit: new(MustAmount("5"))},
+			Admission:    &PlanAdmissionPolicy{MaxInFlight: new(4), Operations: map[string]PlanAdmissionOperation{"completion": {MaxInFlight: new(2)}}},
+		},
+	}}
+	svc, err := NewCreditsService(store, CreditsServiceOptions{MaxConcurrent: new(7)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := pricedCreditsMetrics("1000")
+	_, err = svc.ReserveUsage(ctx, "user", metrics, ReserveOptions{IdempotencyKey: "priced"})
+	if err != nil || store.planCalls != 1 || store.reserveOpts.MaxConcurrent == nil || *store.reserveOpts.MaxConcurrent != 2 || !store.reserveOpts.Floor.Equal(MustAmount("-5")) || store.reserveOpts.BillingMode != BillingModeOverdraft {
+		t.Fatalf("priced reserve: reads=%d options=%+v err=%v", store.planCalls, store.reserveOpts, err)
+	}
+	_, err = svc.Reserve(ctx, "user", MustAmount("1"), ReserveOptions{IdempotencyKey: "raw"})
+	if err != nil || store.planCalls != 2 || store.reserveOpts.MaxConcurrent == nil || *store.reserveOpts.MaxConcurrent != 4 || !store.reserveOpts.Floor.Equal(MustAmount("-5")) {
+		t.Fatalf("raw reserve: reads=%d options=%+v err=%v", store.planCalls, store.reserveOpts, err)
+	}
+	priced, err := svc.CanAffordUsage(ctx, "user", metrics, CanAffordOptions{})
+	if err != nil || store.planCalls != 3 || !priced.Affordable || !priced.Spendable.Equal(MustAmount("5")) {
+		t.Fatalf("priced affordability: reads=%d result=%+v err=%v", store.planCalls, priced, err)
+	}
+	raw, err := svc.CanAfford(ctx, "user", MustAmount("6"), CanAffordOptions{})
+	if err != nil || store.planCalls != 4 || raw.Affordable || !raw.Spendable.Equal(MustAmount("5")) {
+		t.Fatalf("raw affordability: reads=%d result=%+v err=%v", store.planCalls, raw, err)
+	}
+	store.plan = GetUserPlanResult{PlanID: "strict"}
+	_, err = svc.Reserve(ctx, "user", MustAmount("1"), ReserveOptions{IdempotencyKey: "strict"})
+	if err != nil || store.reserveOpts.MaxConcurrent != nil || !store.reserveOpts.Floor.IsZero() || store.reserveOpts.BillingMode != BillingModeStrict {
+		t.Fatalf("strict plan: options=%+v err=%v", store.reserveOpts, err)
+	}
+}

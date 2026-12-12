@@ -45,11 +45,8 @@ def _create_managed_partition(
     partition_at: datetime,
 ) -> ManagedPartition:
     """Create a test partition and apply Bursar's production hardening hook."""
-    # Migration 030 hardened partitions for the private partition owner:
-    # hardening functions are SECURITY DEFINER owned by bursar_partition_runtime
-    # and require ownership of the child table, which pg_partman grants to the
-    # role that creates it.  Create under that role exactly like real partman
-    # maintenance does.
+    # Run the invoker helper as the child owner, just as pg_partman
+    # maintenance does inside the partition RPC.
     cursor.execute("SET ROLE bursar_partition_runtime")
     try:
         cursor.execute(
@@ -141,6 +138,26 @@ def test_rollup_retention_uses_the_same_utc_day_as_the_projection(pg_database_ur
         assert cursor.fetchall() == [("2026-07-14",)]
         cursor.execute("SELECT (event_at AT TIME ZONE 'UTC')::date::text FROM bursar.usage_rollup_contributions")
         assert cursor.fetchall() == [("2026-07-14",)]
+
+
+def test_analytics_counts_partial_and_complete_utc_days_once(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        subject_id, _ = _create_account(cursor)
+        cursor.execute("SET LOCAL TIME ZONE 'Asia/Kolkata'")
+        start = datetime(2026, 7, 13, tzinfo=UTC)
+        for hour in (0, 6, 12, 24, 40, 48, 60):
+            cursor.execute(
+                "SELECT error_code FROM bursar.charge_usage(%s, 'report', 0, %s, p_event_at => %s)",
+                (subject_id, f"report-{hour}", start + timedelta(hours=hour)),
+            )
+            assert cursor.fetchone() == (None,)
+
+        for first, end, expected in ((0, 6, 1), (6, 12, 1), (6, 25, 3), (6, 60, 5), (0, 48, 5), (12, 12, 0)):
+            cursor.execute(
+                "SELECT coalesce(sum(charge_count), 0) FROM bursar.usage_analytics_slice(%s, %s)",
+                (start + timedelta(hours=first), start + timedelta(hours=end)),
+            )
+            assert cursor.fetchone() == (expected,), (first, end)
 
 
 def test_usage_payload_cleanup_is_batched_and_keeps_recent_data(
@@ -413,6 +430,7 @@ def test_maybe_run_storage_maintenance_respects_interval(
     maintenance_now = datetime(2026, 7, 15, 12, tzinfo=UTC)
 
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SET LOCAL ROLE bursar_operator")
         cursor.execute(
             """
             SELECT bursar.configure_storage(
@@ -432,12 +450,49 @@ def test_maybe_run_storage_maintenance_respects_interval(
         )
         skipped = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
         assert skipped["status"] == "not_due"
+        assert datetime.fromisoformat(skipped["next_maintenance_at"]) == maintenance_now + timedelta(seconds=300)
 
         cursor.execute(
             "SELECT bursar.maybe_run_storage_maintenance(%s)",
             (maintenance_now + timedelta(seconds=301),),
         )
         assert cursor.fetchone()[0]["status"] == "completed"  # type: ignore[reportOptionalSubscript]
+
+        # An explicit run still bypasses the interval.
+        cursor.execute("SELECT bursar.run_storage_maintenance(%s)", (maintenance_now + timedelta(seconds=302),))
+        assert cursor.fetchone()[0]["status"] == "completed"  # type: ignore[reportOptionalSubscript]
+
+
+def test_partition_owner_can_extend_premake_from_a_future_payload(pg_database_url: str) -> None:
+    """pg_partman probes monthly children directly, even when the parent is readable."""
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        subject_id, _ = _create_account(cursor)
+        cursor.execute("SET LOCAL TIME ZONE 'UTC'")
+        cursor.execute(
+            """
+            SELECT error_code FROM bursar.charge_usage(
+                %s::uuid, 'completion', 0, 'future-partition',
+                p_event_at => date_trunc('month', now()) + interval '3 months 1 day'
+            )
+            """,
+            (subject_id,),
+        )
+        assert cursor.fetchone() == (None,)
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        cursor.execute("SELECT bursar.run_storage_partition_maintenance('usage_charge_payloads', now())")
+        result = cursor.fetchone()
+        assert result is not None and result[0]["status"] == "completed"
+        cursor.execute("RESET ROLE")
+        # Premake covers four months beyond the newest data.
+        cursor.execute(
+            """
+            SELECT table_exists FROM partman.show_partition_name(
+                'bursar.usage_charge_payloads', (date_trunc('month', now()) + interval '7 months 1 day')::text
+            )
+            """
+        )
+        assert cursor.fetchone() == (True,)
+        connection.rollback()
 
 
 def test_default_partition_preserves_out_of_horizon_ingestion(
@@ -633,10 +688,11 @@ def test_billing_claim_stores_bounded_payload_separately(
 
         cursor.execute(
             """
-            SELECT bursar.complete_billing_event(
+            SELECT bursar.finish_billing_event(
                 'stripe',
                 'evt-bounded-1',
-                %s::uuid
+                %s::uuid,
+                'completed'
             )
             """,
             (claim_token,),
@@ -825,10 +881,11 @@ def test_outbox_claim_acknowledgement_and_payload_bounds(
         _, _, billing_claim_token = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
         cursor.execute(
             """
-            SELECT bursar.complete_billing_event(
+            SELECT bursar.finish_billing_event(
                 'stripe',
                 'evt-outbox-1',
-                %s::uuid
+                %s::uuid,
+                'completed'
             )
             """,
             (billing_claim_token,),
@@ -883,6 +940,13 @@ def test_usage_export_and_topic_filtered_outbox_claim(
         assert exported["dimensions"]["tenant_tier"] == "starter"
         assert exported["metadata"]["trace_id"] == "trace-1"
 
+        # A NULL argument to the tenant entry point must never act as a global claim.
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        cursor.execute("SAVEPOINT null_tenant_claim")
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            cursor.execute("SELECT * FROM bursar.claim_tenant_outbox_events(NULL::uuid, 10, 60, NULL)")
+        cursor.execute("ROLLBACK TO SAVEPOINT null_tenant_claim")
+
         cursor.execute(
             """
             SELECT *
@@ -933,59 +997,17 @@ def test_catalog_rejects_rolling_quota_beyond_retention(
             )
             cursor.execute(
                 """
-                INSERT INTO bursar.catalog_revisions(
-                    yaml_schema_version,
-                    source_document,
-                    digest
-                )
-                VALUES (
+                SELECT revision_id FROM bursar.publish_and_activate_catalog(
                     1,
-                    '{"version":1,"credits":{}}'::jsonb,
-                    extensions.digest('{"version":1,"credits":{}}', 'sha256')
+                    '{
+                        "version": 1,
+                        "pricing": {"operations": {"completion": {"measures": {"calls": {"unit": "call"}}}}},
+                        "plans": {"pro": {"display_name": "Pro"}}
+                    }'::jsonb
                 )
-                RETURNING id
                 """
             )
             revision_id = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
-            cursor.execute(
-                """
-                INSERT INTO bursar.catalog_operations(
-                    catalog_revision_id,
-                    operation_key,
-                    measures,
-                    dimensions,
-                    definition
-                )
-                VALUES (
-                    %s::uuid,
-                    'completion',
-                    '{"calls":{"unit":"call"}}'::jsonb,
-                    '{}'::jsonb,
-                    '{
-                        "measures":{"calls":{"unit":"call"}},
-                        "dimensions":{}
-                    }'::jsonb
-                )
-                """,
-                (revision_id,),
-            )
-            cursor.execute(
-                """
-                INSERT INTO bursar.catalog_plans(
-                    catalog_revision_id,
-                    plan_key,
-                    display_name,
-                    definition
-                )
-                VALUES (
-                    %s::uuid,
-                    'pro',
-                    'Pro',
-                    '{"display_name":"Pro"}'::jsonb
-                )
-                """,
-                (revision_id,),
-            )
 
             with pytest.raises(
                 psycopg2.errors.CheckViolation,

@@ -76,19 +76,6 @@ func (NoopInstrumentation) Start(ctx context.Context, _ string, _ TelemetryAttri
 	return ctx, func(error) {}
 }
 
-func isNilInstrumentation(instrumentation Instrumentation) bool {
-	if instrumentation == nil {
-		return true
-	}
-	value := reflect.ValueOf(instrumentation)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	default:
-		return false
-	}
-}
-
 type instrumentationRegistration struct {
 	instrumentation Instrumentation
 	active          bool
@@ -114,7 +101,7 @@ func DefaultInstrumentation() Instrumentation {
 // Passing nil selects the no-op implementation. Restoring an older registration
 // cannot overwrite a newer active registration.
 func SetDefaultInstrumentation(instrumentation Instrumentation) func() {
-	if isNilInstrumentation(instrumentation) {
+	if isNilDependency(instrumentation) {
 		instrumentation = NoopInstrumentation{}
 	}
 	registration := &instrumentationRegistration{instrumentation: instrumentation, active: true}
@@ -329,7 +316,7 @@ func beginInstrumented(ctx context.Context, instrumentation Instrumentation, ope
 	if activeOperation, ok := ctx.Value(activeTelemetryOperationKey{}).(string); ok && activeOperation == operation {
 		return ctx, func(error) {}
 	}
-	if isNilInstrumentation(instrumentation) {
+	if isNilDependency(instrumentation) {
 		instrumentation = NoopInstrumentation{}
 	}
 	startedContext, finish := instrumentation.Start(ctx, operation, TelemetryOperationAttributes(operation, attributes))

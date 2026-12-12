@@ -25,7 +25,7 @@ func (p providerStub) HandleWebhook(_ context.Context, _ WebhookRequest) (Webhoo
 		Received: true,
 		Provider: p.name,
 		Event: &BillingEvent{
-			ID: "event_1", Provider: p.name, Type: BillingEventPaymentSucceeded, OccurredAt: time.Now(),
+			EventID: "event_1", Provider: p.name, Type: BillingEventPaymentSucceeded, OccurredAt: time.Now(),
 		},
 	}, nil
 }
@@ -239,5 +239,49 @@ func TestWebhookRequestFromHTTPRejectsInvalidRequestBoundaries(t *testing.T) {
 	request.Body = io.NopCloser(failingWebhookReader{err: readError})
 	if _, err := WebhookRequestFromHTTP(request, 32); !errors.Is(err, readError) {
 		t.Fatalf("read error = %v", err)
+	}
+}
+
+type boundProviderStub struct {
+	providerStub
+	tenant      string
+	environment ProviderEnvironment
+}
+
+func (p boundProviderStub) TenantID() string                         { return p.tenant }
+func (p boundProviderStub) ProviderEnvironment() ProviderEnvironment { return p.environment }
+
+func TestProviderFactoryBindingsCheckedBeforeCaching(t *testing.T) {
+	const tenant = "abcdefff-1111-4111-8111-111111111111"
+	scope := ProviderFactoryContext{TenantID: " " + strings.ToUpper(tenant) + " ", ProviderEnvironment: ProviderEnvironmentTest}
+	calls := 0
+	registry, err := NewProviderRegistry(scope, map[string]ProviderFactory{
+		"stub": func(_ context.Context, got ProviderFactoryContext) (PaymentProvider, error) {
+			if got.TenantID != tenant {
+				t.Fatalf("unexpected provider scope %v", got)
+			}
+			calls++
+			result := boundProviderStub{providerStub{"stub"}, tenant, ProviderEnvironmentTest}
+			switch calls {
+			case 1:
+				result.tenant = "22222222-2222-4222-8222-222222222222"
+			case 2:
+				result.environment = ProviderEnvironmentLive
+			case 3:
+				return (*providerStub)(nil), nil
+			}
+			return result, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if provider, err := registry.Get(t.Context(), "stub"); err == nil || provider != nil {
+			t.Fatalf("invalid provider returned: %v, %v", provider, err)
+		}
+	}
+	if provider, err := registry.Get(t.Context(), "stub"); err != nil || provider == nil || calls != 4 {
+		t.Fatalf("valid provider after invalid attempts: %v, %v, calls=%d", provider, err, calls)
 	}
 }

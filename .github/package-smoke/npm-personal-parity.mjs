@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Bursar, PostgresStore, IdempotencyConflictError } from "@zonastery/bursar";
+import { Bursar, PostgresStore, IdempotencyConflictError, InsufficientCreditsError } from "@zonastery/bursar";
 
 const store = new PostgresStore({
   postgres: process.env.DATABASE_URL,
@@ -8,7 +8,7 @@ const store = new PostgresStore({
 });
 try {
   const sdk = new Bursar({ creditStore: store });
-  await sdk.loadCatalog();
+  await sdk.catalog.load();
   const phase = process.env.PARITY_PHASE;
   const metrics = {
     operation: "completion",
@@ -32,7 +32,21 @@ try {
     idempotencyKey: "spoof",
   };
   const replay = process.env.EXPECT_REPLAY === "1";
-  if (phase === "reserve") {
+  if (phase === "fund" || phase === "fund_conflict") {
+    const grant = sdk.credits.addCredits(user, "10", {
+      type: "purchase",
+      idempotencyKey: "personal:fund",
+      metadata: { referenceType: "order", referenceId: "42", nullable: null },
+      expiresAt: new Date(phase === "fund" ? "2099-01-01T00:00:00Z" : "2099-01-02T00:00:00Z"),
+    });
+    if (phase === "fund_conflict") await assert.rejects(grant, IdempotencyConflictError);
+    else assert.equal((await grant).idempotent, replay);
+  } else if (phase === "overdraw") {
+    await assert.rejects(
+      sdk.credits.deductCredits(user, "11", { idempotencyKey: "personal:overdraw" }),
+      InsufficientCreditsError,
+    );
+  } else if (phase === "reserve") {
     const result = await sdk.credits.reserve(user, metrics, {
       idempotencyKey: "personal:reserve",
       metadata,

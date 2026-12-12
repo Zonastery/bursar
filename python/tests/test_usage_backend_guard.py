@@ -22,6 +22,9 @@ def test_mode_guard_and_resumable_begin(pg_database_url: str) -> None:
         cur.execute("SET LOCAL ROLE bursar_operator")
         cur.execute("SELECT bursar.begin_usage_backend_cutover(%s::uuid, 'clickhouse', %s)", (TENANT, cutoff))
         first = cur.fetchone()[0]
+        assert first["backend"] == "postgres"
+        assert first["target"] == "clickhouse"
+        assert datetime.fromisoformat(first["cutoff"]) == cutoff
         cur.execute("SELECT bursar.begin_usage_backend_cutover(%s::uuid, 'clickhouse', now())", (TENANT,))
         assert cur.fetchone()[0] == first
     with psycopg2.connect(pg_database_url) as conn, conn.cursor() as cur:

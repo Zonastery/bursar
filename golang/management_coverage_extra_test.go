@@ -113,7 +113,7 @@ func TestManagementCoveragePreferencesDocumentsAndSummary(t *testing.T) {
 	}
 
 	state.subscription = &CommerceSubscription{AccountID: accountID, Provider: "stripe", ProviderSubscriptionID: "sub-1", Status: "active"}
-	state.invoices = []BillingInvoice{{ID: "invoice-1", Provider: "stripe", AccountID: accountID, ProviderInvoiceID: "provider-invoice-1"}}
+	state.invoices = []BillingInvoice{{Provider: "stripe", AccountID: accountID, ProviderInvoiceID: "provider-invoice-1"}}
 	entry := &LedgerEntry{EntryID: "payment-entry", AccountID: accountID, Metadata: CreditMetadata{"provider": "stripe", "provider_payment_id": "payment-1"}}
 	service.credits.store.(*commerceWaveCreditStore).entry = entry
 	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err == nil {
@@ -428,7 +428,7 @@ func (s *managementCoverageBillingStateError) GetBillingSubscription(context.Con
 
 func TestManagementCoverageBillingSubscriptionReadFailure(t *testing.T) {
 	store := &managementCoverageBillingStateError{billingManagementStore: &billingManagementStore{billingLifecycleStoreStub: &billingLifecycleStoreStub{environment: ProviderEnvironmentTest}, checkoutStoreStub: &checkoutStoreStub{}}}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

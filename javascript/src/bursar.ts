@@ -1,6 +1,6 @@
 import {
-  BillingService as BillingEventService,
-  type BillingServiceOptions,
+  BillingService,
+  type BillingServiceOptions as InternalBillingOptions,
 } from "./billing/billing-service.js";
 import type { BillingStore } from "./billing/billing-store.js";
 import {
@@ -11,85 +11,23 @@ import type { CreditStore } from "./credits/store.js";
 import type { CreditEventEmitter } from "./credits/events.js";
 import type { BillingEvent, BillingEventResult } from "./billing/types/index.js";
 import type { BillingCapability, BillingEventSink } from "./billing/contracts.js";
-import { CommerceService as CommerceServiceImpl } from "./commerce/service.js";
+import { CommerceService } from "./commerce/service.js";
 import { CommerceNotConfiguredError } from "./commerce/errors.js";
 import type { CommerceOptions } from "./commerce/types.js";
-import { loadConfigFromDict } from "./config.js";
-import type { BursarConfigData, CatalogRollout, ParsedBursarConfig } from "./config/types.js";
-import { CapabilityNotConfiguredError, CatalogNotLoadedError } from "./errors.js";
-import { projectPublicCatalog, type PublicCatalog, type PublicCatalogScope } from "./catalog.js";
-import type { AccountCreatedInput, AccountCreatedResult } from "./credits/types/index.js";
-import { retryBursarOperation } from "./retry.js";
+import { AccountService } from "./accounts.js";
+import type { CatalogService } from "./catalog-service.js";
+import { CapabilityNotConfiguredError } from "./errors.js";
 import { normalizeTenantId } from "./shared/postgres-client.js";
 import { z } from "zod";
+
+export { AccountService } from "./accounts.js";
+export { CatalogService } from "./catalog-service.js";
 export type { BillingCapability, BillingEventSink } from "./billing/contracts.js";
 export type { CommerceOptions } from "./commerce/types.js";
 export type { AccountCreatedInput, AccountCreatedResult } from "./credits/types/index.js";
 
-/**
- * Stable public credit capability exposed by {@link Bursar}.
- *
- * The explicit method list prevents implementation helpers added to
- * `CreditsServiceImpl` from silently becoming public API.
- */
-export type CreditsService = Pick<
-  CreditsServiceImpl,
-  | "getUserPlan"
-  | "checkFeature"
-  | "getQuotaState"
-  | "listQuotaEvents"
-  | "startPlanMigration"
-  | "migratePlanBatch"
-  | "revokeCreditsByEntryType"
-  | "executeGrantProgram"
-  | "getLedgerEntry"
-  | "getOperationReceipt"
-  | "getAvailable"
-  | "aggregateStats"
-  | "spendByUser"
-  | "spendByModel"
-  | "listLedgerEntries"
-  | "listUsageEntries"
-  | "listUsageCharges"
-  | "topUsers"
-  | "dailySpend"
-  | "setUserPlan"
-  | "unsetUserPlan"
-  | "getBalance"
-  | "addCredits"
-  | "deductCredits"
-  | "grantSubscriptionCycle"
-  | "reserve"
-  | "settle"
-  | "release"
-  | "renew"
-  | "canAfford"
-  | "getBucketBalances"
-  | "checkAllowance"
-  | "runBilled"
-  | "beginBilledOperation"
-  | "deduct"
-  | "recordUsage"
-  | "deductFlatJob"
-  | "refundCredits"
-  | "deductTeam"
-  | "sweepExpiredCredits"
->;
-
-type CatalogCreditsService = Pick<
-  CreditsServiceImpl,
-  | "providerEnvironment"
-  | "getActiveCatalog"
-  | "loadCatalogFromStore"
-  | "refreshCatalogIfStale"
-  | "invalidateCatalog"
-  | "publishAndActivateCatalog"
-  | "publishCatalogDraft"
-  | "activateCatalogRevision"
-  | "pricingEngine"
-  | "setPlanRevisionPin"
-  | "applyDuePlanChanges"
->;
+/** Catalog administration and hook registration are wired once by Bursar. */
+export type CreditsService = Omit<CreditsServiceImpl, "catalog" | "addPostDeductionHook">;
 
 interface BaseBursarOptions {
   creditStore: CreditStore;
@@ -104,99 +42,18 @@ export interface CreditsOnlyBursarOptions extends BaseBursarOptions {
   commerceOptions?: never;
 }
 
-/** Billing construction owns provisioning and may optionally enable commerce. */
+/** Bursar supplies the credit provisioning implementation. */
+export type BillingServiceOptions = Omit<InternalBillingOptions, "provisioning">;
+
+/** Billing construction may optionally enable commerce. */
 export interface BillingBursarOptions extends BaseBursarOptions {
   billingStore: BillingStore;
-  billingOptions?: Omit<BillingServiceOptions, "provisioning">;
+  billingOptions?: BillingServiceOptions;
   commerceOptions?: CommerceOptions;
 }
 
 /** Options for constructing the single application-facing Bursar service. */
 export type BursarOptions = CreditsOnlyBursarOptions | BillingBursarOptions;
-
-/** Catalog operations. Configuration writes live here, never in BillingService. */
-export class CatalogService {
-  constructor(
-    private readonly credits: CatalogCreditsService,
-    private readonly storefrontScope?: PublicCatalogScope,
-  ) {}
-
-  /** Return the active persisted catalog revision, if one exists. */
-  getActive() {
-    return this.credits.getActiveCatalog();
-  }
-
-  /** Whether this process currently has a pricing engine loaded. */
-  get isLoaded(): boolean {
-    return this.credits.pricingEngine !== null;
-  }
-
-  /** Load the active persisted catalog into this process. */
-  load(): Promise<void> {
-    return this.credits.loadCatalogFromStore();
-  }
-
-  /** Block until a stale in-process catalog has been refreshed. */
-  refresh(): Promise<void> {
-    return this.credits.refreshCatalogIfStale();
-  }
-
-  /** Force the next refresh to reload the active catalog. */
-  invalidate(): void {
-    this.credits.invalidateCatalog();
-  }
-
-  async getConfig(): Promise<ParsedBursarConfig> {
-    const active = await this.getActive();
-    if (!active) throw new CatalogNotLoadedError("No active Bursar catalog is available");
-    return loadConfigFromDict(active.config, this.credits.providerEnvironment);
-  }
-
-  async publicView(options: { region?: string; at?: Date } = {}): Promise<PublicCatalog> {
-    return projectPublicCatalog(await this.getConfig(), this.storefrontScope, options);
-  }
-
-  publishDraft(config: BursarConfigData, label?: string | null): Promise<string> {
-    return this.credits.publishCatalogDraft(config, label);
-  }
-
-  activate(version: number, rollout?: CatalogRollout | null): Promise<string> {
-    return this.credits.activateCatalogRevision(version, rollout);
-  }
-
-  publishAndActivate(
-    config: BursarConfigData,
-    label?: string | null,
-    rollout?: CatalogRollout | null,
-  ): Promise<string> {
-    return this.credits.publishAndActivateCatalog(config, label, rollout);
-  }
-
-  /** Pin or unpin one current assignment from automatic catalog rollout. */
-  setRevisionPin(userId: string, pinned: boolean): Promise<boolean> {
-    return this.credits.setPlanRevisionPin(userId, pinned);
-  }
-
-  /** Apply one bounded batch of renewal-effective plan changes. */
-  applyDueChanges(limit = 100): Promise<number> {
-    return this.credits.applyDuePlanChanges(limit);
-  }
-}
-
-/** Generic financial lifecycle operations for SaaS accounts. */
-export class AccountService {
-  constructor(private readonly store: Pick<CreditStore, "provisionAccount">) {}
-
-  async onAccountCreated(input: AccountCreatedInput): Promise<AccountCreatedResult> {
-    if (!z.string().trim().min(1).safeParse(input.accountId).success) {
-      throw new TypeError("accountId must be a non-empty string");
-    }
-    if (!z.string().trim().min(1).safeParse(input.eventKey).success) {
-      throw new TypeError("eventKey must be a non-empty string");
-    }
-    return retryBursarOperation(() => this.store.provisionAccount(input));
-  }
-}
 
 /**
  * The application-facing Bursar boundary.
@@ -209,13 +66,16 @@ export class AccountService {
 export class Bursar implements BillingEventSink {
   readonly credits: CreditsService;
   readonly billing: BillingCapability | null;
-  readonly commerce: CommerceServiceImpl | null;
+  readonly commerce: CommerceService | null;
   readonly catalog: CatalogService;
   readonly accounts: AccountService;
 
   constructor(options: BursarOptions) {
     if (!z.object({}).safeParse(options).success) {
       throw new TypeError("Bursar options are required");
+    }
+    if (!options.creditStore) {
+      throw new TypeError("Bursar requires a creditStore");
     }
     if (options.billingStore === null) {
       throw new TypeError("billingStore must be a BillingStore when provided");
@@ -243,6 +103,8 @@ export class Bursar implements BillingEventSink {
       options.creditStore.tenantId,
       options.billingStore?.tenantId,
       options.commerceOptions?.tenantId,
+      options.creditsOptions?.analytics?.tenantId,
+      options.creditsOptions?.usageStore?.tenantId,
     ]
       .filter((tenant) => tenant !== undefined)
       .map(normalizeTenantId);
@@ -256,50 +118,41 @@ export class Bursar implements BillingEventSink {
     if (new Set(environments).size > 1) {
       throw new TypeError("Bursar provider environments must match");
     }
-    const credits = new CreditsServiceImpl(
-      options.creditStore,
-      undefined,
-      options.emitter ?? undefined,
-      options.creditsOptions ?? undefined,
-    );
-    this.credits = credits;
     const providerEnvironment =
-      options.commerceOptions?.providerEnvironment ?? credits.providerEnvironment;
-    let storefrontScope: PublicCatalogScope | undefined;
-    if (providerEnvironment !== undefined) {
-      storefrontScope = { providerEnvironment };
-      if (options.commerceOptions) {
-        storefrontScope.providers = Object.keys(options.commerceOptions.providers);
-      }
-    }
-    this.catalog = new CatalogService(credits, storefrontScope);
+      options.commerceOptions?.providerEnvironment ?? options.creditStore.providerEnvironment;
+    const credits = new CreditsServiceImpl(options.creditStore, {
+      options: options.creditsOptions,
+      emitter: options.emitter,
+      storefrontScope: providerEnvironment && {
+        providerEnvironment,
+        providers: options.commerceOptions && Object.keys(options.commerceOptions.providers),
+      },
+    });
+    this.credits = credits;
+    this.catalog = credits.catalog;
     this.accounts = new AccountService(options.creditStore);
 
     this.billing = options.billingStore
-      ? new BillingEventService(options.billingStore, {
-          ...(options.billingOptions ?? {}),
+      ? new BillingService(options.billingStore, {
+          ...options.billingOptions,
           provisioning: credits,
         })
       : null;
     this.commerce =
       this.billing && options.commerceOptions
-        ? new CommerceServiceImpl(this.billing, credits, this, {
+        ? new CommerceService(this.billing, credits, {
             ...options.commerceOptions,
             tenantId: tenants[0],
           })
         : null;
-    if (this.commerce) {
+    const commerce = this.commerce;
+    if (commerce) {
       credits.addPostDeductionHook(async ({ userId }) => {
-        await this.commerce!.autoRecharge.processIfNeeded({
+        await commerce.autoRecharge.processIfNeeded({
           accountId: userId,
         });
       });
     }
-  }
-
-  /** Load the active catalog into the pricing engine. */
-  async loadCatalog(): Promise<void> {
-    await this.catalog.load();
   }
 
   /** Return billing or raise the SDK's typed configuration error. */
@@ -311,7 +164,7 @@ export class Bursar implements BillingEventSink {
   }
 
   /** Return commerce or raise the SDK's typed configuration error. */
-  requireCommerce(): CommerceServiceImpl {
+  requireCommerce(): CommerceService {
     if (!this.commerce) {
       throw new CommerceNotConfiguredError("Bursar commerce capability is not configured");
     }

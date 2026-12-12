@@ -149,7 +149,7 @@ describe("CreditsService mirror regressions", () => {
       events.push(event.data);
     });
 
-    const result = await new CreditsService(store, engine, emitter).deduct(
+    const result = await new CreditsService(store, { engine, emitter }).deduct(
       "user-1",
       {
         operation: "free_operation",
@@ -210,9 +210,8 @@ describe("flat job convenience", () => {
         listQuotaEvents: vi.fn().mockResolvedValue([]),
         deductWithAllowance,
       });
-      const credits = new CreditsService(
-        store,
-        PricingEngine.fromDict({
+      const credits = new CreditsService(store, {
+        engine: PricingEngine.fromDict({
           ...config,
           pricing: {
             operations: {
@@ -223,7 +222,7 @@ describe("flat job convenience", () => {
             },
           },
         }),
-      );
+      });
       await credits.deductFlatJob("user-1", "job", { idempotencyKey: "job-1" });
       expect(deductWithAllowance).toHaveBeenCalledWith(
         "user-1",

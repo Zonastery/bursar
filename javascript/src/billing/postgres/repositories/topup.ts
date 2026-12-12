@@ -75,12 +75,12 @@ export class BillingTopupRepository {
   }
 
   async resolveByLookup(provider: string, lookupKey: string): Promise<BillingTopupRow | null> {
-    return this.resolve(provider, "external_id", lookupKey, "resolveByLookup");
+    return this.resolve(provider, "one_time", lookupKey, "resolveByLookup");
   }
 
   private async resolve(
     provider: string,
-    lookupType: "price_id" | "product_id" | "external_id",
+    lookupType: "price_id" | "product_id" | "one_time",
     lookupValue: string | null,
     operation: string,
     checkoutIntentId?: string | null,
@@ -93,26 +93,20 @@ export class BillingTopupRepository {
     if (!lookupValue?.trim()) return null;
 
     const context = `BillingTopupRepository.${operation}`;
-    const rows =
-      providerPaymentId && subjectId
-        ? await this.query(
-            "SELECT * FROM bursar.resolve_purchase_catalog_topup($1::uuid, $2, $3, $4, $5, $6::uuid, $7::uuid, $8::uuid)",
-            [
-              subjectId,
-              provider,
-              providerPaymentId,
-              lookupType,
-              lookupValue,
-              checkoutIntentId ?? null,
-              rechargeAttemptId ?? null,
-              billingEventId ?? null,
-            ],
-          )
-        : await this.query("SELECT * FROM bursar.resolve_catalog_topup($1, $2, $3)", [
-            provider,
-            lookupType,
-            lookupValue,
-          ]);
+    const purchase = providerPaymentId && subjectId;
+    const rows = await this.query(
+      "SELECT * FROM bursar.resolve_catalog_topup($1, $2, $3, $4::uuid, $5, $6::uuid, $7::uuid, $8::uuid)",
+      [
+        provider,
+        lookupType,
+        lookupValue,
+        purchase ? subjectId : null,
+        purchase ? providerPaymentId : null,
+        purchase ? (checkoutIntentId ?? null) : null,
+        purchase ? (rechargeAttemptId ?? null) : null,
+        purchase ? (billingEventId ?? null) : null,
+      ],
+    );
     if (rows.length > 1) {
       throw new StoreError(`${context}: expected at most one top-up`, {
         details: { rowCount: rows.length },

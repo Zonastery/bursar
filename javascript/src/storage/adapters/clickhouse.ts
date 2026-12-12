@@ -177,7 +177,7 @@ function normalizeOutboxEventId(value: string): string {
  */
 export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore, UsageChargeStore {
   private readonly client: ClickHouseClient;
-  private readonly tenantId: string;
+  readonly tenantId: string;
   private readonly table: string;
   private readonly quotedTable: string;
   private readonly createTable: boolean;

@@ -20,44 +20,11 @@ import threading
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
-
-# All credit lifecycle event types.
-#
-# Success events fire only after the underlying store operation committed; the
-# failure events (``credits.deduct_failed``/``credits.refund_failed``) fire on a
-# business error so a billing system can observe denials/over-refunds (contract
-# Event payload money is ``Decimal``.
-CREDIT_EVENT_TYPES = frozenset(
-    {
-        "credits.deducted",
-        "credits.deduct_failed",
-        "credits.added",
-        "credits.refunded",
-        "credits.refund_failed",
-        "credits.expired",
-        "credits.low_balance",
-        "credits.plan_changed",
-        # Lease lifecycle: admission, release, and expiry
-        # and overdraft observable end-to-end.
-        "credits.reserved",
-        "credits.reservation_released",
-        "credits.lease_expired",
-        "credits.overdraft",
-        # Emitted by CreditsService.grant_subscription_cycle (webhook renewal/signup
-        # grant helper).
-        "credits.cycle_renewed",
-        # Emitted by CreditsService.revoke_credits_by_entry_type (subscription lifecycle).
-        "credits.revoked",
-        # Quota threshold events.
-        "credits.quota_blocked",
-        "credits.quota_threshold",
-    }
-)
 
 CreditEventType = Literal[
     "credits.deducted",
@@ -77,6 +44,8 @@ CreditEventType = Literal[
     "credits.quota_blocked",
     "credits.quota_threshold",
 ]
+
+CREDIT_EVENT_TYPES = frozenset(get_args(CreditEventType))
 
 
 class CreditEvent(BaseModel):
@@ -110,9 +79,7 @@ class CreditEventEmitter:
     def on(self, event_type: CreditEventType, handler: EventHandler) -> None:
         """Register a handler for a specific event type."""
         with self._lock:
-            if event_type not in self._listeners:
-                self._listeners[event_type] = []
-            self._listeners[event_type].append(handler)
+            self._listeners.setdefault(event_type, []).append(handler)
 
     def off(self, event_type: CreditEventType, handler: EventHandler) -> None:
         """Remove a previously registered handler."""
@@ -121,6 +88,11 @@ class CreditEventEmitter:
             if handlers:
                 with suppress(ValueError):
                     handlers.remove(handler)
+
+    def has_listeners(self, *event_types: CreditEventType) -> bool:
+        """Return whether any requested event currently has subscribers."""
+        with self._lock:
+            return any(self._listeners.get(event_type) for event_type in event_types)
 
     def emit(self, event: CreditEvent) -> None:
         """Emit an event to all registered handlers.

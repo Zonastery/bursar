@@ -43,6 +43,7 @@ def clickhouse():
         .with_exposed_ports(8123)
     )
     with container:
+        client = None
         for attempt in range(60):
             try:
                 client = driver.get_client(
@@ -56,10 +57,9 @@ def clickhouse():
                 if attempt == 59:
                     raise
                 time.sleep(1)
-        try:
+        assert client is not None
+        with closing(client):
             yield client
-        finally:
-            client.close()
 
 
 def _operator(dsn):
@@ -125,26 +125,32 @@ def test_round_trip_retry_and_tenant_isolation(pg_database_url, clickhouse):
             cursor.execute("SELECT bursar.abort_usage_backend_cutover(%s::uuid)", (TEST_TENANT_ID,))
     with psycopg2.connect(pg_database_url) as conn, conn.cursor() as cursor:
         cursor.execute("SELECT count(*) FROM bursar.usage_charge_payloads WHERE tenant_id = %s", (TEST_TENANT_ID,))
-        assert cursor.fetchone()[0] == 1
+        assert cursor.fetchone() == (1,)
 
 
-def test_driver_lock_blocks_concurrent_cutover(pg_database_url, clickhouse):
-    store = ClickHouseUsageStore(
-        ClickHouseUsageStoreOptions(
-            client=clickhouse,
-            tenant_id=UUID(TEST_TENANT_ID),
-            table="lock_test",
-            create_table=True,
-        )
-    )
-    store.initialize_schema()
-    with closing(_operator(pg_database_url)) as first, closing(_operator(pg_database_url)) as second:
+def test_cutover_preserves_session(pg_database_url, monkeypatch):
+    monkeypatch.setattr(ClickHouseUsageStore, "check_schema_compatibility", lambda self: None)
+    with closing(_operator(pg_database_url)) as first, closing(psycopg2.connect(pg_database_url)) as second:
         with first.cursor() as cursor:
             cursor.execute(
                 "SELECT pg_advisory_lock(hashtextextended('bursar.usage.cutover.driver:' || %s, 0))", (TEST_TENANT_ID,)
             )
+        with second.cursor() as cursor:
+            cursor.execute("SET ROLE bursar_client")
+            second.commit()
         with pytest.raises(RuntimeError, match="another cutover driver"):
-            run_cutover(second, clickhouse, TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+            run_cutover(second, object(), TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+        assert not second.autocommit
+        with second.cursor() as cursor:
+            cursor.execute("SELECT current_user, txid_current()")
+            row = cursor.fetchone()
+            assert row is not None
+            role, transaction_id = row
+            assert role == "bursar_client"
+            with pytest.raises(RuntimeError, match="idle PostgreSQL connection"):
+                run_cutover(second, object(), TEST_TENANT_ID, "clickhouse", datetime.now(UTC), "lock_test")
+            cursor.execute("SELECT current_user, txid_current()")
+            assert cursor.fetchone() == (role, transaction_id)
 
 
 def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_database_url, clickhouse):
@@ -155,34 +161,29 @@ def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_dat
     with closing(_operator(pg_database_url)) as operator:
         assert run_cutover(operator, clickhouse, TEST_TENANT_ID, "clickhouse", cutoff, "bursar_usage_events") == 0
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
-            cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
-            cursor.execute("SELECT set_config('bursar.usage_backend', 'clickhouse', true)")
-            cursor.execute("INSERT INTO bursar.subjects DEFAULT VALUES RETURNING id")
-            subject = cursor.fetchone()[0]
-            cursor.execute(
-                "INSERT INTO bursar.credit_accounts(subject_id, account_kind) VALUES (%s, 'personal')", (subject,)
-            )
+            cursor.execute("SET LOCAL ROLE bursar_client")
+            cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+            cursor.execute("SET LOCAL bursar.usage_backend = 'clickhouse'")
+            subject = str(uuid4())
             cursor.execute(
                 """
-                SELECT charge_id FROM bursar.charge_usage(
-                    %s, 'completion', 0, 'precise-worker',
+                SELECT charge_id FROM bursar.post_usage(
+                    %s, 'completion', 0, 'precise-worker', 'billable',
                     p_measures => '{"tokens":0.123456789012345678901234567890123456789}'::jsonb,
                     p_metadata => '{"precision":0.123456789012345678901234567890123456789}'::jsonb
                 )
             """,
                 (subject,),
             )
-            charge = cursor.fetchone()[0]
-            cursor.execute("INSERT INTO bursar.subjects DEFAULT VALUES RETURNING id")
-            other_subject = cursor.fetchone()[0]
+            row = cursor.fetchone()
+            assert row is not None and row[0] is not None
+            charge = row[0]
             cursor.execute(
-                "INSERT INTO bursar.credit_accounts(subject_id, account_kind) VALUES (%s, 'personal')", (other_subject,)
+                "SELECT charge_id FROM bursar.post_usage(%s, 'completion', 5, 'record-only', 'record_only')",
+                (str(uuid4()),),
             )
-            cursor.execute(
-                "SELECT charge_id FROM bursar.record_usage(%s, 'completion', 5, 'record-only')", (other_subject,)
-            )
-            assert cursor.fetchone()[0] is not None
+            row = cursor.fetchone()
+            assert row is not None and row[0] is not None
         runtime = create_bursar_runtime(
             BursarRuntimeOptions(
                 postgres=pg_database_url,
@@ -205,7 +206,9 @@ def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_dat
         cursor.execute(
             "SELECT measures::text, metadata::text FROM bursar.usage_charge_payloads WHERE charge_id=%s", (charge,)
         )
-        measures, metadata = cursor.fetchone()
+        row = cursor.fetchone()
+        assert row is not None
+        measures, metadata = row
         assert "0.123456789012345678901234567890123456789" in measures
         assert "0.123456789012345678901234567890123456789" in metadata
 
@@ -274,9 +277,12 @@ def test_wrong_provider_environment_does_not_pause_tenant(pg_database_url, click
                 "bursar_usage_events",
                 provider_environment="live",
             )
-        with operator.cursor() as cursor:
-            cursor.execute("SELECT bursar.get_usage_backend_status(%s::uuid)", (TEST_TENANT_ID,))
-            assert cursor.fetchone()[0] == {"backend": "postgres", "target": None, "cutoff": None}
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT usage_backend, usage_cutover_target, usage_cutover_cutoff FROM bursar.tenants WHERE id = %s",
+            (TEST_TENANT_ID,),
+        )
+        assert cursor.fetchone() == ("postgres", None, None)
 
 
 @pytest.mark.parametrize("required", [False, True])
@@ -297,7 +303,9 @@ def test_expired_optional_notification_does_not_block_but_required_does(pg_datab
         """,
             (str(uuid4()), required),
         )
-        event_id = cursor.fetchone()[0]
+        row = cursor.fetchone()
+        assert row is not None
+        event_id = row[0]
     with closing(_operator(pg_database_url)) as operator:
         if required:
             with pytest.raises(RuntimeError, match=r"unavailable|expired|matching tenant charge"):
@@ -313,8 +321,8 @@ def test_expired_optional_notification_does_not_block_but_required_does(pg_datab
             )
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute("SELECT status FROM bursar.event_outbox WHERE id=%s", (event_id,))
-            status = cursor.fetchone()[0]
-            assert (status == "delivered") is not required
+            row = cursor.fetchone()
+            assert row is not None and (row[0] == "delivered") is not required
         if required:
             with operator.cursor() as cursor:
                 cursor.execute("SELECT bursar.abort_usage_backend_cutover(%s::uuid)", (TEST_TENANT_ID,))

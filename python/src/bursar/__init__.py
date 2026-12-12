@@ -9,19 +9,18 @@ from importlib import import_module
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
+from bursar.accounts import AccountCreatedResult, AccountService
 from bursar.billing import (
     AUTO_RECHARGE_STATES,
     BillingEvent,
     BillingEventResult,
+    BillingEventSink,
     BillingEventType,
     BillingStore,
 )
 from bursar.billing.service_types import BillingServiceOptions
 from bursar.bursar import (
-    AccountCreatedResult,
-    AccountService,
     BillingCapability,
-    BillingEventSink,
     Bursar,
     CatalogService,
     CreditsCapability,
@@ -66,7 +65,6 @@ from bursar.config import (
     BursarConfig,
     BursarConfigData,
     CatalogRollout,
-    ConfigError,
     ParsedBursarConfig,
     canonical_bursar_config_dict,
     canonical_catalog_rollout_dict,
@@ -90,23 +88,6 @@ from bursar.credits import (
     RunBilledOptions,
     SettleOptions,
 )
-from bursar.credits.service import (
-    CatalogNotLoadedError,
-    ConcurrencyLimitError,
-    CreditError,
-    FeatureNotEntitledError,
-    InsufficientCreditsError,
-    LeaseExpiredError,
-    LeaseNotFoundError,
-    OperationNotAllowedError,
-    QuotaExceededError,
-)
-from bursar.credits.store import (
-    CapabilityNotSupportedError,
-    CapReachedError,
-    RefundError,
-    StoreError,
-)
 from bursar.credits.types import CreditMetadata, OperationReceipt, RefundResult
 from bursar.engine import PricingEngine
 from bursar.errors import (
@@ -117,10 +98,25 @@ from bursar.errors import (
     BursarErrorCategory,
     BursarImportError,
     CapabilityNotConfiguredError,
+    CapabilityNotSupportedError,
+    CapReachedError,
+    CatalogNotLoadedError,
+    ConcurrencyLimitError,
+    ConfigError,
+    CreditError,
+    ExpressionError,
+    FeatureNotEntitledError,
     IdempotencyConflictError,
+    InsufficientCreditsError,
+    LeaseExpiredError,
+    LeaseNotFoundError,
+    OperationNotAllowedError,
     ProviderResponseError,
+    QuotaExceededError,
+    RefundError,
     StaleQuoteError,
     StoreClosedError,
+    StoreError,
     StoreTimeoutError,
     StoreUnavailableError,
     bursar_error_http_status,
@@ -128,7 +124,6 @@ from bursar.errors import (
     is_bursar_error,
     is_retryable_bursar_error,
 )
-from bursar.expr import ExpressionError
 from bursar.load_config_file import load_config_file
 from bursar.metrics import UsageMetrics
 from bursar.providers.types import ProviderEnvironment

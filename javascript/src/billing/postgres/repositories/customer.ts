@@ -33,7 +33,7 @@ export class BillingCustomerRepository {
   }
 
   async get(provider: string, providerCustomerId: string): Promise<string | null> {
-    const rows = await this.query("SELECT * FROM bursar.get_billing_customer_by_provider($1, $2)", [
+    const rows = await this.query("SELECT * FROM bursar.get_billing_customer(NULL::uuid, $1, $2)", [
       provider,
       providerCustomerId,
     ]);

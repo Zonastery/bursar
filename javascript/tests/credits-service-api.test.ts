@@ -108,6 +108,23 @@ describe("CreditsService public amount validation", () => {
     expect(addCredits).not.toHaveBeenCalled();
   });
 
+  it("rejects invalid charge and settlement keys before lazy expiry or pricing", async () => {
+    const sweepExpiredCredits = vi.fn();
+    const getUserPlan = vi.fn();
+    const credits = new CreditsService(testStore({ sweepExpiredCredits, getUserPlan }), {
+      options: { lazyExpiry: true },
+    });
+    const invalid = { idempotencyKey: " " };
+    await expect(credits.deduct("user-1", { operation: "work" }, invalid)).rejects.toThrow(
+      /idempotencyKey/,
+    );
+    await expect(credits.settle("user-1", "lease-1", "1", invalid)).rejects.toThrow(
+      /idempotencyKey/,
+    );
+    expect(sweepExpiredCredits).not.toHaveBeenCalled();
+    expect(getUserPlan).not.toHaveBeenCalled();
+  });
+
   it("rejects native numbers instead of silently rounding monetary input", async () => {
     const addCredits = vi.fn();
     const credits = service({ addCredits });
@@ -195,7 +212,7 @@ describe("administrative credit mutations", () => {
     emitter.on("credits.deducted", (event) => {
       events.push({ type: event.type, amount: event.data?.amount });
     });
-    const credits = new CreditsService(testStore({ addCredits }), null, emitter);
+    const credits = new CreditsService(testStore({ addCredits }), { emitter });
 
     const result = await credits.deductCredits("user-1", "12.345678", {
       entryType: "refund_clawback",
@@ -233,7 +250,7 @@ describe("administrative credit mutations", () => {
     emitter.on("credits.refund_failed", (event) => {
       events.push(event.type);
     });
-    const credits = new CreditsService(testStore({ refundCredits }), null, emitter);
+    const credits = new CreditsService(testStore({ refundCredits }), { emitter });
 
     const result = await credits.refundCredits("usage-entry-1", {
       amount: "2.345678",
@@ -271,7 +288,7 @@ describe("administrative credit mutations", () => {
     emitter.on("credits.refund_failed", (event) => {
       events.push(event.type);
     });
-    const credits = new CreditsService(testStore({ refundCredits }), null, emitter);
+    const credits = new CreditsService(testStore({ refundCredits }), { emitter });
 
     await expect(
       credits.refundCredits("usage-entry-1", {

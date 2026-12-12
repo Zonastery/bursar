@@ -331,6 +331,9 @@ func TestConstructorHealthAndOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewUsageStore() error = %v", err)
 	}
+	if store.TenantID() != tenantID {
+		t.Fatalf("tenant = %q, want %q", store.TenantID(), tenantID)
+	}
 	if err := store.Health(context.Background()); err != nil {
 		t.Fatalf("Health() error = %v", err)
 	}

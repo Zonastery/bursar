@@ -2,10 +2,82 @@
 -- Purpose: Persist billable and record-only usage with durable replay outcomes.
 -- Depends on: Usage/accounting tables through 007_indexes.sql and
 --   009_credit_account_rpc.sql.
--- Security: SECURITY DEFINER RPCs bind through tenant-scoped accounts, lock the
---   account before replay checks, and open internal mutation context only locally.
+-- Security: Private helpers run under the caller's tenant policy. SDKs can only
+--   reach these writes through the usage and lease RPCs.
 
--- Persist billable and record-only usage with durable replay outcomes.
+-- The receipt supplies all accounting fields for both billable and record-only
+-- usage. PostgreSQL keeps a local payload. ClickHouse needs the full payload
+-- in the outbox because it is the only copy until delivery.
+CREATE FUNCTION bursar.persist_usage_payload(
+    p_charge bursar.credit_usage_charges,
+    p_subject_id uuid,
+    p_backend text,
+    p_feature text,
+    p_model text,
+    p_region text,
+    p_measures jsonb,
+    p_dimensions jsonb,
+    p_metadata jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_pricing jsonb := jsonb_build_object(
+        'requested', bursar.digest_numeric_text(p_charge.requested),
+        'allowance_covered', bursar.digest_numeric_text(p_charge.allowance_covered),
+        'charged', bursar.digest_numeric_text(p_charge.charged),
+        'billing_disposition', p_charge.billing_disposition
+    );
+    v_payload jsonb := jsonb_build_object(
+        'delivery_required', p_backend = 'clickhouse',
+        'tenant_id', p_charge.tenant_id,
+        'charge_id', p_charge.id,
+        'account_id', p_charge.account_id,
+        'event_at', p_charge.event_at,
+        'created_at', p_charge.created_at
+    );
+BEGIN
+    p_measures := COALESCE(p_measures, '{}'::jsonb);
+    p_metadata := COALESCE(p_metadata, '{}'::jsonb);
+
+    IF p_backend = 'postgres' THEN
+        INSERT INTO bursar.usage_charge_payloads(
+            charge_id, event_at, measures, feature, model, region, dimensions, metadata, pricing_snapshot
+        )
+        VALUES (
+            p_charge.id, p_charge.event_at, p_measures, p_feature, p_model, p_region, p_dimensions, p_metadata, v_pricing
+        );
+    ELSE
+        v_payload := v_payload || v_pricing || jsonb_build_object(
+            'subject_id', p_subject_id,
+            'operation', p_charge.operation,
+            'feature', p_feature,
+            'model', p_model,
+            'region', p_region,
+            'measures', p_measures,
+            'dimensions', p_dimensions,
+            'metadata', p_metadata,
+            'allowance_requested', bursar.digest_numeric_text(p_charge.allowance_requested),
+            'catalog_revision_id', p_charge.catalog_revision_id,
+            'plan_id', p_charge.plan_id,
+            'rate_card_key', p_charge.rate_card_key,
+            'pricing_snapshot', v_pricing,
+            'ledger_entry_id', p_charge.ledger_entry_id,
+            'correction_of_charge_id', p_charge.correction_of_charge_id,
+            'idempotency_key', p_charge.idempotency_key,
+            'request_digest', encode(p_charge.request_digest, 'hex')
+        );
+    END IF;
+
+    INSERT INTO bursar.event_outbox(topic, aggregate_type, aggregate_id, idempotency_key, payload)
+    VALUES (
+        'usage.charge_recorded', 'credit_usage_charge', p_charge.id, 'usage-charge:' || p_charge.id::text, v_payload
+    )
+    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
+END
+$$;
 
 -- Lock the tenant account, hash canonical exact-numeric request fields, and
 -- resolve idempotency before posting any debit. The RPC atomically delegates
@@ -39,26 +111,27 @@ RETURNS TABLE (
     replayed boolean,
     error_code text
 )
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE v_account uuid;
- v_tenant uuid;
- v_subject uuid;
- v_existing bursar.credit_usage_charges;
- v_digest bytea;
- v_post record;
- v_id uuid;
- v_ledger_entry uuid;
- v_revision uuid;
- v_plan uuid;
- v_rate_card text;
- v_ledger_metadata jsonb;
- v_dimensions jsonb;
- v_negative_requested boolean := p_requested < 0;
- v_negative_allowance boolean := p_allowance < 0 OR p_allowance_requested < 0;
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_account uuid;
+    v_backend text := bursar.check_usage_backend();
+    v_receipt bursar.credit_usage_charges;
+    v_digest bytea;
+    v_post record;
+    v_id uuid;
+    v_ledger_entry uuid;
+    v_revision uuid;
+    v_plan uuid;
+    v_rate_card text;
+    v_ledger_metadata jsonb;
+    v_dimensions jsonb;
+    v_negative_requested boolean := p_requested < 0;
+    v_negative_allowance boolean := p_allowance < 0 OR p_allowance_requested < 0;
 
 BEGIN
-    PERFORM bursar.current_usage_backend();
-    p_allowance_requested:=COALESCE(p_allowance_requested,p_allowance);
+    p_allowance_requested := COALESCE(p_allowance_requested, p_allowance);
     p_requested := round(p_requested, 6);
     p_allowance := round(p_allowance, 6);
     p_allowance_requested := round(p_allowance_requested, 6);
@@ -85,10 +158,8 @@ BEGIN
            p_minimum_balance IS NOT NULL
            AND NOT bursar.is_credit_numeric(p_minimum_balance)
        )
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
        OR (
            p_feature IS NOT NULL
            AND NOT bursar.is_nonempty_bounded_text(p_feature, 255)
@@ -124,21 +195,15 @@ BEGIN
         RETURN;
     END IF;
 
-    v_account:=bursar.account_for_subject(p_subject_id);
+    v_account := bursar.account_for_subject(p_subject_id);
 
-  SELECT account.tenant_id, account.subject_id
-  INTO v_tenant, v_subject
-  FROM bursar.credit_accounts AS account
-  WHERE account.id = v_account
-  FOR UPDATE;
-
-    SELECT * INTO v_existing
+    SELECT * INTO v_receipt
     FROM bursar.credit_usage_charges
     WHERE account_id = v_account AND idempotency_key = p_idempotency_key
     FOR UPDATE;
 
-    p_event_at := COALESCE(p_event_at, v_existing.event_at, now());
-    v_digest := extensions.digest(convert_to(jsonb_build_object(
+    p_event_at := COALESCE(p_event_at, v_receipt.event_at, now());
+    v_digest := pg_catalog.sha256(convert_to(jsonb_build_object(
         'operation', p_operation,
         'requested', bursar.digest_numeric_text(p_requested),
         'feature', p_feature,
@@ -154,14 +219,14 @@ BEGIN
         'measures', COALESCE(p_measures, '{}'::jsonb),
         'dimensions', COALESCE(p_dimensions, '{}'::jsonb),
         'metadata', COALESCE(p_metadata, '{}'::jsonb)
-    )::text, 'UTF8'), 'sha256');
+    )::text, 'UTF8'));
 
-    IF v_existing.id IS NOT NULL THEN
-        IF v_existing.request_digest <> v_digest THEN
+    IF v_receipt.id IS NOT NULL THEN
+        IF v_receipt.request_digest <> v_digest THEN
             RETURN QUERY SELECT NULL::uuid, NULL::uuid, 0::numeric, 0::numeric, false, 'idempotency_conflict';
         ELSE
-            RETURN QUERY SELECT v_existing.id, v_existing.ledger_entry_id,
-                v_existing.charged::numeric, v_existing.allowance_covered::numeric, true, NULL::text;
+            RETURN QUERY SELECT v_receipt.id, v_receipt.ledger_entry_id,
+                v_receipt.charged::numeric, v_receipt.allowance_covered::numeric, true, NULL::text;
         END IF;
         RETURN;
     END IF;
@@ -253,12 +318,12 @@ BEGIN
             p_minimum_balance
         );
 
-        IF v_post.error_code IS NOT NULL THEN RETURN QUERY SELECT NULL::uuid,NULL::uuid,0::numeric,0::numeric,false,v_post.error_code;
- RETURN;
- END IF;
+        IF v_post.error_code IS NOT NULL THEN
+            RETURN QUERY SELECT NULL::uuid, NULL::uuid, 0::numeric, 0::numeric, false, v_post.error_code;
+            RETURN;
+        END IF;
 
-        v_ledger_entry:=v_post.entry_id;
-
+        v_ledger_entry := v_post.entry_id;
     END IF;
 
     PERFORM set_config('bursar.mutation_context','internal',true);
@@ -274,434 +339,13 @@ BEGIN
         p_requested,p_requested-p_allowance,
         p_allowance_requested,p_allowance,'billable',v_revision,v_plan,v_rate_card,
         v_ledger_entry,p_idempotency_key,v_digest
+    )
+    RETURNING * INTO v_receipt;
+
+    PERFORM bursar.persist_usage_payload(
+        v_receipt, p_subject_id, v_backend, p_feature, p_model, p_region, p_measures, v_dimensions, p_metadata
     );
 
-    IF bursar.current_usage_backend() = 'postgres' THEN
-        INSERT INTO bursar.usage_charge_payloads(
-            charge_id,
-            event_at,
-            measures,
-            feature,
-            model,
-            region,
-            dimensions,
-            metadata,
-            pricing_snapshot
-        )
-        VALUES(
-            v_id,
-            p_event_at,
-            COALESCE(p_measures, '{}'::jsonb),
-            p_feature,
-            p_model,
-            p_region,
-            v_dimensions,
-            COALESCE(p_metadata, '{}'::jsonb),
-            jsonb_build_object(
-                'requested', bursar.digest_numeric_text(p_requested),
-                'allowance_covered', bursar.digest_numeric_text(p_allowance),
-                'charged', bursar.digest_numeric_text(p_requested - p_allowance),
-                'billing_disposition', 'billable'
-            )
-        );
-    END IF;
-
-    -- ClickHouse mode stages the complete immutable export because the outbox
-    -- is the only detailed usage copy kept in PostgreSQL. PostgreSQL mode
-    -- retains only the compact notification that existing consumers expect.
-    INSERT INTO bursar.event_outbox(
-        topic,
-        aggregate_type,
-        aggregate_id,
-        idempotency_key,
-        payload
-    )
-    VALUES(
-        'usage.charge_recorded',
-        'credit_usage_charge',
-        v_id,
-        'usage-charge:' || v_id::text,
-        CASE bursar.current_usage_backend()
-            WHEN 'clickhouse' THEN jsonb_build_object(
-                'delivery_required', true,
-                'tenant_id', v_tenant,
-                'charge_id', v_id,
-                'account_id', v_account,
-                'subject_id', v_subject,
-                'operation', p_operation,
-                'feature', p_feature,
-                'model', p_model,
-                'region', p_region,
-                'measures', COALESCE(p_measures, '{}'::jsonb),
-                'dimensions', v_dimensions,
-                'metadata', COALESCE(p_metadata, '{}'::jsonb),
-                'requested', bursar.digest_numeric_text(p_requested),
-                'charged', bursar.digest_numeric_text(p_requested - p_allowance),
-                'allowance_requested', bursar.digest_numeric_text(p_allowance_requested),
-                'allowance_covered', bursar.digest_numeric_text(p_allowance),
-                'billing_disposition', 'billable',
-                'catalog_revision_id', v_revision,
-                'plan_id', v_plan,
-                'rate_card_key', v_rate_card,
-                'pricing_snapshot', jsonb_build_object(
-                    'requested', bursar.digest_numeric_text(p_requested),
-                    'allowance_covered', bursar.digest_numeric_text(p_allowance),
-                    'charged', bursar.digest_numeric_text(p_requested - p_allowance),
-                    'billing_disposition', 'billable'
-                ),
-                'ledger_entry_id', v_ledger_entry,
-                'correction_of_charge_id', NULL,
-                'idempotency_key', p_idempotency_key,
-                'request_digest', encode(v_digest, 'hex'),
-                'event_at', p_event_at,
-                'created_at', now()
-            )
-            ELSE jsonb_build_object(
-                'delivery_required', false,
-                'tenant_id', v_tenant,
-                'charge_id', v_id,
-                'account_id', v_account,
-                'event_at', p_event_at,
-                'created_at', now()
-            )
-        END
-    )
-    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
-
-    RETURN QUERY SELECT v_id,v_ledger_entry,p_requested-p_allowance,p_allowance,false,NULL::text;
-
-END $$;
-
--- 2. Record-only usage attribution
-
--- Append a priced record-only usage receipt without another account debit or
--- allowance consumption, including usage billed by an external system. Account
--- locking fences concurrent first attempts; identical digests replay and divergent
--- payloads conflict.
-CREATE FUNCTION bursar.record_usage(
-    p_subject_id uuid,
-    p_operation text,
-    p_requested numeric,
-    p_idempotency_key text,
-    p_feature text DEFAULT NULL,
-    p_model text DEFAULT NULL,
-    p_region text DEFAULT NULL,
-    p_metadata jsonb DEFAULT '{}'::jsonb,
-    p_measures jsonb DEFAULT '{}'::jsonb,
-    p_dimensions jsonb DEFAULT '{}'::jsonb,
-    p_expected_plan_id uuid DEFAULT NULL,
-    p_expected_revision_no bigint DEFAULT NULL
-)
-RETURNS TABLE (
-    charge_id uuid,
-    requested numeric,
-    ledger_entry_id uuid,
-    charged numeric,
-    allowance_covered numeric,
-    replayed boolean,
-    error_code text
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_account uuid;
-    v_tenant uuid;
-    v_subject uuid;
-    v_existing bursar.credit_usage_charges;
-    v_digest bytea;
-    v_id uuid;
-    v_revision uuid;
-    v_plan uuid;
-    v_rate_card text;
-    v_event_at timestamptz := now();
-    v_dimensions jsonb;
-    v_negative_requested boolean := p_requested < 0;
-BEGIN
-    PERFORM bursar.current_usage_backend();
-    p_requested := round(p_requested, 6);
-    v_dimensions := COALESCE(p_dimensions, '{}'::jsonb)
-        || jsonb_strip_nulls(
-            jsonb_build_object('model', p_model, 'region', p_region)
-        );
-
-    IF p_subject_id IS NULL
-       OR p_requested IS NULL
-       OR NOT bursar.is_credit_numeric(p_requested)
-       OR v_negative_requested
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-       OR (
-           p_feature IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_feature, 255)
-       )
-       OR (
-           p_model IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_model, 255)
-       )
-       OR (
-           p_region IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_region, 255)
-       )
-       OR NOT bursar.is_bounded_json_object(
-           COALESCE(p_metadata, '{}'::jsonb),
-           1048576
-       )
-       OR NOT bursar.valid_measure_object(
-           COALESCE(p_measures, '{}'::jsonb),
-           16384
-       )
-       OR NOT bursar.valid_dimension_object(
-           v_dimensions,
-           65536
-       )
-    THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            0::numeric,
-            NULL::uuid,
-            0::numeric,
-            0::numeric,
-            false,
-            'invalid_request'::text;
-        RETURN;
-    END IF;
-
-    IF p_expected_revision_no IS NOT NULL THEN
-        PERFORM pg_advisory_xact_lock_shared(hashtextextended(
-            'bursar.tenant:' || bursar.require_tenant_id()::text || ':catalog.active', 0
-        ));
-    END IF;
-    v_account := bursar.account_for_subject(p_subject_id);
-    v_digest := extensions.digest(
-        convert_to(
-            jsonb_build_object(
-                'billing_disposition', 'record_only',
-                'operation', p_operation,
-                'requested', bursar.digest_numeric_text(p_requested),
-                'feature', p_feature,
-                'model', p_model,
-                'region', p_region,
-                'measures', COALESCE(p_measures, '{}'::jsonb),
-                'dimensions', COALESCE(p_dimensions, '{}'::jsonb),
-                'metadata', COALESCE(p_metadata, '{}'::jsonb)
-            )::text,
-            'UTF8'
-        ),
-        'sha256'
-    );
-
-    SELECT account.tenant_id, account.subject_id
-    INTO v_tenant, v_subject
-    FROM bursar.credit_accounts AS account
-    WHERE account.id = v_account
-    FOR UPDATE;
-
-    SELECT *
-    INTO v_existing
-    FROM bursar.credit_usage_charges AS charge
-    WHERE charge.account_id = v_account
-      AND charge.idempotency_key = p_idempotency_key
-    FOR UPDATE;
-
-    IF FOUND THEN
-        IF v_existing.request_digest <> v_digest THEN
-            RETURN QUERY
-            SELECT
-                NULL::uuid,
-                0::numeric,
-                NULL::uuid,
-                0::numeric,
-                0::numeric,
-                false,
-                'idempotency_conflict'::text;
-        ELSE
-            RETURN QUERY
-            SELECT
-                v_existing.id,
-                v_existing.requested::numeric,
-                v_existing.ledger_entry_id,
-                v_existing.charged::numeric,
-                v_existing.allowance_covered::numeric,
-                true,
-                NULL::text;
-        END IF;
-        RETURN;
-    END IF;
-
-    v_event_at := clock_timestamp();
-    SELECT
-        assignment.catalog_revision_id,
-        assignment.plan_id,
-        plan.rate_card
-    INTO v_revision, v_plan, v_rate_card
-    FROM bursar.account_plan_assignments AS assignment
-    JOIN bursar.catalog_plans AS plan
-      ON plan.id = assignment.plan_id
-     AND plan.catalog_revision_id = assignment.catalog_revision_id
-    WHERE assignment.account_id = v_account
-      AND assignment.starts_at <= v_event_at
-      AND (
-          assignment.ends_at IS NULL
-          OR assignment.ends_at > v_event_at
-      )
-    FOR SHARE OF assignment;
-
-    IF p_expected_revision_no IS NOT NULL AND (
-        v_plan IS DISTINCT FROM p_expected_plan_id OR NOT EXISTS (
-            SELECT 1 FROM bursar.catalog_revisions AS revision
-            WHERE revision.revision_no = p_expected_revision_no
-              AND revision.id = COALESCE(v_revision,
-                  (SELECT active.id FROM bursar.catalog_revisions AS active WHERE active.status = 'active'))
-        )
-    ) THEN
-        RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
-    END IF;
-
-    IF p_expected_revision_no IS NOT NULL AND v_plan IS NULL THEN
-        SELECT revision.id INTO v_revision
-        FROM bursar.catalog_revisions AS revision
-        WHERE revision.revision_no = p_expected_revision_no
-          AND revision.status = 'active';
-    END IF;
-
-    PERFORM set_config('bursar.mutation_context', 'internal', true);
-
-    INSERT INTO bursar.credit_usage_charges(
-        account_id,
-        operation,
-        event_at,
-        requested,
-        charged,
-        allowance_requested,
-        allowance_covered,
-        billing_disposition,
-        catalog_revision_id,
-        plan_id,
-        rate_card_key,
-        ledger_entry_id,
-        idempotency_key,
-        request_digest
-    )
-    VALUES(
-        v_account,
-        p_operation,
-        v_event_at,
-        p_requested,
-        0,
-        0,
-        0,
-        'record_only',
-        v_revision,
-        v_plan,
-        v_rate_card,
-        NULL,
-        p_idempotency_key,
-        v_digest
-    )
-    RETURNING id INTO v_id;
-
-    IF bursar.current_usage_backend() = 'postgres' THEN
-        INSERT INTO bursar.usage_charge_payloads(
-            charge_id,
-            event_at,
-            measures,
-            feature,
-            model,
-            region,
-            dimensions,
-            metadata,
-            pricing_snapshot
-        )
-        VALUES(
-            v_id,
-            v_event_at,
-            COALESCE(p_measures, '{}'::jsonb),
-            p_feature,
-            p_model,
-            p_region,
-            v_dimensions,
-            COALESCE(p_metadata, '{}'::jsonb),
-            jsonb_build_object(
-                'requested', bursar.digest_numeric_text(p_requested),
-                'allowance_covered', '0',
-                'charged', '0',
-                'billing_disposition', 'record_only'
-            )
-        );
-    END IF;
-
-    INSERT INTO bursar.event_outbox(
-        topic,
-        aggregate_type,
-        aggregate_id,
-        idempotency_key,
-        payload
-    )
-    VALUES(
-        'usage.charge_recorded',
-        'credit_usage_charge',
-        v_id,
-        'usage-charge:' || v_id::text,
-        CASE bursar.current_usage_backend()
-            WHEN 'clickhouse' THEN jsonb_build_object(
-                'delivery_required', true,
-                'tenant_id', v_tenant,
-                'charge_id', v_id,
-                'account_id', v_account,
-                'subject_id', v_subject,
-                'operation', p_operation,
-                'feature', p_feature,
-                'model', p_model,
-                'region', p_region,
-                'measures', COALESCE(p_measures, '{}'::jsonb),
-                'dimensions', v_dimensions,
-                'metadata', COALESCE(p_metadata, '{}'::jsonb),
-                'requested', bursar.digest_numeric_text(p_requested),
-                'charged', '0',
-                'allowance_requested', '0',
-                'allowance_covered', '0',
-                'billing_disposition', 'record_only',
-                'catalog_revision_id', v_revision,
-                'plan_id', v_plan,
-                'rate_card_key', v_rate_card,
-                'pricing_snapshot', jsonb_build_object(
-                    'requested', bursar.digest_numeric_text(p_requested),
-                    'allowance_covered', '0',
-                    'charged', '0',
-                    'billing_disposition', 'record_only'
-                ),
-                'ledger_entry_id', NULL,
-                'correction_of_charge_id', NULL,
-                'idempotency_key', p_idempotency_key,
-                'request_digest', encode(v_digest, 'hex'),
-                'event_at', v_event_at,
-                'created_at', now()
-            )
-            ELSE jsonb_build_object(
-                'delivery_required', false,
-                'tenant_id', v_tenant,
-                'charge_id', v_id,
-                'account_id', v_account,
-                'event_at', v_event_at,
-                'created_at', now()
-            )
-        END
-    )
-    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING;
-
-    RETURN QUERY
-    SELECT
-        v_id,
-        p_requested,
-        NULL::uuid,
-        0::numeric,
-        0::numeric,
-        false,
-        NULL::text;
+    RETURN QUERY SELECT v_id, v_ledger_entry, p_requested - p_allowance, p_allowance, false, NULL::text;
 END
 $$;

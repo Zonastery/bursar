@@ -5,6 +5,7 @@ from decimal import Decimal
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
+    require_mapping_row,
     require_row,
     validate_amount,
     validate_non_empty,
@@ -23,6 +24,27 @@ from bursar.credits.postgres.repositories.schemas import (
 )
 from bursar.errors import StoreError
 from bursar.expr import quantize_money
+
+
+def _lease_result(row: LeaseAcquireRpcRow, user_id: str, context: str) -> LeaseRow:
+    # A replay of an already closed reservation cannot authorize new work.
+    error = row.error_code
+    if error is None and row.status != "active":
+        error = f"{row.status}_lease"
+    return validate_row(
+        LeaseRow,
+        {
+            "lease_id": row.lease_id if error is None else None,
+            "user_id": user_id,
+            "amount": row.reserved_amount if error is None else None,
+            "expires_at": row.expires_at if error is None else None,
+            "minimum_balance": row.minimum_balance if error is None else None,
+            "available": row.available if error is None else None,
+            "reserved_total": row.reserved_total if error is None else None,
+            "error": error,
+        },
+        context,
+    )
 
 
 class LeaseRepository:
@@ -63,35 +85,7 @@ class LeaseRepository:
             optional_mapping_row(rows, "LeaseRepository.create_lease"),
             "LeaseRepository.create_lease",
         )
-        if row.error_code is not None or row.status != "active":
-            return validate_row(
-                LeaseRow,
-                {
-                    "lease_id": None,
-                    "user_id": params.user_id,
-                    "amount": None,
-                    "expires_at": None,
-                    "minimum_balance": None,
-                    "error": row.error_code or f"{row.status}_lease",
-                },
-                "LeaseRepository.create_lease",
-            )
-        lease = optional_mapping_row(
-            self._callproc("get_credit_lease", [params.user_id, row.lease_id]),
-            "LeaseRepository.create_lease.details",
-        )
-        return validate_row(
-            LeaseRow,
-            {
-                "lease_id": row.lease_id,
-                "user_id": params.user_id,
-                "amount": row.reserved_amount,
-                "expires_at": lease.get("expires_at") if lease is not None else None,
-                "minimum_balance": lease.get("minimum_balance") if lease is not None else None,
-                "error": None,
-            },
-            "LeaseRepository.create_lease",
-        )
+        return _lease_result(row, params.user_id, "LeaseRepository.create_lease")
 
     def settle_lease(self, params: SettleLeaseParams) -> DeductionRow:
         validate_non_empty(params.user_id, "user_id")
@@ -120,31 +114,13 @@ class LeaseRepository:
             optional_mapping_row(rows, "LeaseRepository.settle_lease"),
             "LeaseRepository.settle_lease",
         )
-        if row.error_code is None and Decimal(str(row.settled_amount)) != quantize_money(Decimal(params.amount)):
-            raise StoreError(
-                "LeaseRepository.settle_lease: amount differs from the request",
-            )
-        details = (
-            optional_mapping_row(
-                self._callproc(
-                    "get_credit_operation_details",
-                    [params.user_id, row.ledger_entry_id, params.idempotency_key],
-                ),
-                "LeaseRepository.settle_lease.details",
-            )
-            if row.error_code is None
-            else None
-        )
         net_amount = params.amount
         if row.error_code is None:
-            try:
-                gross = Decimal(str(row.settled_amount))
-                covered = Decimal(str(details["allowance_covered"])) if details is not None else Decimal("NaN")
-                if not gross.is_finite() or not covered.is_finite() or covered < 0 or covered > gross:
-                    raise ValueError("invalid allowance")
-                net_amount = str(gross - covered)
-            except (KeyError, ValueError, ArithmeticError) as error:
-                raise StoreError("LeaseRepository.settle_lease: invalid allowance", cause=error) from error
+            if row.settled_amount != quantize_money(Decimal(params.amount)):
+                raise StoreError("LeaseRepository.settle_lease: amount differs from the request")
+            if row.allowance_covered is None or not 0 <= row.allowance_covered <= row.settled_amount:
+                raise StoreError("LeaseRepository.settle_lease: invalid allowance")
+            net_amount = str(row.settled_amount - row.allowance_covered)
         return validate_row(
             DeductionRow,
             {
@@ -152,15 +128,9 @@ class LeaseRepository:
                 "charge_id": row.charge_id,
                 "entry_id": row.ledger_entry_id,
                 "amount": net_amount,
-                "allowance_consumed": (
-                    details.get("allowance_covered") if row.error_code is None and details is not None else "0"
-                ),
-                "balance_after": (
-                    details.get("balance_after") if row.error_code is None and details is not None else None
-                ),
-                "bucket_breakdown": (
-                    details.get("bucket_breakdown") if row.error_code is None and details is not None else None
-                ),
+                "allowance_consumed": str(row.allowance_covered) if row.error_code is None else "0",
+                "balance_after": row.balance_after,
+                "bucket_breakdown": row.bucket_breakdown,
                 "idempotent": row.replayed,
                 "error": row.error_code,
             },
@@ -180,11 +150,11 @@ class LeaseRepository:
     def release_lease(self, user_id: str, lease_id: str) -> ReleaseRow:
         validate_non_empty(user_id, "user_id")
         validate_non_empty(lease_id, "lease_id")
-        rows = self._callproc("release_lease", [user_id, lease_id]) or []
-        result = require_row(rows, "LeaseRepository.release_lease")
-        statuses = {"active", "settling", "settled", "released", "expired", "missing_lease"}
-        if not isinstance(result, str) or result not in statuses:
+        rows = self._callproc("change_lease", [user_id, lease_id, "release"])
+        row = require_mapping_row(rows, "LeaseRepository.release_lease")
+        if row.get("error_code") not in (None, "missing_lease"):
             raise StoreError("LeaseRepository.release_lease: returned an invalid lease status")
+        result = row.get("error_code") or row.get("status")
         return validate_row(
             ReleaseRow,
             {
@@ -199,41 +169,13 @@ class LeaseRepository:
         validate_non_empty(lease_id, "lease_id")
         if ttl_seconds < 1:
             raise ValueError("ttl_seconds must be a positive integer")
-        rows = self._callproc("renew_lease", [user_id, lease_id, f"{ttl_seconds} seconds"]) or []
+        rows = self._callproc("change_lease", [user_id, lease_id, "renew", f"{ttl_seconds} seconds"])
         row = validate_row(
             LeaseMutationRpcRow,
             optional_mapping_row(rows, "LeaseRepository.renew_lease"),
             "LeaseRepository.renew_lease",
         )
-        if row.error_code is not None:
-            return validate_row(
-                LeaseRow,
-                {
-                    "lease_id": None,
-                    "user_id": user_id,
-                    "amount": None,
-                    "expires_at": None,
-                    "minimum_balance": None,
-                    "error": row.error_code,
-                },
-                "LeaseRepository.renew_lease",
-            )
-        lease = optional_mapping_row(
-            self._callproc("get_credit_lease", [user_id, row.lease_id]),
-            "LeaseRepository.renew_lease.details",
-        )
-        return validate_row(
-            LeaseRow,
-            {
-                "lease_id": row.lease_id,
-                "user_id": user_id,
-                "amount": row.reserved_amount,
-                "expires_at": lease.get("expires_at") if lease is not None else None,
-                "minimum_balance": lease.get("minimum_balance") if lease is not None else None,
-                "error": None,
-            },
-            "LeaseRepository.renew_lease",
-        )
+        return _lease_result(row, user_id, "LeaseRepository.renew_lease")
 
     def expire_leases(self, limit: int) -> int:
         """Expire a bounded lease batch and release its reservations."""

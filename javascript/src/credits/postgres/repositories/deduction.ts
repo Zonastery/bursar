@@ -1,7 +1,6 @@
 import { z } from "zod";
 import type { CallProc } from "../../../shared/postgres-types.js";
 import {
-  optionalRecordRow,
   postgresUuid,
   requireRecordRow,
   requireRow,
@@ -10,67 +9,68 @@ import {
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
 
-export const DeductionRowSchema = z
-  .object({
-    charge_id: postgresUuid.nullable(),
-    entry_id: postgresUuid.nullable(),
-    amount: decimal,
-    balance_after: decimal.nullable(),
-    allowance_consumed: decimal,
-    idempotent: z.boolean(),
-    bucket_breakdown: z.record(z.string().min(1), decimal).nullable(),
-    error: z.string().min(1).nullable(),
-    user_id: postgresUuid,
-  })
-  .strict()
-  .superRefine((row, context) => {
-    if (row.error === null && (row.charge_id === null || row.balance_after === null)) {
-      context.addIssue({
-        code: "custom",
-        message: "successful usage charges require a receipt and balance",
-      });
-    }
-    if (
-      row.error !== null &&
-      (row.charge_id !== null ||
-        row.entry_id !== null ||
-        row.balance_after !== null ||
-        row.idempotent)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "failed usage charges cannot expose committed fields",
-      });
-    }
-  });
-
-const ChargeRpcRowSchema = z
+export const ChargeReceiptSchema = z
   .object({
     charge_id: postgresUuid.nullable(),
     ledger_entry_id: postgresUuid.nullable(),
-    charged: decimal,
-    allowance_covered: decimal,
+    allowance_covered: decimal.nullable(),
+    balance_after: decimal.nullable(),
+    bucket_breakdown: z.record(z.string().min(1), decimal).nullable(),
     replayed: z.boolean(),
     error_code: z.string().min(1).nullable(),
   })
   .strict()
   .superRefine((row, context) => {
-    if (row.error_code === null && row.charge_id === null) {
+    if (
+      row.error_code === null &&
+      (row.charge_id === null ||
+        row.allowance_covered === null ||
+        row.balance_after === null ||
+        row.bucket_breakdown === null)
+    ) {
       context.addIssue({
         code: "custom",
-        message: "successful usage charges require a receipt",
+        message: "successful charges require a receipt, allowance, balance and bucket breakdown",
       });
     }
     if (
       row.error_code !== null &&
-      (row.charge_id !== null || row.ledger_entry_id !== null || row.replayed)
+      (row.charge_id !== null ||
+        row.ledger_entry_id !== null ||
+        row.balance_after !== null ||
+        row.bucket_breakdown !== null ||
+        row.replayed)
     ) {
       context.addIssue({
         code: "custom",
-        message: "failed usage charges cannot expose committed fields",
+        message: "failed charges cannot expose committed fields",
       });
     }
   });
+
+const ChargeRpcRowSchema = ChargeReceiptSchema.safeExtend({
+  requested: decimal,
+  charged: decimal,
+  allowance_covered: decimal,
+});
+
+export function deductionRow(
+  row: z.infer<typeof ChargeReceiptSchema>,
+  userId: string,
+  amount: z.infer<typeof decimal>,
+) {
+  return {
+    charge_id: row.charge_id,
+    user_id: safeParse(postgresUuid, userId, "deductionRow.user_id"),
+    entry_id: row.ledger_entry_id,
+    amount,
+    allowance_consumed: row.allowance_covered ?? "0",
+    balance_after: row.balance_after,
+    bucket_breakdown: row.bucket_breakdown,
+    idempotent: row.replayed,
+    error: row.error_code,
+  };
+}
 
 const RefundRowSchema = z
   .object({
@@ -132,14 +132,20 @@ const RevokeRowSchema = z
     }
   });
 
-export type DeductionRow = z.infer<typeof DeductionRowSchema>;
+export type DeductionRow = ReturnType<typeof deductionRow>;
 export type RefundRow = z.infer<typeof RefundRowSchema>;
 export type RevokeRow = z.infer<typeof RevokeRowSchema>;
 
+const zeroAmount = z.union([z.literal(0), z.string().regex(/^0(?:\.0+)?$/)]);
 const UsageRecordRowSchema = z
   .object({
     charge_id: postgresUuid.nullable(),
     requested: decimal,
+    ledger_entry_id: z.null(),
+    charged: zeroAmount,
+    allowance_covered: zeroAmount,
+    balance_after: z.null(),
+    bucket_breakdown: z.null(),
     replayed: z.boolean(),
     error_code: z.string().min(1).nullable(),
   })
@@ -158,18 +164,6 @@ const UsageRecordRowSchema = z
       });
     }
   });
-
-const UsageRecordRpcRowSchema = z
-  .object({
-    charge_id: postgresUuid.nullable(),
-    requested: decimal,
-    ledger_entry_id: postgresUuid.nullable(),
-    charged: decimal,
-    allowance_covered: decimal,
-    replayed: z.boolean(),
-    error_code: z.string().min(1).nullable(),
-  })
-  .strict();
 
 export type UsageRecordRow = z.infer<typeof UsageRecordRowSchema>;
 
@@ -193,13 +187,13 @@ export interface DeductParams {
 export class DeductionRepository {
   constructor(private callproc: CallProc) {}
 
-  /** Atomically deduct credits with allowance, entitlement, quota, and credit-policy enforcement. */
-  async deductWithAllowance(params: DeductParams): Promise<DeductionRow> {
-    const rows = await this.callproc("charge_usage_for_operation", [
+  private async postUsage(params: DeductParams, disposition: "billable" | "record_only") {
+    const rows = await this.callproc("post_usage", [
       params.userId,
       params.operation,
       params.amount,
       params.idempotencyKey,
+      disposition,
       params.feature,
       params.model,
       params.region,
@@ -209,68 +203,24 @@ export class DeductionRepository {
       params.expectedPlanId ?? null,
       params.expectedRevisionNo ?? null,
     ]);
+    return requireRow(rows, "DeductionRepository.postUsage");
+  }
+
+  /** Atomically deduct credits with allowance, entitlement, quota, and credit-policy enforcement. */
+  async deductWithAllowance(params: DeductParams): Promise<DeductionRow> {
     const row = safeParse(
       ChargeRpcRowSchema,
-      requireRow(rows, "DeductionRepository.deductWithAllowance"),
+      await this.postUsage(params, "billable"),
       "DeductionRepository.deductWithAllowance",
     );
-    const details =
-      row.error_code != null
-        ? null
-        : optionalRecordRow(
-            await this.callproc("get_credit_operation_details", [
-              params.userId,
-              row.ledger_entry_id ?? null,
-              params.idempotencyKey,
-            ]),
-            "DeductionRepository.deductWithAllowance.details",
-          );
-    return safeParse(
-      DeductionRowSchema,
-      {
-        charge_id: row.charge_id,
-        user_id: params.userId,
-        entry_id: row.ledger_entry_id,
-        amount: row.charged,
-        allowance_consumed: row.allowance_covered,
-        balance_after: row.error_code === null ? details?.balance_after : null,
-        bucket_breakdown: row.error_code === null ? details?.bucket_breakdown : null,
-        idempotent: row.replayed,
-        error: row.error_code,
-      },
-      "DeductionRepository.deductWithAllowance",
-    );
+    return deductionRow(row, params.userId, row.charged);
   }
 
   /** Append a priced usage event without creating another balance debit. */
   async recordUsage(params: DeductParams): Promise<UsageRecordRow> {
-    const rows = await this.callproc("record_usage", [
-      params.userId,
-      params.operation,
-      params.amount,
-      params.idempotencyKey,
-      params.feature,
-      params.model,
-      params.region,
-      params.metadata,
-      params.measures,
-      params.dimensions,
-      params.expectedPlanId ?? null,
-      params.expectedRevisionNo ?? null,
-    ]);
-    const row = safeParse(
-      UsageRecordRpcRowSchema,
-      requireRow(rows, "DeductionRepository.recordUsage"),
-      "DeductionRepository.recordUsage",
-    );
     return safeParse(
       UsageRecordRowSchema,
-      {
-        charge_id: row.charge_id,
-        requested: row.requested,
-        replayed: row.replayed,
-        error_code: row.error_code,
-      },
+      await this.postUsage(params, "record_only"),
       "DeductionRepository.recordUsage",
     );
   }

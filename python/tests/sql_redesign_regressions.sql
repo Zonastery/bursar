@@ -22,16 +22,11 @@ BEGIN
         RAISE EXCEPTION 'canonical catalog JSON Schema is invalid';
     END IF;
 
-    IF NOT extensions.jsonschema_is_valid(bursar.measure_object_schema())
-       OR NOT extensions.jsonschema_is_valid(bursar.dimension_object_schema())
-       OR NOT extensions.jsonschema_is_valid(
-           bursar.usage_pricing_snapshot_schema()
-       )
-       OR NOT extensions.jsonschema_is_valid(
-           bursar.catalog_plan_rollout_schema()
-       )
+    IF NOT bursar.valid_plan_rollout('{"plans":{"pro":{"effective":"next_renewal"}}}')
+       OR bursar.valid_plan_rollout('{"plans":{"pro":{"effective":"bad"}}}')
+       OR bursar.valid_plan_rollout('{"unknown":true}')
     THEN
-        RAISE EXCEPTION 'a Bursar-owned JSON Schema document is invalid';
+        RAISE EXCEPTION 'invalid plan rollout contract';
     END IF;
 
     IF NOT bursar.valid_measure_object(
@@ -41,7 +36,7 @@ BEGIN
     ) OR bursar.valid_measure_object(
         '{"input_tokens":{"value":12}}'::jsonb
     ) THEN
-        RAISE EXCEPTION 'measure-map JSON Schema contract was not enforced';
+        RAISE EXCEPTION 'measure map contract was not enforced';
     END IF;
 
     IF NOT bursar.valid_dimension_object(
@@ -49,7 +44,21 @@ BEGIN
     ) OR bursar.valid_dimension_object(
         '{"provider":{"name":"openrouter"}}'::jsonb
     ) THEN
-        RAISE EXCEPTION 'dimension-map JSON Schema contract was not enforced';
+        RAISE EXCEPTION 'dimension map contract was not enforced';
+    END IF;
+
+    IF bursar.valid_measure_object('{"":1}')
+       OR bursar.valid_measure_object('{"cost":"NaN"}')
+       OR bursar.valid_measure_object('{"cost":"Infinity"}')
+       OR bursar.valid_measure_object('{"cost":null}')
+       OR bursar.valid_measure_object('{"cost":true}')
+       OR bursar.valid_measure_object('[]')
+       OR bursar.valid_dimension_object('{"":1}')
+       OR bursar.valid_dimension_object('{"cost":null}')
+       OR bursar.valid_dimension_object('[]')
+       OR bursar.valid_dimension_object(jsonb_build_object(repeat('x', 256), 1))
+    THEN
+        RAISE EXCEPTION 'invalid usage map was accepted';
     END IF;
 
     IF NOT bursar.matches_catalog_definitions(
@@ -236,11 +245,12 @@ BEGIN
 
     SELECT *
     INTO v_charge
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_direct_subject,
         'chat',
         60,
-        'ordered-direct-charge-1'
+        'ordered-direct-charge-1',
+        'billable'
     );
 
     IF v_charge.error_code IS NOT NULL
@@ -268,11 +278,12 @@ BEGIN
 
     SELECT *
     INTO v_charge
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_direct_subject,
         'chat',
         40,
-        'ordered-direct-charge-2'
+        'ordered-direct-charge-2',
+        'billable'
     );
 
     IF v_charge.error_code IS NOT NULL
@@ -450,11 +461,12 @@ BEGIN
 
     SELECT *
     INTO v_charge
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_subject,
         'chat',
         20,
-        'priority-order-charge'
+        'priority-order-charge',
+        'billable'
     );
 
     SELECT COALESCE(sum(consumed), 0)
@@ -483,7 +495,11 @@ BEGIN
         '{"version":1,"catalog":{"default_plan":"p"},"pricing":{"operations":{"chat":{"measures":{"tokens":{"unit":"token"}},"dimensions":{}}},"rate_cards":{"standard":{"operations":{"chat":{"rules":[],"unmatched":{"action":"charge","charge":{"type":"per_unit","measure":"tokens","rate":"1"}}}}}}},"credits":{"buckets":{"expiring":{"priority":10,"expiry":{"type":"after_grant","interval":{"unit":"month","count":2},"timezone":"Asia/Kolkata"}}},"default_bucket":"expiring"},"plans":{"p":{"display_name":"P","rate_card":"standard","credit_allowance":{"amount":"3","priority":5,"window":{"type":"plan_assignment","interval":{"unit":"month","count":1},"timezone":"Asia/Kolkata"}}}},"commerce":{"providers":{"stripe":{"type":"stripe"},"vendor":{"type":"custom","adapter":"tests.vendor"}},"offers":{"o":{"type":"subscription","display_name":"O","price":{"amount_minor":1000,"currency":"USD"},"providers":{"stripe":{"type":"stripe_price","price_id":"price_1"}},"plan":"p","billing_interval":{"unit":"year","count":1}},"pack":{"type":"topup","display_name":"Pack","price":{"amount_minor":1000,"currency":"USD"},"providers":{"vendor":{"type":"custom_object","object_kind":"one_time","external_id":"pack_1"}},"credits_per_unit":"10","bucket":"expiring","quantity":{"minimum":1,"maximum":3,"default":2}}},"auto_recharge":{"eligible_topups":["pack"],"balance_below":{"minimum":"0","maximum":"2","default":"2"},"rearm_above":"3","quantity":{"minimum":1,"maximum":3,"default":2},"limits":{"max_purchases":3,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"max_charge_minor":10000,"cooldown":{"unit":"hour","count":1},"max_consecutive_failures":3}}}}'::jsonb,
         'regression'
     );
-    IF NOT EXISTS (SELECT 1 FROM bursar.catalog_buckets WHERE catalog_revision_id=v_revision AND expires_after_unit='month' AND expires_after_count=2 AND expires_after_timezone='Asia/Kolkata') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM bursar.catalog_buckets
+        WHERE catalog_revision_id = v_revision AND bucket_key = 'expiring'
+          AND expiry_policy = '{"type":"after_grant","interval":{"unit":"month","count":2},"timezone":"Asia/Kolkata"}'::jsonb
+    ) THEN
         RAISE EXCEPTION 'raw YAML bucket period was not projected';
     END IF;
   IF NOT EXISTS (SELECT 1 FROM bursar.catalog_plans WHERE catalog_revision_id=v_revision AND credit_allowance_reset_anchor='plan_assignment') THEN
@@ -519,22 +535,30 @@ BEGIN
     SELECT id INTO v_plan FROM bursar.catalog_plans WHERE plan_key='metered' AND catalog_revision_id=(SELECT id FROM bursar.catalog_revisions WHERE status='active');
     PERFORM bursar.assign_plan(v_subject,v_plan,now(),NULL);
     SELECT * INTO v_result
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_subject,
         'chat',
         2,
         'policy-charge-1',
+        'billable',
         p_measures => '{"calls":1}'::jsonb
     );
     IF v_result.allowance_covered <> 2 OR v_result.error_code IS NOT NULL THEN
         RAISE EXCEPTION 'included allowance was not consumed atomically';
     END IF;
+    SELECT * INTO v_result FROM bursar.post_usage(
+        v_subject, 'chat', 2, 'policy-charge-1', 'record_only', p_measures => '{"calls":1}'::jsonb
+    );
+    IF v_result.error_code IS DISTINCT FROM 'idempotency_conflict' THEN
+        RAISE EXCEPTION 'billable key reused for record-only usage';
+    END IF;
     SELECT * INTO v_result
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_subject,
         'chat',
         1,
         'policy-charge-2',
+        'billable',
         p_measures => '{"calls":1}'::jsonb
     );
     IF v_result.error_code <> 'quota_exceeded' THEN
@@ -573,35 +597,51 @@ BEGIN
         RAISE EXCEPTION 'normalized null metadata did not replay: %', row_to_json(v_result);
     END IF;
 
+    SELECT * INTO v_result FROM bursar.post_usage(v_subject, 'chat', 0, 'usage-mode', NULL);
+    IF v_result.error_code IS DISTINCT FROM 'invalid_request' THEN
+        RAISE EXCEPTION 'post_usage accepted a missing billing disposition';
+    END IF;
+    SELECT * INTO v_result FROM bursar.post_usage(v_subject, 'chat', 0, 'usage-mode', 'record_only');
+    IF v_result.error_code IS NOT NULL OR v_result.replayed OR v_result.ledger_entry_id IS NOT NULL
+       OR v_result.charged <> 0 OR v_result.allowance_covered <> 0 THEN
+        RAISE EXCEPTION 'record-only usage failed or debited credits';
+    END IF;
+    SELECT * INTO v_result FROM bursar.post_usage(v_subject, 'chat', 0, 'usage-mode', 'billable');
+    IF v_result.error_code IS DISTINCT FROM 'idempotency_conflict' THEN
+        RAISE EXCEPTION 'record-only key reused for billable usage';
+    END IF;
+
     SELECT *
     INTO v_result
-    FROM bursar.record_usage(
+    FROM bursar.post_usage(
         v_subject,
         'chat',
         0,
         'oversized-record-model',
+        'record_only',
         p_model => repeat('m', 256)
     );
     IF v_result.error_code <> 'invalid_request' THEN
-        RAISE EXCEPTION 'record_usage accepted an oversized model';
+        RAISE EXCEPTION 'record-only post_usage accepted an oversized model';
     END IF;
 
     SELECT *
     INTO v_result
-    FROM bursar.charge_usage_for_operation(
+    FROM bursar.post_usage(
         v_subject,
         'chat',
         0,
         'oversized-charge-feature',
+        'billable',
         p_feature => repeat('f', 256)
     );
     IF v_result.error_code <> 'invalid_request' THEN
-        RAISE EXCEPTION 'charge_usage_for_operation accepted an oversized feature';
+        RAISE EXCEPTION 'billable post_usage accepted an oversized feature';
     END IF;
 
     SELECT *
     INTO v_result
-    FROM bursar.create_lease(
+    FROM bursar.create_lease_for_operation(
         v_subject,
         'chat',
         0,
@@ -813,12 +853,8 @@ BEGIN
     ORDER BY created_at, id
     LIMIT 1;
 
-    SELECT entry_id
-    INTO v_first_revoke
-    FROM bursar.revoke_lot(v_lot, 4, 'targeted-retry-revoke');
-    SELECT entry_id
-    INTO v_second_revoke
-    FROM bursar.revoke_lot(v_lot, 4, 'targeted-retry-revoke');
+    v_first_revoke := bursar.targeted_lot_debit(v_lot, 'revocation', 4, 'targeted-retry-revoke');
+    v_second_revoke := bursar.targeted_lot_debit(v_lot, 'revocation', 4, 'targeted-retry-revoke');
 
     IF v_first_revoke IS NULL
        OR v_second_revoke IS DISTINCT FROM v_first_revoke
@@ -1036,14 +1072,51 @@ DO $$
 DECLARE
     v_subject uuid := '00000000-0000-0000-0000-000000000144';
     v_team uuid := '00000000-0000-0000-0000-000000000145';
+    v_lease uuid := gen_random_uuid();
+    v_existing_subject uuid := gen_random_uuid();
     v_result record;
 BEGIN
     BEGIN
         PERFORM bursar.account_for_subject(v_subject, NULL);
-        RAISE EXCEPTION 'account_for_subject accepted a NULL account kind';
+        RAISE EXCEPTION 'account_for_subject accepted a NULL creation flag';
     EXCEPTION
         WHEN invalid_parameter_value THEN
             NULL;
+    END;
+
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            (NULL, NULL::interval), ('typo', NULL), ('renew', NULL),
+            ('renew', interval '0'), ('renew', interval '-1 second'), ('release', interval '1 minute')
+        ) AS invalid(action, ttl)
+        CROSS JOIN LATERAL bursar.change_lease(v_subject, v_lease, invalid.action, invalid.ttl) AS result
+        WHERE result.error_code IS DISTINCT FROM 'invalid_request'
+    ) THEN
+        RAISE EXCEPTION 'change_lease accepted an invalid action or TTL';
+    END IF;
+
+    IF (SELECT error_code FROM bursar.change_lease(v_subject, v_lease, 'release')) IS DISTINCT FROM 'missing_lease'
+       OR (SELECT error_code FROM bursar.change_lease(v_subject, v_lease, 'renew', interval '1 minute'))
+          IS DISTINCT FROM 'missing_lease'
+       OR (SELECT error_code FROM bursar.settle_lease(v_subject, v_lease, 0, 'missing'))
+          IS DISTINCT FROM 'missing_lease'
+    THEN
+        RAISE EXCEPTION 'lease mutation did not report a missing lease';
+    END IF;
+    IF EXISTS (SELECT 1 FROM bursar.subjects WHERE id = v_subject) THEN
+        RAISE EXCEPTION 'missing lease provisioned a subject';
+    END IF;
+    INSERT INTO bursar.subjects(id) VALUES (v_existing_subject);
+    PERFORM bursar.change_lease(v_existing_subject, v_lease, 'release');
+    IF EXISTS (SELECT 1 FROM bursar.credit_accounts WHERE subject_id = v_existing_subject) THEN
+        RAISE EXCEPTION 'missing lease provisioned an account';
+    END IF;
+    UPDATE bursar.subjects SET pseudonymized_at = now() WHERE id = v_existing_subject;
+    BEGIN
+        PERFORM bursar.change_lease(v_existing_subject, v_lease, 'release');
+        RAISE EXCEPTION 'lease change accepted a pseudonymized subject';
+    EXCEPTION
+        WHEN object_not_in_prerequisite_state THEN NULL;
     END;
 
     BEGIN
@@ -1087,13 +1160,13 @@ BEGIN
             NULL;
     END;
 
-    IF bursar.set_team_member(v_team, v_subject, NULL) THEN
-        RAISE EXCEPTION 'set_team_member accepted a NULL role';
+    IF bursar.change_team_member(v_team, v_subject, 'set', NULL) THEN
+        RAISE EXCEPTION 'change_team_member accepted a NULL role';
     END IF;
 
     BEGIN
         PERFORM bursar.upsert_billing_refund(
-            '00000000-0000-0000-0000-000000000001',
+            'test-provider', 'test-payment',
             'null-refund-status',
             1,
             NULL,
@@ -1111,7 +1184,7 @@ BEGIN
 
     BEGIN
         PERFORM bursar.upsert_billing_refund(
-            '00000000-0000-0000-0000-000000000001',
+            'test-provider', 'test-payment',
             'zero-refund-amount',
             0,
             'pending',
@@ -1172,7 +1245,7 @@ BEGIN
     IF bursar.advance_auto_recharge_attempt(
         '00000000-0000-0000-0000-000000000001',
         NULL
-    ) THEN
+    ) IS DISTINCT FROM 'rejected' THEN
         RAISE EXCEPTION 'advance_auto_recharge_attempt accepted NULL state';
     END IF;
 
@@ -1225,7 +1298,7 @@ BEGIN
         PERFORM bursar.fail_outbox_event(
             1,
             '00000000-0000-0000-0000-000000000001',
-            'failure',
+            'outbox_delivery_failed:Error',
             NULL,
             10
         );
@@ -1281,9 +1354,26 @@ BEGIN
     );
 
     IF v_team IS NULL
-       OR NOT bursar.set_team_member(v_team, v_member, 'member', 3)
+       OR NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
     THEN
         RAISE EXCEPTION 'team membership history fixture failed';
+    END IF;
+
+    IF bursar.change_team_member(v_team, v_owner, 'remove')
+       OR bursar.change_team_member(v_team, v_owner, 'set', 'admin')
+    THEN
+        RAISE EXCEPTION 'final owner could be removed or demoted';
+    END IF;
+
+    IF bursar.change_team_member(v_team, v_member, NULL)
+       OR bursar.change_team_member(v_team, v_member, 'unknown')
+       OR bursar.change_team_member(v_team, v_member, 'set', NULL)
+       OR bursar.change_team_member(v_team, v_member, 'set', 'remove')
+       OR bursar.change_team_member(v_team, v_member, 'set', 'member', -0.0000001)
+       OR bursar.change_team_member(v_team, v_member, 'remove', 'owner')
+       OR bursar.change_team_member(v_team, v_member, 'remove', NULL, 3)
+    THEN
+        RAISE EXCEPTION 'invalid membership change accepted';
     END IF;
 
     SELECT created_at
@@ -1307,11 +1397,11 @@ BEGIN
             row_to_json(v_first);
     END IF;
 
-    IF NOT bursar.remove_team_member(v_team, v_member) THEN
+    IF NOT bursar.change_team_member(v_team, v_member, 'remove') THEN
         RAISE EXCEPTION 'active team member was not removed';
     END IF;
 
-    IF bursar.remove_team_member(v_team, v_member) THEN
+    IF bursar.change_team_member(v_team, v_member, 'remove') THEN
         RAISE EXCEPTION 'inactive team member was removed twice';
     END IF;
 
@@ -1383,8 +1473,8 @@ BEGIN
             row_to_json(v_denied);
     END IF;
 
-    IF NOT bursar.set_team_member(v_team, v_member, 'member', 3)
-       OR NOT bursar.set_team_member(v_team, v_member, 'member', 3)
+    IF NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
+       OR NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
     THEN
         RAISE EXCEPTION 'membership reactivation was not idempotent';
     END IF;
@@ -1816,10 +1906,11 @@ BEGIN
     SET claim_expires_at = clock_timestamp()
     WHERE id = v_billing_first.event_id;
 
-    v_stale_failed := bursar.fail_billing_event(
+    v_stale_failed := bursar.finish_billing_event(
         'stripe',
         'evt-stale-failure-fence',
         v_billing_first.claim_token,
+        'failed',
         'stale worker'
     );
     IF v_stale_failed THEN
@@ -1837,16 +1928,28 @@ BEGIN
         3
     );
 
-    v_stale_failed := bursar.fail_billing_event(
+    IF bursar.finish_billing_event(
+        'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'ignored'
+    ) OR bursar.finish_billing_event(
+        'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'completed', 'invalid'
+    ) OR bursar.finish_billing_event(
+        'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'failed', repeat('x', 8193)
+    ) THEN
+        RAISE EXCEPTION 'invalid billing outcome consumed the current claim';
+    END IF;
+
+    v_stale_failed := bursar.finish_billing_event(
         'stripe',
         'evt-stale-failure-fence',
         v_billing_first.claim_token,
+        'failed',
         'superseded worker'
     );
-    v_current_failed := bursar.fail_billing_event(
+    v_current_failed := bursar.finish_billing_event(
         'stripe',
         'evt-stale-failure-fence',
         v_billing_second.claim_token,
+        'failed',
         'current worker'
     );
     IF v_billing_second.result <> 'claimed'
@@ -1888,7 +1991,7 @@ BEGIN
     v_stale_failed := bursar.fail_outbox_event(
         v_outbox_id,
         v_outbox_first.claim_token,
-        'stale worker',
+        'outbox_delivery_failed:Expired',
         0,
         10
     );
@@ -1907,14 +2010,14 @@ BEGIN
     v_stale_failed := bursar.fail_outbox_event(
         v_outbox_id,
         v_outbox_first.claim_token,
-        'superseded worker',
+        'outbox_delivery_failed:Superseded',
         0,
         10
     );
     v_current_failed := bursar.fail_outbox_event(
         v_outbox_id,
         v_outbox_second.claim_token,
-        'current worker',
+        'outbox_delivery_failed:Retry',
         0,
         10
     );

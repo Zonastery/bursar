@@ -13,7 +13,7 @@ const store = new PostgresStore({
 });
 const sdk = new Bursar({ creditStore: store });
 try {
-  await sdk.loadCatalog();
+  await sdk.catalog.load();
   const phase = process.env.PARITY_PHASE;
   const metrics = {
     operation: phase === "conflict_operation" ? "completion_alternate" : "completion",

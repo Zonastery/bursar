@@ -23,7 +23,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	if err = sdk.LoadCatalog(ctx); err != nil {
+	if err = sdk.Catalog.Load(ctx); err != nil {
 		panic(err)
 	}
 	phase := os.Getenv("PARITY_PHASE")

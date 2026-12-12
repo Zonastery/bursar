@@ -91,7 +91,7 @@ export class BillingEventRepository {
   /** Mark a billing event as completed. */
   async complete(provider: string, eventId: string, claimToken: string): Promise<boolean> {
     const rows = await this.query(
-      "SELECT bursar.complete_billing_event($1, $2, $3::uuid) AS completed",
+      "SELECT bursar.finish_billing_event($1, $2, $3::uuid, 'completed') AS completed",
       [provider, eventId, claimToken],
     );
     return booleanResult(rows, "completed", "BillingEventRepository.complete");
@@ -105,7 +105,7 @@ export class BillingEventRepository {
     error?: string,
   ): Promise<boolean> {
     const rows = await this.query(
-      "SELECT bursar.fail_billing_event($1, $2, $3::uuid, $4) AS failed",
+      "SELECT bursar.finish_billing_event($1, $2, $3::uuid, 'failed', $4) AS failed",
       [provider, eventId, claimToken, error ?? null],
     );
     return booleanResult(rows, "failed", "BillingEventRepository.fail");

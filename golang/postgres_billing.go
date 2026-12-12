@@ -22,30 +22,22 @@ var (
 // ClaimBillingEvent atomically claims a verified provider event. The database
 // fingerprints provider, event ID, type, and envelope so retries are safe and
 // conflicting redeliveries are never acknowledged as duplicates.
-func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEvent, envelope map[string]any) (result BillingEventClaim, err error) {
+func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEvent) (result BillingEventClaim, err error) {
 	if s == nil || s.client == nil {
 		return result, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
 	}
 	if err := event.Validate(); err != nil {
 		return result, NewError("invalid billing event", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
-	// Claim envelopes are part of the provider-event idempotency fingerprint.
-	// Start from the same canonical document used by the Python and JavaScript
-	// services, then allow a caller to add provider-neutral diagnostic fields.
-	// Go struct aliases and raw provider payloads must not affect the hash.
-	payload := billingEventClaimEnvelope(event)
-	for key, value := range envelope {
-		payload[key] = value
-	}
-	eventID := event.canonicalEventID()
-	encoded, err := json.Marshal(payload)
+	// Exactly one canonical document determines the replay fingerprint.
+	encoded, err := json.Marshal(billingEventClaimEnvelope(event))
 	if err != nil {
 		return result, NewError("serialize billing event envelope", ErrorOptions{Code: ErrorCodeBilling, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
 		// json.RawMessage keeps pgx on the JSON/JSONB codec path. A bare []byte
 		// is encoded as bytea and cannot resolve this SQL RPC overload.
-		rows, callErr := tx.Call(ctx, "claim_billing_event", event.Provider, eventID, string(event.Type), json.RawMessage(encoded))
+		rows, callErr := tx.Call(ctx, "claim_billing_event", event.Provider, event.EventID, string(event.Type), json.RawMessage(encoded))
 		if callErr != nil {
 			return callErr
 		}
@@ -81,48 +73,21 @@ func (s *PostgresStore) ClaimBillingEvent(ctx context.Context, event BillingEven
 
 // CompleteBillingEvent marks one claimed provider event completed. A false
 // result is intentional when a claim lease has expired or been replaced.
-func (s *PostgresStore) CompleteBillingEvent(ctx context.Context, provider, eventID, claimToken string) (completed bool, err error) {
-	if s == nil || s.client == nil {
-		return false, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
-	}
-	provider, err = requireText(provider, "billing provider")
-	if err != nil {
-		return false, err
-	}
-	eventID, err = requireText(eventID, "billing event ID")
-	if err != nil {
-		return false, err
-	}
-	claimToken, err = requireText(claimToken, "billing claim token")
-	if err != nil {
-		return false, err
-	}
-	typedClaimToken, err := postgresUUID(claimToken, "billing claim token")
-	if err != nil {
-		return false, err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "complete_billing_event", provider, eventID, typedClaimToken)
-		if callErr != nil {
-			return callErr
-		}
-		row, rowErr := rowRequired(rows, "complete_billing_event")
-		if rowErr != nil {
-			return rowErr
-		}
-		value, valueErr := firstScalar(row, "complete_billing_event")
-		if valueErr != nil {
-			return valueErr
-		}
-		completed, valueErr = scalarBool(value, "complete_billing_event")
-		return valueErr
-	})
-	return completed, err
+func (s *PostgresStore) CompleteBillingEvent(ctx context.Context, provider, eventID, claimToken string) (bool, error) {
+	return s.finishBillingEvent(ctx, provider, eventID, claimToken, "completed", "")
 }
 
 // FailBillingEvent records a bounded diagnostic and releases the active claim
 // for provider retry. It never masks a lost/expired claim as a completed event.
-func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID, claimToken, diagnostic string) (failed bool, err error) {
+func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID, claimToken, diagnostic string) (bool, error) {
+	diagnostic = strings.TrimSpace(diagnostic)
+	if len(diagnostic) > 8_192 {
+		diagnostic = diagnostic[:8_192]
+	}
+	return s.finishBillingEvent(ctx, provider, eventID, claimToken, "failed", diagnostic)
+}
+
+func (s *PostgresStore) finishBillingEvent(ctx context.Context, provider, eventID, claimToken, status, diagnostic string) (finished bool, err error) {
 	if s == nil || s.client == nil {
 		return false, NewStoreError("PostgreSQL billing store is closed", ErrorOptions{Code: ErrorCodeStoreClosed})
 	}
@@ -142,27 +107,15 @@ func (s *PostgresStore) FailBillingEvent(ctx context.Context, provider, eventID,
 	if err != nil {
 		return false, err
 	}
-	diagnostic = strings.TrimSpace(diagnostic)
-	if len(diagnostic) > 8_192 {
-		diagnostic = diagnostic[:8_192]
-	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "fail_billing_event", provider, eventID, typedClaimToken, nullableText(diagnostic))
+		rows, callErr := tx.Call(ctx, "finish_billing_event", provider, eventID, typedClaimToken, status, nullableText(diagnostic))
 		if callErr != nil {
 			return callErr
 		}
-		row, rowErr := rowRequired(rows, "fail_billing_event")
-		if rowErr != nil {
-			return rowErr
-		}
-		value, valueErr := firstScalar(row, "fail_billing_event")
-		if valueErr != nil {
-			return valueErr
-		}
-		failed, valueErr = scalarBool(value, "fail_billing_event")
-		return valueErr
+		finished, callErr = billingRequiredBoolResult(rows, "finish_billing_event")
+		return callErr
 	})
-	return failed, err
+	return finished, err
 }
 
 func postgresUUID(value, label string) (pgtype.UUID, error) {
@@ -212,8 +165,8 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 	if event.Subscription != nil && strings.TrimSpace(event.Subscription.AccountID) != "" {
 		return strings.TrimSpace(event.Subscription.AccountID), nil
 	}
-	if event.Customer != nil && event.Customer.canonicalProviderCustomerID() != "" {
-		customer, err := s.GetBillingCustomerByProvider(ctx, event.Provider, event.Customer.canonicalProviderCustomerID())
+	if event.Customer != nil && event.Customer.ProviderCustomerID != "" {
+		customer, err := s.GetBillingCustomerByProvider(ctx, event.Provider, event.Customer.ProviderCustomerID)
 		if err != nil {
 			return "", err
 		}
@@ -221,8 +174,8 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 			return customer.AccountID, nil
 		}
 	}
-	if event.Subscription != nil && event.Subscription.canonicalProviderSubscriptionID() != "" {
-		subscription, err := s.GetBillingSubscriptionByProvider(ctx, event.Provider, event.Subscription.canonicalProviderSubscriptionID())
+	if event.Subscription != nil && event.Subscription.ProviderSubscriptionID != "" {
+		subscription, err := s.GetBillingSubscriptionByProvider(ctx, event.Provider, event.Subscription.ProviderSubscriptionID)
 		if err != nil {
 			return "", err
 		}
@@ -232,11 +185,11 @@ func (s *PostgresStore) ResolveBillingEventAccount(ctx context.Context, event Bi
 	}
 	providerPaymentID := ""
 	if event.Payment != nil {
-		providerPaymentID = event.Payment.canonicalProviderPaymentID()
+		providerPaymentID = event.Payment.ProviderPaymentID
 	} else if event.Refund != nil {
-		providerPaymentID = event.Refund.canonicalProviderPaymentID()
+		providerPaymentID = event.Refund.ProviderPaymentID
 	} else if event.Dispute != nil {
-		providerPaymentID = event.Dispute.canonicalProviderPaymentID()
+		providerPaymentID = event.Dispute.ProviderPaymentID
 	}
 	if providerPaymentID != "" {
 		payment, err := s.GetBillingPaymentByProvider(ctx, event.Provider, providerPaymentID)

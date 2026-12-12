@@ -55,11 +55,12 @@ async function seedUsageOnly(
     const usage = await client.query(
       `
       SELECT charge_id, error_code
-      FROM bursar.${precise ? "record_usage" : "charge_usage"}(
+      FROM bursar.post_usage(
         $1::uuid,
         'completion',
         0,
         $2,
+        $6,
         p_model => 'small-model',
         p_region => 'in',
         p_measures => $4::jsonb,
@@ -74,6 +75,7 @@ async function seedUsageOnly(
         traceId,
         precise ? '{"input_tokens":99999999999999.123456}' : '{"input_tokens":12}',
         precise,
+        precise ? "record_only" : "billable",
       ],
     );
     expect(usage.rows[0]?.error_code).toBeNull();
@@ -116,7 +118,7 @@ async function seedStorageRows(
     const billingEventId = String(billingClaim.rows[0]?.event_id);
     const billingClaimToken = String(billingClaim.rows[0]?.claim_token);
     await client.query(
-      "SELECT bursar.complete_billing_event('stripe', 'evt-storage-repo-1', $1::uuid)",
+      "SELECT bursar.finish_billing_event('stripe', 'evt-storage-repo-1', $1::uuid, 'completed')",
       [billingClaimToken],
     );
     await client.query("COMMIT");
@@ -417,6 +419,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       initialize: async () => {
         initialized = true;
       },
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (event: UsageChargeExport, outboxEventId: string) => {
         usageWrites.push({ event, outboxEventId });
       },
@@ -531,6 +534,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const batches: (readonly [UsageChargeExport, string])[][] = [];
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       writeUsageBatch: async (
         entries: readonly (readonly [UsageChargeExport, string])[],
@@ -579,6 +583,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     await seedUsageOnly(pool, undefined, undefined, true);
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       writeUsageBatch: async (): Promise<void> => {
         throw new Error("analytics sink unavailable");
@@ -611,6 +616,21 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
         delivered: 0,
         failed: 1,
       });
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("verifies a provisioned tenant slug without an operator connection", async () => {
+    const runtime = await createBursarRuntime({
+      postgres: pool,
+      tenantId: TEST_TENANT_ID,
+      tenantSlug: " BURSAR-TESTS ",
+      providerEnvironment: "test",
+    });
+    try {
+      await runtime.start({ loadCatalog: false });
+      expect(runtime.state().started).toBe(true);
     } finally {
       await runtime.close();
     }
@@ -729,6 +749,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     }> = [];
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
         writes += 1;
         if (writes !== 1) return;
@@ -824,6 +845,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const archivePointerMissingId = "00000000-0000-0000-0000-0000000000b6";
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
         usageWrites.push(outboxEventId);
       },
@@ -937,6 +959,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     const failedOperatorPool = new pg.Pool({ connectionString: DATABASE_URL!, max: 1 });
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       spendByUser: async () => [],
       spendByModel: async () => [],
@@ -1016,6 +1039,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
       providerEnvironment: "test",
       clickhouse: {
         initialize: async () => {},
+        tenantId: TEST_TENANT_ID,
         writeUsage: async (_event: UsageChargeExport, outboxEventId: string) => {
           writes.push(outboxEventId);
         },
@@ -1102,7 +1126,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     });
   });
 
-  it("closes cleanly when tenant verification fails during startup", async () => {
+  it("closes cleanly when the tenant connection rejects another tenant's slug", async () => {
     await pool.query("SELECT bursar.create_tenant($1::uuid, $2::text, $3::text, 'test')", [
       OTHER_TENANT_ID,
       "missing-tenant",
@@ -1110,7 +1134,6 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     ]);
     const runtime = await createBursarRuntime({
       postgres: pool,
-      operatorPostgres: operatorPool,
       tenantId: TEST_TENANT_ID,
       tenantSlug: "missing-tenant",
       providerEnvironment: "test",

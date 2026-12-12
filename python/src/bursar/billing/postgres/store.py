@@ -15,7 +15,7 @@ from functools import cached_property
 from typing import Any, Literal
 from uuid import UUID
 
-from bursar.billing.billing_store import BillingStore
+from bursar.billing.billing_store import BillingRefundAction, BillingStore
 from bursar.billing.contracts import (
     AutoRechargeAttemptClaim,
     AutoRechargeAttemptUpdate,
@@ -39,7 +39,6 @@ from bursar.billing.postgres.repositories.invoice import BillingInvoiceRepositor
 from bursar.billing.postgres.repositories.offer import BillingOfferRepository
 from bursar.billing.postgres.repositories.payment import BillingPaymentRepository
 from bursar.billing.postgres.repositories.preferences import BillingPreferencesRepository
-from bursar.billing.postgres.repositories.refund import BillingRefundRepository
 from bursar.billing.postgres.repositories.schemas import (
     BillingOfferRow,
     BillingTopupRow,
@@ -75,8 +74,8 @@ from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
     require_bigint_identifier_result,
     require_boolean_result,
-    require_identifier_result,
     require_mapping_row,
+    validate_non_empty,
 )
 from bursar.errors import BursarError, StoreError
 from bursar.providers.types import ProviderEnvironment
@@ -237,10 +236,6 @@ class PostgresBillingStore(BillingStore):
         return BillingPaymentRepository(self._execute)
 
     @cached_property
-    def _refund_repo(self) -> BillingRefundRepository:
-        return BillingRefundRepository(self._execute)
-
-    @cached_property
     def _invoice_repo(self) -> BillingInvoiceRepository:
         return BillingInvoiceRepository(self._execute)
 
@@ -370,9 +365,9 @@ class PostgresBillingStore(BillingStore):
         if re.fullmatch(r"[0-9a-fA-F]{64}", input.request_digest) is None:
             raise ValueError("request_digest must be a 32-byte hex string")
         rows = self._execute(
-            """SELECT bursar.create_checkout_intent(
-                   %s::uuid, %s, %s, %s, %s, decode(%s, 'hex'), %s::timestamptz, NULL, NULL, %s, %s::uuid, %s::uuid, %s
-               ) AS id""",
+            """SELECT * FROM bursar.create_checkout_intent(
+                   %s::uuid, %s, %s, %s, %s, decode(%s, 'hex'), %s::timestamptz, %s, %s::uuid, %s::uuid, %s
+               )""",
             [
                 input.subject_id,
                 input.provider,
@@ -387,19 +382,7 @@ class PostgresBillingStore(BillingStore):
                 input.provider_customer_id,
             ],
         )
-        intent_id = require_identifier_result(
-            rows,
-            "id",
-            "PostgresBillingStore.create_or_get_checkout_intent",
-        )
-        intent = self.get_checkout_intent(intent_id, input.subject_id)
-        if intent is None:
-            raise StoreError(
-                "checkout intent could not be read after creation",
-                indeterminate=True,
-                details={"checkout_intent_id": intent_id},
-            )
-        return intent
+        return self._checkout_intent(require_mapping_row(rows, "PostgresBillingStore.create_or_get_checkout_intent"))
 
     def update_checkout_intent(
         self,
@@ -744,36 +727,38 @@ class PostgresBillingStore(BillingStore):
             input.billing_event_id,
         )
 
-    def upsert_billing_refund(
-        self,
-        input: BillingRefundUpsert,
-    ) -> str:
-        """Insert or update a billing refund record.
-
-        Args:
-            provider: The billing provider identifier.
-            provider_refund_id: The provider refund ID.
-            provider_payment_id: The associated payment ID, or None.
-            user_id: The user ID, or None.
-            amount_minor: The refund amount in minor currency units.
-            currency: The ISO 4217 currency code (default "USD").
-            reason: The refund reason, or None.
-            status: The refund status (default "pending").
-            provider_updated_at: Optional provider timestamp.
-            metadata: Optional structured metadata dict.
-        """
-        return self._refund_repo.upsert(
-            input.provider,
-            input.provider_refund_id,
-            input.provider_payment_id,
-            input.user_id,
-            input.amount_minor,
-            input.currency,
-            input.reason,
-            json.dumps(input.metadata) if input.metadata else None,
-            input.status,
-            input.provider_updated_at,
+    def upsert_billing_refund(self, input: BillingRefundUpsert) -> BillingRefundAction:
+        """Record the refund and apply any credit clawback in one transaction."""
+        validate_non_empty(input.provider, "provider")
+        validate_non_empty(input.provider_refund_id, "provider_refund_id")
+        if not input.provider_payment_id:
+            raise ValueError("refund requires provider_payment_id")
+        rows = self._execute(
+            "SELECT bursar.upsert_billing_refund(%s, %s, %s, %s, %s, %s, %s::timestamptz, %s::uuid, %s, %s::jsonb) "
+            "AS action",
+            [
+                input.provider,
+                input.provider_payment_id,
+                input.provider_refund_id,
+                input.amount_minor,
+                input.status,
+                input.reason,
+                input.provider_updated_at,
+                input.user_id,
+                input.currency,
+                json.dumps(input.metadata or {}),
+            ],
         )
+        action = require_mapping_row(rows, "PostgresBillingStore.upsert_billing_refund").get("action")
+        if action == "refund_payment_not_found":
+            raise StoreError(
+                "refund payment not found",
+                retryable=True,
+                details={"provider": input.provider, "provider_payment_id": input.provider_payment_id},
+            )
+        if action not in ("refund_recorded", "refund_clawback", "refund_grant_not_found"):
+            raise StoreError("PostgresBillingStore.upsert_billing_refund: invalid action", indeterminate=True)
+        return action
 
     def upsert_billing_invoice(
         self,
@@ -874,12 +859,9 @@ class PostgresBillingStore(BillingStore):
             input.provider_updated_at,
         )
 
-    def create_billing_credit_grant(
-        self,
-        input: BillingCreditGrantCreate,
-    ) -> str:
+    def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult:
         rows = self._execute(
-            "SELECT bursar.create_billing_credit_grant(%s::uuid, %s::uuid, %s::uuid, %s, %s, %s::uuid) AS id",
+            "SELECT * FROM bursar.grant_billing_credit(%s::uuid, %s::uuid, %s::uuid, %s, %s, %s::uuid)",
             [
                 input.payment_id,
                 input.subscription_id,
@@ -889,43 +871,7 @@ class PostgresBillingStore(BillingStore):
                 input.billing_event_id,
             ],
         )
-        return require_identifier_result(rows, "id", "PostgresBillingStore.create_billing_credit_grant")
-
-    def grant_billing_credit(
-        self,
-        grant_id: str,
-        idempotency_key: str,
-    ) -> BillingCreditPostingResult:
-        rows = self._execute("SELECT * FROM bursar.grant_billing_credit(%s::uuid, %s)", [grant_id, idempotency_key])
         return _billing_credit_posting_result(rows, "PostgresBillingStore.grant_billing_credit")
-
-    def get_billing_credit_grant_by_payment(self, payment_id: str) -> str | None:
-        rows = self._execute(
-            "SELECT * FROM bursar.get_billing_credit_grant_by_payment(%s::uuid)",
-            [payment_id],
-        )
-        row = optional_mapping_row(rows, "PostgresBillingStore.get_billing_credit_grant_by_payment")
-        if row is None:
-            return None
-        try:
-            return str(UUID(str(row.get("id"))))
-        except (AttributeError, TypeError, ValueError) as error:
-            raise StoreError(
-                "PostgresBillingStore.get_billing_credit_grant_by_payment: malformed identifier"
-            ) from error
-
-    def post_billing_refund(
-        self,
-        refund_id: str,
-        grant_id: str,
-        amount_minor: int,
-        idempotency_key: str,
-    ) -> BillingCreditPostingResult:
-        rows = self._execute(
-            "SELECT * FROM bursar.post_billing_refund(%s::uuid, %s::uuid, %s, %s)",
-            [refund_id, grant_id, amount_minor, idempotency_key],
-        )
-        return _billing_credit_posting_result(rows, "PostgresBillingStore.post_billing_refund")
 
     def get_billing_payment(
         self,
@@ -1035,31 +981,30 @@ class PostgresBillingStore(BillingStore):
     def find_checkout_intent(
         self, subject_id: str, operation_key: str, provider: str | None = None
     ) -> tuple[CheckoutIntent, dict] | None:
+        # A subject's operation key identifies the original checkout across providers.
+        del provider
         rows = self._execute(
-            "SELECT * FROM bursar.find_checkout_intent(%s::uuid,%s,%s)", [subject_id, operation_key, provider]
+            "SELECT (result.intent).*, result.source_document "
+            "FROM bursar.get_checkout_intent(NULL, %s::uuid, %s) AS result",
+            [subject_id, operation_key],
         )
-        if not rows:
+        row = optional_mapping_row(rows, "PostgresBillingStore.find_checkout_intent")
+        if row is None:
             return None
-        if len(rows) != 1 or not isinstance(rows[0], dict) or not isinstance(rows[0].get("source_document"), dict):
-            raise StoreError("checkout operation key matches multiple providers or has invalid catalog")
-        intent = self.get_checkout_intent(str(rows[0]["intent_id"]), subject_id)
-        if intent is None:
-            raise StoreError("checkout intent disappeared")
-        return intent, rows[0]["source_document"]
+        if not isinstance(row.get("source_document"), dict):
+            raise StoreError("checkout intent has an invalid catalog")
+        return self._checkout_intent(row), row["source_document"]
 
     def get_checkout_intent(self, id: str, subject_id: str) -> CheckoutIntent | None:
         rows = self._execute(
-            "SELECT * FROM bursar.get_checkout_intent(%s::uuid, %s::uuid)",
+            "SELECT (result.intent).* FROM bursar.get_checkout_intent(%s::uuid, %s::uuid) AS result",
             [id, subject_id],
         )
-        if not rows:
-            return None
-        if len(rows) != 1 or not isinstance(rows[0], dict):
-            raise StoreError(
-                "PostgresBillingStore.get_checkout_intent: malformed result envelope",
-                details={"row_count": len(rows), "checkout_intent_id": id},
-            )
-        row = rows[0]
+        row = optional_mapping_row(rows, "PostgresBillingStore.get_checkout_intent")
+        return self._checkout_intent(row) if row else None
+
+    @staticmethod
+    def _checkout_intent(row: dict[str, Any]) -> CheckoutIntent:
         try:
             request_digest = bytes(row["request_digest"])
             if len(request_digest) != 32:
@@ -1084,7 +1029,7 @@ class PostgresBillingStore(BillingStore):
             raise StoreError(
                 "PostgresBillingStore.get_checkout_intent: row validation failed",
                 cause=exc,
-                details={"checkout_intent_id": id},
+                details={"checkout_intent_id": row.get("id")},
             ) from exc
 
     def list_expired_grace_subscriptions(
@@ -1183,7 +1128,7 @@ class PostgresBillingStore(BillingStore):
         self,
         input: AutoRechargeProviderPaymentUpdate,
     ) -> None:
-        self._auto_recharge_repo.update_attempt_by_provider_payment(input)
+        self._auto_recharge_repo.update_attempt(input)
 
     def resume_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> bool:
         return self._auto_recharge_repo.resume_profile(profile)

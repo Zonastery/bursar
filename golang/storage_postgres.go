@@ -16,10 +16,11 @@ import (
 type storagePostgresCaller interface {
 	TenantID() string
 	Call(context.Context, string, ...any) ([]map[string]any, error)
+	Query(context.Context, string, ...any) ([]map[string]any, error)
 }
 
 // PostgresStorageRepository implements durable outbox recovery and projection
-// export against Bursar's stable SQL RPCs. The supplied client must be tenant
+// export against Bursar's PostgreSQL API. The supplied client must be tenant
 // scoped; every call therefore inherits transaction-local RLS configuration.
 type PostgresStorageRepository struct {
 	client     storagePostgresCaller
@@ -59,7 +60,7 @@ func (r *PostgresStorageRepository) Claim(ctx context.Context, topics []string, 
 	if err := validateOutboxClaim(topics, limit, leaseSeconds); err != nil {
 		return nil, err
 	}
-	rows, err := r.client.Call(ctx, "claim_outbox_events", r.tenantUUID, limit, leaseSeconds, topics)
+	rows, err := r.client.Call(ctx, "claim_tenant_outbox_events", r.tenantUUID, limit, leaseSeconds, topics)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +71,7 @@ func (r *PostgresStorageRepository) Claim(ctx context.Context, topics []string, 
 			return nil, err
 		}
 		if event.TenantID != r.tenantID {
-			return nil, NewStoreError("claim_outbox_events returned an event for another tenant", ErrorOptions{})
+			return nil, NewStoreError("claim_tenant_outbox_events returned an event for another tenant", ErrorOptions{})
 		}
 		events = append(events, event)
 	}
@@ -118,31 +119,35 @@ func (r *PostgresStorageRepository) Fail(ctx context.Context, event OutboxEvent,
 }
 
 func (r *PostgresStorageRepository) Stats(ctx context.Context) (OutboxStats, error) {
-	rows, err := r.client.Call(ctx, "get_outbox_stats", r.tenantUUID)
+	const operation = "outbox_stats"
+	rows, err := r.client.Query(ctx, `SELECT pending_count, processing_count, delivered_count,
+		dead_letter_count, oldest_pending_at
+		FROM bursar.outbox_stats
+		WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))`, r.tenantUUID)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	row, err := exactlyOneRow(rows, "get_outbox_stats")
+	row, err := exactlyOneRow(rows, operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	pending, err := nonnegativeRowInt(row, "pending_count", "get_outbox_stats")
+	pending, err := nonnegativeRowInt(row, "pending_count", operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	processing, err := nonnegativeRowInt(row, "processing_count", "get_outbox_stats")
+	processing, err := nonnegativeRowInt(row, "processing_count", operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	delivered, err := nonnegativeRowInt(row, "delivered_count", "get_outbox_stats")
+	delivered, err := nonnegativeRowInt(row, "delivered_count", operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	deadLetters, err := nonnegativeRowInt(row, "dead_letter_count", "get_outbox_stats")
+	deadLetters, err := nonnegativeRowInt(row, "dead_letter_count", operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
-	oldest, err := optionalRowTime(row, "oldest_pending_at", "get_outbox_stats")
+	oldest, err := optionalRowTime(row, "oldest_pending_at", operation)
 	if err != nil {
 		return OutboxStats{}, err
 	}
@@ -159,8 +164,8 @@ func (r *PostgresStorageRepository) ListDeadLetters(ctx context.Context, options
 	if options.Limit < 1 || options.Limit > 100 {
 		return OutboxDeadLetterPage{}, outboxConfigError("dead-letter page limit must be between 1 and 100")
 	}
-	cursorAt := pgtype.Timestamptz{Valid: false}
-	cursorID := pgtype.Int8{Valid: false}
+	cursorAt := pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true}
+	cursorID := int64(0)
 	if options.Cursor != nil {
 		if options.Cursor.CreatedAt.IsZero() {
 			return OutboxDeadLetterPage{}, outboxConfigError("dead-letter cursor timestamp is required")
@@ -170,9 +175,16 @@ func (r *PostgresStorageRepository) ListDeadLetters(ctx context.Context, options
 			return OutboxDeadLetterPage{}, err
 		}
 		cursorAt = pgtype.Timestamptz{Time: options.Cursor.CreatedAt.UTC(), Valid: true}
-		cursorID = pgtype.Int8{Int64: parsedCursorID, Valid: true}
+		cursorID = parsedCursorID
 	}
-	rows, err := r.client.Call(ctx, "list_outbox_dead_letters", r.tenantUUID, cursorAt, cursorID, options.Limit)
+	rows, err := r.client.Query(ctx, `SELECT id AS event_id, tenant_id, topic, aggregate_type, aggregate_id,
+		payload_version, attempt_count, last_error, created_at, updated_at
+		FROM bursar.event_outbox AS dead
+		WHERE tenant_id = (SELECT bursar.require_outbox_tenant($1::uuid))
+		  AND status = 'dead_letter'
+		  AND (dead.created_at, dead.id) > ($2::timestamptz, $3::bigint)
+		ORDER BY dead.created_at, dead.id
+		LIMIT $4::integer + 1`, r.tenantUUID, cursorAt, cursorID, options.Limit)
 	if err != nil {
 		return OutboxDeadLetterPage{}, err
 	}
@@ -186,7 +198,7 @@ func (r *PostgresStorageRepository) ListDeadLetters(ctx context.Context, options
 			return OutboxDeadLetterPage{}, err
 		}
 		if letter.TenantID != r.tenantID {
-			return OutboxDeadLetterPage{}, NewStoreError("list_outbox_dead_letters returned an event for another tenant", ErrorOptions{})
+			return OutboxDeadLetterPage{}, NewStoreError("event_outbox returned an event for another tenant", ErrorOptions{})
 		}
 		letters = append(letters, letter)
 	}
@@ -315,7 +327,7 @@ func validateOutboxClaim(topics []string, limit, leaseSeconds int) error {
 }
 
 func outboxEventFromRow(row map[string]any) (OutboxEvent, error) {
-	const operation = "claim_outbox_events"
+	const operation = "claim_tenant_outbox_events"
 	eventID, err := requiredRowText(row, "event_id", operation)
 	if err != nil {
 		return OutboxEvent{}, err
@@ -380,7 +392,7 @@ func outboxEventFromRow(row map[string]any) (OutboxEvent, error) {
 }
 
 func outboxDeadLetterFromRow(row map[string]any) (OutboxDeadLetter, error) {
-	const operation = "list_outbox_dead_letters"
+	const operation = "event_outbox"
 	eventID, err := requiredRowText(row, "event_id", operation)
 	if err != nil {
 		return OutboxDeadLetter{}, err

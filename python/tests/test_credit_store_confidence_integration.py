@@ -90,7 +90,7 @@ def _plan_config() -> dict[str, object]:
 def test_team_deduction_replay_caps_and_insufficient_balance(pg_store: PostgresStore) -> None:
     store = pg_store
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     team = store.create_team(
         TEAM_OWNER_ID,
         "Credit confidence team",
@@ -159,7 +159,7 @@ def test_low_balance_rearms_callback_and_can_afford_reports_policy_outcomes(
             )
         ),
     )
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(
         LOW_BALANCE_USER_ID,
         Decimal("10"),
@@ -220,14 +220,14 @@ def test_post_deduction_hooks_are_awaited_isolated_and_removable(pg_store: Postg
         store=pg_store,
         options=CreditsServiceOptions(post_deduction=failing_hook),
     )
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(
         AFFORDABILITY_USER_ID,
         Decimal("5"),
         entry_type="purchase",
         idempotency_key="credit-confidence:hooks:grant",
     )
-    remove_recording_hook = service.add_post_deduction_hook(recording_hook)
+    remove_recording_hook = service._add_post_deduction_hook(recording_hook)
 
     service.deduct_credits(
         AFFORDABILITY_USER_ID,
@@ -261,11 +261,11 @@ def test_catalog_plan_quota_and_migration_facade(pg_store: PostgresStore) -> Non
     store = pg_store
     service = CreditsService(store=store)
     config = _plan_config()
-    service.publish_and_activate_catalog(config, label="initial-credit-confidence")
+    service.catalog.publish_and_activate(config, label="initial-credit-confidence")
     service.set_user_plan(PLAN_USER_ID, "pro")
-    assert service.set_plan_revision_pin(PLAN_USER_ID, True) is True
+    assert service.catalog.set_revision_pin(PLAN_USER_ID, True) is True
     assert service.get_user_plan(PLAN_USER_ID).catalog_revision_pinned is True
-    assert service.set_plan_revision_pin(PLAN_USER_ID, False) is True
+    assert service.catalog.set_revision_pin(PLAN_USER_ID, False) is True
 
     feature = service.check_feature(PLAN_USER_ID, "priority_support")
     assert feature.has_feature is True
@@ -276,15 +276,15 @@ def test_catalog_plan_quota_and_migration_facade(pg_store: PostgresStore) -> Non
 
     draft_config = deepcopy(config)
     draft_config["plans"]["basic"]["rank"] = 2  # type: ignore[index]
-    draft_id = service.publish_catalog_draft(draft_config, label="draft-credit-confidence")
+    draft_id = service.catalog.publish_draft(draft_config, label="draft-credit-confidence")
     history = store.get_catalog_history()
     draft = next(item for item in history if item.id == draft_id)
     assert draft.active is False
-    service.activate_catalog_revision(draft.version)
-    service.invalidate_catalog()
-    service.refresh_catalog_if_stale()
-    assert service.pricing_engine is not None
-    assert service.get_active_catalog() is not None
+    service.catalog.activate(draft.version)
+    service.catalog.invalidate()
+    service.catalog.refresh()
+    assert service.catalog.is_loaded
+    assert service.catalog.get_active() is not None
 
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
@@ -395,6 +395,8 @@ def test_bursar_facade_onboards_an_account_exactly_once(pg_store: PostgresStore)
     assert public_catalog["topups"][0].get("description") == "Production credit pack"
     assert public_catalog["topups"][0].get("credits_per_unit") == "100"
     assert "price_private" not in str(public_catalog)
+    assert bursar.catalog.is_loaded is False
+    bursar.catalog.refresh()
     assert bursar.catalog.is_loaded is True
     assert bursar.catalog.set_revision_pin(ONBOARDING_USER_ID, True) is True
 
@@ -447,7 +449,7 @@ def test_dimension_routing_persists_exact_fallback_charges(pg_store: PostgresSto
     config["plans"]["pro"]["allowed_operations"] = ["completion"]  # type: ignore[index]
 
     service = CreditsService(store=pg_store)
-    service.publish_and_activate_catalog(config)
+    service.catalog.publish_and_activate(config)
     service.set_user_plan(ONBOARDING_USER_ID, "pro")
     service.add_credits(
         ONBOARDING_USER_ID,
@@ -487,7 +489,7 @@ def test_dimension_routing_persists_exact_fallback_charges(pg_store: PostgresSto
 def test_ledger_cursor_analytics_and_expiry_are_persisted(pg_store: PostgresStore) -> None:
     store = pg_store
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(
         LEDGER_USER_ID,
         Decimal("20"),

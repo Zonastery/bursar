@@ -1,32 +1,36 @@
 from __future__ import annotations
 
-from pydantic import ValidationError
-
 from bursar.credits.postgres.repositories._types import DbQuery
-from bursar.credits.postgres.repositories._utils import optional_mapping_row, require_mapping_row
+from bursar.credits.postgres.repositories._utils import optional_mapping_row, require_mapping_row, validate_row
 from bursar.credits.postgres.repositories.schemas import CatalogRevisionRow, CatalogRevisionSummaryRow
 from bursar.errors import StoreError
 
 
+def _revision_fields(row: dict[str, object]) -> dict[str, object]:
+    status = row.get("status")
+    if status not in ("draft", "published", "active", "retired") or row.get("id") is None:
+        raise StoreError("CatalogRepository returned an invalid catalog revision")
+    return {
+        "id": str(row["id"]),
+        "version": row.get("revision_no"),
+        "label": row.get("label"),
+        "active": status == "active",
+        "created_at": row.get("created_at"),
+    }
+
+
 class CatalogRepository:
-    def __init__(self, callproc: DbQuery) -> None:
+    def __init__(self, callproc: DbQuery, query: DbQuery) -> None:
         self._callproc = callproc
+        self._query = query
 
     @staticmethod
     def _parse_revision(row: dict[str, object]) -> CatalogRevisionRow:
-        parsed = {
-            "id": str(row.get("id")),
-            "config": row.get("source_document"),
-            "version": row.get("revision_no"),
-            "label": row.get("label"),
-            "active": row.get("status") == "active",
-            "status": row.get("status"),
-            "created_at": row.get("created_at"),
-        }
-        try:
-            return CatalogRevisionRow.model_validate(parsed)
-        except ValidationError as error:
-            raise StoreError("CatalogRepository returned an invalid catalog revision") from error
+        return validate_row(
+            CatalogRevisionRow,
+            {**_revision_fields(row), "config": row.get("source_document"), "status": row.get("status")},
+            "CatalogRepository",
+        )
 
     def get_active_catalog(self) -> CatalogRevisionRow | None:
         rows = self._callproc("active_catalog_revision", []) or []
@@ -70,29 +74,28 @@ class CatalogRepository:
         return str(revision_id)
 
     def get_catalog_history(self) -> list[CatalogRevisionSummaryRow]:
-        rows = self._callproc("list_catalog_revisions", [500]) or []
+        rows = self._query(
+            "SELECT id, revision_no, label, status, created_at "
+            "FROM bursar.catalog_history ORDER BY revision_no DESC LIMIT 500",
+            [],
+        )
         revisions: list[CatalogRevisionSummaryRow] = []
         for row in rows:
             if not isinstance(row, dict):
                 raise StoreError("CatalogRepository.get_catalog_history returned a non-object row")
-            revision = self._parse_revision(row)
             revisions.append(
-                CatalogRevisionSummaryRow(
-                    id=revision.id,
-                    version=revision.version,
-                    label=revision.label,
-                    active=revision.active,
-                    created_at=revision.created_at,
-                )
+                validate_row(CatalogRevisionSummaryRow, _revision_fields(row), "CatalogRepository.get_catalog_history")
             )
         return revisions
 
     def get_catalog_revision(self, version: int) -> CatalogRevisionRow | None:
-        rows = self._callproc("catalog_revision_by_number", [version]) or []
+        rows = self._query(
+            "SELECT id, revision_no, label, status, created_at, source_document "
+            "FROM bursar.catalog_history WHERE revision_no = %s::bigint",
+            [version],
+        )
         row = optional_mapping_row(rows, "CatalogRepository.get_catalog_revision")
-        if row is None or all(value is None for value in row.values()):
-            return None
-        return self._parse_revision(row)
+        return self._parse_revision(row) if row is not None else None
 
     def activate_catalog_revision(
         self,

@@ -38,11 +38,6 @@ func NewPricingEngineFromMap(data map[string]any) (*PricingEngine, error) {
 	return NewPricingEngine(config)
 }
 
-// NewPricingEngineFromDict is a compatibility alias for cross-SDK examples.
-func NewPricingEngineFromDict(data map[string]any) (*PricingEngine, error) {
-	return NewPricingEngineFromMap(data)
-}
-
 // Config returns the parsed catalog owned by this engine. Consumers should
 // treat the result as immutable; PricingSchema provides a detached map for
 // serialization or inspection.

@@ -1,9 +1,10 @@
 """One public API step in the shared personal receipt contract."""
 
 import os
+from datetime import datetime
 from decimal import Decimal
 
-from bursar import Bursar, IdempotencyConflictError
+from bursar import Bursar, IdempotencyConflictError, InsufficientCreditsError
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service_types import ReserveOptions, SettleOptions
 from bursar.credits.types import CreditMetadata
@@ -15,7 +16,7 @@ with PostgresStore(
     provider_environment="test",
 ) as store:
     sdk = Bursar(credit_store=store)
-    sdk.load_catalog()
+    sdk.catalog.load()
     phase = os.environ["PARITY_PHASE"]
     metrics = UsageMetrics(
         operation="completion",
@@ -38,7 +39,30 @@ with PostgresStore(
         breakdown_total="spoof",
         idempotencyKey="spoof",
     )
-    if phase == "reserve":
+    if phase in ("fund", "fund_conflict"):
+        # The same instant as midnight UTC in the other two SDKs.
+        expiry = "2099-01-01T05:30:00+05:30" if phase == "fund" else "2099-01-02T00:00:00Z"
+        try:
+            grant = sdk.credits.add_credits(
+                user,
+                Decimal(10),
+                entry_type="purchase",
+                idempotency_key="personal:fund",
+                metadata=CreditMetadata(reference_type="order", reference_id="42"),
+                expires_at=datetime.fromisoformat(expiry),
+            )
+        except IdempotencyConflictError:
+            assert phase == "fund_conflict"
+        else:
+            assert phase == "fund" and not grant.idempotent
+    elif phase == "overdraw":
+        try:
+            sdk.credits.deduct_credits(user, Decimal(11), idempotency_key="personal:overdraw")
+        except InsufficientCreditsError:
+            pass
+        else:
+            raise AssertionError("unfunded debit accepted")
+    elif phase == "reserve":
         result = sdk.credits.reserve(
             user,
             metrics,
@@ -56,15 +80,11 @@ with PostgresStore(
         )
         assert result.idempotent == (os.environ["EXPECT_REPLAY"] == "1")
     elif phase == "record":
-        result = sdk.credits.record_usage(
-            user, metrics, idempotency_key="personal:record", metadata=meta
-        )
+        result = sdk.credits.record_usage(user, metrics, idempotency_key="personal:record", metadata=meta)
         assert result.idempotent == (os.environ["EXPECT_REPLAY"] == "1")
     else:
         try:
-            result = sdk.credits.deduct(
-                user, metrics, idempotency_key="personal:debit", metadata=meta
-            )
+            result = sdk.credits.deduct(user, metrics, idempotency_key="personal:debit", metadata=meta)
         except IdempotencyConflictError:
             assert phase == "conflict"
         else:

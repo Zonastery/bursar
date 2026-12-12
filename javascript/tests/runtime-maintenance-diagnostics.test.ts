@@ -277,6 +277,7 @@ describe("Bursar runtime diagnostics", () => {
         checkSchemaCompatibility: async () => {
           order.push("check");
         },
+        tenantId: TENANT_ID,
         writeUsage: async () => undefined,
         spendByUser: async () => [],
         spendByModel: async () => [],

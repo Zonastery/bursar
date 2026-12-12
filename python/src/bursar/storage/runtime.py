@@ -1,4 +1,4 @@
-"""Node-style composition root for Python storage infrastructure."""
+"""Tenant-scoped PostgreSQL runtime and optional external storage."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal, Protocol, TypeGuard
+from typing import Any, Literal, Protocol, TypeGuard, runtime_checkable
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation, field_validator, model_validator
@@ -20,7 +20,7 @@ from bursar.commerce.types import CommerceOptions, CommerceRuntimeOptions
 from bursar.credits.events import CreditEventEmitter
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service_types import CreditsServiceOptions
-from bursar.credits.types import UsageAnalyticsStore
+from bursar.credits.types import UsageAnalyticsStore, UsageChargeStore
 from bursar.errors import CatalogNotLoadedError, ConfigError, StoreClosedError, is_retryable_bursar_error
 from bursar.providers.types import ProviderEnvironment
 from bursar.retry import BursarRetryOptions, retry_bursar_operation
@@ -60,61 +60,38 @@ from bursar.storage.ports import (
 from bursar.storage.postgres_repository import PostgresStorageRepository
 
 
-class UsageAnalyticsSink(UsageEventSink, UsageAnalyticsStore, Protocol):
-    """Combined ClickHouse write and analytics read port."""
+@runtime_checkable
+class UsageAnalyticsSink(UsageEventSink, UsageAnalyticsStore, UsageChargeStore, Protocol):
+    """A tenant-bound usage projection with analytics and receipt history."""
 
-
-def _is_usage_analytics_sink(value: object) -> TypeGuard[UsageAnalyticsSink]:
-    return all(
-        hasattr(value, method)
-        for method in (
-            "write_usage",
-            "spend_by_user",
-            "spend_by_model",
-            "top_users",
-            "daily_spend",
-            "aggregate_stats",
-        )
-    )
+    @property
+    def tenant_id(self) -> UUID: ...
 
 
 def _is_billing_payload_archive(value: object) -> TypeGuard[BillingPayloadArchive]:
     return hasattr(value, "archive")
 
 
-def _is_usage_charge_store(value: object) -> bool:
-    return hasattr(value, "list_usage_charges")
-
-
 class _GuardedUsageReads:
-    """Hold the tenant's shared cutover lock throughout an external read."""
+    """Hold the tenant's shared cutover lock throughout each external read."""
 
-    def __init__(self, client: PostgresClient, target: object) -> None:
-        self._client = client
-        self._target = target
+    def __init__(self, client: PostgresClient, target: UsageAnalyticsSink) -> None:
+        def guard[**P, T](read: Callable[P, T]) -> Callable[P, T]:
+            def guarded(*args: P.args, **kwargs: P.kwargs) -> T:
+                def run(cursor: Any) -> T:
+                    cursor.execute("SELECT bursar.check_usage_backend('clickhouse')")
+                    return read(*args, **kwargs)
 
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        if name not in {
-            "spend_by_user",
-            "spend_by_model",
-            "top_users",
-            "daily_spend",
-            "aggregate_stats",
-            "list_usage_charges",
-        }:
-            raise AttributeError(name)
+                return client._run(run, operation_name="guarded usage read")
 
-        def read(*args: Any, **kwargs: Any) -> Any:
-            def guarded(cursor: Any) -> Any:
-                cursor.execute("SELECT bursar.check_usage_backend('clickhouse')")
-                method = getattr(self._target, name, None)
-                if method is None:
-                    raise RuntimeError("ClickHouse usage receipt history is not configured")
-                return method(*args, **kwargs)
+            return guarded
 
-            return self._client._run(guarded, operation_name="guarded usage read")
-
-        return read
+        self.spend_by_user = guard(target.spend_by_user)
+        self.spend_by_model = guard(target.spend_by_model)
+        self.top_users = guard(target.top_users)
+        self.daily_spend = guard(target.daily_spend)
+        self.aggregate_stats = guard(target.aggregate_stats)
+        self.list_usage_charges = guard(target.list_usage_charges)
 
 
 class _RuntimeModel(BaseModel):
@@ -274,8 +251,6 @@ class BursarRuntime:
         ):
             msg = "postgres and operator_postgres must use distinct connections"
             raise ValueError(msg)
-        if options.operator_postgres is None and options.tenant_slug is not None:
-            raise ValueError("operator_postgres is required when tenant_slug is configured")
         if options.operator_postgres is None and options.outbox is not False and (options.s3 or options.clickhouse):
             raise ValueError("operator_postgres is required for local outbox delivery")
 
@@ -338,19 +313,13 @@ class BursarRuntime:
         self._operator_pool = operator_pool
         self._owns_pool = owns_pool
         self._owns_operator_pool = owns_operator_pool
-        self.clickhouse: UsageAnalyticsSink | None
-        if options.clickhouse is None:
-            self.clickhouse = None
-        elif isinstance(options.clickhouse, ClickHouseUsageStoreOptions):
-            if options.clickhouse.tenant_id != options.tenant_id:
-                msg = "ClickHouse tenant_id must match runtime tenant_id"
-                raise ValueError(msg)
-            self.clickhouse = ClickHouseUsageStore(options.clickhouse)
-        elif _is_usage_analytics_sink(options.clickhouse):
-            self.clickhouse = options.clickhouse
-        else:
-            msg = "clickhouse must implement both usage sink and analytics ports"
-            raise TypeError(msg)
+        usage = options.clickhouse
+        if usage is not None:
+            if not isinstance(usage, (ClickHouseUsageStoreOptions, UsageAnalyticsSink)):
+                raise TypeError("clickhouse must support tenant-scoped usage writes, analytics and receipt history")
+            if usage.tenant_id != options.tenant_id:
+                raise ValueError("ClickHouse tenant_id must match runtime tenant_id")
+        self.clickhouse = ClickHouseUsageStore(usage) if isinstance(usage, ClickHouseUsageStoreOptions) else usage
         self._usage_batcher = _UsageWriteBatcher(self.clickhouse) if self.clickhouse is not None else None
         self.s3: BillingPayloadArchive | None
         if options.s3 is None:
@@ -493,14 +462,10 @@ class BursarRuntime:
             if self._started:
                 return
             start_options = options or BursarRuntimeStartOptions()
-            self._verify_tenant_identity()
-            self.credit_store._client.query(
-                "SELECT bursar.check_usage_backend(%s)",
-                ("clickhouse" if self.clickhouse is not None else "postgres",),
-            )
+            self._verify_runtime_context()
             if start_options.load_catalog:
                 retry_bursar_operation(
-                    self.bursar.load_catalog,
+                    self.bursar.catalog.load,
                     retry_options=BursarRetryOptions(
                         max_attempts=start_options.max_attempts,
                         base_delay_seconds=start_options.retry_delay_seconds,
@@ -623,22 +588,37 @@ class BursarRuntime:
             self._diagnostics.mark_worker_stopped()
 
     def __enter__(self) -> BursarRuntime:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            # Python skips __exit__ when entering the context fails.
+            with suppress(BaseException):
+                self.close()
+            raise
         return self
 
     def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def _verify_tenant_identity(self) -> None:
-        if self._tenant_slug is None:
+    def _verify_runtime_context(self) -> None:
+        backend = "clickhouse" if self.clickhouse is not None else "postgres"
+        slug = self._tenant_slug
+        if slug is None:
+            self.credit_store._client.query("SELECT bursar.check_usage_backend(%s)", (backend,))
             return
-        rows = self._query(
-            "SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id",
-            [self._tenant_slug],
+
+        rows = self.credit_store._client.query(
+            "SELECT bursar.check_usage_backend(%s), bursar.tenant_slug_matches(%s) AS matches",
+            (backend, slug),
         )
-        resolved = rows[0].get("tenant_id") if rows else None
-        if resolved != self._tenant_id:
-            raise ConfigError(f"Bursar tenant slug '{self._tenant_slug}' resolves to a different tenant ID")
+        mismatch = f"Bursar tenant slug '{slug}' resolves to a different tenant ID"
+        if len(rows) != 1 or rows[0].get("matches") is not True:
+            raise ConfigError(mismatch)
+        # A separately configured operator pool could point at another database.
+        if self._postgres is not None:
+            rows = self._query("SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id", [slug])
+            if len(rows) != 1 or rows[0].get("tenant_id") != self._tenant_id:
+                raise ConfigError(mismatch)
 
     def _check_postgres(self) -> None:
         rows = self.credit_store._client.query("SELECT 1 AS bursar_reachable")

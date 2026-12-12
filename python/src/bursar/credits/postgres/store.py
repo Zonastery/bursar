@@ -89,7 +89,7 @@ from bursar.credits.types import (
     UsageChargePage,
     UsageRecordResult,
 )
-from bursar.errors import BursarError
+from bursar.errors import BursarError, IdempotencyConflictError, InsufficientCreditsError
 from bursar.providers.types import ProviderEnvironment
 from bursar.shared.idempotency import require_stable_key
 from bursar.shared.postgres_client import PostgresClient, PostgresConnectionOptions, PostgresPool
@@ -99,7 +99,7 @@ from bursar.sql import _SQL_DIR, _get_sql_files
 def _credit_metadata_dict(metadata: CreditMetadata | None) -> dict[str, Any]:
     if metadata is None:
         return {}
-    return {key: value for key, value in metadata.model_dump(mode="json", by_alias=True).items() if value is not None}
+    return metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _dec(value: Any) -> Decimal:
@@ -294,7 +294,7 @@ class PostgresStore(CreditStore):
 
     @cached_property
     def _catalog_repo(self) -> CatalogRepository:
-        return CatalogRepository(self._callproc)
+        return CatalogRepository(self._callproc, self._client.query)
 
     @cached_property
     def _plan_repo(self) -> PlanRepository:
@@ -459,9 +459,7 @@ class PostgresStore(CreditStore):
             StoreError: If the RPC returns no result or an error.
         """
         amount = _dec(amount)
-        meta = metadata.model_dump(mode="json") if metadata else {}
-        if expires_at:
-            meta["expires_at"] = expires_at.isoformat()
+        meta = _credit_metadata_dict(metadata)
         effective_idempotency_key = require_stable_key(idempotency_key)
         result = self._balance_repo.add_credits(
             user_id,
@@ -472,6 +470,10 @@ class PostgresStore(CreditStore):
             bucket,
             effective_idempotency_key,
         )
+        if result.error == "idempotency_conflict":
+            raise IdempotencyConflictError("Idempotency key conflicts with a prior credit posting")
+        if result.error == "insufficient_credits":
+            raise InsufficientCreditsError("Insufficient credits for this debit")
         if result.error is not None:
             raise StoreError(f"post_credit failed: {result.error}")
         return AddCreditsResult(
@@ -536,10 +538,8 @@ class PostgresStore(CreditStore):
             )
 
         return DeductionResult(
-            entry_id=(
-                _require_text(result.entry_id, "charge_usage_for_operation") if result.entry_id is not None else None
-            ),
-            usage_charge_id=_require_text(result.charge_id, "charge_usage_for_operation"),
+            entry_id=(_require_text(result.entry_id, "post_usage") if result.entry_id is not None else None),
+            usage_charge_id=_require_text(result.charge_id, "post_usage"),
             user_id=user_id,
             amount=_dec(result.amount),
             allowance_consumed=_dec(result.allowance_consumed),
@@ -595,7 +595,7 @@ class PostgresStore(CreditStore):
                 error=result.error_code,
             )
         return UsageRecordResult(
-            usage_id=_require_text(result.charge_id, "record_usage"),
+            usage_id=_require_text(result.charge_id, "post_usage"),
             user_id=user_id,
             requested=_dec(result.requested),
             idempotent=bool(result.replayed),
@@ -674,14 +674,13 @@ class PostgresStore(CreditStore):
                 expires_at=None,
                 error=str(result.error),
             )
-        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
             lease_id=_require_text(result.lease_id, "create_lease_for_operation"),
             user_id=user_id,
             amount=_dec(result.amount),
-            available=availability.available,
-            reserved_total=availability.reserved,
+            available=_dec(result.available),
+            reserved_total=_dec(result.reserved_total),
             minimum_balance=minimum_balance,
             billing_mode="overdraft" if minimum_balance < 0 else "strict",
             expires_at=_require_text(result.expires_at, "create_lease_for_operation"),
@@ -791,7 +790,7 @@ class PostgresStore(CreditStore):
 
     @_credit_transaction
     def renew_lease(self, user_id: str, lease_id: str, ttl_seconds: int) -> LeaseResult:
-        """Extend an active lease's expiry without changing its policy snapshot."""
+        """Extend an active lease's expiry without changing its reservation or minimum balance."""
         result = self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds)
         if result.error is not None:
             return LeaseResult(
@@ -807,17 +806,16 @@ class PostgresStore(CreditStore):
                 expires_at=None,
                 error=result.error,
             )
-        availability = self.get_available(user_id)
         minimum_balance = _dec(result.minimum_balance)
         return LeaseResult(
-            lease_id=_require_text(result.lease_id, "renew_lease"),
+            lease_id=_require_text(result.lease_id, "change_lease"),
             user_id=user_id,
             amount=_dec(result.amount),
-            available=availability.available,
-            reserved_total=availability.reserved,
+            available=_dec(result.available),
+            reserved_total=_dec(result.reserved_total),
             minimum_balance=minimum_balance,
             billing_mode="overdraft" if minimum_balance < 0 else "strict",
-            expires_at=_require_text(result.expires_at, "renew_lease"),
+            expires_at=_require_text(result.expires_at, "change_lease"),
             error=None,
         )
 
@@ -849,16 +847,13 @@ class PostgresStore(CreditStore):
     # ── Catalog configuration ──────────────────────────────────────────
 
     def get_active_catalog(self) -> CatalogRevision | None:
-        return self._load_active_catalog()
+        return self._normalize_catalog_revision(self._catalog_repo.get_active_catalog())
 
     def _normalize_catalog_revision(self, result: CatalogRevisionRow | None) -> CatalogRevision | None:
         """Normalize a raw catalog revision into CatalogRevision."""
         if result is None:
             return None
         return CatalogRevision(id=result.id, config=result.config, version=result.version)
-
-    def _load_active_catalog(self) -> CatalogRevision | None:
-        return self._normalize_catalog_revision(self._catalog_repo.get_active_catalog())
 
     def publish_and_activate_catalog(
         self,
@@ -880,13 +875,13 @@ class PostgresStore(CreditStore):
             ConfigError: If the config fails validation.
         """
         from bursar.config import (
-            canonical_bursar_config_dict,
             canonical_catalog_rollout_dict,
+            canonical_parsed_bursar_config_dict,
             load_config_from_dict,
         )
 
-        canonical = canonical_bursar_config_dict(config, self._provider_environment)
-        parsed = load_config_from_dict(canonical, self.provider_environment)
+        parsed = load_config_from_dict(config, self.provider_environment)
+        canonical = canonical_parsed_bursar_config_dict(parsed)
         rollout_document = canonical_catalog_rollout_dict(rollout, parsed)
         return self._catalog_repo.publish_and_activate_catalog(
             canonical,
@@ -895,7 +890,7 @@ class PostgresStore(CreditStore):
         )
 
     def get_catalog_history(self) -> list[CatalogRevisionSummary]:
-        """Get all catalog revisions.
+        """Get the 500 most recent catalog revisions.
 
         Returns:
             List of CatalogRevisionSummary (may be empty).
@@ -1739,7 +1734,7 @@ class PostgresStore(CreditStore):
         request: ExecuteGrantProgramRequest,
     ) -> list[GrantProgramAwardResult]:
         """Execute an application-driven catalog grant program."""
-        metadata = request.metadata.model_dump(mode="json", exclude_none=True) if request.metadata else {}
+        metadata = _credit_metadata_dict(request.metadata)
         rows = self._balance_repo.execute_grant_program(
             request.trigger,
             request.program_key,
@@ -1754,7 +1749,7 @@ class PostgresStore(CreditStore):
     def provision_subject_account(
         self, subject_id: str, event_key: str, region: str | None, metadata: CreditMetadata | None
     ) -> tuple[str, bool, list[GrantProgramAwardResult]]:
-        data = metadata.model_dump(mode="json", exclude_none=True) if metadata else {}
+        data = _credit_metadata_dict(metadata)
         plan, assigned, rows = self._balance_repo.provision_subject_account(
             subject_id, event_key, region, json.dumps(data, cls=DecimalEncoder)
         )

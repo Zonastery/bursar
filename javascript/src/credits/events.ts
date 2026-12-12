@@ -4,9 +4,7 @@ import { normalizeLogger, type Logger, type NormalizedLogger } from "../shared/l
 /**
  * Typed event emitter for credit lifecycle events.
  *
- * Events are emitted by ``CreditsService`` after each store operation.
- * The emitter is optional — inject into ``CreditsService`` constructor,
- * no-op if omitted.
+ * Register listeners before passing the emitter to Bursar.
  *
  * @example
  * ```ts
@@ -14,7 +12,7 @@ import { normalizeLogger, type Logger, type NormalizedLogger } from "../shared/l
  * emitter.on("credits.deducted", (event) => {
  *   console.log(`Deducted ${event.data?.amount} from ${event.userId}`);
  * });
- * const manager = new CreditsService(store, engine, emitter);
+ * const bursar = new Bursar({ creditStore: store, emitter });
  * ```
  */
 
@@ -63,15 +61,9 @@ type EventHandler = (event: CreditEvent) => void | PromiseLike<void>;
 
 /** Typed pub/sub event emitter for credit events. */
 export class CreditEventEmitter {
-  private listeners = new Map<CreditEventType, Set<EventHandler>>();
+  private readonly listeners = new Map<CreditEventType, Set<EventHandler>>();
   private readonly logger: NormalizedLogger;
 
-  /**
-   * Create an emitter with an optional SDK logger.
-   *
-   * The argument is optional for compatibility with existing no-argument
-   * construction. Missing logger methods are normalized to no-ops.
-   */
   constructor(logger?: Logger | null) {
     this.logger = normalizeLogger(logger);
   }
@@ -100,6 +92,11 @@ export class CreditEventEmitter {
       this.listeners.set(type, new Set());
     }
     this.listeners.get(type)!.add(handler);
+  }
+
+  /** Whether an event has any current subscribers. */
+  hasListeners(type: CreditEventType): boolean {
+    return Boolean(this.listeners.get(type)?.size);
   }
 
   /** Remove a previously registered handler. */

@@ -14,8 +14,7 @@ func TestCreditsServiceRejectsUnsafeFinancialConfiguration(t *testing.T) {
 		"positive overdraft": {Policy: CreditPolicyOverdraft, OverdraftFloor: &positiveFloor},
 		"zero concurrency":   {MaxConcurrent: &zeroConcurrency},
 		"negative lease ttl": {DefaultLeaseTTL: -time.Second},
-		"mixed low balance":  {LowBalance: []Amount{MustAmount("1")}, LowBalanceConfig: &LowBalanceConfig{}},
-		"negative threshold": {LowBalance: []Amount{MustAmount("-1")}},
+		"negative threshold": {LowBalance: LowBalanceConfig{Thresholds: []Amount{MustAmount("-1")}}},
 	}
 	for name, options := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -139,7 +138,7 @@ func TestNilCreditsServiceFailsClosedAcrossFinancialOperations(t *testing.T) {
 }
 
 func TestCreditsOptionalBackendAndHookInitialization(t *testing.T) {
-	if isNilCreditsReadBackend(42) {
+	if isNilDependency(42) {
 		t.Fatal("non-nil scalar backend was treated as nil")
 	}
 	service := &CreditsService{}

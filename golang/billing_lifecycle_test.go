@@ -32,9 +32,9 @@ func (s *billingLifecycleStoreStub) ProviderEnvironment() ProviderEnvironment {
 	return s.environment
 }
 
-func (s *billingLifecycleStoreStub) ClaimBillingEvent(_ context.Context, _ BillingEvent, envelope map[string]any) (BillingEventClaim, error) {
+func (s *billingLifecycleStoreStub) ClaimBillingEvent(_ context.Context, event BillingEvent) (BillingEventClaim, error) {
 	s.steps = append(s.steps, "claim")
-	s.claimed = envelope
+	s.claimed = billingEventClaimEnvelope(event)
 	return BillingEventClaim{State: BillingEventClaimed, ClaimToken: "claim-token"}, nil
 }
 
@@ -65,7 +65,7 @@ func (s *billingLifecycleStoreStub) ProcessBillingEvent(_ context.Context, event
 
 func lifecycleEvent(eventType BillingEventType) BillingEvent {
 	event := BillingEvent{
-		ID:         "event-1",
+		EventID:    "event-1",
 		Provider:   "stripe",
 		Type:       eventType,
 		OccurredAt: time.Date(2026, time.August, 10, 12, 0, 0, 0, time.UTC),
@@ -89,7 +89,7 @@ func lifecycleEvent(eventType BillingEventType) BillingEvent {
 
 func newBillingLifecycleService(t *testing.T, store *billingLifecycleStoreStub) *BillingService {
 	t.Helper()
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewBillingService() error = %v", err)
 	}
@@ -194,7 +194,6 @@ func TestBillingServiceClaimsCanonicalEnvelopeWithoutRawPayload(t *testing.T) {
 	event.BillingEventID = "internal-event-id"
 	event.RawPayload = []byte(`{"secret":"provider-body"}`)
 	event.Metadata = map[string]any{"provider_key": "preserved"}
-	event.Payment.ID = "legacy-payment-id"
 	event.Payment.ProviderPaymentID = "pay-1"
 	event.Payment.AccountID = "account-1"
 	event.Payment.Refs = &ProviderRef{ProductID: "prod-1", PriceID: "price-1"}
@@ -293,7 +292,7 @@ func TestBillingServiceLifecycleProcessorFailureFailsClaim(t *testing.T) {
 
 func TestBillingServiceAcknowledgesIgnoredEventsWithoutLifecycleProcessor(t *testing.T) {
 	store := &billingStoreWithoutLifecycle{environment: ProviderEnvironmentTest}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewBillingService() error = %v", err)
 	}
@@ -309,7 +308,7 @@ func TestBillingServiceAcknowledgesIgnoredEventsWithoutLifecycleProcessor(t *tes
 
 func TestBillingServiceExpiresCheckoutIntentForIgnoredEvent(t *testing.T) {
 	store := &billingStoreWithCheckoutIntent{billingStoreWithoutLifecycle: billingStoreWithoutLifecycle{environment: ProviderEnvironmentTest}}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewBillingService() error = %v", err)
 	}
@@ -345,7 +344,7 @@ func (s *billingStoreWithoutLifecycle) ProviderEnvironment() ProviderEnvironment
 	return s.environment
 }
 
-func (*billingStoreWithoutLifecycle) ClaimBillingEvent(context.Context, BillingEvent, map[string]any) (BillingEventClaim, error) {
+func (*billingStoreWithoutLifecycle) ClaimBillingEvent(context.Context, BillingEvent) (BillingEventClaim, error) {
 	return BillingEventClaim{State: BillingEventClaimed, ClaimToken: "claim-token"}, nil
 }
 

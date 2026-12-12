@@ -7,6 +7,7 @@ import pytest
 from bursar.billing.billing_service import BillingService
 from bursar.billing.billing_store import BillingStore
 from bursar.billing.postgres.repositories.event import BillingEventRepository
+from bursar.billing.service_types import BillingServiceOptions
 from bursar.billing.types import (
     BillingCustomerInfo,
     BillingEvent,
@@ -79,7 +80,9 @@ def test_customer_callback_runs_only_after_completion() -> None:
     store = _claimed_store()
     store.complete_billing_event.side_effect = [False, True]
     callback = MagicMock()
-    service = BillingService(store, event_handlers={BillingEventType.customer_created: callback})
+    service = BillingService(
+        store, options=BillingServiceOptions(event_handlers={BillingEventType.customer_created: callback})
+    )
     event = _event("evt_callback", BillingEventType.customer_created).model_copy(update={"account_id": USER_ID})
     assert not service.ingest_billing_event(event).handled
     callback.assert_not_called()

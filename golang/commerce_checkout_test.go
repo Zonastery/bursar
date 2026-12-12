@@ -124,8 +124,8 @@ func (checkoutBillingStoreStub) ProviderEnvironment() ProviderEnvironment {
 	return ProviderEnvironmentTest
 }
 
-func (checkoutBillingStoreStub) ClaimBillingEvent(_ context.Context, event BillingEvent, _ map[string]any) (BillingEventClaim, error) {
-	return BillingEventClaim{State: BillingEventClaimed, ClaimToken: "claim-1", BillingEventID: event.ID}, nil
+func (checkoutBillingStoreStub) ClaimBillingEvent(_ context.Context, event BillingEvent) (BillingEventClaim, error) {
+	return BillingEventClaim{State: BillingEventClaimed, ClaimToken: "claim-1", BillingEventID: event.EventID}, nil
 }
 
 func (checkoutBillingStoreStub) CompleteBillingEvent(context.Context, string, string, string) (bool, error) {
@@ -160,7 +160,7 @@ func (p *checkoutProviderStub) HandleWebhook(context.Context, WebhookRequest) (W
 	return WebhookResult{
 		Received: true,
 		Provider: p.name,
-		Event:    &BillingEvent{ID: "expired-1", Provider: p.name, Type: BillingEventCheckoutExpired, OccurredAt: time.Now().UTC()},
+		Event:    &BillingEvent{EventID: "expired-1", Provider: p.name, Type: BillingEventCheckoutExpired, OccurredAt: time.Now().UTC()},
 	}, nil
 }
 

@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BillingStore } from "../src/billing/billing-store.js";
-import { BillingManagement } from "../src/billing/management.js";
+import { BillingService } from "../src/billing/billing-service.js";
 
 function testBillingStore<TStore>(store: TStore): BillingStore {
   // SAFETY: This fixture implements the BillingStore method exercised by this test.
   return store as BillingStore;
 }
 
-describe("BillingManagement", () => {
+describe("BillingService", () => {
   it("returns provider-aware cancellable subscriptions while preserving the ID-only API", async () => {
     const getUserSubscriptions = vi.fn().mockResolvedValue([
       {
@@ -47,7 +47,7 @@ describe("BillingManagement", () => {
         status: "canceled",
       },
     ]);
-    const management = new BillingManagement(
+    const management = new BillingService(
       testBillingStore({
         getUserSubscriptions,
       }),

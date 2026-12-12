@@ -57,6 +57,7 @@ describe.runIf(DATABASE_URL)("PostgreSQL-owned runtime integration", () => {
   it("starts and closes a runtime with two SDK-owned tenant-scoped pools", async () => {
     const clickhouse = {
       initialize: async () => {},
+      tenantId: TEST_TENANT_ID,
       writeUsage: async () => {},
       spendByUser: async () => [],
       spendByModel: async () => [],

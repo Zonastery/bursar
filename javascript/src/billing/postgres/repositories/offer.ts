@@ -13,6 +13,7 @@ const PositiveDecimalSchema = z
 const CatalogOfferRowSchema = z
   .object({
     id: postgresUuid,
+    plan_id: postgresUuid,
     catalog_revision_id: postgresUuid,
     offer_key: z.string().min(1),
     plan_key: z.string().min(1),
@@ -39,16 +40,6 @@ const CatalogOfferRowSchema = z
       });
     }
   });
-
-const OfferContextRowSchema = z
-  .object({
-    offer_key: z.string().min(1),
-    plan_id: postgresUuid,
-    plan_key: z.string().min(1),
-    billing_unit: z.enum(["day", "week", "month", "year"]),
-    billing_count: z.number().int().positive(),
-  })
-  .strict();
 
 interface BillingOfferRowBase {
   id: string;
@@ -84,7 +75,7 @@ export class BillingOfferRepository {
     checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
   ): Promise<BillingOfferRow | null> {
     const lookupType =
-      priceId !== null ? "price_id" : productId !== null ? "product_id" : "external_id";
+      priceId !== null ? "price_id" : productId !== null ? "product_id" : "subscription";
     return this.resolve(
       provider,
       lookupType,
@@ -95,12 +86,12 @@ export class BillingOfferRepository {
   }
 
   async resolveByLookup(provider: string, lookupKey: string): Promise<BillingOfferRow | null> {
-    return this.resolve(provider, "external_id", lookupKey, "resolveByLookup");
+    return this.resolve(provider, "subscription", lookupKey, "resolveByLookup");
   }
 
   private async resolve(
     provider: string,
-    lookupType: "price_id" | "product_id" | "external_id",
+    lookupType: "price_id" | "product_id" | "subscription",
     lookupValue: string | null,
     operation: string,
     checkout?: { accountId: string; intentId: string; lookupKey?: string | null },
@@ -120,62 +111,10 @@ export class BillingOfferRepository {
     }
     const raw = unwrapJsonb(rows);
     if (raw?.id == null) return null;
-    const offer = safeParse(
-      CatalogOfferRowSchema,
-      {
-        id: raw.id,
-        catalog_revision_id: raw.catalog_revision_id,
-        offer_key: raw.offer_key,
-        plan_key: raw.plan_key,
-        billing_unit: raw.billing_unit,
-        billing_count: raw.billing_count,
-        cycle_grant_amount: raw.cycle_grant_amount,
-        cycle_grant_bucket_key: raw.cycle_grant_bucket_key,
-        cycle_grant_renewal: raw.cycle_grant_renewal,
-      },
-      context,
-    );
-
-    const contextRows = await this.query(
-      "SELECT * FROM bursar.get_catalog_offer_context($1::uuid, $2::uuid)",
-      [offer.id, offer.catalog_revision_id],
-    );
-    if (contextRows.length !== 1) {
-      throw new StoreError(`${context}: catalog plan context is missing`, {
-        details: { offerId: offer.id, catalogRevisionId: offer.catalog_revision_id },
-      });
-    }
-    const rawContext = contextRows[0];
-    if (rawContext === undefined) {
-      throw new StoreError("BillingOfferRepository: catalog plan context is missing", {
-        details: { offerId: offer.id, catalogRevisionId: offer.catalog_revision_id },
-      });
-    }
-    const offerContext = safeParse(
-      OfferContextRowSchema,
-      {
-        offer_key: rawContext.offer_key,
-        plan_id: rawContext.plan_id,
-        plan_key: rawContext.plan_key,
-        billing_unit: rawContext.billing_unit,
-        billing_count: rawContext.billing_count,
-      },
-      `${context}.context`,
-    );
-    if (
-      offerContext.offer_key !== offer.offer_key ||
-      offerContext.plan_key !== offer.plan_key ||
-      offerContext.billing_unit !== offer.billing_unit ||
-      offerContext.billing_count !== offer.billing_count
-    ) {
-      throw new StoreError(`${context}: catalog plan context does not match the resolved offer`, {
-        details: { offerId: offer.id, catalogRevisionId: offer.catalog_revision_id },
-      });
-    }
-
+    const offer = safeParse(CatalogOfferRowSchema, raw, context);
     const resolvedOffer: BillingOfferRowBase = {
       id: offer.id,
-      planId: offerContext.plan_id,
+      planId: offer.plan_id,
       offerKey: offer.offer_key,
       plan: offer.plan_key,
       interval: offer.billing_unit,

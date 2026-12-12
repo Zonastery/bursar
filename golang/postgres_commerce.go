@@ -88,8 +88,6 @@ func (s *PostgresStore) CreateOrGetCheckoutIntent(ctx context.Context, input Che
 			input.ProductKey,
 			digest[:],
 			input.ExpiresAt.UTC(),
-			nil,
-			nil,
 			nullableText(strings.ToUpper(strings.TrimSpace(input.Region))),
 			expectedRevision,
 			typedAccountID,
@@ -98,16 +96,12 @@ func (s *PostgresStore) CreateOrGetCheckoutIntent(ctx context.Context, input Che
 		if callErr != nil {
 			return callErr
 		}
-		intentID, valueErr := checkoutIntentIDFromRows(rows)
-		if valueErr != nil {
-			return valueErr
-		}
-		loaded, loadErr := s.checkoutIntent(ctx, tx, intentID, input.SubjectID)
+		loaded, loadErr := checkoutIntentFromRows(rows)
 		if loadErr != nil {
 			return loadErr
 		}
 		if loaded == nil {
-			return NewStoreError("checkout intent could not be read after creation", ErrorOptions{Indeterminate: true, Details: map[string]any{"checkout_intent_id": intentID}})
+			return NewStoreError("create_checkout_intent returned no intent", ErrorOptions{Indeterminate: true})
 		}
 		intent = *loaded
 		if !strings.EqualFold(intent.RequestDigest, hex.EncodeToString(digest[:])) {
@@ -116,23 +110,6 @@ func (s *PostgresStore) CreateOrGetCheckoutIntent(ctx context.Context, input Che
 		return nil
 	})
 	return intent, err
-}
-
-func checkoutIntentIDFromRows(rows []map[string]any) (string, error) {
-	row, err := rowRequired(rows, "create_checkout_intent")
-	if err != nil {
-		return "", err
-	}
-	intentID, err := requiredRowText(row, "create_checkout_intent", "create_checkout_intent")
-	if err == nil {
-		return intentID, nil
-	}
-	// A scalar function's output column name is driver-dependent.
-	value, scalarErr := firstScalar(row, "create_checkout_intent")
-	if scalarErr != nil {
-		return "", err
-	}
-	return textFromScalar(value, "create_checkout_intent")
 }
 
 // UpdateCheckoutIntent advances a subject-scoped checkout intent after a
@@ -192,7 +169,9 @@ func (s *PostgresStore) FindCheckoutIntent(ctx context.Context, subjectID, opera
 		return nil, nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, callErr := tx.Call(ctx, "find_checkout_intent", typedSubject, operationKey, nullableText(provider))
+		rows, callErr := tx.Query(ctx,
+			"SELECT (result.intent).*, result.source_document FROM bursar.get_checkout_intent(NULL, $1::uuid, $2) AS result",
+			typedSubject, operationKey)
 		if callErr != nil {
 			return callErr
 		}
@@ -202,18 +181,11 @@ func (s *PostgresStore) FindCheckoutIntent(ctx context.Context, subjectID, opera
 		if len(rows) != 1 {
 			return NewStoreError("checkout operation key matches multiple providers", ErrorOptions{})
 		}
-		id, callErr := requiredRowText(rows[0], "intent_id", "find_checkout_intent")
+		catalog, callErr = jsonMap(rowValue(rows[0], "source_document"), "get_checkout_intent.source_document")
 		if callErr != nil {
 			return callErr
 		}
-		catalog, callErr = jsonMap(rowValue(rows[0], "source_document"), "find_checkout_intent.source_document")
-		if callErr != nil {
-			return callErr
-		}
-		intent, callErr = s.checkoutIntent(ctx, tx, id, subjectID)
-		if callErr == nil && intent == nil {
-			return NewStoreError("checkout intent disappeared", ErrorOptions{})
-		}
+		intent, callErr = checkoutIntentFromRows(rows)
 		return callErr
 	})
 	return intent, catalog, err
@@ -247,7 +219,7 @@ func (s *PostgresStore) checkoutIntent(ctx context.Context, tx *PostgresTransact
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Call(ctx, "get_checkout_intent", typedIntentID, typedSubjectID)
+	rows, err := tx.Query(ctx, "SELECT (result.intent).* FROM bursar.get_checkout_intent($1::uuid, $2::uuid) AS result", typedIntentID, typedSubjectID)
 	if err != nil {
 		return nil, err
 	}

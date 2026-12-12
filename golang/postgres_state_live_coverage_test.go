@@ -109,7 +109,7 @@ func TestPostgresStateGraceExpiryAndTenantIsolation(t *testing.T) {
 		Type: BillingEventSubscriptionCreated, OccurredAt: now, AccountID: manualAccountID,
 		Subscription: &BillingSubscription{ProviderSubscriptionID: manualProviderSubscriptionID, Status: "active"},
 	}
-	claim, err := store.ClaimBillingEvent(ctx, entitlementEvent, billingEventClaimEnvelope(entitlementEvent))
+	claim, err := store.ClaimBillingEvent(ctx, entitlementEvent)
 	if err != nil || claim.State != BillingEventClaimed || claim.BillingEventID == "" {
 		t.Fatalf("claim manual entitlement event = %+v, error = %v", claim, err)
 	}

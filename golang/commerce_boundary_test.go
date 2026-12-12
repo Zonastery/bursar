@@ -81,7 +81,7 @@ func TestCommerceConstructorRegistersExistingAutoRechargeService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCommerceService() error = %v", err)
 	}
-	if service.AutoRecharge == nil || service.autoRechargeCore != billing.AutoRecharge {
+	if service.AutoRecharge == nil || service.AutoRecharge.service != billing.AutoRecharge {
 		t.Fatal("existing auto-recharge service was not composed into commerce")
 	}
 	service.Close()
@@ -96,7 +96,7 @@ func TestCommerceRejectsStoreFromDifferentProviderEnvironment(t *testing.T) {
 	_, err := NewCommerceService(&BillingService{}, base.catalog, base.credits, CommerceOptions{
 		Store: store, Providers: base.providers,
 	})
-	if err == nil || !strings.Contains(err.Error(), "store environments differ") {
+	if err == nil || !strings.Contains(err.Error(), "provider environments must match") {
 		t.Fatalf("NewCommerceService() with mismatched environment error = %v", err)
 	}
 }
@@ -187,7 +187,7 @@ func TestCommerceNilAndLifecycleBoundaries(t *testing.T) {
 	closed := false
 	service = &CommerceService{postDeductionUnsubscribe: func() { closed = true }}
 	service.Close()
-	if !closed || service.postDeductionUnsubscribe != nil {
+	if !closed {
 		t.Fatal("commerce registrations were not released")
 	}
 }

@@ -68,7 +68,7 @@ func TestPostgresSDKIntegration(t *testing.T) {
 		if active == nil || active.Version < 1 {
 			t.Fatalf("active catalog = %+v, want a positive revision", active)
 		}
-		if err := sdk.LoadCatalog(ctx); err != nil {
+		if err := sdk.Catalog.Load(ctx); err != nil {
 			t.Fatalf("load catalog: %v", err)
 		}
 		if !sdk.Catalog.IsLoaded() {
@@ -344,7 +344,7 @@ func TestPostgresSDKIntegration(t *testing.T) {
 			t.Fatalf("construct secondary Bursar facade: %v", err)
 		}
 		defer secondarySDK.Close()
-		if err := secondarySDK.LoadCatalog(ctx); err != nil {
+		if err := secondarySDK.Catalog.Load(ctx); err != nil {
 			t.Fatalf("load secondary catalog: %v", err)
 		}
 
@@ -483,12 +483,12 @@ func TestPostgresUsageOutboxRetainsExactJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	rows, err := client.Query(ctx, `SELECT charge_id FROM bursar.record_usage($1::uuid,'precision',0,'precision-event',
+	rows, err := client.Query(ctx, `SELECT charge_id FROM bursar.post_usage($1::uuid,'precision',0,'precision-event','record_only',
        p_metadata => '{"fraction":0.123456789012345678901234567890123456789}'::jsonb)`, subject)
 	if err != nil {
 		t.Fatal(err)
 	}
-	chargeID, err := requiredRowText(rows[0], "charge_id", "record_usage")
+	chargeID, err := requiredRowText(rows[0], "charge_id", "post_usage")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,3 +19,5 @@ def test_erd_matches_migrated_database(migrated_pg_database_url: str) -> None:
     assert 'catalog_topups |o--o{ billing_payments : "tenant_id, topup_id to tenant_id, id"' in diagram
     assert 'subjects ||--o{ billing_payments : "tenant_id, subject_id to tenant_id, id"' in diagram
     assert 'credit_accounts ||--o| account_plan_assignments : "tenant_id, account_id to tenant_id, id"' in diagram
+    assert 'credit_usage_charges |o--o| credit_leases : "tenant_id, usage_charge_id to tenant_id, id"' in diagram
+    assert 'billing_payments |o--o| billing_credit_grants : "tenant_id, payment_id, subject_id' in diagram

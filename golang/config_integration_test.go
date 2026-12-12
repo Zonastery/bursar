@@ -36,7 +36,7 @@ func TestCompletePricingConfigurationRoundTrip(t *testing.T) {
 	}
 
 	canonical := CanonicalParsedBursarConfigDict(config)
-	parsedAgain, err := LoadConfigFromDict(canonical)
+	parsedAgain, err := LoadConfigFromMap(canonical)
 	if err != nil {
 		t.Fatalf("load canonical parsed configuration: %v", err)
 	}
@@ -47,12 +47,8 @@ func TestCompletePricingConfigurationRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonicalize configuration: %v", err)
 	}
-	alias, err := CanonicalConfig(canonical)
-	if err != nil {
-		t.Fatalf("canonicalize through alias: %v", err)
-	}
-	if !reflect.DeepEqual(normalized, alias) || !reflect.DeepEqual(normalized, canonical) {
-		t.Fatal("canonical configuration aliases diverged")
+	if !reflect.DeepEqual(normalized, canonical) {
+		t.Fatal("canonical configuration changed during normalization")
 	}
 
 	encoded, err := json.Marshal(canonical)

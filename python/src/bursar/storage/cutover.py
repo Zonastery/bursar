@@ -7,6 +7,8 @@ verification is rebuilt from the source on every run.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -46,6 +48,34 @@ def _digest(row: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+@contextmanager
+def _operator_cursor(connection: Any) -> Iterator[Any]:
+    """Cutover spans multiple commits. Leave the caller's transaction and role alone."""
+    from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+
+    if connection.get_transaction_status() != TRANSACTION_STATUS_IDLE:
+        raise RuntimeError("usage cutover requires an idle PostgreSQL connection")
+    autocommit = connection.autocommit
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW role")
+            previous_role = cursor.fetchone()[0]
+            try:
+                cursor.execute("SET ROLE bursar_operator")
+                yield cursor
+            finally:
+                try:
+                    cursor.execute("SELECT pg_catalog.set_config('role', %s, false)", (previous_role,))
+                except BaseException:
+                    # A session that might still be privileged must not be reused.
+                    connection.close()
+                    raise
+    finally:
+        if not connection.closed:
+            connection.autocommit = autocommit
+
+
 def run_cutover(
     connection: Any,
     clickhouse: Any,
@@ -61,11 +91,9 @@ def run_cutover(
     store.check_schema_compatibility()
     from psycopg2.extras import register_default_json, register_default_jsonb
 
-    register_default_json(connection, loads=_json_load)
-    register_default_jsonb(connection, loads=_json_load)
-    connection.autocommit = True
-    with connection.cursor() as cursor:
-        cursor.execute("SET ROLE bursar_operator")
+    with _operator_cursor(connection) as cursor:
+        register_default_json(connection, loads=_json_load)
+        register_default_jsonb(connection, loads=_json_load)
         cursor.execute(
             "SELECT pg_try_advisory_lock(hashtextextended('bursar.usage.cutover.driver:' || %s, 0))", (tenant,)
         )

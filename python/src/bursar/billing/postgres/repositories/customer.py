@@ -27,7 +27,7 @@ class BillingCustomerRepository:
 
     def get(self, provider: str, provider_customer_id: str) -> str | None:
         rows = self._execute(
-            "SELECT * FROM bursar.get_billing_customer_by_provider(%s, %s)",
+            "SELECT * FROM bursar.get_billing_customer(NULL::uuid, %s, %s)",
             [provider, provider_customer_id],
         )
         row = optional_mapping_row(rows, "BillingCustomerRepository.get")

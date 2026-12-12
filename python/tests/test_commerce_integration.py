@@ -10,6 +10,7 @@ from typing import Any
 
 import psycopg2
 import pytest
+from psycopg2.extras import Json
 
 from bursar.billing.contracts import (
     AutoRechargeProviderPaymentUpdate,
@@ -36,6 +37,7 @@ from bursar.commerce import (
     CommerceResourceNotFoundError,
     CreateCheckoutInput,
 )
+from bursar.config import canonical_bursar_config_dict
 from bursar.providers.mock.provider import MockPaymentProvider
 from bursar.providers.types import (
     ChangePlanParams,
@@ -275,6 +277,28 @@ CONFIG: dict[str, Any] = {
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+@pytest.mark.parametrize("mismatch", ["quantity", "currency", "rearm"])
+def test_raw_catalog_rejects_incompatible_recharge_terms(pg_database_url: str, mismatch: str) -> None:
+    document = canonical_bursar_config_dict(CONFIG, "test")
+    policy = document["commerce"]["auto_recharge"]
+    if mismatch == "quantity":
+        policy["quantity"]["maximum"] = 6
+    elif mismatch == "currency":
+        offers = document["commerce"]["offers"]
+        offers["alternate"] = deepcopy(offers["standard_topup"])
+        offers["alternate"]["price"]["currency"] = "EUR"
+        offers["alternate"]["providers"]["stripe"]["price_id"] = {"test": "price_alternate"}
+        policy["eligible_topups"].append("alternate")
+    else:
+        policy["rearm_above"] = policy["balance_below"]["maximum"]
+
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        with pytest.raises(psycopg2.errors.InvalidParameterValue, match=r"auto[-_]recharge"):
+            cursor.execute("SELECT * FROM bursar.publish_and_activate_catalog(1, %s, NULL, false)", (Json(document),))
+        connection.rollback()
 
 
 def _bursar(pg_database_url: str, pg_store: object) -> tuple[Bursar, PostgresBillingStore, IntegrationMockProvider]:

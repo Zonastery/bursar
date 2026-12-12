@@ -61,7 +61,7 @@ export interface BursarRuntimeBursarOptions {
 export interface BursarRuntimeOptions {
   /** Tenant-scoped caller with SET-only membership in bursar_client. */
   postgres: string | PostgresPool;
-  /** Operator caller; required for local outbox delivery, recovery, maintenance and slug verification. */
+  /** Operator caller; required for local outbox delivery, recovery and operator maintenance. */
   operatorPostgres?: string | PostgresPool;
   /** Explicit financial namespace shared by persistence and provider factories. */
   providerEnvironment: ProviderEnvironment;
@@ -70,13 +70,11 @@ export interface BursarRuntimeOptions {
   tenantId: string;
   /**
    * Optional provisioned tenant slug. When supplied, startup verifies that it
-   * resolves to `tenantId` before any worker or catalog lifecycle begins.
+   * matches `tenantId` on the tenant and any configured operator connection.
    */
   tenantSlug?: string;
   s3?: BillingPayloadArchive | S3BillingArchiveOptions;
-  clickhouse?:
-    | (UsageEventSink & UsageAnalyticsStore & UsageChargeStore)
-    | ClickHouseUsageStoreOptions;
+  clickhouse?: RuntimeUsageStore | ClickHouseUsageStoreOptions;
   /**
    * Background delivery configuration. Set false only when another process
    * consumes Bursar's outbox.
@@ -192,7 +190,7 @@ export class BursarRuntime {
   readonly billingStore: PostgresBillingStore;
   readonly maintenance: BursarMaintenance;
   readonly worker: OutboxWorker | null;
-  readonly clickhouse: RuntimeClickhouseHistoryStore | null;
+  readonly clickhouse: RuntimeUsageStore | null;
   readonly s3: BillingPayloadArchive | null;
 
   private readonly pool: PostgresPool;
@@ -216,8 +214,6 @@ export class BursarRuntime {
   /** Construct a runtime while keeping pool ownership inside the SDK. */
   static async create(options: BursarRuntimeOptions): Promise<BursarRuntime> {
     if (options.operatorPostgres === null) throw new TypeError("operatorPostgres must not be null");
-    if (options.operatorPostgres === undefined && options.tenantSlug !== undefined)
-      throw new TypeError("operatorPostgres is required to verify tenantSlug");
     if (
       options.operatorPostgres === undefined &&
       (options.clickhouse || options.s3) &&
@@ -317,22 +313,7 @@ export class BursarRuntime {
     ) {
       throw new TypeError("BursarRuntime owns commerceOptions.tenantId and providerEnvironment");
     }
-    if (
-      options.clickhouse &&
-      !("writeUsage" in options.clickhouse) &&
-      normalizeTenantId(options.clickhouse.tenantId) !== this.tenantId
-    ) {
-      throw new TypeError("ClickHouse tenantId must match runtime tenantId");
-    }
-    const clickhouse = options.clickhouse
-      ? "writeUsage" in options.clickhouse
-        ? options.clickhouse
-        : new ClickHouseUsageStore({ ...options.clickhouse, tenantId: this.tenantId })
-      : null;
-    if (clickhouse && !supportsUsageHistory(clickhouse)) {
-      throw new TypeError("ClickHouse usage store must support listUsageCharges");
-    }
-    this.clickhouse = clickhouse;
+    this.clickhouse = resolveUsageStore(options.clickhouse, this.tenantId);
     this.usageBatcher = this.clickhouse ? new UsageWriteBatcher(this.clickhouse) : null;
     this.s3 = options.s3
       ? "archive" in options.s3
@@ -362,30 +343,7 @@ export class BursarRuntime {
         }
       : undefined;
     const usage = this.clickhouse;
-    const guardedAnalytics: UsageAnalyticsStore | undefined = usage
-      ? {
-          spendByUser: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.spendByUser(start, end)),
-          spendByModel: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.spendByModel(start, end)),
-          topUsers: (limit, start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () =>
-              usage.topUsers(limit, start, end),
-            ),
-          dailySpend: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.dailySpend(start, end)),
-          aggregateStats: (start, end) =>
-            this.creditStore.withUsageBackend("clickhouse", () => usage.aggregateStats(start, end)),
-        }
-      : undefined;
-    const guardedHistory: UsageChargeStore | undefined = usage
-      ? {
-          listUsageCharges: (userId, options) =>
-            this.creditStore.withUsageBackend("clickhouse", () =>
-              usage.listUsageCharges(userId, options),
-            ),
-        }
-      : undefined;
+    const guarded = usage ? guardUsageReads(this.creditStore, usage) : undefined;
     this.bursar = new Bursar({
       ...bursarOptions,
       commerceOptions,
@@ -393,8 +351,8 @@ export class BursarRuntime {
       billingStore: this.billingStore,
       creditsOptions: {
         ...(bursarOptions.creditsOptions ?? {}),
-        analytics: guardedAnalytics,
-        usageStore: guardedHistory,
+        analytics: guarded,
+        usageStore: guarded,
       },
     });
 
@@ -484,17 +442,27 @@ export class BursarRuntime {
 
   private async startRuntime(options: BursarRuntimeStartOptions): Promise<void> {
     const startOptions = runtimeStartOptionsSchema.parse(options);
-    if (this.tenantSlug) await this.verifyTenantIdentity();
-    await this.creditStore.withUsageBackend(
+    await this.creditStore.checkRuntimeConfiguration(
       this.clickhouse ? "clickhouse" : "postgres",
-      async () => {},
+      this.tenantSlug,
     );
+    if (this.tenantSlug && this.query) {
+      const rows = await this.query(
+        "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id",
+        [this.tenantSlug],
+      );
+      if (rows.length !== 1 || rows[0]?.tenant_id !== this.tenantId) {
+        throw new ConfigError(
+          `Bursar tenant slug '${this.tenantSlug}' resolves to a different tenant ID on the operator connection`,
+        );
+      }
+    }
     if (startOptions.loadCatalog) {
       const shouldRetry =
         startOptions.shouldRetry ??
         ((cause: unknown) =>
           cause instanceof CatalogNotLoadedError || isRetryableBursarError(cause));
-      await retryBursarOperation(() => this.bursar.loadCatalog(), {
+      await retryBursarOperation(() => this.bursar.catalog.load(), {
         maxAttempts: startOptions.maxAttempts,
         baseDelayMs: startOptions.retryDelayMs,
         maxDelayMs: 5_000,
@@ -668,22 +636,6 @@ export class BursarRuntime {
     }
     return handlers;
   }
-
-  private async verifyTenantIdentity(): Promise<void> {
-    if (!this.tenantSlug) return;
-    if (!this.query) throw new ConfigError("operatorPostgres is required to verify tenantSlug");
-    const rows = await this.query(
-      "SELECT bursar.resolve_active_tenant_for_trigger($1)::text AS tenant_id",
-      [this.tenantSlug],
-    );
-    const resolved = rows[0];
-    const tenantId = z.string().safeParse(resolved?.tenant_id);
-    if (!tenantId.success || tenantId.data !== this.tenantId) {
-      throw new ConfigError(
-        `Bursar tenant slug '${this.tenantSlug}' resolves to a different tenant ID`,
-      );
-    }
-  }
 }
 
 export async function createBursarRuntime(options: BursarRuntimeOptions): Promise<BursarRuntime> {
@@ -720,13 +672,51 @@ function createOwnedPool(
   return new pg.Pool(postgresPoolConfig(connectionString, options)) as PostgresPool;
 }
 
-type RuntimeClickhouseStore = UsageEventSink & UsageAnalyticsStore;
-type RuntimeClickhouseHistoryStore = RuntimeClickhouseStore & UsageChargeStore;
+type RuntimeUsageStore = UsageEventSink &
+  UsageAnalyticsStore &
+  UsageChargeStore & {
+    readonly tenantId: string;
+  };
 
-function supportsUsageHistory(
-  value: RuntimeClickhouseStore,
-): value is RuntimeClickhouseHistoryStore {
-  return z.object({ listUsageCharges: z.function() }).safeParse(value).success;
+const usageStoreSchema = z.object({
+  writeUsage: z.function(),
+  listUsageCharges: z.function(),
+  spendByUser: z.function(),
+  spendByModel: z.function(),
+  topUsers: z.function(),
+  dailySpend: z.function(),
+  aggregateStats: z.function(),
+});
+
+function resolveUsageStore(
+  options: BursarRuntimeOptions["clickhouse"],
+  tenantId: string,
+): RuntimeUsageStore | null {
+  if (!options) return null;
+  if ("writeUsage" in options && !usageStoreSchema.safeParse(options).success) {
+    throw new TypeError(
+      "ClickHouse usage store must support writeUsage, analytics and listUsageCharges",
+    );
+  }
+  if (normalizeTenantId(options.tenantId) !== tenantId) {
+    throw new TypeError("ClickHouse tenantId must match runtime tenantId");
+  }
+  return "writeUsage" in options ? options : new ClickHouseUsageStore(options);
+}
+
+function guardUsageReads(
+  store: PostgresStore,
+  usage: RuntimeUsageStore,
+): UsageAnalyticsStore & UsageChargeStore {
+  const guard = <T>(read: () => Promise<T>) => store.withUsageBackend("clickhouse", read);
+  return {
+    spendByUser: (...args) => guard(() => usage.spendByUser(...args)),
+    spendByModel: (...args) => guard(() => usage.spendByModel(...args)),
+    topUsers: (...args) => guard(() => usage.topUsers(...args)),
+    dailySpend: (...args) => guard(() => usage.dailySpend(...args)),
+    aggregateStats: (...args) => guard(() => usage.aggregateStats(...args)),
+    listUsageCharges: (...args) => guard(() => usage.listUsageCharges(...args)),
+  };
 }
 
 function normalizeTenantSlug(value: string): string {

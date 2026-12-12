@@ -22,6 +22,9 @@ const (
 // implementation; custom stores should preserve the same error/result
 // semantics rather than emulating accounting state in process memory.
 type CreditStore interface {
+	CatalogStore
+	UsageAnalyticsStore
+	UsageChargeStore
 	Close() error
 
 	// Runtime accounting.
@@ -33,7 +36,6 @@ type CreditStore interface {
 	// Atomic admission / lease lifecycle.
 	CreateLease(ctx context.Context, userID string, amount Amount, operationType string, options CreateLeaseOptions) (LeaseResult, error)
 	SettleLease(ctx context.Context, userID, leaseID string, amount Amount, options SettleLeaseOptions) (DeductionResult, error)
-	GetLeasePricingContext(ctx context.Context, userID, leaseID string) (*LeasePricingContext, error)
 	ReleaseLease(ctx context.Context, userID, leaseID string) (ReleaseResult, error)
 	RenewLease(ctx context.Context, userID, leaseID string, ttl time.Duration) (LeaseResult, error)
 	ExpireLeases(ctx context.Context, limit int) (int, error)
@@ -41,21 +43,10 @@ type CreditStore interface {
 	GetBucketBalances(ctx context.Context, userID string) (BucketBalancesResult, error)
 	ExecuteGrantProgram(ctx context.Context, request ExecuteGrantProgramRequest) ([]GrantProgramAwardResult, error)
 
-	// Catalog management.
-	GetActiveCatalog(ctx context.Context) (*CatalogRevision, error)
-	PublishAndActivateCatalog(ctx context.Context, config map[string]any, label string, rollout CatalogRollout) (string, error)
-	GetCatalogHistory(ctx context.Context) ([]CatalogRevisionSummary, error)
-	GetCatalogRevision(ctx context.Context, version int) (*CatalogRevision, error)
-	ActivateCatalogRevision(ctx context.Context, version int, rollout CatalogRollout) (string, error)
-	PublishCatalogDraft(ctx context.Context, config map[string]any, label string) (string, error)
-
 	// Plans, entitlements, and quotas.
-	GetUserPlan(ctx context.Context, userID string) (GetUserPlanResult, error)
 	CheckFeature(ctx context.Context, userID, feature string) (CheckFeatureResult, error)
 	SetUserPlan(ctx context.Context, userID, planKey string, options SetUserPlanOptions) (SetUserPlanResult, error)
 	UnsetUserPlan(ctx context.Context, userID string) (UnsetUserPlanResult, error)
-	SetPlanRevisionPin(ctx context.Context, userID string, pinned bool) (bool, error)
-	ApplyDuePlanChanges(ctx context.Context, limit int) (int, error)
 	StartPlanMigration(ctx context.Context, fromPlanID, toPlanID string) (PlanMigrationStartResult, error)
 	MigratePlanBatch(ctx context.Context, migrationID string, batchSize int) (PlanMigrationBatchResult, error)
 	GetQuotaState(ctx context.Context, userID, quotaKey string) ([]QuotaState, error)
@@ -68,14 +59,8 @@ type CreditStore interface {
 	RevokeCreditsByEntryType(ctx context.Context, userID, entryType string) (RevokeCreditsResult, error)
 
 	// Read-only reporting.
-	SpendByUser(ctx context.Context, start, end time.Time) ([]SpendByUserRow, error)
-	SpendByModel(ctx context.Context, start, end time.Time) ([]SpendByModelRow, error)
-	TopUsers(ctx context.Context, limit int, start, end time.Time) ([]TopUserRow, error)
-	DailySpend(ctx context.Context, start, end time.Time) ([]DailySpendRow, error)
-	AggregateStats(ctx context.Context, start, end time.Time) (AggregateStats, error)
 	ListLedgerEntries(ctx context.Context, userID string, options ListLedgerEntriesOptions) (LedgerPage, error)
 	ListUsageEntries(ctx context.Context, userID string, options ListLedgerEntriesOptions) (LedgerPage, error)
-	ListUsageCharges(ctx context.Context, userID string, options ListUsageChargesOptions) (UsageChargePage, error)
 	GetLedgerEntry(ctx context.Context, userID, entryID string) (*LedgerEntry, error)
 
 	// Shared team balance pools.

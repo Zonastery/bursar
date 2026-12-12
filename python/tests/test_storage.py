@@ -16,6 +16,7 @@ from uuid import UUID
 import pytest
 
 from bursar import CatalogNotLoadedError
+from bursar.errors import ConfigError
 from bursar.storage import (
     BillingEventPayloadExport,
     BursarRuntimeOptions,
@@ -608,7 +609,7 @@ def test_runtime_retries_a_catalog_that_has_not_been_published_yet() -> None:
         )
     )
     load_catalog = Mock(side_effect=[CatalogNotLoadedError("catalog pending"), None])
-    runtime.bursar.load_catalog = load_catalog
+    runtime.bursar.catalog.load = load_catalog
 
     runtime.start(
         BursarRuntimeStartOptions(
@@ -633,37 +634,45 @@ def test_runtime_loads_catalog_by_default() -> None:
             provider_environment="test",
         )
     )
-    runtime.bursar.load_catalog = Mock()
+    runtime.bursar.catalog.load = Mock()
 
     runtime.start()
 
-    runtime.bursar.load_catalog.assert_called_once_with()
+    runtime.bursar.catalog.load.assert_called_once_with()
     runtime.close()
 
 
-def test_runtime_verifies_normalized_tenant_slug() -> None:
+@pytest.mark.parametrize("with_operator", [False, True])
+def test_runtime_verifies_normalized_tenant_slug(with_operator: bool) -> None:
     pool = FakePool()
     runtime = create_bursar_runtime(
         BursarRuntimeOptions(
             postgres=pool,
-            operator_postgres=FakePool(),
+            operator_postgres=FakePool() if with_operator else None,
             tenant_id=UUID(TENANT_ID),
             provider_environment="test",
             tenant_slug=" Zonastery ",
         )
     )
+    runtime.credit_store._client.query = Mock(return_value=[{"matches": True}])
     runtime._query = Mock(return_value=[{"tenant_id": TENANT_ID}])
 
     runtime.start(BursarRuntimeStartOptions(load_catalog=False))
 
-    runtime._query.assert_called_once_with(
-        "SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id",
-        ["zonastery"],
+    runtime.credit_store._client.query.assert_called_once_with(
+        "SELECT bursar.check_usage_backend(%s), bursar.tenant_slug_matches(%s) AS matches",
+        ("postgres", "zonastery"),
     )
+    if with_operator:
+        runtime._query.assert_called_once_with(
+            "SELECT bursar.resolve_active_tenant_for_trigger(%s)::text AS tenant_id", ["zonastery"]
+        )
+    else:
+        runtime._query.assert_not_called()
     runtime.close()
 
 
-def test_runtime_rejects_tenant_slug_mismatch() -> None:
+def test_runtime_rejects_operator_tenant_slug_mismatch() -> None:
     pool = FakePool()
     runtime = create_bursar_runtime(
         BursarRuntimeOptions(
@@ -674,9 +683,10 @@ def test_runtime_rejects_tenant_slug_mismatch() -> None:
             tenant_slug="zonastery",
         )
     )
+    runtime.credit_store._client.query = Mock(return_value=[{"matches": True}])
     runtime._query = Mock(return_value=[{"tenant_id": "00000000-0000-0000-0000-000000000002"}])
 
-    with pytest.raises(Exception, match="resolves to a different tenant ID"):
+    with pytest.raises(ConfigError, match="resolves to a different tenant ID"):
         runtime.start(BursarRuntimeStartOptions(load_catalog=False))
     runtime.close()
 

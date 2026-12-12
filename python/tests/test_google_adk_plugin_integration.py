@@ -129,7 +129,7 @@ def _plugin(service: CreditsService, receipt_source: OneShotReceiptSource | None
 
 def _service(store: PostgresStore, user_id: str = PLUGIN_USER_ID) -> CreditsService:
     service = CreditsService(store=store)
-    service.publish_and_activate_catalog(deepcopy(CONFIG))
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
     service.add_credits(user_id, Decimal("100"), idempotency_key=f"adk-integration-funding:{user_id}")
     return service
 

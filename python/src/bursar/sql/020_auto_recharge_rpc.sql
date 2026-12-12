@@ -68,30 +68,32 @@ $$;
 
 -- Calculate the operational window and usage once for both admission and status.
 CREATE FUNCTION bursar.auto_recharge_policy_window(
-    p_subject_id uuid, p_policy bursar.catalog_auto_recharge_policies
+    p_subject_id uuid, p_period_unit text, p_period_count integer,
+    p_period_anchor text, p_period_timezone text
 )
 RETURNS TABLE (window_start timestamptz, window_end timestamptz, attempt_count integer)
 LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT period.window_start, period.window_end, (
         SELECT count(*)::integer FROM bursar.billing_auto_recharge_attempts AS attempt
         WHERE attempt.subject_id = p_subject_id
-          AND attempt.provider_environment = bursar.current_provider_environment()
           AND attempt.created_at >= period.window_start AND attempt.created_at < period.window_end
           AND attempt.state IN ('submitted','processing','unknown','succeeded','action_required')
     )
-    FROM bursar.policy_period_window(NULL, (p_policy).period_unit, (p_policy).period_count,
-        (p_policy).period_anchor, (p_policy).period_timezone) AS period
+    FROM bursar.policy_period_window(NULL, p_period_unit, p_period_count,
+        p_period_anchor, p_period_timezone) AS period
 $$;
 
 CREATE FUNCTION bursar.get_auto_recharge_operational_window(p_subject_id uuid)
 RETURNS TABLE (max_recharges integer, window_start timestamptz, window_end timestamptz, attempt_count integer)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT policy.max_purchases, period.window_start, period.window_end, period.attempt_count
     FROM bursar.catalog_auto_recharge_policies AS policy
-    JOIN bursar.catalog_revisions AS revision
+    JOIN bursar.catalog_history AS revision
       ON revision.id = policy.catalog_revision_id AND revision.tenant_id = policy.tenant_id
      AND revision.status = 'active'
-    CROSS JOIN LATERAL bursar.auto_recharge_policy_window(p_subject_id, policy) AS period
+    CROSS JOIN LATERAL bursar.auto_recharge_policy_window(
+        p_subject_id, policy.period_unit, policy.period_count, policy.period_anchor, policy.period_timezone
+    ) AS period
 $$;
 
 -- Claim or replay one recharge attempt under the active profile, provider
@@ -210,9 +212,7 @@ BEGIN
     FROM bursar.billing_auto_recharge_attempts
     WHERE subject_id=p_subject_id
       AND provider_environment=v_environment
-      AND state IN ('claimed','submitted','processing','unknown','action_required')
-    ORDER BY created_at DESC
-    LIMIT 1;
+      AND state IN ('claimed','submitted','processing','unknown','action_required');
 
     IF FOUND THEN
      IF v_attempt.topup_id = v_profile.topup_id
@@ -238,7 +238,9 @@ BEGIN
 
     SELECT window_start, window_end, attempt_count
     INTO v_window_start, v_window_end, v_count
-    FROM bursar.auto_recharge_policy_window(p_subject_id, v_policy);
+    FROM bursar.auto_recharge_policy_window(
+        p_subject_id, v_policy.period_unit, v_policy.period_count, v_policy.period_anchor, v_policy.period_timezone
+    );
 
     IF v_policy.max_purchases IS NOT NULL
        AND v_count>=v_policy.max_purchases
@@ -267,129 +269,102 @@ BEGIN
 
 END $$;
 
--- Advance one tenant-owned attempt through its legal provider lifecycle without
--- reopening terminal outcomes or replacing an established provider attempt ID.
+-- Lock the attempt once, either by internal ID or by the provider's payment
+-- identity. Only the requested outcome can affect profile state.
 CREATE FUNCTION bursar.advance_auto_recharge_attempt(
     p_attempt_id uuid,
     p_state bursar.recharge_attempt_status,
     p_provider_attempt_id text DEFAULT NULL,
     p_failure_code text DEFAULT NULL,
     p_failure_message text DEFAULT NULL,
-    p_metadata jsonb DEFAULT '{}'::jsonb
+    p_metadata jsonb DEFAULT '{}'::jsonb,
+    p_provider text DEFAULT NULL,
+    p_expected_attempt_id text DEFAULT NULL,
+    p_expected_subject_id text DEFAULT NULL
 )
-RETURNS boolean
+RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
     v_old bursar.recharge_attempt_status;
-
     v_subject uuid;
-    v_environment text;
-    v_metadata jsonb;
-    v_failure_message text;
-
+    v_environment text := bursar.current_provider_environment();
+    v_previous_provider_id text;
 BEGIN
-    IF p_attempt_id IS NULL
-       OR p_state IS NULL
-       OR (
-           p_provider_attempt_id IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(
-               p_provider_attempt_id,
-               255
-           )
-       )
-       OR (
-           p_failure_code IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_failure_code, 255)
-       )
-       OR (
-           p_failure_message IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_failure_message, 8192)
-       )
-       OR NOT bursar.is_bounded_json_object(
-           COALESCE(p_metadata, '{}'::jsonb),
-           16384
-       )
+    IF p_state IS NULL
+       OR (p_attempt_id IS NULL) = (p_provider IS NULL)
+       OR (p_provider IS NOT NULL AND (
+           NOT bursar.is_nonempty_bounded_text(p_provider, 100) OR p_provider_attempt_id IS NULL
+       ))
+       OR (p_provider_attempt_id IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_provider_attempt_id, 255))
+       OR (p_failure_code IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_failure_code, 255))
+       OR (p_failure_message IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_failure_message, 8192))
+       OR NOT bursar.is_bounded_json_object(COALESCE(p_metadata, '{}'::jsonb), 16384)
     THEN
-        RETURN false;
+        RETURN 'rejected';
     END IF;
 
-    SELECT state,subject_id,provider_environment
-    INTO v_old,v_subject,v_environment
-    FROM bursar.billing_auto_recharge_attempts
-    WHERE id=p_attempt_id
-    FOR UPDATE;
+    -- Separate predicates keep both lookups on their unique indexes.
+    IF p_provider IS NULL THEN
+        SELECT state, subject_id, provider_attempt_id
+        INTO v_old, v_subject, v_previous_provider_id
+        FROM bursar.billing_auto_recharge_attempts
+        WHERE id = p_attempt_id AND provider_environment = v_environment
+        FOR UPDATE;
+    ELSE
+        SELECT id, state, subject_id, provider_attempt_id
+        INTO p_attempt_id, v_old, v_subject, v_previous_provider_id
+        FROM bursar.billing_auto_recharge_attempts
+        WHERE provider = p_provider AND provider_environment = v_environment
+          AND provider_attempt_id = p_provider_attempt_id
+        FOR UPDATE;
+    END IF;
 
-    IF NOT FOUND THEN RETURN false;
- END IF;
-
-    v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject) THEN '{}'::jsonb
-        ELSE COALESCE(p_metadata, '{}'::jsonb)
-    END;
-    v_failure_message := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject) THEN NULL
-        ELSE p_failure_message
-    END;
-
-    IF p_provider_attempt_id IS NOT NULL
-       AND EXISTS (
-           SELECT 1
-           FROM bursar.billing_auto_recharge_attempts AS attempt
-           WHERE attempt.id = p_attempt_id
-             AND attempt.provider_attempt_id IS NOT NULL
-             AND attempt.provider_attempt_id <> p_provider_attempt_id
-       )
+    IF NOT FOUND
+       OR (p_expected_attempt_id IS NOT NULL AND p_attempt_id::text <> p_expected_attempt_id)
+       OR (p_expected_subject_id IS NOT NULL AND v_subject::text <> p_expected_subject_id)
     THEN
-        RETURN false;
+        RETURN 'not_found';
+    END IF;
+    IF p_provider_attempt_id IS NOT NULL AND v_previous_provider_id IS NOT NULL
+       AND v_previous_provider_id <> p_provider_attempt_id
+    THEN
+        RETURN 'rejected';
     END IF;
 
-    IF v_old=p_state THEN
-        UPDATE bursar.billing_auto_recharge_attempts
-        SET provider_attempt_id = COALESCE(
-                provider_attempt_id,
-                p_provider_attempt_id
-            ),
-            failure_code = COALESCE(p_failure_code, failure_code),
-            failure_message = COALESCE(v_failure_message, failure_message),
-            metadata = v_metadata
-        WHERE id = p_attempt_id;
-
-        RETURN true;
+    -- A delayed failure notification cannot undo a settled payment.
+    IF p_provider IS NOT NULL AND v_old = 'succeeded' AND p_state = 'failed' THEN
+        RETURN 'advanced';
     END IF;
 
-    IF (v_old,p_state) NOT IN (
-        ('claimed','submitted'),
-        ('submitted','processing'),
-        ('submitted','action_required'),
-        ('processing','succeeded'),
-        ('processing','failed'),
-        ('processing','unknown'),
-        ('processing','action_required'),
-        ('unknown','processing'),
-        ('unknown','action_required'),
-        ('unknown','succeeded'),
-        ('unknown','failed'),
-        ('action_required','processing'),
-        ('action_required','succeeded'),
-        ('action_required','failed'),
-        ('failed','succeeded'),
-        ('claimed','canceled'),
-        ('submitted','canceled'),
-        ('processing','canceled'),
-        ('unknown','canceled'),
-        ('action_required','canceled')
+    -- Providers can report a final outcome immediately. Neither submission
+    -- nor processing has a side effect that requires an intermediate write.
+    IF v_old <> p_state AND NOT (
+        (v_old = 'claimed' AND p_state = 'submitted')
+        OR (v_old IN ('claimed', 'submitted', 'processing', 'unknown')
+            AND p_state IN ('processing', 'unknown', 'action_required', 'succeeded', 'failed', 'canceled'))
+        OR (v_old = 'action_required' AND p_state IN ('processing', 'succeeded', 'failed', 'canceled'))
+        OR (v_old = 'failed' AND p_state = 'succeeded')
     ) THEN
-        RETURN false;
+        RETURN 'rejected';
+    END IF;
 
+    IF bursar.is_subject_pseudonymized(v_subject) THEN
+        p_metadata := '{}'::jsonb;
+        p_failure_message := NULL;
     END IF;
 
     UPDATE bursar.billing_auto_recharge_attempts
-    SET state=p_state,
-        provider_attempt_id=COALESCE(p_provider_attempt_id,provider_attempt_id),
-        failure_code=COALESCE(p_failure_code,failure_code),
-        failure_message=COALESCE(v_failure_message,failure_message),
-        metadata=v_metadata
-    WHERE id=p_attempt_id;
+    SET state = p_state,
+        provider_attempt_id = COALESCE(p_provider_attempt_id, provider_attempt_id),
+        failure_code = COALESCE(p_failure_code, failure_code),
+        failure_message = COALESCE(p_failure_message, failure_message),
+        metadata = COALESCE(p_metadata, '{}'::jsonb)
+    WHERE id = p_attempt_id;
+
+    -- Replays may enrich the attempt, but never count a failure twice.
+    IF v_old = p_state THEN
+        RETURN 'advanced';
+    END IF;
 
     -- A successful attempt remains disarmed until its credit grant updates the
     -- balance. Rearming here permits a second attempt before the first grant
@@ -405,11 +380,7 @@ BEGIN
     ELSIF p_state='failed' THEN
         UPDATE bursar.billing_auto_recharge_profiles
         SET consecutive_failures=consecutive_failures+1,
-            armed=CASE
-                WHEN consecutive_failures+1>=max_consecutive_failures
-                    THEN false
-                ELSE true
-            END,
+            armed = consecutive_failures + 1 < max_consecutive_failures,
             state=CASE
                 WHEN consecutive_failures+1>=max_consecutive_failures
                     THEN 'paused'
@@ -445,6 +416,6 @@ BEGIN
 
     END IF;
 
-    RETURN true;
+    RETURN 'advanced';
 
 END $$;

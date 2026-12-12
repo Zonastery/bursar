@@ -300,7 +300,7 @@ func TestDodoMapperAllowlistAndTerminalStates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if event.Type != tc.eventType || event.Subscription.Status != tc.status || !event.Subscription.CancelAtPeriodEnd || event.Subscription.PeriodEnd == nil {
+			if event.Type != tc.eventType || event.Subscription.Status != tc.status || event.Subscription.CancelAtPeriodEnd == nil || !*event.Subscription.CancelAtPeriodEnd || event.Subscription.PeriodEnd == nil {
 				t.Fatalf("unexpected mapping: %#v", event)
 			}
 		})

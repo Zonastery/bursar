@@ -17,7 +17,7 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// PostgresStoreOptions configures the production CreditStore implementation.
+// PostgresStoreOptions configures the tenant store, which always uses bursar_client.
 // TenantID and ProviderEnvironment are intentionally required so a store can
 // never accidentally operate against unscoped financial data.
 type PostgresStoreOptions struct {
@@ -31,7 +31,6 @@ type PostgresStoreOptions struct {
 	StatementTimeout       time.Duration
 	IdleTransactionTimeout time.Duration
 	ApplicationName        string
-	AccessRole             PostgresAccessRole
 	OnPoolError            func(error)
 	Instrumentation        Instrumentation
 }
@@ -114,7 +113,6 @@ func postgresStoreClientOptions(options PostgresStoreOptions) (PostgresClientOpt
 	}
 	return PostgresClientOptions{
 		TenantID:               tenantID,
-		AccessRole:             options.AccessRole,
 		UsageBackend:           options.UsageBackend,
 		BillingPayloadBackend:  options.BillingPayloadBackend,
 		ProviderEnvironment:    options.ProviderEnvironment,
@@ -673,8 +671,18 @@ func floatSlice(value any, field string) ([]float64, error) {
 // JSON marshaling helpers deliberately return json.RawMessage rather than a
 // bare []byte. pgx encodes a bare byte slice as bytea, while RawMessage uses
 // its JSON codec when PostgreSQL resolves an RPC argument as json/jsonb.
+func marshalCreditMetadata(metadata CreditMetadata) (json.RawMessage, error) {
+	if err := validateMetadataAliases(metadata); err != nil {
+		return nil, err
+	}
+	return marshalMetadata(callerMetadata(metadata, false))
+}
+
 func marshalMetadata(metadata CreditMetadata) (json.RawMessage, error) {
-	encoded, err := json.Marshal(metadata.Clone())
+	if metadata == nil {
+		return json.RawMessage("{}"), nil
+	}
+	encoded, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, NewError("credit metadata must be JSON serializable", ErrorOptions{Code: ErrorCodeConfig, Category: ErrorCategoryInvalidRequest, Cause: err})
 	}
@@ -736,7 +744,7 @@ func operationPayload(options OperationUsageOptions, metadata CreditMetadata) (m
 			dimensions["region"] = options.Region
 		}
 	}
-	metadataJSON, err = marshalMetadata(metadata)
+	metadataJSON, err = marshalCreditMetadata(metadata)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -842,11 +850,7 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 	if entryType == "" {
 		entryType = "adjustment"
 	}
-	metadata := options.Metadata.Clone()
-	if options.ExpiresAt != nil {
-		metadata["expires_at"] = options.ExpiresAt.UTC().Format(time.RFC3339Nano)
-	}
-	metadataJSON, err := marshalMetadata(metadata)
+	metadataJSON, err := marshalCreditMetadata(options.Metadata)
 	if err != nil {
 		return result, err
 	}
@@ -886,6 +890,9 @@ func (s *PostgresStore) AddCredits(ctx context.Context, userID string, amount Am
 
 func addCreditsResultFromRow(userID string, amount Amount, row map[string]any) (AddCreditsResult, error) {
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
+		if errorCode == "idempotency_conflict" || errorCode == "insufficient_credits" {
+			return AddCreditsResult{}, creditBusinessError("post_credit", userID, errorCode)
+		}
 		return AddCreditsResult{}, NewStoreError("post_credit failed: "+errorCode, ErrorOptions{Details: map[string]any{"error_code": errorCode}})
 	}
 	entryID, err := requiredRowText(row, "entry_id", "post_credit")
@@ -911,110 +918,26 @@ func addCreditsResultFromRow(userID string, amount Amount, row map[string]any) (
 	return AddCreditsResult{EntryID: entryID, UserID: userID, Amount: QuantizeMoney(amount), NewBalance: newBalance, LifetimePurchased: lifetime, Bucket: bucket, Idempotent: idempotent}, nil
 }
 
-// DeductWithAllowance atomically consumes allowance and debits the remaining
-// amount through charge_usage_for_operation. Business denials stay in
-// DeductionResult.ErrorCode so CreditsService can map them to public errors.
-func (s *PostgresStore) DeductWithAllowance(ctx context.Context, userID string, amount Amount, options DeductWithAllowanceOptions) (result DeductionResult, err error) {
-	userID, err = requireText(userID, "user ID")
-	if err != nil {
-		return result, err
-	}
-	if _, err = requireNonNegativeAmount(amount, "deduct"); err != nil {
-		return result, err
-	}
+// DeductWithAllowance atomically consumes allowance and debits the remainder.
+func (s *PostgresStore) DeductWithAllowance(ctx context.Context, userID string, amount Amount, options DeductWithAllowanceOptions) (DeductionResult, error) {
 	operation := strings.TrimSpace(options.Operation)
 	if operation == "" {
 		operation = "usage"
 	}
-	idempotencyKey, err := requireStableKey(options.IdempotencyKey, "deduct idempotency key")
-	if err != nil {
-		return result, err
-	}
-	metadataJSON, measuresJSON, dimensionsJSON, err := operationPayload(options.OperationUsageOptions, options.Metadata)
-	if err != nil {
-		return result, err
-	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(
-			ctx,
-			"charge_usage_for_operation",
-			userID,
-			operation,
-			amountArgument(amount),
-			idempotencyKey,
-			nullableText(options.Feature),
-			nullableText(options.Model),
-			nullableText(options.Region),
-			metadataJSON,
-			measuresJSON,
-			dimensionsJSON,
-			expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing),
-		)
-		if err != nil {
-			return err
-		}
-		row, err := rowRequired(rows, "charge_usage_for_operation")
-		if err != nil {
-			return err
-		}
-		var details map[string]any
-		if optionalRowText(row, "error_code") == "" {
-			entryID := optionalRowText(row, "ledger_entry_id")
-			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, nullableText(entryID), idempotencyKey)
-			if err != nil {
-				return err
-			}
-			details, err = rowRequired(detailsRows, "get_credit_operation_details")
-			if err != nil {
-				return err
-			}
-		}
-		result, err = deductionResultFromRows(userID, row, details)
-		return err
-	})
-	return result, err
-}
-
-func deductionResultFromRows(userID string, row, details map[string]any) (DeductionResult, error) {
-	charged, err := rowAmount(row, "charged", "charge_usage_for_operation")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	allowance, err := rowAmount(row, "allowance_covered", "charge_usage_for_operation")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
-		return DeductionResult{UserID: userID, Amount: charged, AllowanceConsumed: allowance, ErrorCode: errorCode}, nil
-	}
-	entryID := optionalRowText(row, "ledger_entry_id")
-	if (entryID == "") != charged.IsZero() {
-		return DeductionResult{}, NewStoreError("charge ledger entry does not match charged amount", ErrorOptions{})
-	}
-	chargeID, err := requiredRowText(row, "charge_id", "charge_usage_for_operation")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	idempotent, err := rowBool(row, "replayed", "charge_usage_for_operation")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	if details == nil {
-		return DeductionResult{}, NewStoreError("get_credit_operation_details returned no result", ErrorOptions{})
-	}
-	balanceAfter, err := rowAmount(details, "balance_after", "get_credit_operation_details")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	breakdown, err := amountMap(rowValue(details, "bucket_breakdown"), "get_credit_operation_details.bucket_breakdown")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	return DeductionResult{EntryID: entryID, UsageChargeID: chargeID, UserID: userID, Amount: charged, BalanceAfter: creditAmountPointer(balanceAfter), AllowanceConsumed: allowance, Idempotent: idempotent, BucketBreakdown: breakdown}, nil
+	return postUsage(ctx, s, userID, operation, amount, RecordUsageOptions{
+		OperationUsageOptions: options.OperationUsageOptions,
+		IdempotencyKey:        options.IdempotencyKey,
+		Metadata:              options.Metadata,
+	}, BillingDispositionBillable, deductionResultFromRow)
 }
 
 // RecordUsage writes a priced usage receipt without a second account debit.
-func (s *PostgresStore) RecordUsage(ctx context.Context, userID, operation string, requested Amount, options RecordUsageOptions) (result UsageRecordResult, err error) {
+func (s *PostgresStore) RecordUsage(ctx context.Context, userID, operation string, requested Amount, options RecordUsageOptions) (UsageRecordResult, error) {
+	return postUsage(ctx, s, userID, operation, requested, options, BillingDispositionRecordOnly, usageRecordFromRow)
+}
+
+// Validate the disposition-specific receipt before committing the posting.
+func postUsage[T any](ctx context.Context, store *PostgresStore, userID, operation string, amount Amount, options RecordUsageOptions, disposition BillingDisposition, parse func(string, map[string]any) (T, error)) (result T, err error) {
 	userID, err = requireText(userID, "user ID")
 	if err != nil {
 		return result, err
@@ -1023,45 +946,123 @@ func (s *PostgresStore) RecordUsage(ctx context.Context, userID, operation strin
 	if err != nil {
 		return result, err
 	}
-	if _, err = requireNonNegativeAmount(requested, "record usage"); err != nil {
+	action := "deduct"
+	if disposition == BillingDispositionRecordOnly {
+		action = "record usage"
+	}
+	if _, err = requireNonNegativeAmount(amount, action); err != nil {
 		return result, err
 	}
-	idempotencyKey, err := requireStableKey(options.IdempotencyKey, "record usage idempotency key")
+	key, err := requireStableKey(options.IdempotencyKey, action+" idempotency key")
 	if err != nil {
 		return result, err
 	}
-	metadataJSON, measuresJSON, dimensionsJSON, err := operationPayload(options.OperationUsageOptions, options.Metadata)
+	metadata, measures, dimensions, err := operationPayload(options.OperationUsageOptions, options.Metadata)
 	if err != nil {
 		return result, err
 	}
-	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "record_usage", userID, operation, amountArgument(requested), idempotencyKey, nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region), metadataJSON, measuresJSON, dimensionsJSON, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
+	err = store.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Call(ctx, "post_usage", userID, operation, amountArgument(amount), key, string(disposition),
+			nullableText(options.Feature), nullableText(options.Model), nullableText(options.Region),
+			metadata, measures, dimensions, expectedPlanID(options.ExpectedPricing), expectedCatalogVersion(options.ExpectedPricing))
 		if err != nil {
 			return err
 		}
-		row, err := rowRequired(rows, "record_usage")
+		row, err := rowRequired(rows, "post_usage")
 		if err != nil {
 			return err
 		}
-		result, err = usageRecordFromRow(userID, row)
+		result, err = parse(userID, row)
 		return err
 	})
 	return result, err
 }
 
+func deductionResultFromRow(userID string, row map[string]any) (DeductionResult, error) {
+	charged, err := rowAmount(row, "charged", "post_usage")
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	allowance, err := rowAmount(row, "allowance_covered", "post_usage")
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
+		return DeductionResult{UserID: userID, Amount: charged, AllowanceConsumed: allowance, ErrorCode: errorCode}, nil
+	}
+	requested, err := rowAmount(row, "requested", "post_usage")
+	if err != nil || !charged.Add(allowance).Equal(requested) {
+		return DeductionResult{}, NewStoreError("post_usage returned an inconsistent charge total", ErrorOptions{Cause: err})
+	}
+	return postedDeductionFromRow(userID, "post_usage", row, charged, allowance)
+}
+
+// Direct charges already return the net debit. Lease settlements return the
+// gross amount, so the settlement parser subtracts the allowance exactly once.
+func postedDeductionFromRow(userID, operation string, row map[string]any, charged, allowance Amount) (DeductionResult, error) {
+	if charged.IsNegative() || allowance.IsNegative() {
+		return DeductionResult{}, NewStoreError(operation+" returned a negative debit or allowance", ErrorOptions{})
+	}
+	entryID := optionalRowText(row, "ledger_entry_id")
+	if (entryID == "") != charged.IsZero() {
+		return DeductionResult{}, NewStoreError(operation+" ledger entry does not match charged amount", ErrorOptions{})
+	}
+	chargeID, err := requiredRowText(row, "charge_id", operation)
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	idempotent, err := rowBool(row, "replayed", operation)
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	balanceAfter, err := rowAmount(row, "balance_after", operation)
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	breakdown, err := amountMap(row["bucket_breakdown"], operation+".bucket_breakdown")
+	if err != nil {
+		return DeductionResult{}, err
+	}
+	if breakdown == nil {
+		return DeductionResult{}, NewStoreError(operation+" returned no bucket_breakdown", ErrorOptions{})
+	}
+	return DeductionResult{
+		EntryID: entryID, UsageChargeID: chargeID, UserID: userID, Amount: charged,
+		BalanceAfter: creditAmountPointer(balanceAfter), AllowanceConsumed: allowance,
+		Idempotent: idempotent, BucketBreakdown: breakdown,
+	}, nil
+}
+
 func usageRecordFromRow(userID string, row map[string]any) (UsageRecordResult, error) {
-	requested, err := rowAmount(row, "requested", "record_usage")
+	requested, err := rowAmount(row, "requested", "post_usage")
+	if err != nil {
+		return UsageRecordResult{}, err
+	}
+	for _, field := range []string{"charged", "allowance_covered"} {
+		value, err := rowAmount(row, field, "post_usage")
+		if err != nil || !value.IsZero() {
+			return UsageRecordResult{}, NewStoreError("post_usage returned a debit for record-only usage", ErrorOptions{Cause: err})
+		}
+	}
+	// SQL NULL JSONB values arrive as typed nil byte slices.
+	breakdown := row["bucket_breakdown"]
+	if raw, ok := breakdown.([]byte); ok && raw == nil {
+		breakdown = nil
+	}
+	if row["ledger_entry_id"] != nil || row["balance_after"] != nil || breakdown != nil {
+		return UsageRecordResult{}, NewStoreError("post_usage returned ledger details for record-only usage", ErrorOptions{})
+	}
+	idempotent, err := rowBool(row, "replayed", "post_usage")
 	if err != nil {
 		return UsageRecordResult{}, err
 	}
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
+		if row["charge_id"] != nil || idempotent {
+			return UsageRecordResult{}, NewStoreError("post_usage returned a receipt on denial", ErrorOptions{})
+		}
 		return UsageRecordResult{UserID: userID, Requested: requested, ErrorCode: errorCode}, nil
 	}
-	usageID, err := requiredRowText(row, "charge_id", "record_usage")
-	if err != nil {
-		return UsageRecordResult{}, err
-	}
-	idempotent, err := rowBool(row, "replayed", "record_usage")
+	usageID, err := requiredRowText(row, "charge_id", "post_usage")
 	if err != nil {
 		return UsageRecordResult{}, err
 	}
@@ -1069,8 +1070,7 @@ func usageRecordFromRow(userID string, row map[string]any) (UsageRecordResult, e
 }
 
 // CreateLease atomically reserves an amount through the database admission
-// RPC. Available balance is read in the same transaction after the RPC so the
-// returned projection corresponds to the committed/replayed state.
+// RPC and returns the available balance and total held after admission.
 func (s *PostgresStore) CreateLease(ctx context.Context, userID string, amount Amount, operationType string, options CreateLeaseOptions) (result LeaseResult, err error) {
 	userID, err = requireText(userID, "user ID")
 	if err != nil {
@@ -1135,75 +1135,64 @@ func (s *PostgresStore) CreateLease(ctx context.Context, userID string, amount A
 		if err != nil {
 			return err
 		}
-		if status := optionalRowText(row, "status"); optionalRowText(row, "error_code") != "" || (status != "" && status != "active") {
-			result, err = createLeaseResultFromRows(userID, mode, row, AvailableResult{}, nil)
-			return err
-		}
-		availabilityState, err := s.creditState(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		available, err := availableFromState(userID, availabilityState, "get_credit_state")
-		if err != nil {
-			return err
-		}
-		var lease map[string]any
-		if optionalRowText(row, "error_code") == "" {
-			leaseID, err := requiredRowText(row, "lease_id", "create_lease_for_operation")
-			if err != nil {
-				return err
-			}
-			leaseRows, err := tx.Call(ctx, "get_credit_lease", userID, leaseID)
-			if err != nil {
-				return err
-			}
-			lease, err = rowRequired(leaseRows, "get_credit_lease")
-			if err != nil {
-				return err
-			}
-		}
-		result, err = createLeaseResultFromRows(userID, mode, row, available, lease)
+		result, err = leaseResultFromRow(userID, mode, "create_lease_for_operation", row)
 		return err
 	})
 	return result, err
 }
 
-func createLeaseResultFromRows(userID string, mode BillingMode, row map[string]any, available AvailableResult, lease map[string]any) (LeaseResult, error) {
+func leaseResultFromRow(userID string, mode BillingMode, operation string, row map[string]any) (LeaseResult, error) {
 	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
-		reserved, err := optionalRowAmount(row, "reserved_amount", "create_lease_for_operation")
-		if err != nil {
-			return LeaseResult{}, err
+		result := LeaseResult{UserID: userID, BillingMode: mode, ErrorCode: errorCode}
+		if operation == "create_lease_for_operation" {
+			reserved, err := optionalRowAmount(row, "reserved_amount", operation)
+			if err != nil {
+				return LeaseResult{}, err
+			}
+			result.Amount = reserved
 		}
-		return LeaseResult{UserID: userID, Amount: reserved, Available: available.Available, ReservedTotal: available.Reserved, BillingMode: mode, ErrorCode: errorCode}, nil
+		return result, nil
 	}
-	if status := optionalRowText(row, "status"); status != "" && status != "active" {
-		return LeaseResult{UserID: userID, Available: available.Available, ReservedTotal: available.Reserved, BillingMode: mode, ErrorCode: status + "_lease"}, nil
-	}
-	leaseID, err := requiredRowText(row, "lease_id", "create_lease_for_operation")
+	status, err := requiredRowText(row, "status", operation)
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	reserved, err := rowAmount(row, "reserved_amount", "create_lease_for_operation")
+	if status != "active" {
+		return LeaseResult{UserID: userID, BillingMode: mode, ErrorCode: status + "_lease"}, nil
+	}
+	leaseID, err := requiredRowText(row, "lease_id", operation)
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	if lease == nil {
-		return LeaseResult{}, NewStoreError("get_credit_lease returned no result", ErrorOptions{})
-	}
-	expiresAt, err := rowTime(lease, "expires_at", "get_credit_lease")
+	reserved, err := rowAmount(row, "reserved_amount", operation)
 	if err != nil {
 		return LeaseResult{}, err
 	}
-	minimumBalance, err := rowAmount(lease, "minimum_balance", "get_credit_lease")
+	expiresAt, err := rowTime(row, "expires_at", operation)
 	if err != nil {
 		return LeaseResult{}, err
 	}
+	minimumBalance, err := rowAmount(row, "minimum_balance", operation)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	available, err := rowAmount(row, "available", operation)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	reservedTotal, err := rowAmount(row, "reserved_total", operation)
+	if err != nil {
+		return LeaseResult{}, err
+	}
+	mode = BillingModeStrict
 	if minimumBalance.IsNegative() {
 		mode = BillingModeOverdraft
-	} else {
-		mode = BillingModeStrict
 	}
-	return LeaseResult{LeaseID: leaseID, UserID: userID, Amount: creditAmountPointer(reserved), Available: available.Available, ReservedTotal: available.Reserved, MinimumBalance: creditAmountPointer(minimumBalance), BillingMode: mode, ExpiresAt: timePointer(expiresAt)}, nil
+	return LeaseResult{
+		LeaseID: leaseID, UserID: userID, Amount: creditAmountPointer(reserved),
+		MinimumBalance: creditAmountPointer(minimumBalance), BillingMode: mode,
+		ExpiresAt: timePointer(expiresAt), Available: available, ReservedTotal: reservedTotal,
+	}, nil
 }
 
 // SettleLease atomically charges actual usage and finalizes a reservation. It
@@ -1254,32 +1243,13 @@ func (s *PostgresStore) SettleLease(ctx context.Context, userID, leaseID string,
 		if err != nil {
 			return err
 		}
-		var details map[string]any
-		if optionalRowText(row, "error_code") == "" {
-			settled, err := rowAmount(row, "settled_amount", "settle_lease")
-			if err != nil {
-				return err
-			}
-			if !settled.Equal(QuantizeMoney(amount)) {
-				return NewStoreError("settle_lease returned an unexpected amount", ErrorOptions{})
-			}
-			entryID := optionalRowText(row, "ledger_entry_id")
-			detailsRows, err := tx.Call(ctx, "get_credit_operation_details", userID, nullableText(entryID), idempotencyKey)
-			if err != nil {
-				return err
-			}
-			details, err = rowRequired(detailsRows, "get_credit_operation_details")
-			if err != nil {
-				return err
-			}
-		}
-		result, err = settlementResultFromRows(userID, row, details)
+		result, err = settlementResultFromRow(userID, amount, row)
 		return err
 	})
 	return result, err
 }
 
-func settlementResultFromRows(userID string, row, details map[string]any) (DeductionResult, error) {
+func settlementResultFromRow(userID string, expected Amount, row map[string]any) (DeductionResult, error) {
 	settled, err := rowAmount(row, "settled_amount", "settle_lease")
 	if err != nil {
 		return DeductionResult{}, err
@@ -1291,38 +1261,14 @@ func settlementResultFromRows(userID string, row, details map[string]any) (Deduc
 		}
 		return DeductionResult{UserID: userID, Amount: settled, BalanceAfter: balanceAfter, AllowanceConsumed: DecimalZero, ErrorCode: errorCode}, nil
 	}
-	entryID := optionalRowText(row, "ledger_entry_id")
-	chargeID, err := requiredRowText(row, "charge_id", "settle_lease")
+	if !settled.Equal(QuantizeMoney(expected)) {
+		return DeductionResult{}, NewStoreError("settle_lease returned an unexpected amount", ErrorOptions{})
+	}
+	allowance, err := rowAmount(row, "allowance_covered", "settle_lease")
 	if err != nil {
 		return DeductionResult{}, err
 	}
-	idempotent, err := rowBool(row, "replayed", "settle_lease")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	if details == nil {
-		return DeductionResult{}, NewStoreError("get_credit_operation_details returned no result", ErrorOptions{})
-	}
-	balanceAfter, err := rowAmount(details, "balance_after", "get_credit_operation_details")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	allowance, err := rowAmount(details, "allowance_covered", "get_credit_operation_details")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	if allowance.IsNegative() || allowance.GreaterThan(settled) {
-		return DeductionResult{}, NewStoreError("invalid settlement allowance", ErrorOptions{})
-	}
-	net := settled.Sub(allowance)
-	if (entryID == "") != net.IsZero() {
-		return DeductionResult{}, NewStoreError("settlement ledger entry does not match charged amount", ErrorOptions{})
-	}
-	breakdown, err := amountMap(rowValue(details, "bucket_breakdown"), "get_credit_operation_details.bucket_breakdown")
-	if err != nil {
-		return DeductionResult{}, err
-	}
-	return DeductionResult{EntryID: entryID, UsageChargeID: chargeID, UserID: userID, Amount: net, BalanceAfter: creditAmountPointer(balanceAfter), AllowanceConsumed: allowance, Idempotent: idempotent, BucketBreakdown: breakdown}, nil
+	return postedDeductionFromRow(userID, "settle_lease", row, settled.Sub(allowance), allowance)
 }
 
 // GetLeasePricingContext retrieves the immutable pricing snapshot captured at
@@ -1374,11 +1320,11 @@ func (s *PostgresStore) ReleaseLease(ctx context.Context, userID, leaseID string
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "release_lease", userID, leaseID)
+		rows, err := tx.Call(ctx, "change_lease", userID, leaseID, "release")
 		if err != nil {
 			return err
 		}
-		row, err := rowRequired(rows, "release_lease")
+		row, err := rowRequired(rows, "change_lease")
 		if err != nil {
 			return err
 		}
@@ -1389,19 +1335,24 @@ func (s *PostgresStore) ReleaseLease(ctx context.Context, userID, leaseID string
 }
 
 func releaseResultFromRow(userID, leaseID string, row map[string]any) (ReleaseResult, error) {
-	value, err := firstScalar(row, "release_lease")
+	status, err := requiredRowText(row, "status", "change_lease")
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	status, ok := textValue(value)
-	if !ok {
-		return ReleaseResult{}, NewStoreError("release_lease returned an invalid lease status", ErrorOptions{})
+	if row["error_code"] != nil {
+		if optionalRowText(row, "error_code") != "missing_lease" {
+			return ReleaseResult{}, NewStoreError("change_lease returned an invalid release outcome", ErrorOptions{})
+		}
+		return ReleaseResult{LeaseID: leaseID, UserID: userID, Reason: "missing_lease"}, nil
 	}
-	result := ReleaseResult{LeaseID: leaseID, UserID: userID, Released: status == "released"}
-	if !result.Released {
-		result.Reason = status
+	switch status {
+	case "released":
+		return ReleaseResult{LeaseID: leaseID, UserID: userID, Released: true}, nil
+	case "active", "settling", "settled", "expired":
+		return ReleaseResult{LeaseID: leaseID, UserID: userID, Reason: status}, nil
+	default:
+		return ReleaseResult{}, NewStoreError("change_lease returned an invalid lease status", ErrorOptions{})
 	}
-	return result, nil
 }
 
 // RenewLease extends an active lease without changing its policy snapshot.
@@ -1418,75 +1369,18 @@ func (s *PostgresStore) RenewLease(ctx context.Context, userID, leaseID string, 
 		return result, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "renew_lease", userID, leaseID, fmt.Sprintf("%d seconds", int64(ttl/time.Second)))
+		rows, err := tx.Call(ctx, "change_lease", userID, leaseID, "renew", fmt.Sprintf("%d seconds", int64(ttl/time.Second)))
 		if err != nil {
 			return err
 		}
-		row, err := rowRequired(rows, "renew_lease")
+		row, err := rowRequired(rows, "change_lease")
 		if err != nil {
 			return err
 		}
-		if optionalRowText(row, "error_code") != "" {
-			result, err = renewedLeaseResultFromRows(userID, row, AvailableResult{}, nil)
-			return err
-		}
-		availabilityState, err := s.creditState(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		available, err := availableFromState(userID, availabilityState, "get_credit_state")
-		if err != nil {
-			return err
-		}
-		var lease map[string]any
-		if optionalRowText(row, "error_code") == "" {
-			activeLeaseID, err := requiredRowText(row, "lease_id", "renew_lease")
-			if err != nil {
-				return err
-			}
-			leaseRows, err := tx.Call(ctx, "get_credit_lease", userID, activeLeaseID)
-			if err != nil {
-				return err
-			}
-			lease, err = rowRequired(leaseRows, "get_credit_lease")
-			if err != nil {
-				return err
-			}
-		}
-		result, err = renewedLeaseResultFromRows(userID, row, available, lease)
+		result, err = leaseResultFromRow(userID, "", "change_lease", row)
 		return err
 	})
 	return result, err
-}
-
-func renewedLeaseResultFromRows(userID string, row map[string]any, available AvailableResult, lease map[string]any) (LeaseResult, error) {
-	if errorCode := optionalRowText(row, "error_code"); errorCode != "" {
-		return LeaseResult{UserID: userID, Available: available.Available, ReservedTotal: available.Reserved, ErrorCode: errorCode}, nil
-	}
-	leaseID, err := requiredRowText(row, "lease_id", "renew_lease")
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	amount, err := rowAmount(row, "reserved_amount", "renew_lease")
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	if lease == nil {
-		return LeaseResult{}, NewStoreError("get_credit_lease returned no result", ErrorOptions{})
-	}
-	expiresAt, err := rowTime(lease, "expires_at", "get_credit_lease")
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	minimumBalance, err := rowAmount(lease, "minimum_balance", "get_credit_lease")
-	if err != nil {
-		return LeaseResult{}, err
-	}
-	mode := BillingModeStrict
-	if minimumBalance.IsNegative() {
-		mode = BillingModeOverdraft
-	}
-	return LeaseResult{LeaseID: leaseID, UserID: userID, Amount: creditAmountPointer(amount), Available: available.Available, ReservedTotal: available.Reserved, MinimumBalance: creditAmountPointer(minimumBalance), BillingMode: mode, ExpiresAt: timePointer(expiresAt)}, nil
 }
 
 // ExpireLeases runs a bounded server-side expiration batch.
@@ -1581,7 +1475,7 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 	if err != nil {
 		return nil, err
 	}
-	metadata, err := marshalMetadata(request.Metadata)
+	metadata, err := marshalCreditMetadata(request.Metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -1598,7 +1492,7 @@ func (s *PostgresStore) ExecuteGrantProgram(ctx context.Context, request Execute
 
 // ProvisionSubjectAccount applies the active signup policy in one transaction.
 func (s *PostgresStore) ProvisionSubjectAccount(ctx context.Context, input AccountCreatedInput) (result AccountCreatedResult, err error) {
-	metadata, err := marshalMetadata(input.Metadata)
+	metadata, err := marshalCreditMetadata(input.Metadata)
 	if err != nil {
 		return result, err
 	}
@@ -1885,7 +1779,8 @@ func (s *PostgresStore) PublishCatalogDraft(ctx context.Context, config map[stri
 // GetCatalogHistory lists catalog revision summaries newest first.
 func (s *PostgresStore) GetCatalogHistory(ctx context.Context) (result []CatalogRevisionSummary, err error) {
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "list_catalog_revisions", 500)
+		rows, err := tx.Query(ctx, `SELECT id, revision_no, label, status, created_at
+			FROM bursar.catalog_history ORDER BY revision_no DESC LIMIT 500`)
 		if err != nil {
 			return err
 		}
@@ -1898,15 +1793,15 @@ func (s *PostgresStore) GetCatalogHistory(ctx context.Context) (result []Catalog
 func catalogRevisionSummariesFromRows(rows []map[string]any) ([]CatalogRevisionSummary, error) {
 	result := make([]CatalogRevisionSummary, 0, len(rows))
 	for _, row := range rows {
-		id, err := requiredRowText(row, "id", "list_catalog_revisions")
+		id, err := requiredRowText(row, "id", "catalog_history")
 		if err != nil {
 			return nil, err
 		}
-		version, err := rowInt(row, "revision_no", "list_catalog_revisions")
+		version, err := rowInt(row, "revision_no", "catalog_history")
 		if err != nil {
 			return nil, err
 		}
-		createdAt, err := rowTime(row, "created_at", "list_catalog_revisions")
+		createdAt, err := rowTime(row, "created_at", "catalog_history")
 		if err != nil {
 			return nil, err
 		}
@@ -1921,7 +1816,8 @@ func (s *PostgresStore) GetCatalogRevision(ctx context.Context, version int) (re
 		return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "catalog version must be positive")
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "catalog_revision_by_number", version)
+		rows, err := tx.Query(ctx, `SELECT id, revision_no, label, status, created_at, source_document
+			FROM bursar.catalog_history WHERE revision_no = $1::bigint`, version)
 		if err != nil {
 			return err
 		}
@@ -1929,7 +1825,7 @@ func (s *PostgresStore) GetCatalogRevision(ctx context.Context, version int) (re
 		if row == nil {
 			return nil
 		}
-		revision, err := catalogRevisionFromRow(row, "catalog_revision_by_number")
+		revision, err := catalogRevisionFromRow(row, "catalog_history")
 		if err != nil {
 			return err
 		}
@@ -2534,7 +2430,7 @@ func (s *PostgresStore) RefundCredits(ctx context.Context, entryID string, amoun
 			return result, err
 		}
 	}
-	metadataJSON, err := marshalMetadata(metadata)
+	metadataJSON, err := marshalCreditMetadata(metadata)
 	if err != nil {
 		return result, err
 	}
@@ -2673,12 +2569,9 @@ func (s *PostgresStore) TopUsers(ctx context.Context, limit int, start, end time
 		return nil, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "spend_by_user", start.UTC(), end.UTC())
+		rows, err := tx.Call(ctx, "spend_by_user", start.UTC(), end.UTC(), limit)
 		if err != nil {
 			return err
-		}
-		if len(rows) > limit {
-			rows = rows[:limit]
 		}
 		result, err = topUsersFromRows(rows)
 		return err
@@ -3228,11 +3121,11 @@ func (s *PostgresStore) AddTeamMember(ctx context.Context, teamID, userID string
 		if options.SpendCap != nil {
 			spendCap = amountArgument(*options.SpendCap)
 		}
-		rows, err := tx.Call(ctx, "set_team_member", teamID, userID, string(role), spendCap)
+		rows, err := tx.Call(ctx, "change_team_member", teamID, userID, "set", string(role), spendCap)
 		if err != nil {
 			return err
 		}
-		row, err := rowRequired(rows, "set_team_member")
+		row, err := rowRequired(rows, "change_team_member")
 		if err != nil {
 			return err
 		}
@@ -3243,16 +3136,16 @@ func (s *PostgresStore) AddTeamMember(ctx context.Context, teamID, userID string
 }
 
 func addTeamMemberResultFromRow(teamID, userID string, role TeamRole, row map[string]any) (AddTeamMemberResult, error) {
-	value, err := firstScalar(row, "set_team_member")
+	value, err := firstScalar(row, "change_team_member")
 	if err != nil {
 		return AddTeamMemberResult{}, err
 	}
-	added, err := scalarBool(value, "set_team_member")
+	added, err := scalarBool(value, "change_team_member")
 	if err != nil {
 		return AddTeamMemberResult{}, err
 	}
 	if !added {
-		return AddTeamMemberResult{}, NewStoreError("set_team_member returned false", ErrorOptions{})
+		return AddTeamMemberResult{}, NewStoreError("change_team_member returned false", ErrorOptions{})
 	}
 	return AddTeamMemberResult{TeamID: teamID, UserID: userID, Role: role}, nil
 }
@@ -3305,19 +3198,19 @@ func (s *PostgresStore) RemoveTeamMember(ctx context.Context, teamID, userID str
 		return false, err
 	}
 	err = s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
-		rows, err := tx.Call(ctx, "remove_team_member", teamID, userID)
+		rows, err := tx.Call(ctx, "change_team_member", teamID, userID, "remove")
 		if err != nil {
 			return err
 		}
-		row, err := rowRequired(rows, "remove_team_member")
+		row, err := rowRequired(rows, "change_team_member")
 		if err != nil {
 			return err
 		}
-		value, err := firstScalar(row, "remove_team_member")
+		value, err := firstScalar(row, "change_team_member")
 		if err != nil {
 			return err
 		}
-		result, err = scalarBool(value, "remove_team_member")
+		result, err = scalarBool(value, "change_team_member")
 		return err
 	})
 	return result, err
@@ -3358,7 +3251,7 @@ func (s *PostgresStore) DeductTeam(ctx context.Context, teamID, userID string, a
 		meta = CreditMetadata{}
 	}
 	meta["idempotency_key"] = idempotencyKey
-	metadata, err := marshalMetadata(meta)
+	metadata, err := marshalCreditMetadata(meta)
 	if err != nil {
 		return result, err
 	}
@@ -3396,6 +3289,22 @@ func teamDeductionResultFromRow(requested Amount, row map[string]any) (TeamDeduc
 		return TeamDeductionResult{}, NewStoreError("deduct_team amount differs from request", ErrorOptions{})
 	}
 	return TeamDeductionResult{EntryID: optionalRowText(row, "entry_id"), TeamID: optionalRowText(row, "team_id"), UserID: optionalRowText(row, "subject_id"), Amount: committed, TeamBalanceAfter: balanceAfter, Idempotent: idempotent, ErrorCode: errorCode}, nil
+}
+
+// VerifyRuntime checks the configured usage backend and optional tenant slug
+// in the same tenant-bound transaction used for startup.
+func (s *PostgresStore) VerifyRuntime(ctx context.Context, tenantSlug string) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *PostgresTransaction) error {
+		rows, err := tx.Query(ctx, `SELECT bursar.check_usage_backend(),
+			($1::text = '' OR bursar.tenant_slug_matches($1)) AS matches`, tenantSlug)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 || rows[0]["matches"] != true {
+			return errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "tenant slug %q does not match the configured tenant ID", tenantSlug)
+		}
+		return nil
+	})
 }
 
 // WithUsageBackend holds the tenant cutover fence while a projection is read.

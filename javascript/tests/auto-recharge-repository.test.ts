@@ -1,71 +1,108 @@
 import { describe, expect, it, vi } from "vitest";
 import { BillingAutoRechargeRepository } from "../src/billing/postgres/repositories/auto-recharge.js";
+import { StoreError } from "../src/errors.js";
+
+const attemptId = "00000000-0000-0000-0000-000000000001";
+const userId = "00000000-0000-0000-0000-000000000002";
+const payment = {
+  provider: "stripe",
+  providerPaymentId: "payment",
+  state: "failed",
+} as const;
 
 describe("auto-recharge attempt updates", () => {
-  it("allows a verified success to correct an earlier failure", async () => {
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce([{ state: "failed" }])
-      .mockResolvedValueOnce([{ advanced: true }]);
-    const repository = new BillingAutoRechargeRepository(query);
-    await repository.updateAttempt({
-      id: "attempt",
-      state: "succeeded",
-      providerAttemptId: "payment",
-    });
-    expect(query.mock.calls[1]?.[1]).toEqual(["attempt", "succeeded", "payment", null, null, "{}"]);
-  });
+  it.each(["processing", "succeeded", "failed"] as const)(
+    "requests %s and its details in one atomic operation",
+    async (state) => {
+      const query = vi.fn().mockResolvedValue([{ outcome: "advanced" }]);
+      await new BillingAutoRechargeRepository(query).updateAttempt({
+        id: attemptId,
+        state,
+        providerAttemptId: "payment",
+        metadata: { retry: 1 },
+      });
+      expect(query).toHaveBeenCalledOnce();
+      expect(query).toHaveBeenCalledWith(expect.stringContaining("advance_auto_recharge_attempt"), [
+        attemptId,
+        state,
+        "payment",
+        null,
+        null,
+        '{"retry":1}',
+      ]);
+    },
+  );
 
-  it("ignores a late failure for a settled, matching payment", async () => {
-    const query = vi.fn().mockResolvedValue([
-      {
-        id: "00000000-0000-0000-0000-000000000001",
-        subject_id: "00000000-0000-0000-0000-000000000002",
-        provider: "stripe",
-        idempotency_key: "key",
-        provider_attempt_id: "payment",
-        topup_id: "00000000-0000-0000-0000-000000000003",
-        quantity: 1,
-        state: "succeeded",
-        window_start: "2026-01-01T00:00:00Z",
-        window_end: "2026-02-01T00:00:00Z",
-        quoted_amount_minor: null,
-        currency: null,
-        failure_code: null,
-        failure_message: null,
-        metadata: {},
-        created_at: "2026-01-01T00:00:00Z",
-        updated_at: "2026-01-01T00:00:00Z",
-      },
-    ]);
+  it("checks provider, payment, attempt and subject in the same mutation", async () => {
+    const query = vi.fn().mockResolvedValue([{ outcome: "advanced" }]);
     const repository = new BillingAutoRechargeRepository(query);
     await expect(
       repository.updateAttemptByProviderPayment({
-        provider: "stripe",
-        providerPaymentId: "payment",
-        state: "failed",
-        expectedAttemptId: "00000000-0000-0000-0000-000000000001",
-        expectedUserId: "00000000-0000-0000-0000-000000000002",
+        ...payment,
+        expectedAttemptId: attemptId,
+        expectedUserId: userId,
+        failureCode: "declined",
+        failureMessage: "  denied  ",
       }),
     ).resolves.toBe(true);
     expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("advance_auto_recharge_attempt"), [
+      null,
+      "failed",
+      "payment",
+      "declined",
+      "denied",
+      "{}",
+      "stripe",
+      attemptId,
+      userId,
+    ]);
   });
 
-  it.each(["processing", "succeeded", "failed"] as const)(
-    "persists new details for a repeated %s state",
-    async (state) => {
-      const query = vi
-        .fn()
-        .mockResolvedValueOnce([{ state }])
-        .mockResolvedValueOnce([{ advanced: true }]);
-      const repository = new BillingAutoRechargeRepository(query);
-      await repository.updateAttempt({
-        id: "attempt",
-        state,
-        providerAttemptId: "payment",
+  it("returns false for an unmatched payment but throws for a missing internal ID", async () => {
+    const query = vi.fn().mockResolvedValue([{ outcome: "not_found" }]);
+    const repository = new BillingAutoRechargeRepository(query);
+    await expect(repository.updateAttemptByProviderPayment(payment)).resolves.toBe(false);
+    expect(query.mock.calls[0]?.[1]).toEqual([
+      null,
+      "failed",
+      "payment",
+      null,
+      null,
+      "{}",
+      "stripe",
+      null,
+      null,
+    ]);
+    await expect(repository.updateAttempt({ id: attemptId, state: "failed" })).rejects.toThrow(
+      /attempt not found/,
+    );
+  });
+
+  it("throws on a rejected transition for either lookup", async () => {
+    const query = vi.fn().mockResolvedValue([{ outcome: "rejected" }]);
+    const repository = new BillingAutoRechargeRepository(query);
+    await expect(repository.updateAttempt({ id: attemptId, state: "failed" })).rejects.toThrow(
+      /transition rejected/,
+    );
+    await expect(repository.updateAttemptByProviderPayment(payment)).rejects.toThrow(
+      /transition rejected/,
+    );
+  });
+
+  it("marks malformed or ambiguous mutation results as indeterminate", async () => {
+    for (const rows of [
+      [],
+      [{}],
+      [{ outcome: true }],
+      [{ outcome: "unknown" }],
+      [{ outcome: "advanced" }, { outcome: "advanced" }],
+    ]) {
+      const repository = new BillingAutoRechargeRepository(vi.fn().mockResolvedValue(rows));
+      await expect(repository.updateAttemptByProviderPayment(payment)).rejects.toMatchObject({
+        name: StoreError.name,
+        indeterminate: true,
       });
-      expect(query).toHaveBeenCalledTimes(2);
-      expect(query.mock.calls[1]?.[1]).toEqual(["attempt", state, "payment", null, null, "{}"]);
-    },
-  );
+    }
+  });
 });

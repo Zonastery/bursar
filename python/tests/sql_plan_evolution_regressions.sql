@@ -142,72 +142,19 @@ BEGIN
     WHERE subject_id = v_seeker_subject AND account_kind = 'personal';
 
     INSERT INTO bursar.allowance_windows(
-        account_id,
-        plan_id,
-        catalog_revision_id,
-        allowance_key,
-        window_start,
-        window_end,
-        period_unit,
-        period_count,
-        period_anchor,
-        period_timezone,
-        allowance,
-        consumed,
-        policy_snapshot
+        account_id, plan_id, catalog_revision_id, window_start, window_end,
+        allowance, consumed
     ) VALUES (
-        v_account,
-        v_seeker_plan_1,
-        v_revision_1,
-        '__included_credits__',
-        v_window_start,
-        v_window_end,
-        'month',
-        1,
-        'calendar',
-        'UTC',
-        100,
-        70,
-        (
-            SELECT plan.definition->'credit_allowance'
-            FROM bursar.catalog_plans AS plan
-            WHERE plan.id = v_seeker_plan_1
-              AND plan.catalog_revision_id = v_revision_1
-        )
+        v_account, v_seeker_plan_1, v_revision_1, v_window_start, v_window_end,
+        100, 70
     );
 
     INSERT INTO bursar.quota_windows(
-        account_id,
-        plan_id,
-        catalog_revision_id,
-        quota_key,
-        operation_key,
-        measure_key,
-        window_start,
-        window_end,
-        quota_limit,
-        consumed,
-        enforcement,
-        policy_snapshot
+        account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key,
+        window_start, window_end, quota_limit, consumed, enforcement
     ) VALUES (
-        v_account,
-        v_seeker_plan_1,
-        v_revision_1,
-        'requests',
-        'chat',
-        'requests',
-        v_window_start,
-        v_window_end,
-        10,
-        7,
-        'block',
-        (
-            SELECT quota.definition
-            FROM bursar.catalog_plan_quotas AS quota
-            WHERE quota.catalog_revision_id = v_revision_1
-              AND quota.plan_key = 'seeker'
-              AND quota.quota_key = 'requests'
-        )
+        v_account, v_seeker_plan_1, v_revision_1, 'requests', 'chat', 'requests',
+        v_window_start, v_window_end, 10, 7, 'block'
     );
 
     v_doc_2 := jsonb_set(

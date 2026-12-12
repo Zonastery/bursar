@@ -21,7 +21,6 @@ CREATE FUNCTION bursar.targeted_lot_debit(
 )
 RETURNS uuid
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -32,19 +31,15 @@ DECLARE
     v_old bursar.credit_ledger_entries;
     v_digest bytea;
     v_allocation_id bigint;
-    v_source record;
-    v_source_remaining numeric;
-    v_source_take numeric;
 BEGIN
     p_amount := round(p_amount, 6);
 
     IF p_kind IS NULL
-       OR p_kind NOT IN ('expiry', 'revocation', 'refund_clawback')
+       OR p_kind NOT IN ('expiry', 'revocation')
        OR p_amount IS NULL
        OR NOT bursar.is_credit_numeric(p_amount)
        OR p_amount <= 0
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
     THEN
         RAISE EXCEPTION 'invalid_targeted_debit'
             USING ERRCODE = '22023';
@@ -65,7 +60,7 @@ BEGIN
     WHERE id = v_account_id
     FOR UPDATE;
 
-    v_digest := extensions.digest(
+    v_digest := pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'lot_id', p_lot_id,
@@ -74,8 +69,7 @@ BEGIN
                 'amount', bursar.digest_numeric_text(p_amount)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
     SELECT *
@@ -155,68 +149,11 @@ BEGIN
         v_entry,
         p_lot_id,
         p_amount,
-        CASE p_kind
-            WHEN 'refund_clawback' THEN 'clawback'
-            ELSE p_kind::text
-        END
+        p_kind::text
     )
     RETURNING id INTO v_allocation_id;
 
-    v_source_remaining := p_amount;
-
-    FOR v_source IN
-        SELECT
-            source.id,
-            source.amount
-                - COALESCE(allocated.amount, 0)
-                + COALESCE(restored.amount, 0) AS available
-        FROM bursar.credit_lot_sources AS source
-        LEFT JOIN LATERAL (
-            SELECT sum(source_allocation.amount) AS amount
-            FROM bursar.credit_lot_source_allocations AS source_allocation
-            WHERE source_allocation.lot_source_id = source.id
-        ) AS allocated ON true
-        LEFT JOIN LATERAL (
-            SELECT sum(source_restoration.amount) AS amount
-            FROM bursar.credit_lot_source_restorations
-                AS source_restoration
-            JOIN bursar.credit_lot_source_allocations
-                AS source_allocation
-              ON source_allocation.id =
-                 source_restoration.source_allocation_id
-            WHERE source_allocation.lot_source_id = source.id
-        ) AS restored ON true
-        WHERE source.lot_id = p_lot_id
-          AND source.amount
-                - COALESCE(allocated.amount, 0)
-                + COALESCE(restored.amount, 0) > 0
-        ORDER BY source.created_at, source.id
-        FOR UPDATE OF source
-    LOOP
-        v_source_take := LEAST(
-            v_source_remaining,
-            v_source.available
-        );
-
-        INSERT INTO bursar.credit_lot_source_allocations(
-            lot_allocation_id,
-            lot_source_id,
-            amount
-        )
-        VALUES (
-            v_allocation_id,
-            v_source.id,
-            v_source_take
-        );
-
-        v_source_remaining := v_source_remaining - v_source_take;
-        EXIT WHEN v_source_remaining <= 0;
-    END LOOP;
-
-    IF v_source_remaining > 0 THEN
-        RAISE EXCEPTION 'credit lot source balance mismatch'
-            USING ERRCODE = '23514';
-    END IF;
+    PERFORM bursar.allocate_lot_sources(p_lot_id, v_allocation_id, p_amount);
 
     RETURN v_entry;
 END
@@ -225,7 +162,7 @@ $$;
 -- Claw back one positive source entry while preserving its lot-source lineage.
 -- Account-first locking serializes refunds and spending; exact source limits and
 -- request digests yield stable replay, conflict, or over-clawback outcomes, with
--- any amount no longer present in a lot recorded as refund debt.
+-- any excess over the source's remaining credits becoming refund debt.
 CREATE FUNCTION bursar.clawback_credit_source(
     p_source_entry_id uuid,
     p_amount numeric,
@@ -239,7 +176,6 @@ RETURNS TABLE (
     error_code text
 )
 LANGUAGE plpgsql
-SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
@@ -254,7 +190,6 @@ DECLARE
     v_source_available numeric := 0;
     v_lot_available numeric := 0;
     v_take numeric := 0;
-    v_remaining numeric;
     v_allocation_id bigint;
 BEGIN
     p_amount := round(p_amount, 6);
@@ -263,8 +198,7 @@ BEGIN
        OR p_amount IS NULL
        OR NOT bursar.is_credit_numeric(p_amount)
        OR p_amount <= 0
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
            16384
@@ -294,7 +228,7 @@ BEGIN
     WHERE id = v_source_entry.account_id
     FOR UPDATE;
 
-    v_digest := extensions.digest(
+    v_digest := pg_catalog.sha256(
         convert_to(
             jsonb_build_object(
                 'source_entry_id', p_source_entry_id,
@@ -302,8 +236,7 @@ BEGIN
                 'metadata', COALESCE(p_metadata, '{}'::jsonb)
             )::text,
             'UTF8'
-        ),
-        'sha256'
+        )
     );
 
     SELECT *
@@ -466,23 +399,6 @@ BEGIN
         );
     END IF;
 
-    v_remaining := p_amount - v_take;
-
-    IF v_remaining > 0 THEN
-        INSERT INTO bursar.credit_unallocated_debits(
-            ledger_entry_id,
-            account_id,
-            amount,
-            reason
-        )
-        VALUES (
-            v_entry,
-            v_source_entry.account_id,
-            v_remaining,
-            'refund_debt'
-        );
-    END IF;
-
     RETURN QUERY
     SELECT v_entry, v_balance, false, NULL::text;
 END
@@ -634,70 +550,22 @@ BEGIN
 END
 $$;
 
--- Map the targeted lot-debit exceptions to stable revocation result codes while
--- retaining the helper's tenant binding, account-first lock order, and replay key.
-CREATE FUNCTION bursar.revoke_lot(
-    p_lot_id uuid,
-    p_amount numeric,
-    p_idempotency_key text
-)
-RETURNS TABLE (
-    entry_id uuid,
-    error_code text
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-BEGIN
-    p_amount := round(p_amount, 6);
-
-    IF p_lot_id IS NULL
-       OR p_amount IS NULL
-       OR NOT bursar.is_credit_numeric(p_amount)
-       OR p_amount <= 0
-       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
-    THEN
-        RETURN QUERY SELECT NULL::uuid, 'invalid_request';
-        RETURN;
-    END IF;
-
-    RETURN QUERY
-    SELECT
-        bursar.targeted_lot_debit(
-            p_lot_id,
-            'revocation',
-            p_amount,
-            p_idempotency_key
-        ),
-        NULL::text;
-EXCEPTION
-    WHEN unique_violation THEN
-        RETURN QUERY SELECT NULL::uuid, 'idempotency_conflict';
-    WHEN invalid_parameter_value THEN
-        RETURN QUERY SELECT NULL::uuid, 'lot_unavailable';
-    WHEN numeric_value_out_of_range THEN
-        RETURN QUERY SELECT NULL::uuid, 'balance_out_of_range';
-    WHEN check_violation THEN
-        RETURN QUERY SELECT NULL::uuid, 'balance_lot_mismatch';
-END
-$$;
-
 -- 3. Source-preserving refunds
 
--- Lock the subject account, append one exact refund ledger entry, and restore
--- original lot and source allocations in reverse spend order. Request-digest
--- idempotency fences replays; debt repayment, new-lot fallback, and immediate
--- re-expiry occur atomically under transaction-local mutation context.
-CREATE FUNCTION bursar.refund_credit(
-    p_subject_id uuid,
+-- Resolve replay and the remaining refundable amount under one account lock.
+-- Restore lots and their sources in reverse spend order. Only a full refund
+-- reverses measured quota usage.
+CREATE FUNCTION bursar.refund_credit_by_entry(
+    p_original_entry_id uuid,
     p_amount numeric,
     p_idempotency_key text,
-    p_original_entry_id uuid,
-    p_request_digest bytea DEFAULT NULL
+    p_reason text DEFAULT NULL,
+    p_metadata jsonb DEFAULT '{}'::jsonb
 )
 RETURNS TABLE (
     entry_id uuid,
+    subject_id uuid,
+    amount numeric,
     balance_after numeric,
     replayed boolean,
     error_code text
@@ -707,22 +575,24 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
+    v_original record;
+    v_subject_id uuid;
     v_account uuid;
-    v_original bursar.credit_ledger_entries;
-    v_existing bursar.credit_ledger_entries;
-    v_digest bytea;
     v_balance numeric;
     v_entry uuid;
+    v_existing bursar.credit_ledger_entries;
+    v_refund_amount numeric;
     v_refunded numeric;
+    v_request_digest bytea;
+    v_quota_event record;
+    v_correction_event_id uuid;
     v_remaining numeric;
     v_take numeric;
     v_restored numeric;
     allocation_row record;
-    expired_row record;
     v_revision uuid;
     v_bucket bursar.catalog_buckets;
     v_expiry timestamptz;
-    v_debt_repayment numeric;
     v_new_lot uuid;
     v_lot_restoration_id uuid;
     source_allocation_row record;
@@ -732,104 +602,120 @@ DECLARE
 BEGIN
     p_amount := round(p_amount, 6);
 
-    IF p_subject_id IS NULL
-       OR p_original_entry_id IS NULL
-       OR p_amount IS NULL
-       OR NOT bursar.is_credit_numeric(p_amount)
-       OR p_amount <= 0
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-       OR (
-           p_request_digest IS NOT NULL
-           AND octet_length(p_request_digest) <> 32
+    IF p_original_entry_id IS NULL
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+       OR (p_reason IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_reason, 255))
+       OR NOT bursar.is_bounded_json_object(
+           COALESCE(p_metadata, '{}'::jsonb),
+           16384
        )
+       OR (p_amount IS NOT NULL AND (
+           NOT bursar.is_credit_numeric(p_amount) OR p_amount <= 0
+       ))
     THEN
         RETURN QUERY
-        SELECT NULL::uuid, NULL::numeric, false, 'invalid_request';
+        SELECT
+            NULL::uuid,
+            NULL::uuid,
+            NULL::numeric,
+            NULL::numeric,
+            false,
+            'invalid_request';
         RETURN;
     END IF;
 
-    v_account := bursar.account_for_subject(p_subject_id);
-
-    SELECT balance
-    INTO v_balance
-    FROM bursar.credit_accounts
-    WHERE id = v_account
-    FOR UPDATE;
-
-    SELECT *
+    SELECT entry.account_id, entry.amount, entry.catalog_revision_id, account.subject_id
     INTO v_original
-    FROM bursar.credit_ledger_entries
-    WHERE id = p_original_entry_id
-      AND account_id = v_account
-      AND amount < 0
-      AND kind IN ('usage', 'reservation', 'adjustment')
-    FOR UPDATE;
+    FROM bursar.credit_ledger_entries AS entry
+    JOIN bursar.credit_accounts AS account ON account.id = entry.account_id
+    WHERE entry.id = p_original_entry_id
+      AND account.account_kind = 'personal'
+      AND entry.amount < 0
+      AND entry.kind IN ('usage', 'reservation', 'adjustment');
 
     IF NOT FOUND THEN
         RETURN QUERY
-        SELECT NULL::uuid, NULL::numeric, false, 'missing_original';
+        SELECT
+            NULL::uuid,
+            NULL::uuid,
+            NULL::numeric,
+            NULL::numeric,
+            false,
+            'missing_original';
         RETURN;
     END IF;
 
-    v_digest := COALESCE(
-        p_request_digest,
-        extensions.digest(
-            convert_to(
-                jsonb_build_object(
-                    'amount', bursar.digest_numeric_text(p_amount),
-                    'original_entry_id', p_original_entry_id
-                )::text,
-                'UTF8'
-            ),
-            'sha256'
+    -- Preserve subject-before-account lock order. All postings for this
+    -- personal account serialize here, including concurrent full refunds.
+    v_subject_id := v_original.subject_id;
+    v_account := bursar.account_for_subject(v_subject_id);
+    SELECT account.balance INTO v_balance
+    FROM bursar.credit_accounts AS account
+    WHERE account.id = v_account AND account.id = v_original.account_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'original entry account is missing' USING ERRCODE = '23503';
+    END IF;
+
+    v_request_digest := pg_catalog.sha256(
+        convert_to(
+            jsonb_build_object(
+                'amount', bursar.digest_numeric_text(p_amount),
+                'original_entry_id', p_original_entry_id,
+                'reason', p_reason,
+                'metadata', COALESCE(p_metadata, '{}'::jsonb)
+            )::text,
+            'UTF8'
         )
     );
 
     SELECT *
     INTO v_existing
     FROM bursar.credit_ledger_entries
-    WHERE account_id = v_account
+    WHERE account_id = v_original.account_id
       AND idempotency_key = p_idempotency_key;
 
+    -- Resolve replay from the original caller request before recalculating an
+    -- omitted amount. Reason and metadata are part of the idempotency contract
+    -- even though they do not change arithmetic.
     IF FOUND THEN
-        IF v_existing.kind = 'refund'
-           AND v_existing.request_digest = v_digest
-           AND v_existing.reference_entry_id = p_original_entry_id
-        THEN
-            -- Re-expiry posted in the original refund transaction is part
-            -- of the returned balance, even after subsequent postings.
+        IF v_existing.kind <> 'refund'
+           OR v_existing.reference_entry_id IS DISTINCT FROM p_original_entry_id
+           OR v_existing.request_digest <> v_request_digest THEN
             RETURN QUERY
             SELECT
-                v_existing.id,
-                v_existing.balance_after + COALESCE(sum(expiry.amount), 0),
-                true,
-                NULL::text
-            FROM bursar.credit_ledger_entries AS expiry
-            WHERE expiry.reference_entry_id = v_existing.id
-              AND expiry.kind = 'expiry';
-        ELSE
-            RETURN QUERY
-            SELECT NULL::uuid, NULL::numeric, false, 'idempotency_conflict';
+                NULL::uuid,
+                v_subject_id,
+                NULL::numeric,
+                NULL::numeric,
+                false,
+                'idempotency_conflict'::text;
+            RETURN;
         END IF;
+        -- Expiry debits in the original transaction are part of the receipt.
+        RETURN QUERY
+        SELECT v_existing.id, v_subject_id, v_existing.amount::numeric,
+            v_existing.balance_after + COALESCE(sum(expiry.amount), 0), true, NULL::text
+        FROM bursar.credit_ledger_entries AS expiry
+        WHERE expiry.reference_entry_id = v_existing.id AND expiry.kind = 'expiry';
         RETURN;
     END IF;
 
-    SELECT COALESCE(sum(amount), 0)
+    SELECT COALESCE(sum(refund.amount), 0)
     INTO v_refunded
-    FROM bursar.credit_ledger_entries
-    WHERE reference_entry_id = p_original_entry_id
-      AND kind = 'refund';
+    FROM bursar.credit_ledger_entries AS refund
+    WHERE refund.reference_entry_id = p_original_entry_id AND refund.kind = 'refund';
 
-    IF v_refunded + p_amount > -v_original.amount THEN
-        RETURN QUERY
-        SELECT NULL::uuid, NULL::numeric, false, 'refund_exceeds_original';
+    v_refund_amount := COALESCE(p_amount, -v_original.amount - v_refunded);
+    IF v_refund_amount <= 0 THEN
+        RETURN QUERY SELECT NULL::uuid, v_subject_id, 0::numeric, v_balance, false, 'nothing_to_refund';
         RETURN;
     END IF;
-
-    IF NOT bursar.is_credit_numeric(v_balance + p_amount) THEN
-        RETURN QUERY
-        SELECT NULL::uuid, v_balance, false, 'balance_out_of_range';
+    IF v_refunded + v_refund_amount > -v_original.amount THEN
+        RETURN QUERY SELECT NULL::uuid, v_subject_id, v_refund_amount, NULL::numeric, false, 'refund_exceeds_original';
+        RETURN;
+    END IF;
+    IF NOT bursar.is_credit_numeric(v_balance + v_refund_amount) THEN
+        RETURN QUERY SELECT NULL::uuid, v_subject_id, v_refund_amount, v_balance, false, 'balance_out_of_range';
         RETURN;
     END IF;
 
@@ -850,14 +736,17 @@ BEGIN
     VALUES (
         v_account,
         'refund',
-        p_amount,
-        v_balance + p_amount,
+        v_refund_amount,
+        v_balance + v_refund_amount,
         p_original_entry_id,
         v_original.catalog_revision_id,
         p_idempotency_key,
-        v_digest,
+        v_request_digest,
         'refund',
-        jsonb_build_object('original_entry_id', p_original_entry_id)
+        jsonb_strip_nulls(
+            COALESCE(p_metadata, '{}'::jsonb)
+            || jsonb_build_object('original_entry_id', p_original_entry_id, 'reason', p_reason)
+        )
     )
     RETURNING id, credit_ledger_entries.balance_after
     INTO v_entry, v_balance;
@@ -867,7 +756,7 @@ BEGIN
         version = version + 1
     WHERE id = v_account;
 
-    v_remaining := p_amount;
+    v_remaining := v_refund_amount;
 
     FOR allocation_row IN
         SELECT
@@ -882,9 +771,9 @@ BEGIN
         ORDER BY allocation.id DESC
         FOR UPDATE OF lot
     LOOP
-        SELECT COALESCE(sum(amount), 0)
+        SELECT COALESCE(sum(restored.amount), 0)
         INTO v_restored
-        FROM bursar.credit_lot_restorations
+        FROM bursar.credit_lot_restorations AS restored
         WHERE original_allocation_id = allocation_row.id;
 
         v_take := LEAST(
@@ -932,9 +821,9 @@ BEGIN
             ORDER BY source_allocation.id DESC
             FOR UPDATE
         LOOP
-            SELECT COALESCE(sum(amount), 0)
+            SELECT COALESCE(sum(restored.amount), 0)
             INTO v_source_restored
-            FROM bursar.credit_lot_source_restorations
+            FROM bursar.credit_lot_source_restorations AS restored
             WHERE source_allocation_id = source_allocation_row.id;
 
             v_source_restore := LEAST(
@@ -967,6 +856,16 @@ BEGIN
                 USING ERRCODE = '23514';
         END IF;
 
+        -- One allocation per debit and lot. Re-expire only the restored
+        -- portion while the lot is locked, keeping the refund reference.
+        IF allocation_row.expires_at <= now() THEN
+            PERFORM bursar.targeted_lot_debit(
+                allocation_row.lot_id, 'expiry', v_take,
+                concat_ws(':', 'refund-expiry', v_entry, allocation_row.lot_id),
+                v_entry
+            );
+        END IF;
+
         v_remaining := v_remaining - v_take;
         EXIT WHEN v_remaining <= 0;
     END LOOP;
@@ -974,23 +873,7 @@ BEGIN
     -- The unallocated part of the original debit was credit-line debt. A
     -- refund first repays any current debt; if that debt has since been paid,
     -- the excess becomes a normal default-bucket lot.
-    IF v_remaining > 0 THEN
-        v_debt_repayment := LEAST(
-            v_remaining,
-            GREATEST(-(v_balance - p_amount), 0)
-        );
-
-        IF v_debt_repayment > 0 THEN
-            INSERT INTO bursar.credit_debt_repayments(
-                ledger_entry_id,
-                account_id,
-                amount
-            )
-            VALUES (v_entry, v_account, v_debt_repayment);
-
-            v_remaining := v_remaining - v_debt_repayment;
-        END IF;
-    END IF;
+    v_remaining := GREATEST(v_remaining - GREATEST(v_refund_amount - v_balance, 0), 0);
 
     IF v_remaining > 0 THEN
         SELECT bucket.*
@@ -1008,7 +891,7 @@ BEGIN
 
         v_revision := v_bucket.catalog_revision_id;
         v_expiry := bursar.expiry_policy_at(
-            p_subject_id,
+            v_subject_id,
             v_revision,
             v_bucket.expiry_policy,
             now(),
@@ -1045,350 +928,112 @@ BEGIN
         VALUES(v_new_lot,v_entry,v_remaining,'refund');
     END IF;
 
-    -- Restored credits retain the original lot expiry. If that expiry has
-    -- already passed, expire the restored portion in this transaction.
-    FOR expired_row IN
-        SELECT
-            restoration.lot_id,
-            sum(restoration.amount) AS amount
-        FROM bursar.credit_lot_restorations AS restoration
-        JOIN bursar.credit_lots AS lot ON lot.id = restoration.lot_id
-        WHERE restoration.refund_entry_id = v_entry
-          AND lot.expires_at <= now()
-        GROUP BY restoration.lot_id
-    LOOP
-        PERFORM bursar.targeted_lot_debit(
-            expired_row.lot_id,
-            'expiry',
-            expired_row.amount,
-            concat_ws(
-                ':',
-                'refund-expiry',
-                v_entry,
-                expired_row.lot_id
-            ),
-            v_entry
-        );
-    END LOOP;
-
-    SELECT balance
-    INTO v_balance
-    FROM bursar.credit_accounts
-    WHERE id = v_account;
-
-    RETURN QUERY
-    SELECT v_entry, v_balance, false, NULL::text;
-END
-$$;
-
--- Resolve a debit entry's remaining refundable exact amount under its account
--- lock, delegate source restoration to refund_credit, and reverse quota lineage
--- only after a full refund. The original caller payload defines replay identity,
--- so omitted-amount retries return the stored outcome instead of recalculating.
-CREATE FUNCTION bursar.refund_credit_by_entry(
-    p_original_entry_id uuid,
-    p_amount numeric,
-    p_idempotency_key text,
-    p_reason text DEFAULT NULL,
-    p_metadata jsonb DEFAULT '{}'::jsonb
-)
-RETURNS TABLE (
-    entry_id uuid,
-    subject_id uuid,
-    amount numeric,
-    balance_after numeric,
-    replayed boolean,
-    error_code text
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $$
-DECLARE
-    v_original bursar.credit_ledger_entries;
-    v_subject_id uuid;
-    v_refund_amount numeric;
-    v_refunded numeric;
-    v_existing bursar.credit_ledger_entries;
-    v_result record;
-    v_quota_event record;
-    v_correction_event_id uuid;
-    v_request_digest bytea;
-BEGIN
-    p_amount := CASE
-        WHEN p_amount IS NULL THEN NULL
-        ELSE round(p_amount, 6)
-    END;
-
-    IF p_original_entry_id IS NULL
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-       OR (p_reason IS NOT NULL AND NOT bursar.is_nonempty_text(p_reason))
-       OR (
-           p_reason IS NOT NULL
-           AND NOT bursar.is_bounded_text(p_reason, 2048)
-       )
-       OR NOT bursar.is_bounded_json_object(
-           COALESCE(p_metadata, '{}'::jsonb),
-           16384
-       )
-       OR (p_amount IS NOT NULL AND (
-           NOT bursar.is_credit_numeric(p_amount) OR p_amount <= 0
-       ))
-    THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            NULL::uuid,
-            NULL::numeric,
-            NULL::numeric,
-            false,
-            'invalid_request';
-        RETURN;
-    END IF;
-
-    SELECT entry.*
-    INTO v_original
-    FROM bursar.credit_ledger_entries AS entry
-    JOIN bursar.credit_accounts AS account ON account.id = entry.account_id
-    WHERE entry.id = p_original_entry_id
-      AND account.account_kind = 'personal'
-      AND entry.amount < 0
-      AND entry.kind IN ('usage', 'reservation', 'adjustment');
-
-    IF NOT FOUND THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            NULL::uuid,
-            NULL::numeric,
-            NULL::numeric,
-            false,
-            'missing_original';
-        RETURN;
-    END IF;
-
-    SELECT account.subject_id
-    INTO v_subject_id
-    FROM bursar.credit_accounts AS account
-    WHERE account.id = v_original.account_id;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'original entry account is missing'
-            USING ERRCODE = '23503';
-    END IF;
-
-    -- Preserve the global subject-before-account lock order used by personal
-    -- account RPCs. Calling refund_credit after taking only the account lock
-    -- would invert account_for_subject's order and could deadlock with account
-    -- provisioning or pseudonymization for the same subject.
-    PERFORM bursar.account_for_subject(v_subject_id);
-
-    -- Serialize replay and remaining-amount calculation with every posting on
-    -- this account. In particular, two omitted-amount refunds with different
-    -- keys must not both calculate the same refundable remainder.
-    PERFORM 1
-    FROM bursar.credit_accounts AS account
-    WHERE account.id = v_original.account_id
-    FOR UPDATE;
-
-    v_request_digest := extensions.digest(
-        convert_to(
-            jsonb_build_object(
-                'amount', bursar.digest_numeric_text(p_amount),
-                'original_entry_id', p_original_entry_id,
-                'reason', p_reason,
-                'metadata', COALESCE(p_metadata, '{}'::jsonb)
-            )::text,
-            'UTF8'
-        ),
-        'sha256'
-    );
-
-    SELECT *
-    INTO v_existing
-    FROM bursar.credit_ledger_entries
-    WHERE account_id = v_original.account_id
-      AND idempotency_key = p_idempotency_key;
-
-    -- Resolve replay from the original caller request before recalculating an
-    -- omitted amount. Reason and metadata are part of the idempotency contract
-    -- even though they do not change arithmetic.
-    IF FOUND THEN
-        IF v_existing.kind <> 'refund'
-           OR v_existing.reference_entry_id IS DISTINCT FROM p_original_entry_id
-           OR v_existing.request_digest <> v_request_digest THEN
-            RETURN QUERY
+    -- Quota usage measures the work represented by a usage charge, not
+    -- its monetary value. Reverse that usage only once the charge has
+    -- been refunded in full; a partial credit refund must not erase an
+    -- entire invocation from quota accounting.
+    IF v_refunded + v_refund_amount = -v_original.amount THEN
+        FOR v_quota_event IN
             SELECT
-                NULL::uuid,
-                v_subject_id,
-                NULL::numeric,
-                NULL::numeric,
-                false,
-                'idempotency_conflict'::text;
-            RETURN;
-        END IF;
-        v_refund_amount := v_existing.amount;
-    ELSE
-        SELECT COALESCE(sum(refund.amount), 0)
-        INTO v_refunded
-        FROM bursar.credit_ledger_entries AS refund
-        WHERE refund.reference_entry_id = p_original_entry_id
-          AND refund.kind = 'refund';
+                event.*,
+                event.amount + COALESCE(sum(correction.amount), 0) AS remaining_amount
+            FROM bursar.quota_usage_events AS event
+            JOIN bursar.credit_usage_charges AS charge
+              ON charge.id = event.usage_charge_id
+            LEFT JOIN bursar.quota_usage_events AS correction
+              ON correction.correction_of_event_id = event.id
+            WHERE charge.ledger_entry_id = p_original_entry_id
+              AND event.correction_of_event_id IS NULL
+            GROUP BY event.tenant_id, event.id
+            HAVING event.amount + COALESCE(sum(correction.amount), 0) > 0
+        LOOP
+            v_correction_event_id := NULL;
 
-        v_refund_amount := COALESCE(p_amount, -v_original.amount - v_refunded);
-    END IF;
-
-    IF v_refund_amount <= 0 THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            v_subject_id,
-            0::numeric,
-            (
-                SELECT account.balance::numeric
-                FROM bursar.credit_accounts AS account
-                WHERE account.id = v_original.account_id
-            ),
-            false,
-            'nothing_to_refund';
-        RETURN;
-    END IF;
-
-    SELECT *
-    INTO v_result
-    FROM bursar.refund_credit(
-        v_subject_id,
-        v_refund_amount,
-        p_idempotency_key,
-        p_original_entry_id,
-        v_request_digest
-    );
-
-    IF v_result.error_code IS NULL AND NOT v_result.replayed THEN
-        PERFORM set_config('bursar.mutation_context', 'internal', true);
-
-        UPDATE bursar.credit_ledger_entries
-        SET metadata = jsonb_strip_nulls(
-            COALESCE(p_metadata, '{}'::jsonb)
-            || jsonb_build_object(
-                'original_entry_id', p_original_entry_id,
-                'reason', p_reason
+            INSERT INTO bursar.quota_usage_events(
+                account_id,
+                plan_id,
+                catalog_revision_id,
+                catalog_quota_id,
+                quota_key,
+                operation_key,
+                measure_key,
+                amount,
+                event_at,
+                usage_charge_id,
+                correction_of_event_id,
+                idempotency_key,
+                request_digest,
+                metadata
             )
-        )
-        WHERE id = v_result.entry_id;
-
-        -- Quota usage measures the work represented by a usage charge, not
-        -- its monetary value. Reverse that usage only once the charge has
-        -- been refunded in full; a partial credit refund must not erase an
-        -- entire invocation from quota accounting.
-        IF v_refunded + v_refund_amount = -v_original.amount THEN
-            FOR v_quota_event IN
-                SELECT
-                    event.*,
-                    event.amount + COALESCE(sum(correction.amount), 0) AS remaining_amount
-                FROM bursar.quota_usage_events AS event
-                JOIN bursar.credit_usage_charges AS charge
-                  ON charge.id = event.usage_charge_id
-                LEFT JOIN bursar.quota_usage_events AS correction
-                  ON correction.correction_of_event_id = event.id
-                WHERE charge.ledger_entry_id = p_original_entry_id
-                  AND event.correction_of_event_id IS NULL
-                GROUP BY event.id
-                HAVING event.amount + COALESCE(sum(correction.amount), 0) > 0
-            LOOP
-                v_correction_event_id := NULL;
-
-                INSERT INTO bursar.quota_usage_events(
-                    account_id,
-                    plan_id,
-                    catalog_revision_id,
-                    catalog_quota_id,
-                    quota_key,
-                    operation_key,
-                    measure_key,
-                    amount,
-                    event_at,
-                    usage_charge_id,
-                    correction_of_event_id,
-                    idempotency_key,
-                    request_digest,
-                    metadata
-                )
-                VALUES(
-                    v_quota_event.account_id,
-                    v_quota_event.plan_id,
-                    v_quota_event.catalog_revision_id,
-                    v_quota_event.catalog_quota_id,
-                    v_quota_event.quota_key,
-                    v_quota_event.operation_key,
-                    v_quota_event.measure_key,
-                    -v_quota_event.remaining_amount,
-                    v_quota_event.event_at,
-                    v_quota_event.usage_charge_id,
-                    v_quota_event.id,
-                    concat_ws(
-                        ':',
-                        'refund-quota',
-                        v_result.entry_id,
-                        v_quota_event.id
-                    ),
-                    extensions.digest(
-                        convert_to(
-                            jsonb_build_object(
-                                'refund_entry_id', v_result.entry_id,
-                                'quota_event_id', v_quota_event.id,
-                                'amount', bursar.digest_numeric_text(
-                                    -v_quota_event.remaining_amount
-                                )
-                            )::text,
-                            'UTF8'
-                        ),
-                        'sha256'
-                    ),
-                    jsonb_strip_nulls(
-                        COALESCE(p_metadata, '{}'::jsonb)
-                        || jsonb_build_object(
-                            'original_entry_id', p_original_entry_id,
-                            'refund_entry_id', v_result.entry_id,
-                            'reason', p_reason
-                        )
+            VALUES(
+                v_quota_event.account_id,
+                v_quota_event.plan_id,
+                v_quota_event.catalog_revision_id,
+                v_quota_event.catalog_quota_id,
+                v_quota_event.quota_key,
+                v_quota_event.operation_key,
+                v_quota_event.measure_key,
+                -v_quota_event.remaining_amount,
+                v_quota_event.event_at,
+                v_quota_event.usage_charge_id,
+                v_quota_event.id,
+                concat_ws(
+                    ':',
+                    'refund-quota',
+                    v_entry,
+                    v_quota_event.id
+                ),
+                pg_catalog.sha256(
+                    convert_to(
+                        jsonb_build_object(
+                            'refund_entry_id', v_entry,
+                            'quota_event_id', v_quota_event.id,
+                            'amount', bursar.digest_numeric_text(
+                                -v_quota_event.remaining_amount
+                            )
+                        )::text,
+                        'UTF8'
+                    )
+                ),
+                jsonb_strip_nulls(
+                    COALESCE(p_metadata, '{}'::jsonb)
+                    || jsonb_build_object(
+                        'original_entry_id', p_original_entry_id,
+                        'refund_entry_id', v_entry,
+                        'reason', p_reason
                     )
                 )
-                ON CONFLICT (
-                    account_id,
-                    catalog_quota_id,
-                    idempotency_key
-                ) DO NOTHING
-                RETURNING id INTO v_correction_event_id;
+            )
+            ON CONFLICT (
+                account_id,
+                catalog_quota_id,
+                idempotency_key
+            ) DO NOTHING
+            RETURNING id INTO v_correction_event_id;
 
-                -- Non-rolling quotas use quota_windows as their admission cache.
-                -- Rolling quotas read the immutable event stream directly.
-                IF v_correction_event_id IS NOT NULL THEN
-                    UPDATE bursar.quota_windows
-                    SET consumed = greatest(
-                        0,
-                        consumed - v_quota_event.remaining_amount
-                    )
-                    WHERE account_id = v_quota_event.account_id
-                      AND plan_id = v_quota_event.plan_id
-                      AND catalog_revision_id = v_quota_event.catalog_revision_id
-                      AND quota_key = v_quota_event.quota_key
-                      AND v_quota_event.event_at >= window_start
-                      AND v_quota_event.event_at < window_end;
-                END IF;
-            END LOOP;
-        END IF;
+            -- Non-rolling quotas use quota_windows as their admission cache.
+            -- Rolling quotas read the immutable event stream directly.
+            IF v_correction_event_id IS NOT NULL THEN
+                UPDATE bursar.quota_windows
+                SET consumed = greatest(
+                    0,
+                    consumed - v_quota_event.remaining_amount
+                )
+                WHERE account_id = v_quota_event.account_id
+                  AND plan_id = v_quota_event.plan_id
+                  AND catalog_revision_id = v_quota_event.catalog_revision_id
+                  AND quota_key = v_quota_event.quota_key
+                  AND v_quota_event.event_at >= window_start
+                  AND v_quota_event.event_at < window_end;
+            END IF;
+        END LOOP;
     END IF;
 
-    RETURN QUERY
-    SELECT
-        v_result.entry_id,
-        v_subject_id,
-        v_refund_amount,
-        v_result.balance_after,
-        v_result.replayed,
-        v_result.error_code;
+    SELECT account.balance INTO v_balance
+    FROM bursar.credit_accounts AS account
+    WHERE account.id = v_account;
+
+    RETURN QUERY SELECT v_entry, v_subject_id, v_refund_amount, v_balance, false, NULL::text;
 END
 $$;
 
@@ -1414,13 +1059,11 @@ AS $$
 DECLARE
     v_account uuid;
     v_revoked numeric := 0;
-    v_result record;
     v_invocation_id uuid := gen_random_uuid();
     lot_row record;
 BEGIN
     IF p_subject_id IS NULL
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
     THEN
         RETURN QUERY
         SELECT 0::numeric, NULL::numeric, 'invalid_request';
@@ -1428,11 +1071,6 @@ BEGIN
     END IF;
 
     v_account := bursar.account_for_subject(p_subject_id);
-
-    PERFORM 1
-    FROM bursar.credit_accounts
-    WHERE id = v_account
-    FOR UPDATE;
 
     FOR lot_row IN
         SELECT
@@ -1451,21 +1089,11 @@ BEGIN
             lot.id
         FOR UPDATE OF lot
     LOOP
-        SELECT *
-        INTO v_result
-        FROM bursar.revoke_lot(
-            lot_row.id,
-            lot_row.amount,
+        -- Propagate errors so a failed debit rolls back every earlier lot.
+        PERFORM bursar.targeted_lot_debit(
+            lot_row.id, 'revocation', lot_row.amount,
             concat_ws(':', 'operation-revocation', v_invocation_id, lot_row.id)
         );
-
-        IF v_result.error_code IS NOT NULL THEN
-            -- Do not return a partially successful aggregate. Let the statement
-            -- fail so PostgreSQL rolls back every lot already revoked by this
-            -- invocation.
-            RAISE EXCEPTION 'credit revocation failed: %', v_result.error_code
-                USING ERRCODE = 'P0001';
-        END IF;
 
         v_revoked := v_revoked + lot_row.amount;
     END LOOP;

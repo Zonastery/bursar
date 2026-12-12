@@ -128,7 +128,7 @@ func (o PostgresClientOptions) normalized() (PostgresClientOptions, error) {
 	if strings.ContainsRune(o.ApplicationName, '\x00') {
 		return PostgresClientOptions{}, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "application name must not contain a null byte")
 	}
-	if isNilInstrumentation(o.Instrumentation) {
+	if isNilDependency(o.Instrumentation) {
 		o.Instrumentation = DefaultInstrumentation()
 	}
 	return o, nil
@@ -282,7 +282,7 @@ var postgresRPCNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // values are always sent as pgx parameters.
 func (tx *PostgresTransaction) Call(ctx context.Context, name string, arguments ...any) ([]map[string]any, error) {
 	instrumentation := Instrumentation(NoopInstrumentation{})
-	if tx != nil && !isNilInstrumentation(tx.instrumentation) {
+	if tx != nil && !isNilDependency(tx.instrumentation) {
 		instrumentation = tx.instrumentation
 	}
 	return runInstrumentedValue(ctx, instrumentation, telemetryOperationPostgresRPC, TelemetryAttributes{
@@ -321,7 +321,7 @@ func (tx *PostgresTransaction) call(ctx context.Context, name string, arguments 
 // database RPC; accounting mutations should use Call instead.
 func (tx *PostgresTransaction) Query(ctx context.Context, query string, arguments ...any) ([]map[string]any, error) {
 	instrumentation := Instrumentation(NoopInstrumentation{})
-	if tx != nil && !isNilInstrumentation(tx.instrumentation) {
+	if tx != nil && !isNilDependency(tx.instrumentation) {
 		instrumentation = tx.instrumentation
 	}
 	return runInstrumentedValue(ctx, instrumentation, telemetryOperationPostgresQuery, TelemetryAttributes{
@@ -463,7 +463,7 @@ func (c *PostgresClient) Query(ctx context.Context, query string, arguments ...a
 }
 
 func (c *PostgresClient) instrumentation() Instrumentation {
-	if c == nil || isNilInstrumentation(c.options.Instrumentation) {
+	if c == nil || isNilDependency(c.options.Instrumentation) {
 		return NoopInstrumentation{}
 	}
 	return c.options.Instrumentation

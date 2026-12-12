@@ -1,8 +1,8 @@
-"""Real-PostgreSQL tests for tenant-scoped outbox recovery RPCs."""
+"""Real-PostgreSQL tests for tenant-scoped outbox recovery."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import psycopg2
@@ -58,7 +58,7 @@ def _seed_dead_letters(pg_database_url: str) -> list[str]:
                     TEST_TENANT_ID,
                     str(uuid4()),
                     f"outbox-recovery-{index}",
-                    created_at + timedelta(seconds=index),
+                    created_at,  # Tied timestamps must page by event ID.
                 ),
             )
             row = cursor.fetchone()
@@ -93,7 +93,23 @@ def _seed_dead_letters(pg_database_url: str) -> list[str]:
     return event_ids
 
 
-def test_recovery_rpc_cursor_requeue_renewal_and_tenant_boundary(pg_database_url: str) -> None:
+def test_outbox_stats_requires_an_active_tenant_even_for_an_empty_queue(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        cursor.execute("SAVEPOINT unbound")
+        with pytest.raises(psycopg2.errors.InvalidAuthorizationSpecification):
+            cursor.execute("SELECT * FROM bursar.outbox_stats")
+        cursor.execute("ROLLBACK TO SAVEPOINT unbound")
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SELECT * FROM bursar.outbox_stats")
+        assert cursor.fetchall() == [(TEST_TENANT_ID, 0, 0, 0, 0, None)]
+        cursor.execute("SELECT bursar.set_tenant_status(%s, 'suspended')", (TEST_TENANT_ID,))
+        with pytest.raises(psycopg2.Error) as inactive:
+            cursor.execute("SELECT * FROM bursar.outbox_stats")
+        assert inactive.value.pgcode == "PZ001"
+
+
+def test_recovery_cursor_requeue_renewal_and_tenant_boundary(pg_database_url: str) -> None:
     event_ids = _seed_dead_letters(pg_database_url)
     client = PostgresClient(
         pg_database_url,
@@ -121,6 +137,18 @@ def test_recovery_rpc_cursor_requeue_renewal_and_tenant_boundary(pg_database_url
         assert after_requeue.pending_count == 1
         assert after_requeue.dead_letter_count == 1
 
+        # Without any SDK predicates, the pending row and the other tenant's
+        # dead letter must both be invisible. Counts still cover the whole tenant.
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            cursor.execute("SET LOCAL ROLE bursar_operator")
+            cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+            cursor.execute("SELECT id::text, status FROM bursar.event_outbox")
+            assert cursor.fetchall() == [(event_ids[1], "dead_letter")]
+            cursor.execute("SELECT pending_count, dead_letter_count FROM bursar.outbox_stats")
+            assert cursor.fetchall() == [(1, 1)]
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                cursor.execute("SELECT payload FROM bursar.event_outbox")
+
         claimed = repository.claim(["usage.charge_recorded"], 1, 1)
         assert [item.event_id for item in claimed] == [event_ids[0]]
         assert repository.renew(claimed[0], 60) is True
@@ -134,6 +162,10 @@ def test_recovery_rpc_cursor_requeue_renewal_and_tenant_boundary(pg_database_url
         assert repository.stats().dead_letter_count == 1
 
         cross_tenant_repository = PostgresStorageRepository(client.query, OTHER_TENANT_ID)
+        with pytest.raises(StoreError) as wrong_tenant_page:
+            cross_tenant_repository.list_dead_letters()
+        assert wrong_tenant_page.value.details is not None
+        assert wrong_tenant_page.value.details["sql_state"] == "42501"
         with pytest.raises(StoreError, match="PostgreSQL query failed") as error_info:
             cross_tenant_repository.stats()
         assert error_info.value.code == "STORE_ERROR"

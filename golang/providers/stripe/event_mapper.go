@@ -195,14 +195,14 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		accountID := strings.TrimSpace(intent.Metadata["bursar_account_id"])
 		payment := &bursar.BillingPayment{
 			ProviderPaymentID: paymentID,
-			ID:                paymentID,
-			Provider:          ProviderName,
-			AccountID:         accountID,
-			CustomerID:        stripeCustomerID(intent.Customer),
-			Status:            status,
-			Currency:          currency,
-			AmountMinor:       amount,
-			Purpose:           "credit_topup",
+
+			Provider:    ProviderName,
+			AccountID:   accountID,
+			CustomerID:  stripeCustomerID(intent.Customer),
+			Status:      status,
+			Currency:    currency,
+			AmountMinor: amount,
+			Purpose:     "credit_topup",
 			Refs: &bursar.ProviderRef{
 				ProductID: strings.TrimSpace(intent.Metadata["product_id"]),
 				PriceID:   strings.TrimSpace(intent.Metadata["price_id"]),
@@ -236,12 +236,12 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		info := &bursar.BillingDispute{
 			ProviderDisputeID: disputeID,
 			ProviderPaymentID: paymentID,
-			ID:                disputeID,
-			Provider:          ProviderName,
-			PaymentID:         paymentID,
-			Status:            status,
-			Reason:            string(dispute.Reason),
-			Metadata:          stripeMetadataAny(dispute.Metadata),
+
+			Provider: ProviderName,
+
+			Status:   status,
+			Reason:   string(dispute.Reason),
+			Metadata: stripeMetadataAny(dispute.Metadata),
 		}
 		eventType := bursar.BillingEventDisputeCreated
 		if string(event.Type) == "charge.dispute.closed" {
@@ -311,23 +311,23 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 				return nil, err
 			}
 			periodStart, periodEnd := stripeInvoicePeriods(&invoice, subscription)
-			subscription.CurrentPeriodStart, subscription.PeriodStart = periodStart, periodStart
-			subscription.CurrentPeriodEnd, subscription.PeriodEnd = periodEnd, periodEnd
+			subscription.PeriodStart = periodStart
+			subscription.PeriodEnd = periodEnd
 			invoiceInfo := &bursar.BillingInvoice{
 				ProviderInvoiceID: invoiceID,
-				ID:                invoiceID,
-				Provider:          ProviderName,
-				AccountID:         accountID,
-				SubscriptionID:    subscriptionID,
-				CustomerID:        stripeCustomerID(invoice.Customer),
-				Status:            "paid",
-				Currency:          currency,
-				AmountPaidMinor:   amountPaid,
-				AmountDueMinor:    amountDue,
-				PeriodStart:       periodStart,
-				PeriodEnd:         periodEnd,
-				HostedInvoiceURL:  strings.TrimSpace(invoice.HostedInvoiceURL),
-				Metadata:          stripeMetadataAny(metadata),
+
+				Provider:         ProviderName,
+				AccountID:        accountID,
+				SubscriptionID:   subscriptionID,
+				CustomerID:       stripeCustomerID(invoice.Customer),
+				Status:           "paid",
+				Currency:         currency,
+				AmountPaidMinor:  amountPaid,
+				AmountDueMinor:   amountDue,
+				PeriodStart:      periodStart,
+				PeriodEnd:        periodEnd,
+				HostedInvoiceURL: strings.TrimSpace(invoice.HostedInvoiceURL),
+				Metadata:         stripeMetadataAny(metadata),
 			}
 			return stripeFinalizeEvent(event, raw, bursar.BillingEventInvoicePaid, accountID, customer, subscription, invoiceInfo, nil, nil, nil, metadata, occurredAt)
 		}
@@ -346,19 +346,19 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		}
 		payment := &bursar.BillingPayment{
 			ProviderPaymentID: paymentID,
-			ID:                paymentID,
-			Provider:          ProviderName,
-			AccountID:         accountID,
-			CustomerID:        stripeCustomerID(invoice.Customer),
-			SubscriptionID:    subscriptionID,
-			InvoiceID:         strings.TrimSpace(invoice.ID),
-			Status:            "failed",
-			Currency:          currency,
-			AmountMinor:       amount,
-			TaxMinor:          tax,
-			Purpose:           "subscription",
-			Refs:              subscription.Refs,
-			Metadata:          stripeMetadataAny(metadata),
+
+			Provider:       ProviderName,
+			AccountID:      accountID,
+			CustomerID:     stripeCustomerID(invoice.Customer),
+			SubscriptionID: subscriptionID,
+			InvoiceID:      strings.TrimSpace(invoice.ID),
+			Status:         "failed",
+			Currency:       currency,
+			AmountMinor:    amount,
+			TaxMinor:       tax,
+			Purpose:        "subscription",
+			Refs:           subscription.Refs,
+			Metadata:       stripeMetadataAny(metadata),
 		}
 		return stripeFinalizeEvent(event, raw, bursar.BillingEventPaymentFailed, accountID, customer, subscription, nil, payment, nil, nil, metadata, occurredAt)
 
@@ -393,14 +393,14 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		info := &bursar.BillingRefund{
 			ProviderRefundID:  refundID,
 			ProviderPaymentID: paymentID,
-			ID:                refundID,
-			Provider:          ProviderName,
-			PaymentID:         paymentID,
-			Status:            status,
-			Currency:          currency,
-			AmountMinor:       amount,
-			Reason:            string(refund.Reason),
-			Metadata:          stripeMetadataAny(refund.Metadata),
+
+			Provider: ProviderName,
+
+			Status:      status,
+			Currency:    currency,
+			AmountMinor: amount,
+			Reason:      string(refund.Reason),
+			Metadata:    stripeMetadataAny(refund.Metadata),
 		}
 		eventType := bursar.BillingEventRefundCreated
 		if string(event.Type) == "refund.updated" {
@@ -417,21 +417,20 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 
 func stripeFinalizeEvent(event stripego.Event, raw []byte, eventType bursar.BillingEventType, accountID string, customer *bursar.BillingCustomer, subscription *bursar.BillingSubscription, invoice *bursar.BillingInvoice, payment *bursar.BillingPayment, refund *bursar.BillingRefund, dispute *bursar.BillingDispute, metadata map[string]string, occurredAt time.Time) (*bursar.BillingEvent, error) {
 	result := &bursar.BillingEvent{
-		EventID:        event.ID,
-		ID:             event.ID,
-		BillingEventID: event.ID,
-		Provider:       ProviderName,
-		Type:           eventType,
-		OccurredAt:     occurredAt,
-		AccountID:      accountID,
-		Customer:       customer,
-		Subscription:   subscription,
-		Invoice:        invoice,
-		Payment:        payment,
-		Refund:         refund,
-		Dispute:        dispute,
-		Metadata:       stripeMetadataAny(metadata),
-		RawPayload:     append(json.RawMessage(nil), raw...),
+		EventID: event.ID,
+
+		Provider:     ProviderName,
+		Type:         eventType,
+		OccurredAt:   occurredAt,
+		AccountID:    accountID,
+		Customer:     customer,
+		Subscription: subscription,
+		Invoice:      invoice,
+		Payment:      payment,
+		Refund:       refund,
+		Dispute:      dispute,
+		Metadata:     stripeMetadataAny(metadata),
+		RawPayload:   append(json.RawMessage(nil), raw...),
 	}
 	if err := result.Validate(); err != nil {
 		return nil, stripeWebhookMappingCause("invalid normalized Stripe webhook", err)
@@ -470,10 +469,10 @@ func stripeCustomerInfo(customerID, email, accountID string, metadata map[string
 	}
 	return &bursar.BillingCustomer{
 		ProviderCustomerID: customerID,
-		ID:                 customerID,
-		AccountID:          accountID,
-		Email:              email,
-		Metadata:           stripeMetadataAny(metadata),
+
+		AccountID: accountID,
+		Email:     email,
+		Metadata:  stripeMetadataAny(metadata),
 	}
 }
 
@@ -513,17 +512,17 @@ func stripeCheckoutPayment(session, expanded *stripego.CheckoutSession, status, 
 	}
 	payment := &bursar.BillingPayment{
 		ProviderPaymentID: paymentID,
-		ID:                paymentID,
-		Provider:          ProviderName,
-		AccountID:         accountID,
-		CustomerID:        stripeCustomerID(session.Customer),
-		SubscriptionID:    stripeSubscriptionID(session.Subscription),
-		Status:            status,
-		Currency:          currency,
-		AmountMinor:       amount,
-		TaxMinor:          tax,
-		Purpose:           purpose,
-		Metadata:          stripeMetadataAny(metadata),
+
+		Provider:       ProviderName,
+		AccountID:      accountID,
+		CustomerID:     stripeCustomerID(session.Customer),
+		SubscriptionID: stripeSubscriptionID(session.Subscription),
+		Status:         status,
+		Currency:       currency,
+		AmountMinor:    amount,
+		TaxMinor:       tax,
+		Purpose:        purpose,
+		Metadata:       stripeMetadataAny(metadata),
 	}
 	if expanded.LineItems != nil && len(expanded.LineItems.Data) > 0 && expanded.LineItems.Data[0] != nil && expanded.LineItems.Data[0].Price != nil {
 		price := expanded.LineItems.Data[0].Price
@@ -551,26 +550,25 @@ func stripeSubscriptionInfo(subscription *stripego.Subscription, accountID strin
 		accountID = strings.TrimSpace(subscription.Metadata["bursar_account_id"])
 	}
 	info := &bursar.BillingSubscription{
-		ProviderSubscriptionID:   subscriptionID,
-		ID:                       subscriptionID,
-		Provider:                 ProviderName,
-		AccountID:                accountID,
-		CustomerID:               stripeCustomerID(subscription.Customer),
-		Status:                   status,
-		CancelAtPeriodEnd:        subscription.CancelAtPeriodEnd,
-		CancelAtPeriodEndPresent: true,
-		TrialEnd:                 stripeUnixPointer(subscription.TrialEnd),
-		CancelAt:                 stripeUnixPointer(subscription.CancelAt),
-		CanceledAt:               stripeUnixPointer(subscription.CanceledAt),
-		EndedAt:                  stripeUnixPointer(subscription.EndedAt),
-		Metadata:                 stripeMetadataAny(subscription.Metadata),
+		ProviderSubscriptionID: subscriptionID,
+
+		Provider:          ProviderName,
+		AccountID:         accountID,
+		CustomerID:        stripeCustomerID(subscription.Customer),
+		Status:            status,
+		CancelAtPeriodEnd: new(subscription.CancelAtPeriodEnd),
+
+		TrialEnd:   stripeUnixPointer(subscription.TrialEnd),
+		CancelAt:   stripeUnixPointer(subscription.CancelAt),
+		CanceledAt: stripeUnixPointer(subscription.CanceledAt),
+		EndedAt:    stripeUnixPointer(subscription.EndedAt),
+		Metadata:   stripeMetadataAny(subscription.Metadata),
 	}
 	if subscription.Items != nil && len(subscription.Items.Data) > 0 && subscription.Items.Data[0] != nil {
 		item := subscription.Items.Data[0]
-		info.CurrentPeriodStart = stripeUnixPointer(item.CurrentPeriodStart)
-		info.CurrentPeriodEnd = stripeUnixPointer(item.CurrentPeriodEnd)
-		info.PeriodStart = info.CurrentPeriodStart
-		info.PeriodEnd = info.CurrentPeriodEnd
+		info.PeriodStart = stripeUnixPointer(item.CurrentPeriodStart)
+		info.PeriodEnd = stripeUnixPointer(item.CurrentPeriodEnd)
+
 		if item.Price != nil {
 			refs := &bursar.ProviderRef{PriceID: strings.TrimSpace(item.Price.ID)}
 			if item.Price.Product != nil {

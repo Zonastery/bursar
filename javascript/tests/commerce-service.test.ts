@@ -1,7 +1,7 @@
 import { Decimal } from "decimal.js";
 import { describe, expect, it, vi, type Mocked } from "vitest";
 
-import type { BillingCapability, BillingEventSink } from "../src/billing/contracts.js";
+import type { BillingCapability } from "../src/billing/contracts.js";
 import type {
   BillingSubscriptionChange,
   BillingSubscriptionState,
@@ -352,12 +352,9 @@ function harness(input?: {
     getLedgerEntry: vi.fn(async () => null),
   };
   const credits = testCommerceCredits(creditsFixture);
-  const sink: BillingEventSink = {
-    ingestBillingEvent: vi.fn(async () => ({ handled: true, action: "test" })),
-  };
   const alphaFactory = vi.fn(async () => alpha);
   const betaFactory = vi.fn(async () => beta);
-  const service = new CommerceService(billing, credits, sink, {
+  const service = new CommerceService(billing, credits, {
     providers: { alpha: alphaFactory, beta: betaFactory },
     ...input?.options,
     providerEnvironment: input?.options?.providerEnvironment ?? "test",

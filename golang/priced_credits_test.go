@@ -365,7 +365,7 @@ func TestTeamMetadataUsesCanonicalWireValues(t *testing.T) {
 }
 
 func TestLeaseReplayRejectsTerminalStatus(t *testing.T) {
-	result, err := createLeaseResultFromRows("user", BillingModeStrict, map[string]any{"status": "settled"}, AvailableResult{}, nil)
+	result, err := leaseResultFromRow("user", BillingModeStrict, "create_lease_for_operation", map[string]any{"status": "settled"})
 	if err != nil || result.ErrorCode != "settled_lease" || result.LeaseID != "" {
 		t.Fatalf("result = %#v, error = %v", result, err)
 	}

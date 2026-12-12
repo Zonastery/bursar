@@ -313,10 +313,10 @@ func TestCreditsServiceDelegatesPersistenceAndReadSurfaces(t *testing.T) {
 	if _, err := service.UnsetUserPlan(ctx, user); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.SetPlanRevisionPin(ctx, user, true); err != nil {
+	if _, err := service.Catalog().SetRevisionPin(ctx, user, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ApplyDuePlanChanges(ctx, 10); err != nil {
+	if _, err := service.Catalog().ApplyDueChanges(ctx, 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.StartPlanMigration(ctx, "from", "to"); err != nil {
@@ -337,15 +337,15 @@ func TestCreditsServiceDelegatesPersistenceAndReadSurfaces(t *testing.T) {
 
 	catalog := financialCatalogConfig(t)
 	for _, call := range []func() error{
-		func() error { _, e := service.GetActiveCatalog(ctx); return e },
+		func() error { _, e := service.Catalog().GetActive(ctx); return e },
 		func() error {
-			_, e := service.PublishAndActivateCatalog(ctx, catalog, "label", CatalogRollout{})
+			_, e := service.Catalog().PublishAndActivate(ctx, catalog, "label", CatalogRollout{})
 			return e
 		},
-		func() error { _, e := service.PublishCatalogDraft(ctx, catalog, "label"); return e },
-		func() error { _, e := service.GetCatalogHistory(ctx); return e },
-		func() error { _, e := service.GetCatalogRevision(ctx, 1); return e },
-		func() error { _, e := service.ActivateCatalogRevision(ctx, 1, CatalogRollout{}); return e },
+		func() error { _, e := service.Catalog().PublishDraft(ctx, catalog, "label"); return e },
+		func() error { _, e := service.Catalog().GetHistory(ctx); return e },
+		func() error { _, e := service.Catalog().GetRevision(ctx, 1); return e },
+		func() error { _, e := service.Catalog().Activate(ctx, 1, CatalogRollout{}); return e },
 	} {
 		if err := call(); err != nil {
 			t.Fatal(err)
@@ -417,23 +417,19 @@ func TestCreditsServiceDelegatesPersistenceAndReadSurfaces(t *testing.T) {
 	}
 }
 
-func TestSettleUsesCanonicalMetadataAndReplaysLegacyReceipt(t *testing.T) {
+func TestSettlePreservesCanonicalRequestOnConflict(t *testing.T) {
 	var payloads []CreditMetadata
-	store := &creditsSurfaceStore{settleLease: func(_ context.Context, user, _ string, amount Amount, options SettleLeaseOptions) (DeductionResult, error) {
+	store := &creditsSurfaceStore{settleLease: func(_ context.Context, _, _ string, _ Amount, options SettleLeaseOptions) (DeductionResult, error) {
 		payloads = append(payloads, options.Metadata)
-		if len(payloads) == 1 {
-			return DeductionResult{ErrorCode: "settlement_conflict"}, nil
-		}
-		balance := MustAmount("8")
-		return DeductionResult{EntryID: "legacy", UserID: user, Amount: amount, BalanceAfter: &balance, Idempotent: true}, nil
+		return DeductionResult{ErrorCode: "settlement_conflict"}, nil
 	}}
 	service := newCreditsSurfaceService(t, store)
 	caller := CreditMetadata{"note": "same"}
-	result, err := service.Settle(context.Background(), "user-1", "lease-1", MustAmount("2"), SettleOptions{IdempotencyKey: "final", Metadata: caller})
-	if err != nil || !result.Idempotent || len(payloads) != 2 {
-		t.Fatalf("legacy replay = %+v, calls=%d, err=%v", result, len(payloads), err)
+	result, err := service.Settle(t.Context(), "user-1", "lease-1", MustAmount("2"), SettleOptions{IdempotencyKey: "final", Metadata: caller})
+	if err == nil || result.ErrorCode != "settlement_conflict" || len(payloads) != 1 {
+		t.Fatalf("conflict = %+v, calls=%d, err=%v", result, len(payloads), err)
 	}
-	if payloads[0]["idempotency_key"] != "final" || payloads[1]["idempotency_key"] != nil || caller["idempotency_key"] != nil {
+	if payloads[0]["idempotency_key"] != "final" || caller["idempotency_key"] != nil {
 		t.Fatalf("unexpected settlement metadata: %+v, caller: %+v", payloads, caller)
 	}
 }
@@ -761,17 +757,17 @@ func TestCreditsServiceNilAndClosePaths(t *testing.T) {
 		{"refund", func() error { _, e := nilService.RefundCredits(ctx, "entry", nil, "reason", nil, "key"); return e }},
 		{"revoke", func() error { _, e := nilService.RevokeCreditsByEntryType(ctx, "user", "purchase"); return e }},
 		{"sweep", func() error { _, e := nilService.SweepExpiredCredits(ctx, false, "user", 1); return e }},
-		{"active catalog", func() error { _, e := nilService.GetActiveCatalog(ctx); return e }},
+		{"active catalog", func() error { _, e := nilService.Catalog().GetActive(ctx); return e }},
 		{"publish activate", func() error {
-			_, e := nilService.PublishAndActivateCatalog(ctx, nil, "label", CatalogRollout{})
+			_, e := nilService.Catalog().PublishAndActivate(ctx, nil, "label", CatalogRollout{})
 			return e
 		}},
-		{"publish draft", func() error { _, e := nilService.PublishCatalogDraft(ctx, nil, "label"); return e }},
-		{"history", func() error { _, e := nilService.GetCatalogHistory(ctx); return e }},
-		{"revision", func() error { _, e := nilService.GetCatalogRevision(ctx, 1); return e }},
-		{"activate", func() error { _, e := nilService.ActivateCatalogRevision(ctx, 1, CatalogRollout{}); return e }},
-		{"pin", func() error { _, e := nilService.SetPlanRevisionPin(ctx, "user", true); return e }},
-		{"due plans", func() error { _, e := nilService.ApplyDuePlanChanges(ctx, 1); return e }},
+		{"publish draft", func() error { _, e := nilService.Catalog().PublishDraft(ctx, nil, "label"); return e }},
+		{"history", func() error { _, e := nilService.Catalog().GetHistory(ctx); return e }},
+		{"revision", func() error { _, e := nilService.Catalog().GetRevision(ctx, 1); return e }},
+		{"activate", func() error { _, e := nilService.Catalog().Activate(ctx, 1, CatalogRollout{}); return e }},
+		{"pin", func() error { _, e := nilService.Catalog().SetRevisionPin(ctx, "user", true); return e }},
+		{"due plans", func() error { _, e := nilService.Catalog().ApplyDueChanges(ctx, 1); return e }},
 		{"migration start", func() error { _, e := nilService.StartPlanMigration(ctx, "from", "to"); return e }},
 		{"migration batch", func() error { _, e := nilService.MigratePlanBatch(ctx, "migration", 1); return e }},
 		{"quota state", func() error { _, e := nilService.GetQuotaState(ctx, "user", "quota"); return e }},

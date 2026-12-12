@@ -7,8 +7,8 @@ description: The async bursar credits service — balances and adjustments, mete
 # Credits service
 
 `bursar.credits` owns credit balances, usage charging, the lease lifecycle,
-plans, ledger history, analytics, and team charging. Every method is async,
-and every monetary amount is a `Decimal` quantized to six decimal places with
+plans, ledger history, analytics, and team charging. Database calls are asynchronous.
+Every monetary amount is a `Decimal` quantized to six decimal places with
 half-up rounding. The account model is bucket-based: credits live in named
 buckets (e.g. `promotional` priority 1, `purchased` priority 10) and are
 consumed highest-priority-first.
@@ -49,7 +49,7 @@ double-applying.
 | ------------------- | ------------------------------------------------------------------------ | ------------------------------- |
 | `addCredits`        | `userId: string`, `amount: ExactAmount`, `options: AddCreditsOptions`    | `Promise<AddCreditsResult>`     |
 | `deductCredits`     | `userId: string`, `amount: ExactAmount`, `options: DeductCreditsOptions` | `Promise<AddCreditsResult>`     |
-| `refundCredits`     | `entryId: string`, `options: RefundCreditsOptions`                       | `Promise<RefundResult>`         |
+| `refundCredits`     | `entryId: string`, `options: RefundCreditsOptions`                       | `Promise<RefundSuccess>`        |
 | `getBalance`        | `userId: string`                                                         | `Promise<BalanceResult>`        |
 | `getAvailable`      | `userId: string`                                                         | `Promise<AvailableResult>`      |
 | `getBucketBalances` | `userId: string`                                                         | `Promise<BucketBalancesResult>` |
@@ -59,7 +59,7 @@ double-applying.
 `deduct(userId, metrics, options)` prices a
 `UsageMetrics` event with the applicable pricing engine and charges the cost in
 an atomic, idempotency-keyed transaction. Supply a stable key to prevent a
-second charge. A replay returns the original `DeductionResult` when the priced
+second charge. A replay returns the original `DeductionSuccess` when the priced
 request is unchanged. Bursar prices metrics before looking up the receipt.
 A rate change can cause an `IdempotencyConflictError` even with the same
 metrics. Removing the operation can cause pricing to fail before receipt lookup.
@@ -97,8 +97,8 @@ The lookup reads the recorded outcome; it does not validate a new request.
 
 | Method                     | Parameters                                                           | Returns                        |
 | -------------------------- | -------------------------------------------------------------------- | ------------------------------ |
-| `deduct`                   | `userId: string`, `metrics: UsageMetrics`, `options: DeductOptions`  | `Promise<DeductionResult>`     |
-| `deductFlatJob`            | `userId: string`, `jobName: string`, `options: DeductFlatJobOptions` | `Promise<DeductionResult>`     |
+| `deduct`                   | `userId: string`, `metrics: UsageMetrics`, `options: DeductOptions`  | `Promise<DeductionSuccess>`    |
+| `deductFlatJob`            | `userId: string`, `jobName: string`, `options: DeductFlatJobOptions` | `Promise<DeductionSuccess>`    |
 | `revokeCreditsByEntryType` | `userId: string`, `entryType: string`                                | `Promise<RevokeCreditsResult>` |
 | `sweepExpiredCredits`      | `dryRun = false`                                                     | `Promise<SweepResult>`         |
 
@@ -149,19 +149,25 @@ await bursar.credits.settle(userId, lease.leaseId, actual, {
 });
 ```
 
-| Method      | Parameters                                                                               | Returns                                              |
-| ----------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `reserve`   | `userId: string`, `metricsOrAmount`, `options: ReserveOptions`                           | `Promise<LeaseResult>`                               |
-| `settle`    | `userId: string`, `leaseId: string`, `metricsOrAmount`, `options: SettleOptions \| null` | `Promise<DeductionResult>`                           |
-| `release`   | `userId: string`, `leaseId: string`                                                      | `Promise<ReleaseResult>`                             |
-| `renew`     | `userId: string`, `leaseId: string`, `ttl?: number \| null`                              | `Promise<LeaseResult>`                               |
-| `runBilled` | `userId: string`, `options: RunBilledOptions<T>`                                         | `Promise<{ result: T; deduction: DeductionResult }>` |
+| Method      | Parameters                                                                               | Returns                                               |
+| ----------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `reserve`   | `userId: string`, `metricsOrAmount`, `options: ReserveOptions`                           | `Promise<LeaseSuccess>`                               |
+| `settle`    | `userId: string`, `leaseId: string`, `metricsOrAmount`, `options: SettleOptions \| null` | `Promise<DeductionSuccess>`                           |
+| `release`   | `userId: string`, `leaseId: string`                                                      | `Promise<ReleaseResult>`                              |
+| `renew`     | `userId: string`, `leaseId: string`, `ttl?: number \| null`                              | `Promise<LeaseSuccess>`                               |
+| `runBilled` | `userId: string`, `options: RunBilledOptions<T>`                                         | `Promise<{ result: T; deduction: DeductionSuccess }>` |
 
 `ReserveOptions` carries `idempotencyKey`, `operationType`, `billingMode`,
 `ttl`, `metadata`, `feature`, and `model`; `SettleOptions` carries
 `idempotencyKey`, `metadata`, and `feature`. A caller-supplied settlement key
 is validated like every other replay key; if it is omitted, Bursar derives the
 stable key from the lease ID because a lease can settle only once.
+
+Use `await bursar.credits.beginBilledOperation(userId, options)` when work
+continues in another process. Save the lease ID, operation key and original
+feature and metadata. `bursar.credits.resumeBilledOperation(userId, leaseId,
+{ operationKey, feature, metadata })` rebuilds the handle synchronously
+without reserving again. Call `settle`, `renew` or `release` on the handle.
 
 ## Plans
 
@@ -260,9 +266,9 @@ await bursar.credits.deductTeam(
 );
 ```
 
-| Method       | Parameters                                                                                | Returns                        |
-| ------------ | ----------------------------------------------------------------------------------------- | ------------------------------ |
-| `deductTeam` | `teamId: string`, `userId: string`, `metrics: UsageMetrics`, `options: DeductTeamOptions` | `Promise<TeamDeductionResult>` |
+| Method       | Parameters                                                                                | Returns                         |
+| ------------ | ----------------------------------------------------------------------------------------- | ------------------------------- |
+| `deductTeam` | `teamId: string`, `userId: string`, `metrics: UsageMetrics`, `options: DeductTeamOptions` | `Promise<TeamDeductionSuccess>` |
 
 See [Credit lifecycle](/docs/guides/credit-lifecycle) for the full account
 model, and [Leases and financial safety](/docs/guides/financial-safety) for

@@ -368,10 +368,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       await client.query("BEGIN");
       await client.query("SELECT bursar.bind_tenant_context($1::uuid, 'test')", [TEST_TENANT_ID]);
       const statements = [
-        "SELECT error_code FROM bursar.create_lease($1::uuid, 'chat', -0.0000001, 'negative-lease')",
+        "SELECT error_code FROM bursar.create_lease_for_operation($1::uuid, 'chat', -0.0000001, 'negative-lease')",
         "SELECT error_code FROM bursar.settle_lease($1::uuid, $2::uuid, -0.0000001, 'negative-settlement')",
-        "SELECT error_code FROM bursar.charge_usage_for_operation($1::uuid, 'chat', -0.0000001, 'negative-charge')",
-        "SELECT error_code FROM bursar.record_usage($1::uuid, 'chat', -0.0000001, 'negative-record')",
+        "SELECT error_code FROM bursar.post_usage($1::uuid, 'chat', -0.0000001, 'negative-charge', 'billable')",
+        "SELECT error_code FROM bursar.post_usage($1::uuid, 'chat', -0.0000001, 'negative-record', 'record_only')",
         "SELECT error_code FROM bursar.create_team($1::uuid, 'negative team', 'negative-team', -0.0000001)",
       ];
       for (const sql of statements) {
@@ -386,7 +386,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("finds charge and lease receipts by subject and key", async () => {
     const service = new CreditsService(receiptStore);
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     const user = "00000000-0000-0000-0000-000000000944";
     const other = "00000000-0000-0000-0000-000000000945";
     await service.setUserPlan(user, "pro");
@@ -432,7 +432,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("keeps lifetime purchases above the balance limit and replays the original snapshot", async () => {
     const service = new CreditsService(receiptStore);
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     const user = "00000000-0000-0000-0000-000000000943";
     const amount = new Decimal("99999999999999.999999");
     const first = await service.addCredits(user, amount, {
@@ -462,7 +462,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("publishes the public config, charges a generic operation, and preserves bucket order", async () => {
     const startedAt = new Date(Date.now() - 1_000);
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     await service.setUserPlan(USER_ID, "pro");
     await service.setUserPlan(REPLAY_USER_ID, "pro");
     const first = await service.addCredits(REPLAY_USER_ID, new Decimal(25), {
@@ -745,7 +745,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const activeBeforeDraft = await store.getActiveCatalog();
     const draftConfig = structuredClone(CONFIG);
     draftConfig.plans.pro.display_name = "Pro v2";
-    const draftId = await service.publishCatalogDraft(draftConfig, "Pro v2 draft");
+    const draftId = await service.catalog.publishDraft(draftConfig, "Pro v2 draft");
     expect(draftId).not.toBe("");
     expect((await store.getActiveCatalog())?.version).toBe(activeBeforeDraft?.version);
     const history = await store.getCatalogHistory();
@@ -757,7 +757,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     });
     const sourcePlanId = (await store.getUserPlan(USER_ID)).planId;
     expect(sourcePlanId).not.toBeNull();
-    await service.activateCatalogRevision(draft!.version);
+    await service.catalog.activate(draft!.version);
     expect((await store.getActiveCatalog())?.version).toBe(draft!.version);
     const targetPlanResult = await pool.query<{ id: string }>(
       `SELECT plan.id
@@ -798,7 +798,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("maps durable usage into financial reporting views", async () => {
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     await service.setUserPlan(REPORT_USER_ID, "pro");
     await service.addCredits(REPORT_USER_ID, new Decimal(20), {
       type: "purchase",
@@ -849,7 +849,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("prevents concurrent unique-key deductions from double-spending", async () => {
     const userId = "00000000-0000-0000-0000-000000000925";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONCURRENCY_CONFIG));
     await service.addCredits(userId, new Decimal(5), {
       type: "purchase",
       idempotencyKey: "concurrent-double-spend-funding",
@@ -885,7 +885,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("replays one logical debit under concurrent same-key deductions", async () => {
     const userId = "00000000-0000-0000-0000-000000000926";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONCURRENCY_CONFIG));
     await service.addCredits(userId, new Decimal(10), {
       type: "purchase",
       idempotencyKey: "concurrent-replay-funding",
@@ -919,7 +919,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const maxConcurrentUser = "00000000-0000-0000-0000-000000000927";
     const headroomUser = "00000000-0000-0000-0000-000000000928";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONCURRENCY_CONFIG));
     await service.addCredits(maxConcurrentUser, new Decimal(100), {
       type: "purchase",
       idempotencyKey: "concurrent-lease-limit-funding",
@@ -984,7 +984,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("protects active lease holds from negative adjustments", async () => {
     const userId = "00000000-0000-0000-0000-000000000953";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("10"), {
       type: "purchase",
       idempotencyKey: "adjustment-hold-funding",
@@ -998,7 +998,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       service.deductCredits(userId, new Decimal("3"), {
         idempotencyKey: "adjustment-hold-blocked",
       }),
-    ).rejects.toBeInstanceOf(StoreError);
+    ).rejects.toBeInstanceOf(InsufficientCreditsError);
     const adjustment = await service.deductCredits(userId, new Decimal("2"), {
       idempotencyKey: "adjustment-hold-allowed",
     });
@@ -1016,7 +1016,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("conserves persisted credits through grants, charges, holds and concurrent retries", async () => {
     const userId = "00000000-0000-0000-0000-000000000956";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONCURRENCY_CONFIG));
     for (const [index, amount] of ["1.000001", "2.000002", "3.000003"].entries()) {
       await service.addCredits(userId, new Decimal(amount), {
         type: "purchase",
@@ -1049,7 +1049,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("pages ledger and usage rows within one millisecond without omissions", async () => {
     const userId = "00000000-0000-0000-0000-000000000957";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONCURRENCY_CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONCURRENCY_CONFIG));
     await service.addCredits(userId, new Decimal("10"), {
       type: "purchase",
       idempotencyKey: "cursor-funding",
@@ -1125,7 +1125,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("rejects stale assigned and planless pricing before a charge and permits retry", async () => {
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     const assigned = "00000000-0000-0000-0000-000000000961";
     const planless = "00000000-0000-0000-0000-000000000962";
     for (const userId of [assigned, planless]) {
@@ -1200,7 +1200,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const oldCatalog = await store.getActiveCatalog();
     const nextConfig = structuredClone(CONFIG);
     nextConfig.plans.pro.display_name = "Pro revised stale quote test";
-    await service.publishAndActivateCatalog(nextConfig);
+    await service.catalog.publishAndActivate(nextConfig);
     await expect(
       store.deductWithAllowance(planless, new Decimal(1), {
         operation: "completion",
@@ -1299,7 +1299,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("retries a public deduction when its priced plan changes before admission", async () => {
     const userId = "00000000-0000-0000-0000-000000000963";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal(20), {
       type: "purchase",
       idempotencyKey: "stale-public-fund",
@@ -1332,7 +1332,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("retries a public planless deduction when the active catalog changes", async () => {
     const userId = "00000000-0000-0000-0000-000000000964";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal(20), {
       type: "purchase",
       idempotencyKey: "stale-public-planless-fund",
@@ -1342,7 +1342,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const original = store.deductWithAllowance.bind(store);
     let calls = 0;
     store.deductWithAllowance = async (...args) => {
-      if (calls++ === 0) await service.publishAndActivateCatalog(revised);
+      if (calls++ === 0) await service.catalog.publishAndActivate(revised);
       return original(...args);
     };
     const metrics = {
@@ -1366,7 +1366,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("pages quota events using exact returned timestamps", async () => {
     const userId = "00000000-0000-0000-0000-000000000958";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("20"), {
       type: "purchase",
       idempotencyKey: "quota-cursor-funding",
@@ -1438,7 +1438,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("returns committed rounded amounts on credits, debits and replay", async () => {
     const userId = "00000000-0000-0000-0000-000000000959";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("1"), {
       type: "purchase",
       idempotencyKey: "receipt-rounding-funding",
@@ -1478,7 +1478,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("enforces one ledger debit per positive usage charge", async () => {
     const userId = "00000000-0000-0000-0000-000000000960";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("5"), {
       type: "purchase",
       idempotencyKey: "usage-link-funding",
@@ -1513,7 +1513,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("checks targeted adjustments against global held headroom", async () => {
     const userId = "00000000-0000-0000-0000-000000000954";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("10"), {
       type: "purchase",
       bucket: "grant",
@@ -1542,7 +1542,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("preserves exact large numeric values in JSON bucket breakdowns", async () => {
     const userId = "00000000-0000-0000-0000-000000000955";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("90071992547409.123456"), {
       type: "purchase",
       bucket: "purchased",
@@ -1630,7 +1630,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("replays lease settlement and rejects changed payloads without extra accounting", async () => {
     const userId = "00000000-0000-0000-0000-000000000929";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("10"), {
       type: "purchase",
       idempotencyKey: "settlement-replay-funding",
@@ -1693,7 +1693,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("expires a lease, releases its reservation, and permits re-admission", async () => {
     const userId = "00000000-0000-0000-0000-000000000930";
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.addCredits(userId, new Decimal("4"), {
       type: "purchase",
       idempotencyKey: "lease-expiry-funding",
@@ -1779,7 +1779,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     overdraftConfig.plans!.pro!.credit_policy = "line";
     delete overdraftConfig.plans!.pro!.quotas;
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(overdraftConfig);
+    await service.catalog.publishAndActivate(overdraftConfig);
     await service.setUserPlan(userId, "pro");
 
     const lease = await service.reserve(userId, new Decimal("2"), {
@@ -1829,7 +1829,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       window: { type: "calendar", unit: "month", count: 1, timezone: "UTC" },
     };
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(allowanceConfig);
+    await service.catalog.publishAndActivate(allowanceConfig);
     await service.setUserPlan(userId, "pro");
     await service.addCredits(userId, new Decimal("3"), {
       type: "purchase",
@@ -1866,7 +1866,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   });
 
   it("replays team creation as one team, account, membership, and initial grant", async () => {
-    await new CreditsService(store).publishAndActivateCatalog(CONFIG);
+    await new CreditsService(store).catalog.publishAndActivate(CONFIG);
     const idempotencyKey = "team:create:replay";
 
     const first = await store.createTeam(TEAM_REPLAY_OWNER_ID, "Replay-safe team", {
@@ -1894,7 +1894,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   });
 
   it("rejects changed team-creation replays without persistent side effects", async () => {
-    await new CreditsService(store).publishAndActivateCatalog(CONFIG);
+    await new CreditsService(store).catalog.publishAndActivate(CONFIG);
     const idempotencyKey = "team:create:conflict";
     await store.createTeam(TEAM_REPLAY_OWNER_ID, "Conflict-safe team", {
       idempotencyKey,
@@ -1927,7 +1927,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   });
 
   it("creates one logical team under concurrent same-key requests", async () => {
-    await new CreditsService(store).publishAndActivateCatalog(CONFIG);
+    await new CreditsService(store).catalog.publishAndActivate(CONFIG);
     const idempotencyKey = "team:create:concurrent";
     const workerCount = 12;
     let waiting = 0;
@@ -1961,7 +1961,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("retries a changed team quote once and stops after a second change", async () => {
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(structuredClone(CONFIG));
+    await service.catalog.publishAndActivate(structuredClone(CONFIG));
     await service.setUserPlan(USER_ID, "pro");
     const team = await store.createTeam(USER_ID, "Quote team", {
       idempotencyKey: "team:quote:create",
@@ -1996,7 +1996,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
 
   it("applies team accounting policy through CreditsService", async () => {
     const service = new CreditsService(store);
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     await service.setUserPlan(USER_ID, "pro");
     await service.setUserPlan(REPLAY_USER_ID, "pro");
 
@@ -2264,7 +2264,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
   it("revokes restored credits on a later operation revocation", async () => {
     const service = new CreditsService(store);
     const userId = randomUUID();
-    await service.publishAndActivateCatalog(CONFIG);
+    await service.catalog.publishAndActivate(CONFIG);
     await service.addCredits(userId, new Decimal(8), {
       type: "purchase",
       idempotencyKey: "revocation-restoration-grant",
@@ -2299,8 +2299,8 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     emitter.on("credits.revoked", () => {
       events.push("revoked");
     });
-    const service = new CreditsService(store, null, emitter);
-    await service.publishAndActivateCatalog(CONFIG);
+    const service = new CreditsService(store, { emitter });
+    await service.catalog.publishAndActivate(CONFIG);
     const removeHook = service.addPostDeductionHook(async () => {
       throw new Error("post-commit observer unavailable");
     });
@@ -2350,7 +2350,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     // SAFETY: CONFIG is the validated fixture used by this suite; cloning makes it mutable.
     const config = structuredClone(CONFIG) as BursarConfigData;
     config.plans!.pro!.allowed_operations = "none";
-    await service.publishAndActivateCatalog(config);
+    await service.catalog.publishAndActivate(config);
     const user = "00000000-0000-0000-0000-000000000999";
     await service.setUserPlan(user, "pro");
     await service.addCredits(user, new Decimal(10), {

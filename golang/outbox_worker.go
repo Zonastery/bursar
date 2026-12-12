@@ -149,7 +149,7 @@ type outboxActiveRun struct {
 	err    error
 }
 
-// OutboxWorker is a bounded, leased dispatcher. It is also a RuntimeComponent:
+// OutboxWorker is a bounded, leased dispatcher.
 // Start begins polling, Flush runs one bounded pass, and Close waits for active
 // delivery work after cancelling the worker-owned context.
 type OutboxWorker struct {
@@ -167,9 +167,6 @@ type OutboxWorker struct {
 	lastRun    *OutboxWorkerRunSnapshot
 	lastError  *OutboxWorkerErrorSnapshot
 }
-
-var _ RuntimeComponent = (*OutboxWorker)(nil)
-var _ RuntimeHealthChecker = (*OutboxWorker)(nil)
 
 func NewOutboxWorker(store OutboxStore, handlers []OutboxHandler, options OutboxWorkerOptions) (*OutboxWorker, error) {
 	if store == nil {
@@ -366,9 +363,7 @@ func (w *OutboxWorker) Stop(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// Close is the final RuntimeComponent lifecycle method. OutboxWorker does
-// not own the durable store, so final close is equivalent to Stop while
-// retaining the explicit API used by RuntimeComponent owners.
+// Close stops delivery and leaves the caller-owned store open.
 func (w *OutboxWorker) Close(ctx context.Context) error {
 	return w.Stop(ctx)
 }

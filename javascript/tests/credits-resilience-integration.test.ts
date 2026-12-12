@@ -83,7 +83,7 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
 
   it("replays settlements after terminal lease metadata is compacted", async () => {
     const credits = new CreditsService(store);
-    await credits.publishAndActivateCatalog(CONFIG);
+    await credits.catalog.publishAndActivate(CONFIG);
     await credits.addCredits(EXPIRING_USER_ID, "5", { idempotencyKey: "compact-funding" });
     const lease = await credits.reserve(EXPIRING_USER_ID, "2", {
       idempotencyKey: "compact-reserve",
@@ -156,8 +156,8 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     emitter.on("credits.expired", () => {
       events.push("expired");
     });
-    const credits = new CreditsService(store, null, emitter, { lazyExpiry: true });
-    await credits.publishAndActivateCatalog(CONFIG);
+    const credits = new CreditsService(store, { emitter, options: { lazyExpiry: true } });
+    await credits.catalog.publishAndActivate(CONFIG);
 
     const grant = await credits.addCredits(EXPIRING_USER_ID, new Decimal(7), {
       type: "purchase",
@@ -251,14 +251,17 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
         threshold: String(event.data?.threshold),
       });
     });
-    const credits = new CreditsService(store, null, emitter, {
-      logger,
-      lowBalance: { thresholds: ["5", "2"], onTrigger: handler },
-      postDeduction: async () => {
-        throw new Error("analytics sink unavailable");
+    const credits = new CreditsService(store, {
+      emitter,
+      options: {
+        logger,
+        lowBalance: { thresholds: ["5", "2"], onTrigger: handler },
+        postDeduction: async () => {
+          throw new Error("analytics sink unavailable");
+        },
       },
     });
-    await credits.publishAndActivateCatalog(CONFIG);
+    await credits.catalog.publishAndActivate(CONFIG);
     await credits.addCredits(MONITORED_USER_ID, new Decimal(12), {
       type: "purchase",
       idempotencyKey: "low-balance-seed",
@@ -311,15 +314,16 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     const bursar = new Bursar({ creditStore: store });
     expect(bursar.catalog.isLoaded).toBe(false);
     const draftId = await bursar.catalog.publishDraft(CONFIG, "facade draft");
-    const draft = (await store.getCatalogHistory()).find((revision) => revision.id === draftId);
+    const draft = (await bursar.catalog.getHistory()).find((revision) => revision.id === draftId);
     expect(draft?.active).toBe(false);
     expect(draft).toBeDefined();
 
     await bursar.catalog.activate(draft!.version);
-    expect(bursar.catalog.isLoaded).toBe(true);
+    expect(bursar.catalog.isLoaded).toBe(false);
     await bursar.catalog.refresh();
+    expect(bursar.catalog.isLoaded).toBe(true);
     bursar.catalog.invalidate();
-    await bursar.loadCatalog();
+    await bursar.catalog.load();
 
     await bursar.credits.setUserPlan(FACADE_USER_ID, "pro");
     await expect(bursar.catalog.setRevisionPin(FACADE_USER_ID, true)).resolves.toBe(true);

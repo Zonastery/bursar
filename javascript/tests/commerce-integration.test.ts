@@ -489,20 +489,27 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
         "replay-after-apply",
       ];
       const open =
-        "SELECT * FROM bursar.open_subscription_change($1, $2, $3, $4, $5, 'provider_default', NULL, NULL)";
+        "SELECT (change_record).*, error_code, created FROM bursar.open_subscription_change($1, $2, $3, $4, $5, 'provider_default', NULL, NULL)";
       const first = (await client.query(open, args)).rows[0];
-      expect(first.error_code).toBeNull();
+      expect(first).toMatchObject({
+        subscription_id: args[0],
+        to_offer_id: args[1],
+        state: "awaiting_payment",
+        error_code: null,
+        created: true,
+      });
       expect(
         (
           await client.query("SELECT bursar.advance_subscription_change($1, 'applied') AS ok", [
-            first.change_id,
+            first.id,
           ])
         ).rows[0].ok,
       ).toBe(true);
       expect((await client.query(open, args)).rows[0]).toMatchObject({
-        change_id: first.change_id,
+        id: first.id,
         state: "applied",
         error_code: null,
+        created: false,
       });
     } finally {
       await client.query("ROLLBACK");
@@ -2145,16 +2152,35 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     expect(actionRequired?.suspendedReason).toBe("auto_recharge_paused");
     expect((await billingStore.getAutoRechargeProfile(USER_ID2))?.state).toBe("paused");
 
-    await billingStore.updateAutoRechargeAttemptByProviderPayment({
+    const actionPayment = {
       provider: "stripe",
       providerPaymentId: "auto_pay_action",
       state: "succeeded",
-    });
+    } as const;
+    for (const hint of [{ expectedUserId: USER_ID }, { expectedAttemptId: "unrelated" }]) {
+      await expect(
+        billingStore.updateAutoRechargeAttemptByProviderPayment({ ...actionPayment, ...hint }),
+      ).resolves.toBe(false);
+    }
+    expect((await billingStore.getAutoRechargeProfile(USER_ID2))?.state).toBe("paused");
+    await expect(
+      billingStore.updateAutoRechargeAttemptByProviderPayment({
+        ...actionPayment,
+        expectedUserId: USER_ID2,
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      billingStore.updateAutoRechargeAttemptByProviderPayment({
+        ...actionPayment,
+        state: "failed",
+        failureCode: "late_failure",
+      }),
+    ).resolves.toBe(true);
     const completedAction = await pool.query(
-      "SELECT state FROM bursar.billing_auto_recharge_attempts WHERE subject_id = $1",
+      "SELECT state, failure_code FROM bursar.billing_auto_recharge_attempts WHERE subject_id = $1",
       [USER_ID2],
     );
-    expect(completedAction.rows[0]?.state).toBe("succeeded");
+    expect(completedAction.rows).toEqual([{ state: "succeeded", failure_code: null }]);
     expect((await billingStore.getAutoRechargeProfile(USER_ID2))?.state).toBe("active");
 
     await bursar.ingestBillingEvent({
@@ -2192,6 +2218,25 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
       failure_code: "payment_failed",
     });
 
+    const failedPayment = { provider: "stripe", providerPaymentId: "auto_pay_failed" };
+    await expect(
+      billingStore.updateAutoRechargeAttemptByProviderPayment({
+        ...failedPayment,
+        state: "failed",
+        failureMessage: "issuer declined",
+      }),
+    ).resolves.toBe(true);
+    const replayedFailure = await pool.query(
+      `SELECT attempt.failure_message, profile.consecutive_failures
+       FROM bursar.billing_auto_recharge_attempts AS attempt
+       JOIN bursar.billing_auto_recharge_profiles AS profile USING (tenant_id, subject_id, provider_environment)
+       WHERE attempt.subject_id = $1`,
+      [USER_ID3],
+    );
+    expect(replayedFailure.rows).toEqual([
+      { failure_message: "issuer declined", consecutive_failures: 1 },
+    ]);
+
     provider.charges.splice(0, provider.charges.length, {
       providerPaymentId: "auto_pay_retry",
       status: "processing",
@@ -2221,6 +2266,18 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     expect(retryAttempts.rows).toEqual(
       expect.arrayContaining([{ state: "failed" }, { state: "processing" }]),
     );
+
+    await expect(
+      billingStore.updateAutoRechargeAttemptByProviderPayment({
+        ...failedPayment,
+        state: "succeeded",
+      }),
+    ).resolves.toBe(true);
+    const corrected = await pool.query(
+      "SELECT state FROM bursar.billing_auto_recharge_attempts WHERE provider_attempt_id = $1",
+      [failedPayment.providerPaymentId],
+    );
+    expect(corrected.rows).toEqual([{ state: "succeeded" }]);
 
     await bursar.commerce!.autoRecharge.disable({ accountId: USER_ID });
     expect((await billingStore.getAutoRechargeProfile(USER_ID))?.enabled).toBe(false);

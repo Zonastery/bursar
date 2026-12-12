@@ -3,12 +3,12 @@ import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
 import { StoreError } from "../../../errors.js";
 import type { QueryFn } from "../../../shared/postgres-types.js";
-import type { JsonObject, PostgresRow } from "../../../shared/json.js";
+import type { PostgresRow } from "../../../shared/json.js";
 import type {
-  BillingAutoRechargeAttempt,
-  BillingAutoRechargeAttemptState,
-  BillingAutoRechargeProfile,
-} from "../../types/index.js";
+  AutoRechargeAttemptUpdate,
+  AutoRechargeProviderPaymentUpdate,
+} from "../../contracts.js";
+import type { BillingAutoRechargeAttempt, BillingAutoRechargeProfile } from "../../types/index.js";
 import { optionalBoundedDiagnosticMessage } from "../../../shared/diagnostics.js";
 import {
   optionalRecordRow,
@@ -116,78 +116,16 @@ const AttemptRowSchema = z
     }
   });
 
-type AttemptTransitionPath = readonly BillingAutoRechargeAttemptState[];
+const AdvanceOutcomeSchema = z.enum(["advanced", "not_found", "rejected"]);
 
-function attemptTransitions(
-  entries: ReadonlyArray<readonly [BillingAutoRechargeAttemptState, AttemptTransitionPath]>,
-): ReadonlyMap<BillingAutoRechargeAttemptState, AttemptTransitionPath> {
-  return new Map(entries);
+function attemptOutcome(rows: PostgresRow[]) {
+  return requireResultField(
+    rows,
+    "outcome",
+    AdvanceOutcomeSchema,
+    "BillingAutoRechargeRepository.advanceAttempt",
+  );
 }
-
-const ATTEMPT_TRANSITION_PATHS = new Map<
-  BillingAutoRechargeAttemptState,
-  ReadonlyMap<BillingAutoRechargeAttemptState, AttemptTransitionPath>
->([
-  [
-    "claimed",
-    attemptTransitions([
-      ["submitted", ["submitted"]],
-      ["processing", ["submitted", "processing"]],
-      ["succeeded", ["submitted", "processing", "succeeded"]],
-      ["failed", ["submitted", "processing", "failed"]],
-      ["unknown", ["submitted", "processing", "unknown"]],
-      ["action_required", ["submitted", "action_required"]],
-    ]),
-  ],
-  [
-    "submitted",
-    attemptTransitions([
-      ["submitted", ["submitted"]],
-      ["processing", ["processing"]],
-      ["succeeded", ["processing", "succeeded"]],
-      ["failed", ["processing", "failed"]],
-      ["unknown", ["processing", "unknown"]],
-      ["action_required", ["action_required"]],
-    ]),
-  ],
-  [
-    "processing",
-    attemptTransitions([
-      ["processing", ["processing"]],
-      ["succeeded", ["succeeded"]],
-      ["failed", ["failed"]],
-      ["unknown", ["unknown"]],
-      ["action_required", ["action_required"]],
-    ]),
-  ],
-  [
-    "unknown",
-    attemptTransitions([
-      ["unknown", ["unknown"]],
-      ["processing", ["processing"]],
-      ["succeeded", ["succeeded"]],
-      ["failed", ["failed"]],
-      ["action_required", ["action_required"]],
-    ]),
-  ],
-  [
-    "action_required",
-    attemptTransitions([
-      ["action_required", ["action_required"]],
-      ["processing", ["processing"]],
-      ["succeeded", ["succeeded"]],
-      ["failed", ["failed"]],
-    ]),
-  ],
-  ["succeeded", attemptTransitions([["succeeded", ["succeeded"]]])],
-  [
-    "failed",
-    attemptTransitions([
-      ["failed", ["failed"]],
-      ["succeeded", ["succeeded"]],
-    ]),
-  ],
-]);
 
 function projectProfile(row: PostgresRow) {
   return {
@@ -371,122 +309,63 @@ export class BillingAutoRechargeRepository {
     return row === null ? null : attemptFromRow(row);
   }
 
-  private async advanceAttempt(input: {
-    id: string;
-    state: BillingAutoRechargeAttemptState;
-    providerAttemptId?: string | null;
-    failureCode?: string | null;
-    failureMessage?: string | null;
-    metadata?: JsonObject;
-  }): Promise<void> {
-    const failureMessage = optionalBoundedDiagnosticMessage(input.failureMessage);
-    const currentRows = await this.query(
-      "SELECT * FROM bursar.get_auto_recharge_attempt($1::uuid)",
-      [input.id],
+  async updateAttempt(input: AutoRechargeAttemptUpdate): Promise<void> {
+    const rows = await this.query(
+      `SELECT bursar.advance_auto_recharge_attempt(
+         $1::uuid, $2::bursar.recharge_attempt_status, $3, $4, $5, $6::jsonb
+       ) AS outcome`,
+      [
+        input.id,
+        safeParse(AttemptStateSchema, input.state, "BillingAutoRechargeRepository.updateAttempt"),
+        input.providerAttemptId ?? null,
+        input.failureCode ?? null,
+        optionalBoundedDiagnosticMessage(input.failureMessage),
+        JSON.stringify(input.metadata ?? {}),
+      ],
     );
-    const currentRow = optionalRecordRow(
-      currentRows,
-      "BillingAutoRechargeRepository.advanceAttempt.current",
-    );
-    if (currentRow === null) {
+    const outcome = attemptOutcome(rows);
+    if (outcome === "not_found") {
       throw new StoreError(`auto-recharge attempt not found: ${input.id}`, {
         details: { attemptId: input.id },
       });
     }
-    const current = safeParse(
-      AttemptStateSchema,
-      currentRow.state,
-      "BillingAutoRechargeRepository.advanceAttempt.current.state",
-    );
-    const path = ATTEMPT_TRANSITION_PATHS.get(current)?.get(input.state);
-    if (!path) {
+    if (outcome === "rejected") {
       throw new StoreError(`auto-recharge attempt transition rejected: ${input.id}`, {
-        details: {
-          attemptId: input.id,
-          currentState: current,
-          requestedState: input.state,
-        },
+        details: { attemptId: input.id, requestedState: input.state },
       });
     }
-    for (const state of path) {
-      const rows = await this.query(
-        `SELECT bursar.advance_auto_recharge_attempt(
-         $1::uuid,
-         $2::bursar.recharge_attempt_status,
-         $3,
-         $4,
-         $5,
-         $6::jsonb
-       ) AS advanced`,
-        [
-          input.id,
-          state,
-          input.providerAttemptId ?? null,
-          input.failureCode ?? null,
-          failureMessage,
-          JSON.stringify(input.metadata ?? {}),
-        ],
-      );
-      if (
-        !requireResultField(
-          rows,
-          "advanced",
-          pgBoolean,
-          "BillingAutoRechargeRepository.advanceAttempt",
-        )
-      ) {
-        throw new StoreError(`auto-recharge attempt transition rejected: ${input.id}`, {
-          details: { attemptId: input.id, requestedState: state },
-        });
-      }
-    }
   }
 
-  async updateAttempt(input: {
-    id: string;
-    state: BillingAutoRechargeAttemptState;
-    providerAttemptId?: string | null;
-    failureCode?: string | null;
-    failureMessage?: string | null;
-    metadata?: JsonObject;
-  }): Promise<void> {
-    return this.advanceAttempt(input);
-  }
-
-  async updateAttemptByProviderPayment(input: {
-    provider: string;
-    providerPaymentId: string;
-    expectedAttemptId?: string;
-    expectedUserId?: string;
-    state: BillingAutoRechargeAttemptState;
-    failureCode?: string | null;
-    failureMessage?: string | null;
-  }): Promise<boolean> {
+  async updateAttemptByProviderPayment(input: AutoRechargeProviderPaymentUpdate): Promise<boolean> {
+    // PostgreSQL checks the payment binding and expected identities under the
+    // same row lock as the transition, including late provider notifications.
     const rows = await this.query(
-      `SELECT * FROM bursar.get_auto_recharge_attempt_by_provider($1, $2)`,
-      [input.provider, input.providerPaymentId],
+      `SELECT bursar.advance_auto_recharge_attempt(
+         $1::uuid, $2::bursar.recharge_attempt_status, $3, $4, $5, $6::jsonb, $7, $8, $9
+       ) AS outcome`,
+      [
+        null,
+        safeParse(
+          AttemptStateSchema,
+          input.state,
+          "BillingAutoRechargeRepository.updateAttemptByProviderPayment",
+        ),
+        input.providerPaymentId,
+        input.failureCode ?? null,
+        optionalBoundedDiagnosticMessage(input.failureMessage),
+        "{}",
+        input.provider,
+        input.expectedAttemptId ?? null,
+        input.expectedUserId ?? null,
+      ],
     );
-    const row = optionalRecordRow(
-      rows,
-      "BillingAutoRechargeRepository.updateAttemptByProviderPayment",
-    );
-    if (row === null) return false;
-    const attempt = attemptFromRow(row);
-    if (
-      (input.expectedAttemptId && attempt.id !== input.expectedAttemptId) ||
-      (input.expectedUserId && attempt.userId !== input.expectedUserId)
-    )
-      return false;
-    // A delayed failure cannot undo a settled payment or rearm its profile.
-    if (attempt.state === "succeeded" && input.state === "failed") return true;
-    await this.advanceAttempt({
-      id: attempt.id,
-      state: input.state,
-      providerAttemptId: input.providerPaymentId,
-      failureCode: input.failureCode,
-      failureMessage: input.failureMessage,
-    });
-    return true;
+    const outcome = attemptOutcome(rows);
+    if (outcome === "rejected") {
+      throw new StoreError("auto-recharge attempt transition rejected", {
+        details: { requestedState: input.state },
+      });
+    }
+    return outcome === "advanced";
   }
 
   async operationalWindow(userId: string): Promise<{

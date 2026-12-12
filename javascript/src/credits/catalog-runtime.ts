@@ -1,13 +1,11 @@
 import { Decimal } from "decimal.js";
 import { LRUCache } from "lru-cache";
-import { z } from "zod";
 import {
   canonicalBursarConfigDict,
   type BursarConfigData,
   type CatalogRollout,
 } from "../config.js";
-import type { PricingEngine } from "../engine.js";
-import { PricingEngine as PricingEngineClass } from "../engine.js";
+import { PricingEngine } from "../engine.js";
 import { LeaseNotFoundError, CatalogNotLoadedError, StaleQuoteError } from "../errors.js";
 import type { NormalizedLogger } from "../shared/logger.js";
 import type { CreditStore } from "./store.js";
@@ -27,18 +25,26 @@ function toNonNegativeAmount(value: ExactAmount): Decimal {
 export class CatalogRuntime {
   private engine: PricingEngine | null;
   private generation = 0;
-  private invalidated = false;
   private readonly cache: LRUCache<string, PricingEngine>;
   private readonly versionEngines = new LRUCache<number, PricingEngine>({
     max: 100,
+    fetchMethod: async (version) => {
+      const revision = await this.store.getCatalogRevision(version);
+      if (!revision?.config) {
+        throw new CatalogNotLoadedError(
+          `Catalog revision ${version} is unavailable for the pinned plan`,
+        );
+      }
+      return PricingEngine.fromDict(revision.config, this.store.providerEnvironment);
+    },
   });
   private readonly engineVersions = new WeakMap<PricingEngine, number>();
 
   constructor(
-    private readonly store: CreditStore,
+    readonly store: CreditStore,
     engine: PricingEngine | null,
     private readonly logger: NormalizedLogger,
-    private readonly cacheTtlMs: number,
+    cacheTtlMs: number,
   ) {
     this.engine = engine;
     this.cache = new LRUCache<string, PricingEngine>({
@@ -56,8 +62,6 @@ export class CatalogRuntime {
         // Calling cache.set() from inside fetchMethod aborts the in-flight
         // refresh with a "replaced" error.
         this.engine = engine;
-        this.invalidated = false;
-        this.versionEngines.clear();
         return engine;
       },
     });
@@ -88,19 +92,19 @@ export class CatalogRuntime {
       this.logger.warn("[CatalogService] no active catalog revision in store");
       throw new CatalogNotLoadedError("No active catalog revision is available");
     }
-    const engine = PricingEngineClass.fromDict(active.config, this.store.providerEnvironment);
+    const engine = PricingEngine.fromDict(active.config, this.store.providerEnvironment);
     this.engineVersions.set(engine, active.version);
     return engine;
   }
 
   async refreshIfStale(): Promise<void> {
-    if (this.cacheTtlMs === 0 && !this.invalidated) return;
+    // TTL zero disables expiration. A cold or explicitly emptied cache must still load.
     await this.cache.fetch("catalog");
   }
 
   invalidate(): void {
     this.generation++;
-    this.invalidated = true;
+    this.engine = null;
     this.cache.delete("catalog");
   }
 
@@ -114,8 +118,7 @@ export class CatalogRuntime {
     });
     const canonical = canonicalBursarConfigDict(config, this.store.providerEnvironment);
     const revisionId = await this.store.publishAndActivateCatalog(canonical, label, rollout);
-    this.clearEngine();
-    await this.loadFromStore();
+    this.invalidate();
     return revisionId;
   }
 
@@ -128,8 +131,7 @@ export class CatalogRuntime {
 
   async activateRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
     const id = await this.store.activateCatalogRevision(version, rollout);
-    this.clearEngine();
-    await this.loadFromStore();
+    this.invalidate();
     return id;
   }
 
@@ -176,7 +178,10 @@ export class CatalogRuntime {
     return {
       amount: breakdown.total,
       catalogVersion,
-      model: z.string().safeParse(metricsOrAmount.dimensions?.model).data ?? null,
+      model:
+        typeof metricsOrAmount.dimensions?.model === "string"
+          ? metricsOrAmount.dimensions.model
+          : null,
     };
   }
 
@@ -198,18 +203,9 @@ export class CatalogRuntime {
     return this.engineVersions.get(engine) ?? null;
   }
 
-  private clearEngine(): void {
-    this.generation++;
-    this.engine = null;
-    this.versionEngines.clear();
-    this.cache.delete("catalog");
-  }
-
   private setEngine(engine: PricingEngine): void {
     this.generation++;
     this.engine = engine;
-    this.invalidated = false;
-    this.versionEngines.clear();
     this.cache.set("catalog", engine);
   }
 
@@ -223,26 +219,16 @@ export class CatalogRuntime {
     return this.engineForCatalogVersion(catalogVersion);
   }
 
-  private async engineForCatalogVersion(catalogVersion: number): Promise<PricingEngine> {
-    const cached = this.versionEngines.get(catalogVersion);
-    if (cached) return cached;
-
-    const config = await this.store.getCatalogRevision(catalogVersion);
-    if (!config?.config) {
-      throw new CatalogNotLoadedError(
-        `Catalog revision ${catalogVersion} is unavailable for the pinned plan`,
-      );
-    }
-
-    const engine = PricingEngineClass.fromDict(config.config, this.store.providerEnvironment);
-    this.versionEngines.set(catalogVersion, engine);
-    return engine;
+  private async engineForCatalogVersion(version: number): Promise<PricingEngine> {
+    // Revisions are immutable. Share the active engine and coalesce cold reads per version.
+    if (this.engine && this.pricingVersion(this.engine) === version) return this.engine;
+    return this.versionEngines.forceFetch(version);
   }
 
   private requireEngine(): PricingEngine {
     if (!this.engine) {
       throw new CatalogNotLoadedError(
-        "Catalog is not loaded; call catalog.load() or catalog.publishAndActivate() first",
+        "Catalog changed while loading. Retry pricing against the active revision.",
       );
     }
     return this.engine;

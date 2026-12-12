@@ -18,7 +18,7 @@ func newCommerceWaveConstructedService(t *testing.T, state *commerceWaveState, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	billing, err := NewBillingService(&checkoutBillingStoreStub{})
+	billing, err := NewBillingService(&checkoutBillingStoreStub{}, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestCommerceManagementMissingStateAndCapabilityBranches(t *testing.T) {
 
 	state.openChange = nil
 	provider.invoiceURL = ""
-	state.invoices = []BillingInvoice{{ID: "invoice-1", Provider: "stripe", AccountID: accountID, Status: "paid"}}
+	state.invoices = []BillingInvoice{{ProviderInvoiceID: "invoice-1", Provider: "stripe", AccountID: accountID, Status: "paid"}}
 	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "provider_invoice", Provider: "stripe", ProviderDocumentID: "invoice-1"}}); err == nil {
 		t.Fatal("empty provider invoice URL accepted")
 	}

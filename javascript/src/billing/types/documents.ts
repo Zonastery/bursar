@@ -73,7 +73,7 @@ export interface BillingPaymentRecord {
   metadata: JsonObject;
 }
 
-/** Result of posting a billing grant or refund to the credit ledger. */
+/** Result of posting a billing grant to the credit ledger. */
 export interface BillingCreditPostingResult {
   ledgerEntryId: string | null;
   balanceAfter: Decimal | null;

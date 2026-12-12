@@ -5,18 +5,14 @@
 -- Security: SECURITY DEFINER binds through the tenant account, locks it before
 --   admission, and delegates all ledger mutation to the canonical posting RPCs.
 
--- Orchestrate plan-aware operation charging and quota attribution.
-
--- Lock the tenant account before replay, plan, entitlement, quota, allowance,
--- lease-hold, and exact-credit calculations. The stored usage request remains the
--- idempotency authority; blocked quota events may record denied admission, while
--- usage and threshold quota events follow only successful non-replayed charges.
-
-CREATE FUNCTION bursar.charge_usage_for_operation(
+-- Both modes lock the same account and share one idempotency key space.
+-- Record-only requests stop before admission and ledger posting.
+CREATE FUNCTION bursar.post_usage(
     p_subject_id uuid,
     p_operation text,
     p_requested numeric,
     p_idempotency_key text,
+    p_billing_disposition text,
     p_feature text DEFAULT NULL,
     p_model text DEFAULT NULL,
     p_region text DEFAULT NULL,
@@ -28,73 +24,63 @@ CREATE FUNCTION bursar.charge_usage_for_operation(
 )
 RETURNS TABLE (
     charge_id uuid,
+    requested numeric,
     ledger_entry_id uuid,
     charged numeric,
     allowance_covered numeric,
     replayed boolean,
-    error_code text
+    error_code text,
+    balance_after numeric,
+    bucket_breakdown jsonb
 )
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
     v_account uuid;
+    v_receipt bursar.credit_usage_charges;
+    v_digest bytea;
+    v_backend text;
+    v_dimensions jsonb;
+    v_record_only boolean := p_billing_disposition = 'record_only';
     v_assignment record;
-    v_allowance_start timestamptz;
-    v_allowance_end timestamptz;
-    v_free numeric := 0;
-    v_allowance_used numeric := 0;
-    v_allowance_reserved numeric := 0;
-    v_result record;
-    v_existing record;
-    v_has_assignment boolean := false;
-    v_quota_error text;
-    v_event_at timestamptz := now();
-    v_replay_metadata jsonb;
+    v_plan bursar.catalog_plans;
+    v_free numeric;
+    v_allowance_requested numeric;
+    v_event_at timestamptz;
+    v_allowance_window_id uuid;
     v_quote_revision uuid;
     v_negative_requested boolean := p_requested < 0;
 BEGIN
+    requested := 0;
+    charged := 0;
+    allowance_covered := 0;
+    replayed := false;
     p_requested := round(p_requested, 6);
 
+    p_metadata := COALESCE(p_metadata, '{}'::jsonb);
+    p_measures := COALESCE(p_measures, '{}'::jsonb);
+    p_dimensions := COALESCE(p_dimensions, '{}'::jsonb);
+    v_dimensions := p_dimensions;
+    IF v_record_only THEN
+        v_backend := bursar.check_usage_backend();
+        v_dimensions := p_dimensions || jsonb_strip_nulls(jsonb_build_object('model', p_model, 'region', p_region));
+    END IF;
+
     IF p_subject_id IS NULL
+       OR p_billing_disposition IS NULL OR p_billing_disposition NOT IN ('billable', 'record_only')
        OR p_requested IS NULL
        OR NOT bursar.is_credit_numeric(p_requested)
        OR v_negative_requested
-       OR NOT bursar.is_nonempty_text(p_operation)
-       OR NOT bursar.is_bounded_text(p_operation, 255)
-       OR NOT bursar.is_nonempty_text(p_idempotency_key)
-       OR NOT bursar.is_bounded_text(p_idempotency_key, 255)
-       OR (
-           p_feature IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_feature, 255)
-       )
-       OR (
-           p_model IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_model, 255)
-       )
-       OR (
-           p_region IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_region, 255)
-       )
-       OR NOT bursar.is_bounded_json_object(
-           COALESCE(p_metadata, '{}'::jsonb),
-           1048576
-       )
-       OR NOT bursar.valid_measure_object(
-           COALESCE(p_measures, '{}'::jsonb),
-           16384
-       )
-       OR NOT bursar.valid_dimension_object(
-           COALESCE(p_dimensions, '{}'::jsonb),
-           65536
-       )
+       OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+       OR (p_feature IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_feature, 255))
+       OR (p_model IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_model, 255))
+       OR (p_region IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_region, 255))
+       OR NOT bursar.is_bounded_json_object(p_metadata, 1048576)
+       OR NOT bursar.valid_measure_object(p_measures, 16384)
+       OR NOT bursar.valid_dimension_object(v_dimensions, 65536)
     THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            NULL::uuid,
-            0::numeric,
-            0::numeric,
-            false,
-            'invalid_request';
+        error_code := 'invalid_request';
+        RETURN NEXT;
         RETURN;
     END IF;
 
@@ -106,406 +92,157 @@ BEGIN
         ));
     END IF;
 
+    -- account_for_subject locks the account before replay or admission.
     v_account := bursar.account_for_subject(p_subject_id);
 
-    -- One account lock serializes allowance consumption, rolling-window
-    -- calculations, lease holds, and the resulting credit debit.
-    PERFORM 1
-    FROM bursar.credit_accounts
-    WHERE id = v_account
+    -- A retry must depend only on the original receipt and caller input.
+    -- Plan rollouts may have moved the allowance window to another revision.
+    SELECT * INTO v_receipt
+    FROM bursar.credit_usage_charges AS c
+    WHERE c.account_id = v_account AND c.idempotency_key = p_idempotency_key
     FOR UPDATE;
 
-    SELECT
-        c.allowance_requested,
-        c.allowance_covered,
-        c.event_at,
-        c.plan_id,
-        c.catalog_revision_id,
-        allowance.allowance_key,
-        allowance.window_start,
-        allowance.window_end
-    INTO v_existing
-    FROM bursar.credit_usage_charges AS c
-    LEFT JOIN LATERAL (
-        SELECT
-            allowance_window.allowance_key,
-            allowance_window.window_start,
-            allowance_window.window_end
-        FROM bursar.allowance_windows AS allowance_window
-        WHERE allowance_window.account_id = c.account_id
-          AND allowance_window.plan_id = c.plan_id
-          AND allowance_window.catalog_revision_id = c.catalog_revision_id
-          AND allowance_window.allowance_key = '__included_credits__'
-          AND c.event_at >= allowance_window.window_start
-          AND c.event_at < allowance_window.window_end
-        ORDER BY allowance_window.window_start DESC, allowance_window.id
-        LIMIT 1
-    ) AS allowance ON true
-    WHERE c.account_id = v_account
-      AND c.idempotency_key = p_idempotency_key;
-
-    IF FOUND THEN
-        v_replay_metadata := COALESCE(p_metadata, '{}'::jsonb);
-        IF v_existing.allowance_key IS NOT NULL THEN
-            v_replay_metadata := v_replay_metadata || jsonb_build_object(
-                '_bursar_allowance_window',
-                jsonb_build_object(
-                    'allowance_key', v_existing.allowance_key,
-                    'window_start', v_existing.window_start,
-                    'window_end', v_existing.window_end,
-                    'allowance_requested', bursar.digest_numeric_text(
-                        v_existing.allowance_requested
-                    )
-                )
-            );
-        END IF;
-
-        SELECT *
-        INTO v_result
-        FROM bursar.charge_usage(
-            p_subject_id,
-            p_operation,
-            p_requested,
-            p_idempotency_key,
-            p_feature,
-            p_model,
-            p_region,
-            v_existing.allowance_covered,
-            v_replay_metadata,
-            v_existing.allowance_requested,
-            p_catalog_revision_id => CASE WHEN v_existing.plan_id IS NULL
-                THEN v_existing.catalog_revision_id ELSE NULL END,
-            p_event_at => v_existing.event_at,
-            p_measures => COALESCE(p_measures, '{}'::jsonb),
-            p_dimensions => COALESCE(p_dimensions, '{}'::jsonb)
-        );
-
-        RETURN QUERY
-        SELECT
-            v_result.charge_id,
-            v_result.ledger_entry_id,
-            v_result.charged,
-            v_result.allowance_covered,
-            v_result.replayed,
-            v_result.error_code;
+    IF FOUND AND v_receipt.billing_disposition <> p_billing_disposition THEN
+        error_code := 'idempotency_conflict';
+        RETURN NEXT;
         RETURN;
     END IF;
 
-    v_event_at := clock_timestamp();
-    SELECT
-        a.plan_id,
-        a.catalog_revision_id,
-        a.starts_at,
-        p.credit_allowance_amount,
-        p.credit_allowance_priority,
-        p.credit_allowance_reset_unit,
-        p.credit_allowance_reset_count,
-        p.credit_allowance_reset_anchor,
-        p.credit_allowance_reset_timezone,
-        p.allowed_operations,
-        p.definition->'allowed_operations' AS operation_access,
-        p.definition->'credit_allowance' AS credit_allowance_policy
-    INTO v_assignment
-    FROM bursar.account_plan_assignments AS a
-    JOIN bursar.catalog_plans AS p
-      ON p.id = a.plan_id
-     AND p.catalog_revision_id = a.catalog_revision_id
-    WHERE a.account_id = v_account
-      AND a.starts_at <= v_event_at
-      AND (a.ends_at IS NULL OR a.ends_at > v_event_at)
-    FOR SHARE OF a;
-
-    v_has_assignment := FOUND;
-
-    IF p_expected_revision_no IS NOT NULL AND (
-        (CASE WHEN v_has_assignment THEN v_assignment.plan_id ELSE NULL END)
-            IS DISTINCT FROM p_expected_plan_id
-        OR NOT EXISTS (
-            SELECT 1 FROM bursar.catalog_revisions AS revision
-            WHERE revision.revision_no = p_expected_revision_no
-              AND revision.id = CASE WHEN v_has_assignment
-                  THEN v_assignment.catalog_revision_id
-                  ELSE (SELECT active.id FROM bursar.catalog_revisions AS active
-                        WHERE active.status = 'active') END
-        )
-    ) THEN
-        RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
-    END IF;
-
-    IF p_expected_revision_no IS NOT NULL AND NOT v_has_assignment THEN
-        SELECT revision.id INTO v_quote_revision
-        FROM bursar.catalog_revisions AS revision
-        WHERE revision.revision_no = p_expected_revision_no
-          AND revision.status = 'active';
-    END IF;
-
-    IF v_has_assignment
-       AND COALESCE(v_assignment.operation_access <> '"all"'::jsonb, true)
-       AND NOT p_operation = ANY(v_assignment.allowed_operations)
-    THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            NULL::uuid,
-            0::numeric,
-            0::numeric,
-            false,
-            'operation_not_allowed';
-        RETURN;
-    END IF;
-
-    IF p_feature IS NOT NULL
-       AND NOT bursar.subject_has_entitlement(
-           p_subject_id,
-           p_feature,
-           now()
-       )
-    THEN
-        RETURN QUERY
-        SELECT
-            NULL::uuid,
-            NULL::uuid,
-            0::numeric,
-            0::numeric,
-            false,
-            'feature_not_entitled';
-        RETURN;
-    END IF;
-
-    IF v_has_assignment THEN
-        v_quota_error := bursar.check_operation_quotas(
-            v_account,
-            v_assignment.plan_id,
-            v_assignment.catalog_revision_id,
-            p_operation,
-            COALESCE(p_measures, '{}'::jsonb),
-            p_idempotency_key
-        );
-        IF v_quota_error IS NOT NULL THEN
-            RETURN QUERY
-            SELECT
-                NULL::uuid,
-                NULL::uuid,
-                0::numeric,
-                0::numeric,
-                false,
-                v_quota_error;
+    IF v_record_only THEN
+        v_digest := pg_catalog.sha256(convert_to(jsonb_build_object(
+            'billing_disposition', 'record_only',
+            'operation', p_operation,
+            'requested', bursar.digest_numeric_text(p_requested),
+            'feature', p_feature,
+            'model', p_model,
+            'region', p_region,
+            'measures', p_measures,
+            'dimensions', p_dimensions,
+            'metadata', p_metadata
+        )::text, 'UTF8'));
+        IF v_receipt.id IS NOT NULL THEN
+            IF v_receipt.request_digest <> v_digest THEN
+                error_code := 'idempotency_conflict';
+            ELSE
+                charge_id := v_receipt.id;
+                requested := v_receipt.requested;
+                replayed := true;
+            END IF;
+            RETURN NEXT;
             RETURN;
         END IF;
     END IF;
 
-    IF v_has_assignment
-       AND v_assignment.credit_allowance_amount IS NOT NULL
-    THEN
-        SELECT window_start, window_end
-        INTO v_allowance_start, v_allowance_end
-        FROM bursar.policy_period_window(
-            v_assignment.starts_at,
-            v_assignment.credit_allowance_reset_unit,
-            v_assignment.credit_allowance_reset_count,
-            v_assignment.credit_allowance_reset_anchor,
-            v_assignment.credit_allowance_reset_timezone
-        );
+    IF v_receipt.id IS NULL THEN
+        v_event_at := clock_timestamp();
+        SELECT a.starts_at, plan AS policy INTO v_assignment
+        FROM bursar.account_plan_assignments AS a
+        JOIN bursar.catalog_plans AS plan
+          ON plan.id = a.plan_id AND plan.catalog_revision_id = a.catalog_revision_id
+        WHERE a.account_id = v_account
+          AND a.starts_at <= v_event_at AND (a.ends_at IS NULL OR a.ends_at > v_event_at)
+        FOR SHARE OF a;
+        v_plan := v_assignment.policy;
 
-        IF v_assignment.credit_allowance_reset_anchor = 'rolling' THEN
-            SELECT COALESCE(sum(charge.allowance_covered), 0)
-            INTO v_allowance_used
-            FROM bursar.credit_usage_charges AS charge
-            WHERE charge.account_id = v_account
-              AND charge.plan_id = v_assignment.plan_id
-              AND charge.catalog_revision_id =
-                  v_assignment.catalog_revision_id
-              AND charge.event_at > v_allowance_start
-              AND charge.event_at <= v_allowance_end;
-
-            SELECT COALESCE(sum(lease.reserved_allowance), 0)
-            INTO v_allowance_reserved
-            FROM bursar.credit_leases AS lease
-            WHERE lease.account_id = v_account
-              AND lease.plan_id = v_assignment.plan_id
-              AND lease.catalog_revision_id =
-                  v_assignment.catalog_revision_id
-              AND lease.status = 'active'
-              AND lease.expires_at > now();
-
-            v_free := least(
-                p_requested,
-                greatest(
-                    v_assignment.credit_allowance_amount
-                        - v_allowance_used
-                        - v_allowance_reserved,
-                    0
-                )
-            );
-        ELSE
-            INSERT INTO bursar.allowance_windows(
-                account_id,
-                plan_id,
-                catalog_revision_id,
-                allowance_key,
-                window_start,
-                window_end,
-                period_unit,
-                period_count,
-                period_anchor,
-                period_timezone,
-                allowance,
-                policy_snapshot
-            )
-            VALUES(
-                v_account,
-                v_assignment.plan_id,
-                v_assignment.catalog_revision_id,
-                '__included_credits__',
-                v_allowance_start,
-                v_allowance_end,
-                v_assignment.credit_allowance_reset_unit,
-                v_assignment.credit_allowance_reset_count,
-                v_assignment.credit_allowance_reset_anchor,
-                v_assignment.credit_allowance_reset_timezone,
-                v_assignment.credit_allowance_amount,
-                v_assignment.credit_allowance_policy
-            )
-            ON CONFLICT (
-                account_id,
-                plan_id,
-                catalog_revision_id,
-                allowance_key,
-                window_start,
-                window_end
-            ) DO NOTHING;
-
-            SELECT least(
-                p_requested,
-                greatest(allowance - reserved - consumed, 0)
-            )
-            INTO v_free
-            FROM bursar.allowance_windows
-            WHERE account_id = v_account
-              AND plan_id = v_assignment.plan_id
-              AND catalog_revision_id =
-                  v_assignment.catalog_revision_id
-              AND allowance_key = '__included_credits__'
-              AND window_start = v_allowance_start
-              AND window_end = v_allowance_end
-            FOR UPDATE;
+        IF p_expected_revision_no IS NOT NULL THEN
+            SELECT revision.id INTO v_quote_revision
+            FROM bursar.catalog_revisions AS revision
+            WHERE revision.revision_no = p_expected_revision_no
+              AND (revision.id = v_plan.catalog_revision_id
+                   OR (v_plan.id IS NULL AND revision.status = 'active'));
+            IF NOT FOUND OR v_plan.id IS DISTINCT FROM p_expected_plan_id THEN
+                RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
+            END IF;
+            IF v_plan.id IS NOT NULL THEN
+                v_quote_revision := NULL;
+            END IF;
         END IF;
-    END IF;
 
-    IF v_has_assignment AND v_free > 0 THEN
-        v_free := least(
-            v_free,
-            greatest(
-                p_requested - bursar.available_credit_before_priority(
-                    v_account,
-                    v_assignment.credit_allowance_priority
-                ),
-                0
-            )
-        );
-    END IF;
-
-    IF v_free > 0 THEN
-        IF v_assignment.credit_allowance_reset_anchor = 'rolling' THEN
-            SELECT *
-            INTO v_result
-            FROM bursar.charge_usage(
-                p_subject_id,
-                p_operation,
-                p_requested,
-                p_idempotency_key,
-                p_feature,
-                p_model,
-                p_region,
-                v_free,
-                p_metadata,
-                v_free,
-                p_event_at => v_event_at,
-                p_measures => COALESCE(p_measures, '{}'::jsonb),
-                p_dimensions => COALESCE(p_dimensions, '{}'::jsonb)
+        -- A record-only receipt shares the quote and replay fences. It never
+        -- reserves allowance, admits quota usage, or posts a ledger debit.
+        IF v_record_only THEN
+            PERFORM set_config('bursar.mutation_context', 'internal', true);
+            INSERT INTO bursar.credit_usage_charges(
+                account_id, operation, event_at, requested, charged, allowance_requested, allowance_covered,
+                billing_disposition, catalog_revision_id, plan_id, rate_card_key, idempotency_key, request_digest
+            ) VALUES (
+                v_account, p_operation, v_event_at, p_requested, 0, 0, 0,
+                'record_only', COALESCE(v_plan.catalog_revision_id, v_quote_revision),
+                v_plan.id, v_plan.rate_card, p_idempotency_key, v_digest
+            ) RETURNING * INTO v_receipt;
+            PERFORM bursar.persist_usage_payload(
+                v_receipt, p_subject_id, v_backend, p_feature, p_model, p_region, p_measures, v_dimensions, p_metadata
             );
-        ELSE
-            SELECT *
-            INTO v_result
-            FROM bursar.charge_usage_with_window(
-                p_subject_id,
-                p_operation,
-                p_requested,
-                p_idempotency_key,
-                '__included_credits__',
-                v_allowance_start,
-                v_allowance_end,
-                v_free,
-                p_model,
-                p_region,
-                p_metadata,
-                p_feature,
-                COALESCE(p_measures, '{}'::jsonb),
-                COALESCE(p_dimensions, '{}'::jsonb)
-            );
+            charge_id := v_receipt.id;
+            requested := v_receipt.requested;
+            RETURN NEXT;
+            RETURN;
         END IF;
+
+        SELECT admission.window_id, admission.covered, admission.error_code
+        INTO STRICT v_allowance_window_id, v_free, error_code
+        FROM bursar.admit_operation(
+            v_account, v_plan, v_assignment.starts_at, p_operation, p_feature,
+            p_measures, p_idempotency_key, p_requested, v_event_at
+        ) AS admission;
+        IF error_code IS NOT NULL THEN
+            RETURN NEXT;
+            RETURN;
+        END IF;
+        v_allowance_requested := v_free;
     ELSE
-        SELECT *
-        INTO v_result
-        FROM bursar.charge_usage(
-            p_subject_id,
-            p_operation,
-            p_requested,
-            p_idempotency_key,
-            p_feature,
-            p_model,
-            p_region,
-            0,
-            p_metadata,
-            0,
-            p_catalog_revision_id => v_quote_revision,
-            p_event_at => v_event_at,
-            p_measures => COALESCE(p_measures, '{}'::jsonb),
-            p_dimensions => COALESCE(p_dimensions, '{}'::jsonb)
-        );
+        v_allowance_requested := v_receipt.allowance_requested;
+        v_free := v_receipt.allowance_covered;
+        v_event_at := v_receipt.event_at;
+        IF v_receipt.plan_id IS NULL THEN
+            v_quote_revision := v_receipt.catalog_revision_id;
+        END IF;
     END IF;
 
-    IF v_result.error_code IS NOT NULL THEN
-        RETURN QUERY
-        SELECT
-            v_result.charge_id,
-            v_result.ledger_entry_id,
-            v_result.charged,
-            v_result.allowance_covered,
-            v_result.replayed,
-            v_result.error_code;
-        RETURN;
-    END IF;
+    SELECT *
+    INTO STRICT charge_id, ledger_entry_id, charged, allowance_covered, replayed, error_code
+    FROM bursar.charge_usage(
+        p_subject_id, p_operation, p_requested, p_idempotency_key,
+        p_feature, p_model, p_region, v_free, p_metadata, v_allowance_requested,
+        p_catalog_revision_id => v_quote_revision,
+        p_event_at => v_event_at,
+        p_measures => p_measures,
+        p_dimensions => p_dimensions
+    );
 
-    IF v_has_assignment AND NOT v_result.replayed THEN
-        SELECT event_at
-        INTO v_event_at
-        FROM bursar.credit_usage_charges
-        WHERE id = v_result.charge_id;
+    IF v_plan.id IS NOT NULL AND error_code IS NULL AND NOT replayed THEN
+        -- The account and window locks are still held. Charge only this plan's
+        -- exact window, and only after the remaining debit has succeeded.
+        IF v_allowance_window_id IS NOT NULL AND v_free > 0 THEN
+            UPDATE bursar.allowance_windows
+            SET consumed = consumed + v_free
+            WHERE id = v_allowance_window_id;
+        END IF;
 
         PERFORM bursar.record_operation_quotas(
             v_account,
-            v_assignment.plan_id,
-            v_assignment.catalog_revision_id,
+            v_plan.id,
+            v_plan.catalog_revision_id,
+            v_plan.plan_key,
+            v_assignment.starts_at,
             p_operation,
-            COALESCE(p_measures, '{}'::jsonb),
-            v_result.charge_id,
+            p_measures,
+            charge_id,
             p_idempotency_key,
             v_event_at,
             jsonb_build_object(
-                'usage_charge_id', v_result.charge_id,
+                'usage_charge_id', charge_id,
                 'source', 'usage_charge'
             )
         );
     END IF;
 
-    RETURN QUERY
-    SELECT
-        v_result.charge_id,
-        v_result.ledger_entry_id,
-        v_result.charged,
-        v_result.allowance_covered,
-        v_result.replayed,
-        v_result.error_code;
+    IF error_code IS NULL THEN
+        requested := p_requested;
+        SELECT details.balance_after, details.bucket_breakdown
+        INTO STRICT balance_after, bucket_breakdown
+        FROM bursar.usage_receipt_details(v_account, charge_id) AS details;
+    END IF;
+    RETURN NEXT;
 END
 $$;

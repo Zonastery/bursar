@@ -178,7 +178,7 @@ func (s *commerceWaveState) HasBillingInvoice(_ context.Context, account, provid
 		return false, s.listInvoicesErr
 	}
 	for _, invoice := range s.invoices {
-		if invoice.AccountID == account && invoice.Provider == provider && invoice.ID == id {
+		if invoice.AccountID == account && invoice.Provider == provider && invoice.ProviderInvoiceID == id {
 			return true, nil
 		}
 	}
@@ -323,7 +323,7 @@ func TestInvoiceLinkPropagatesOwnershipAndProviderErrors(t *testing.T) {
 		t.Fatalf("ownership failure = %v", err)
 	}
 	state.listInvoicesErr = nil
-	state.invoices = []BillingInvoice{{ID: "invoice", Provider: "stripe", AccountID: account}}
+	state.invoices = []BillingInvoice{{ProviderInvoiceID: "invoice", Provider: "stripe", AccountID: account}}
 	provider.invoiceErr = errors.New("provider unavailable")
 	if _, err := service.GetInvoiceLink(ctx, input); err == nil || err.Error() != "provider unavailable" {
 		t.Fatalf("provider failure = %v", err)
@@ -616,7 +616,7 @@ func TestCommerceBulkCancellationScheduledCancellationPortalsAndInvoiceLinks(t *
 		t.Fatal("invalid portal purpose accepted")
 	}
 
-	state.invoices = []BillingInvoice{{ID: "invoice-1", Provider: "stripe", AccountID: accountID, Status: "paid"}}
+	state.invoices = []BillingInvoice{{ProviderInvoiceID: "invoice-1", Provider: "stripe", AccountID: accountID, Status: "paid"}}
 	if url, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "provider_invoice", Provider: "stripe", ProviderDocumentID: "invoice-1"}}); err != nil || url != provider.invoiceURL {
 		t.Fatalf("provider invoice link = %q, error = %v", url, err)
 	}
@@ -625,7 +625,7 @@ func TestCommerceBulkCancellationScheduledCancellationPortalsAndInvoiceLinks(t *
 	if _, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err == nil {
 		t.Fatal("metadata-only invoice accepted")
 	}
-	state.invoices = append(state.invoices, BillingInvoice{ID: "invoice-2", Provider: "stripe", AccountID: accountID, Status: "paid"})
+	state.invoices = append(state.invoices, BillingInvoice{ProviderInvoiceID: "invoice-2", Provider: "stripe", AccountID: accountID, Status: "paid"})
 	if url, err := service.GetInvoiceLink(ctx, GetInvoiceLinkInput{AccountID: accountID, Document: InvoiceDocumentLocator{Kind: "ledger_entry", LedgerEntryID: entry.EntryID}}); err != nil || url != provider.invoiceURL {
 		t.Fatalf("ledger invoice link = %q, error = %v", url, err)
 	}

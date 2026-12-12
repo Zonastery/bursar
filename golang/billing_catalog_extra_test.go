@@ -13,7 +13,7 @@ func TestBillingEventValidationRejectsMalformedFinancialPayloads(t *testing.T) {
 		name   string
 		mutate func(*BillingEvent)
 	}{
-		{"missing event id", func(e *BillingEvent) { e.ID = "" }},
+		{"missing event id", func(e *BillingEvent) { e.EventID = "" }},
 		{"missing provider", func(e *BillingEvent) { e.Provider = "" }},
 		{"unsupported type", func(e *BillingEvent) { e.Type = "unsupported.event" }},
 		{"missing occurred at", func(e *BillingEvent) { e.OccurredAt = time.Time{} }},
@@ -101,7 +101,7 @@ func TestBillingIngestClaimAndFailureOutcomes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &billingOutcomeStore{claim: tc.claim, claimErr: tc.claimErr}
-			service, err := NewBillingService(store)
+			service, err := NewBillingService(store, BillingServiceOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,59 +112,59 @@ func TestBillingIngestClaimAndFailureOutcomes(t *testing.T) {
 		})
 	}
 	store := &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed}}
-	service, _ := NewBillingService(store)
+	service, _ := NewBillingService(store, BillingServiceOptions{})
 	if _, err := service.Ingest(context.Background(), base); err == nil {
 		t.Fatal("claimed event without token accepted")
 	}
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}, complete: false}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	_ = service.On(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) error { return nil })
 	if _, err := service.Ingest(context.Background(), base); err == nil || !strings.Contains(err.Error(), "completion claim was lost") {
 		t.Fatalf("completion loss error = %v", err)
 	}
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}, fail: false, failSet: true}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	_ = service.On(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) error { return errors.New("handler") })
 	if _, err := service.Ingest(context.Background(), base); err == nil || !strings.Contains(err.Error(), "failure claim was lost") {
 		t.Fatalf("failure claim loss error = %v", err)
 	}
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}, failErr: errors.New("fail write")}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	_ = service.On(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) error { return errors.New("handler") })
 	if _, err := service.Ingest(context.Background(), base); err == nil || !strings.Contains(err.Error(), "fail billing event") {
 		t.Fatalf("fail persistence error = %v", err)
 	}
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}, completeErr: errors.New("complete write")}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	_ = service.On(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) error { return nil })
 	if _, err := service.Ingest(context.Background(), base); err == nil || !strings.Contains(err.Error(), "complete billing event") {
 		t.Fatalf("complete persistence error = %v", err)
 	}
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}, resolveErr: errors.New("resolve account")}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	if _, err := service.Ingest(context.Background(), base); err == nil || !strings.Contains(err.Error(), "resolve account") {
 		t.Fatalf("account resolver error = %v", err)
 	}
 	unhandled := &billingUnhandledStore{billingOutcomeStore: &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}}}
-	service, _ = NewBillingService(unhandled)
+	service, _ = NewBillingService(unhandled, BillingServiceOptions{})
 	if _, err := service.Ingest(context.Background(), lifecycleEvent(BillingEventSubscriptionCreated)); err == nil || !strings.Contains(err.Error(), "did not handle") {
 		t.Fatalf("unhandled lifecycle error = %v", err)
 	}
 	failed := errors.New("handler failed")
 	store = &billingOutcomeStore{claim: BillingEventClaim{State: BillingEventClaimed, ClaimToken: "token"}}
-	service, _ = NewBillingService(store)
+	service, _ = NewBillingService(store, BillingServiceOptions{})
 	_ = service.On(BillingEventPaymentSucceeded, func(context.Context, BillingEvent, string) error { return failed })
 	if _, err := service.Ingest(context.Background(), base); !errors.Is(err, failed) || store.failed != 1 {
 		t.Fatalf("handler failure = %v failed=%d", err, store.failed)
 	}
 }
 
-func TestBillingRegistrationAndCanonicalFallbacks(t *testing.T) {
+func TestBillingRegistrationAndCanonicalEnvelope(t *testing.T) {
 	store := &billingOutcomeStore{}
-	if _, err := NewBillingService(nil); err == nil {
+	if _, err := NewBillingService(nil, BillingServiceOptions{}); err == nil {
 		t.Fatal("nil billing store accepted")
 	}
-	service, err := NewBillingService(store)
+	service, err := NewBillingService(store, BillingServiceOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,27 +181,15 @@ func TestBillingRegistrationAndCanonicalFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.SetDefaultHandler(nil)
-	if _, err := NewBillingService(store, BillingServiceOptions{}, BillingServiceOptions{}); err == nil {
-		t.Fatal("multiple billing options accepted")
+	if _, err := NewBillingService(store, BillingServiceOptions{Handlers: map[BillingEventType]BillingEventHandler{BillingEventPaymentSucceeded: nil}}); err == nil {
+		t.Fatal("nil billing handler accepted")
+	}
+	if _, err := NewBillingService(store, BillingServiceOptions{EventHandlers: map[BillingEventType]BillingEventCallback{BillingEventPaymentSucceeded: nil}}); err == nil {
+		t.Fatal("nil billing callback accepted")
 	}
 	grace := -time.Second
 	if _, err := NewBillingService(store, BillingServiceOptions{PastDueGracePeriod: &grace}); err == nil {
 		t.Fatal("negative grace period accepted")
-	}
-	if (BillingEvent{ID: "id"}).canonicalEventID() != "id" {
-		t.Fatal("event ID fallback failed")
-	}
-	if (BillingCustomer{ID: "customer"}).canonicalProviderCustomerID() != "customer" {
-		t.Fatal("customer ID fallback failed")
-	}
-	if (BillingSubscription{ID: "subscription"}).canonicalProviderSubscriptionID() != "subscription" {
-		t.Fatal("subscription ID fallback failed")
-	}
-	if (BillingRefund{PaymentID: "payment"}).canonicalProviderPaymentID() != "payment" {
-		t.Fatal("refund payment fallback failed")
-	}
-	if (BillingDispute{PaymentID: "payment"}).canonicalProviderPaymentID() != "payment" {
-		t.Fatal("dispute payment fallback failed")
 	}
 	claims := billingEventClaimEnvelope(lifecycleEvent(BillingEventPaymentSucceeded))
 	if billingMetadataString(nil, "x") != "" || claims["eventId"] != "event-1" {
@@ -233,7 +221,7 @@ func (s *billingOutcomeStore) ProviderEnvironment() ProviderEnvironment {
 	}
 	return s.environment
 }
-func (s *billingOutcomeStore) ClaimBillingEvent(context.Context, BillingEvent, map[string]any) (BillingEventClaim, error) {
+func (s *billingOutcomeStore) ClaimBillingEvent(context.Context, BillingEvent) (BillingEventClaim, error) {
 	return s.claim, s.claimErr
 }
 
@@ -284,7 +272,7 @@ func TestCatalogServiceLoadsRefreshesAndProjectsVersionedCatalog(t *testing.T) {
 	if _, err := service.Engine(); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.RefreshIfStale(context.Background()); err != nil || store.activeReads != 1 {
+	if err := service.Refresh(context.Background()); err != nil || store.activeReads != 1 {
 		t.Fatalf("fresh refresh = %v reads=%d", err, store.activeReads)
 	}
 	service.Invalidate()
@@ -309,10 +297,10 @@ func TestCatalogServiceLoadsRefreshesAndProjectsVersionedCatalog(t *testing.T) {
 	if _, err := (&CatalogService{}).Engine(); err == nil {
 		t.Fatal("unloaded engine accepted")
 	}
-	if _, err := service.engineForVersion(context.Background(), nil); err != nil {
+	if _, err := service.Engine(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.engineForVersion(context.Background(), intPointerForCatalog(99)); err == nil {
+	if _, err := service.engineForVersion(context.Background(), 99); err == nil {
 		t.Fatal("missing pinned revision accepted")
 	}
 	_, _ = service.CalculateForUser(context.Background(), "user-1", UsageMetrics{})
@@ -393,8 +381,6 @@ type catalogWaveStore struct {
 	activeReads int
 	revisions   map[int]*CatalogRevision
 }
-
-func intPointerForCatalog(value int) *int { return &value }
 
 func (s *catalogWaveStore) GetActiveCatalog(context.Context) (*CatalogRevision, error) {
 	s.activeReads++

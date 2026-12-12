@@ -7,7 +7,6 @@ import type { CreditEvent } from "./events.js";
 import type {
   BillingMode,
   CreditMetadata,
-  DeductionResult,
   DeductionSuccess,
   UsageAnalyticsStore,
   UsageChargeStore,
@@ -56,8 +55,8 @@ export interface CreditsServiceOptions {
   /** Sweep a subject's expired credits before balance-sensitive operations. */
   lazyExpiry?: boolean;
   /**
-   * Catalog cache TTL in milliseconds. A value of 0 disables automatic
-   * reloads. Concurrent reloads are deduplicated. Defaults to 300,000.
+   * Catalog TTL in milliseconds. Zero disables expiry. Missing or invalidated
+   * catalogs still load on demand. Concurrent reads share one request. Defaults to 300,000.
    */
   catalogCacheTtlMs?: number;
   /**
@@ -106,10 +105,7 @@ export interface RefundCreditsOptions {
   idempotencyKey: string;
 }
 
-export interface DeductTeamOptions {
-  idempotencyKey: string;
-  metadata?: CreditMetadata | null;
-}
+export type DeductTeamOptions = RecordUsageOptions;
 
 export interface ReserveOptions {
   /** Caller-stable replay-safe acquisition key. */
@@ -143,40 +139,32 @@ export interface GrantSubscriptionCycleOptions {
   metadata?: CreditMetadata | null;
 }
 
-export interface RunBilledOptions<T> {
-  estimate: MetricsOrAmount;
-  /**
-   * Performs the billable work. A repeated invocation of runBilled can call
-   * this again even with the same operationKey; make external effects
-   * idempotent separately.
-   */
-  doWork: () => Promise<{ result: T; actual: MetricsOrAmount }>;
-  operationType?: string;
-  billingMode?: BillingMode | null;
-  /** Stable key for the complete reserve/work/settle operation. */
+export interface ResumeBilledOperationOptions {
+  /** Stable key for the complete reserve/settle operation. */
   operationKey: string;
-  ttl?: number | null;
   feature?: string | null;
   metadata?: CreditMetadata | null;
+}
+
+export interface BeginBilledOperationOptions extends ResumeBilledOperationOptions {
+  estimate: MetricsOrAmount;
+  operationType?: string;
+  billingMode?: BillingMode | null;
+  ttl?: number | null;
+}
+
+export interface RunBilledOptions<T> extends BeginBilledOperationOptions {
+  /** Work can run again on replay. Give external effects their own idempotency keys. */
+  doWork: () => Promise<{ result: T; actual: MetricsOrAmount }>;
   /** Settlement attempts for SDK-classified transient failures. Defaults to 3. */
   settlementAttempts?: number;
 }
 
-export interface BeginBilledOperationOptions {
-  estimate: MetricsOrAmount;
-  /** Stable key for the complete reserve/settle operation. */
-  operationKey: string;
-  operationType?: string;
-  billingMode?: BillingMode | null;
-  ttl?: number | null;
-  feature?: string | null;
-  metadata?: CreditMetadata | null;
-}
-
 export interface BilledOperation {
+  readonly userId: string;
   readonly leaseId: string;
   readonly operationKey: string;
-  settle(actual: MetricsOrAmount, metadata?: CreditMetadata | null): Promise<DeductionResult>;
+  settle(actual: MetricsOrAmount, metadata?: CreditMetadata | null): Promise<DeductionSuccess>;
   renew(ttl?: number | null): Promise<void>;
   release(): Promise<void>;
 }

@@ -25,25 +25,16 @@ export class BillingPreferencesRepository {
   constructor(private query: QueryFn) {}
 
   async get(userId: string): Promise<BillingPreferences | null> {
-    const rows = await this.query("SELECT * FROM bursar.get_billing_preferences($1::uuid)", [
-      userId,
-    ]);
+    const rows = await this.query(
+      `SELECT subject_id, auto_recharge, overage_protection, email_notifications, usage_alerts, invoice_reminders
+       FROM bursar.billing_preferences WHERE subject_id = $1::uuid`,
+      [userId],
+    );
     const row = optionalRecordRow(rows, "BillingPreferencesRepository.get");
     if (row === null) {
       return null;
     }
-    const parsed = safeParse(
-      BillingPreferencesRowSchema,
-      {
-        subject_id: row.subject_id,
-        auto_recharge: row.auto_recharge,
-        overage_protection: row.overage_protection,
-        email_notifications: row.email_notifications,
-        usage_alerts: row.usage_alerts,
-        invoice_reminders: row.invoice_reminders,
-      },
-      "BillingPreferencesRepository.get",
-    );
+    const parsed = safeParse(BillingPreferencesRowSchema, row, "BillingPreferencesRepository.get");
     return {
       userId: parsed.subject_id,
       autoRecharge: parsed.auto_recharge,

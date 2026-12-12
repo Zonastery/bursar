@@ -45,7 +45,7 @@ func TestDodoEventHelperVariants(t *testing.T) {
 	if _, err := dodoSubscriptionRefs(map[string]any{"product_id": 1}, nil); err == nil {
 		t.Fatal("expected invalid product ref")
 	}
-	if sub, err := dodoSubscription(occurred, map[string]string{}, "acct", "sub_1", "active"); err != nil || sub.Interval != "month" || sub.IntervalCount != 2 || !sub.CancelAtPeriodEnd {
+	if sub, err := dodoSubscription(occurred, map[string]string{}, "acct", "sub_1", "active"); err != nil || sub.Interval != "month" || sub.IntervalCount != 2 || sub.CancelAtPeriodEnd == nil || !*sub.CancelAtPeriodEnd {
 		t.Fatalf("subscription = %#v, %v", sub, err)
 	}
 	if _, err := dodoSubscription(map[string]any{"payment_frequency_count": json.Number("2")}, nil, "acct", "sub", "active"); err == nil {

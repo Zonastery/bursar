@@ -1,5 +1,4 @@
 import { Decimal } from "decimal.js";
-import { z } from "zod";
 import { isDecimalValue, pricingDecimal } from "../pricing-decimal.js";
 
 import type { ExactAmount, MetricsOrAmount } from "./service-types.js";
@@ -9,9 +8,9 @@ export function toDecimal(value: ExactAmount): Decimal {
   let amount: Decimal;
   if (isDecimalValue(value)) {
     amount = pricingDecimal(value);
-  } else if (z.string().min(1).safeParse(value).success) {
+  } else if (typeof value === "string" && value.length > 0) {
     try {
-      amount = pricingDecimal(z.string().parse(value));
+      amount = pricingDecimal(value);
     } catch (cause) {
       throw new TypeError("amount must be a valid decimal string", { cause });
     }
@@ -23,12 +22,12 @@ export function toDecimal(value: ExactAmount): Decimal {
 }
 
 export function isAmount(value: MetricsOrAmount): value is ExactAmount {
-  return isDecimalValue(value) || z.string().safeParse(value).success;
+  return typeof value === "string" || isDecimalValue(value);
 }
 
 /** Enforce the exact-money contract for untyped JavaScript callers. */
 export function rejectNativeCreditAmount(value: MetricsOrAmount): void {
-  if (z.number().safeParse(value).success) {
+  if (typeof value === "number") {
     throw new TypeError("amount must be a Decimal or decimal string");
   }
 }

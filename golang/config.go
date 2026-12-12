@@ -459,12 +459,6 @@ func LoadConfigFromMapWithEnvironment(data map[string]any, environment string) (
 	return parseBursarConfig(normalized)
 }
 
-// LoadConfigFromDict is a compatibility alias for callers migrating from the
-// Python and JavaScript SDK terminology.
-func LoadConfigFromDict(data map[string]any) (*BursarConfig, error) {
-	return LoadConfigFromMap(data)
-}
-
 // LoadConfigJSON decodes JSON without converting numbers through float64,
 // then validates and parses the configuration.
 func LoadConfigJSON(data []byte) (*BursarConfig, error) {
@@ -3113,11 +3107,6 @@ func CanonicalBursarConfigDict(data map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	return CanonicalParsedBursarConfigDict(config), nil
-}
-
-// CanonicalConfig is a shorter alias for CanonicalBursarConfigDict.
-func CanonicalConfig(data map[string]any) (map[string]any, error) {
-	return CanonicalBursarConfigDict(data)
 }
 
 // CanonicalParsedBursarConfigDict serializes a validated parsed catalog

@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
-import math
-import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -35,7 +32,6 @@ from bursar.billing.types import (
     BillingAutoRechargeProfile,
     BillingCustomerRecord,
     BillingEvent,
-    BillingEventHandler,
     BillingEventResult,
     BillingEventType,
     BillingInvoiceCursor,
@@ -53,6 +49,7 @@ from bursar.billing.types import (
     SubscriptionEntitlementOutcome,
 )
 from bursar.errors import StoreError
+from bursar.shared.callbacks import wait_for_callback
 from bursar.shared.diagnostics import bounded_diagnostic_message, persisted_diagnostic_summary
 from bursar.shared.logger import NormalizedLogger, normalize_logger
 
@@ -61,31 +58,6 @@ class _BillingEventRejectedError(StoreError):
     def __init__(self, result: BillingEventResult) -> None:
         super().__init__(result.error or "billing_event_not_handled")
         self.result = result
-
-
-def _wait_for_handler(awaitable: Any) -> None:
-    async def wait() -> None:
-        await awaitable
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        asyncio.run(wait())
-        return
-
-    errors: list[BaseException] = []
-
-    def runner() -> None:
-        try:
-            asyncio.run(wait())
-        except BaseException as exc:  # pragma: no cover - re-raised below
-            errors.append(exc)
-
-    worker = threading.Thread(target=runner, daemon=True)
-    worker.start()
-    worker.join()
-    if errors:
-        raise errors[0]
 
 
 def _camelize_model_keys(value: Any) -> Any:
@@ -155,30 +127,15 @@ class BillingService:
         billing_store: BillingStore,
         options: BillingServiceOptions | None = None,
         *,
-        event_handlers: dict[BillingEventType, BillingEventHandler] | None = None,
-        auto_select_entitlement_source: bool | None = None,
         provisioning: BillingProvisioningPort | None = None,
-        past_due_grace_period_ms: float | None = None,
     ) -> None:
         options = options or BillingServiceOptions()
-        event_handlers = event_handlers if event_handlers is not None else options.event_handlers
-        auto_select_entitlement_source = (
-            auto_select_entitlement_source
-            if auto_select_entitlement_source is not None
-            else options.auto_select_entitlement_source
-        )
-        provisioning = provisioning if provisioning is not None else options.provisioning
-        past_due_grace_period_ms = (
-            past_due_grace_period_ms if past_due_grace_period_ms is not None else options.past_due_grace_period_ms
-        )
-        if not math.isfinite(past_due_grace_period_ms) or past_due_grace_period_ms < 0:
-            raise ValueError("past_due_grace_period_ms must be a finite non-negative number")
         self._store = billing_store
         self._logger: NormalizedLogger = normalize_logger(options.logger)
         self._provisioning = provisioning
-        self._event_handlers = event_handlers or {}
-        self._auto_select_entitlement_source = auto_select_entitlement_source
-        self._past_due_grace_period_ms = past_due_grace_period_ms
+        self._event_handlers = options.event_handlers
+        self._auto_select_entitlement_source = options.auto_select_entitlement_source
+        self._past_due_grace_period_ms = options.past_due_grace_period_ms
         self.auto_recharge = AutoRechargeService(self)
         self._handlers = {
             BillingEventType.customer_created: self._handle_customer_upserted,
@@ -770,7 +727,7 @@ class BillingService:
         try:
             result = handler(event, account_id)
             if inspect.isawaitable(result):
-                _wait_for_handler(result)
+                wait_for_callback(result)
         except Exception as exc:
             self._logger.error(
                 "event handler failed",
@@ -1482,15 +1439,15 @@ class BillingService:
         if not payment_id or not event.payment:
             return BillingEventResult(handled=False, error="payment_not_found")
         quantity = amount // topup.amount_minor
-        grant_id = self._store.create_billing_credit_grant(
+        posting = self._store.grant_billing_credit(
             BillingCreditGrantCreate(
                 payment_id=payment_id,
                 topup_id=topup.topup_id,
                 configured_credits=topup.credits_per_unit,
                 quantity=quantity,
+                billing_event_id=event.billing_event_id,
             )
         )
-        posting = self._store.grant_billing_credit(grant_id, f"billing:payment:{payment_id}:topup")
         if posting.error_code:
             return BillingEventResult(handled=False, error=posting.error_code)
         self._store.update_auto_recharge_attempt_by_provider_payment(
@@ -1550,12 +1507,8 @@ class BillingService:
             self._store.upsert_billing_subscription(state)
             if self._reconcile_subscription_event(uid, event, state) == "stale":
                 return BillingEventResult(handled=True, action="stale_subscription_event")
-        intent_id = event.metadata.get("checkout_intent_id") if event.metadata else None
-        if intent_id:
-            self._store.update_checkout_intent(
-                intent_id,
-                CheckoutIntentUpdate(status="failed"),
-            )
+        if event.subscription is None or event.subscription.cycle_payment is not False:
+            self._update_checkout_intent_from_event(event, "failed")
         return BillingEventResult(handled=True, action="payment_failed_recorded")
 
     def _handle_refund_created(self, event: BillingEvent) -> BillingEventResult:
@@ -1564,39 +1517,24 @@ class BillingService:
         uid = self._resolve_account_id(event)
         if not uid:
             return BillingEventResult(handled=False, error="account_not_found")
-        if uid:
-            refund = event.refund
-            refund_id = self._store.upsert_billing_refund(
-                BillingRefundUpsert(
-                    provider=event.provider,
-                    provider_refund_id=refund.provider_refund_id,
-                    provider_payment_id=refund.provider_payment_id,
-                    user_id=uid,
-                    amount_minor=refund.amount_minor,
-                    currency=refund.currency,
-                    reason=refund.reason,
-                    status=refund.status,
-                    provider_updated_at=event.occurred_at,
-                )
+        refund = event.refund
+        action = self._store.upsert_billing_refund(
+            BillingRefundUpsert(
+                provider=event.provider,
+                provider_refund_id=refund.provider_refund_id,
+                provider_payment_id=refund.provider_payment_id,
+                user_id=uid,
+                amount_minor=refund.amount_minor,
+                currency=refund.currency,
+                reason=refund.reason,
+                status=refund.status,
+                provider_updated_at=event.occurred_at,
+                metadata=event.metadata,
             )
-            if refund.status == "succeeded":
-                payment = self._store.get_billing_payment(event.provider, refund.provider_payment_id)
-                if payment and payment.purpose == "credit_topup":
-                    grant_id = self._store.get_billing_credit_grant_by_payment(payment.id)
-                    if grant_id:
-                        result = self._store.post_billing_refund(
-                            refund_id,
-                            grant_id,
-                            refund.amount_minor,
-                            f"billing:{event.event_id}:refund",
-                        )
-                        if not result.error_code:
-                            return BillingEventResult(handled=True, action="refund_clawback")
-                        if result.error_code not in {"refund_not_succeeded", "refund_credit_rounds_to_zero"}:
-                            return BillingEventResult(handled=False, error=result.error_code)
-                    else:
-                        return BillingEventResult(handled=False, error="refund_grant_not_found")
-        return BillingEventResult(handled=True, action="refund_recorded")
+        )
+        if action == "refund_grant_not_found":
+            return BillingEventResult(handled=False, error=action)
+        return BillingEventResult(handled=True, action=action)
 
     def _handle_dispute_created(self, event: BillingEvent) -> BillingEventResult:
         if event.dispute is None:
@@ -1757,7 +1695,7 @@ class BillingService:
             else None
         )
         payment_id = payment.id if payment else None
-        grant_id = self._store.create_billing_credit_grant(
+        posting = self._store.grant_billing_credit(
             BillingCreditGrantCreate(
                 payment_id=payment_id,
                 subscription_id=subscription.subscription_id,
@@ -1765,10 +1703,6 @@ class BillingService:
                 quantity=1,
                 billing_event_id=event.billing_event_id,
             )
-        )
-        posting = self._store.grant_billing_credit(
-            grant_id,
-            f"billing:{event.event_id}:subscription-cycle",
         )
         if posting.error_code:
             raise StoreError(f"subscription cycle grant failed: {posting.error_code}")

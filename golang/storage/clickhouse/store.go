@@ -64,13 +64,19 @@ type ClickHouseUsageStore struct {
 	initialized  bool
 }
 
+// TenantID identifies the tenant for all analytics and receipt reads.
+func (s *ClickHouseUsageStore) TenantID() string {
+	if s == nil {
+		return ""
+	}
+	return s.tenantID.String()
+}
+
 var (
 	_ bursar.UsageEventSink             = (*ClickHouseUsageStore)(nil)
 	_ bursar.BatchUsageEventSink        = (*ClickHouseUsageStore)(nil)
 	_ bursar.UsageProjectionInitializer = (*ClickHouseUsageStore)(nil)
 	_ bursar.UsageProjectionSchema      = (*ClickHouseUsageStore)(nil)
-	_ bursar.RuntimeComponent           = (*ClickHouseUsageStore)(nil)
-	_ bursar.RuntimeHealthChecker       = (*ClickHouseUsageStore)(nil)
 )
 
 // NewUsageStore validates local configuration without contacting ClickHouse.

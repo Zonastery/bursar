@@ -17,8 +17,10 @@ CREATE FUNCTION bursar.upsert_billing_customer(
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
-DECLARE v_id uuid;
- v_environment text:=bursar.current_provider_environment();
+DECLARE
+    v_pseudonymized boolean;
+    v_id uuid;
+    v_environment text := bursar.current_provider_environment();
 
 BEGIN
     IF p_subject_id IS NULL
@@ -36,25 +38,14 @@ BEGIN
 
     END IF;
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    -- Serialize all subject-linked PII writes with pseudonymization.
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
-    FOR UPDATE;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
     INSERT INTO bursar.billing_customers(
         subject_id,provider,provider_environment,provider_customer_id,email
     )
     VALUES (
         p_subject_id,p_provider,v_environment,p_provider_customer_id,
-        CASE
-            WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN NULL
-            ELSE p_email
-        END
+        CASE WHEN v_pseudonymized THEN NULL ELSE p_email END
     )
     ON CONFLICT (
         tenant_id,
@@ -78,7 +69,7 @@ CREATE FUNCTION bursar.is_settled_subscription_receipt(
     p_billing_event_id uuid
 )
 RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT EXISTS (
         SELECT 1
         FROM bursar.billing_subscriptions AS subscription
@@ -123,11 +114,13 @@ CREATE FUNCTION bursar.upsert_billing_subscription(
     p_ended_at timestamptz,
     p_provider_updated_at timestamptz,
     p_grace_ends_at timestamptz,
-    p_billing_event_id uuid DEFAULT NULL
+    p_billing_event_id uuid DEFAULT NULL,
+    p_offer_key text DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_id uuid;
     v_revision uuid;
     v_environment text := bursar.current_provider_environment();
@@ -137,14 +130,9 @@ DECLARE
     v_lot record;
     v_metadata jsonb;
 BEGIN
-    SELECT catalog_revision_id INTO v_revision
-    FROM bursar.catalog_offers
-    WHERE id=p_offer_id;
-
     IF p_subject_id IS NULL
        OR p_status IS NULL
        OR p_cancel_at_period_end IS NULL
-       OR NOT FOUND
        OR NOT bursar.is_nonempty_bounded_text(p_provider, 100)
        OR NOT bursar.is_nonempty_bounded_text(
            p_provider_subscription_id,
@@ -157,30 +145,24 @@ BEGIN
                255
            )
        )
-       OR NOT bursar.is_finite_timestamptz(p_provider_updated_at)
+       OR pg_catalog.isfinite(p_provider_updated_at) IS NOT TRUE
        OR (
-           p_current_period_start IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_current_period_start)
+           NOT pg_catalog.isfinite(p_current_period_start)
        )
        OR (
-           p_current_period_end IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_current_period_end)
+           NOT pg_catalog.isfinite(p_current_period_end)
        )
        OR (
-           p_trial_end IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_trial_end)
+           NOT pg_catalog.isfinite(p_trial_end)
        )
        OR (
-           p_cancel_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_cancel_at)
+           NOT pg_catalog.isfinite(p_cancel_at)
        )
        OR (
-           p_ended_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_ended_at)
+           NOT pg_catalog.isfinite(p_ended_at)
        )
        OR (
-           p_grace_ends_at IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_grace_ends_at)
+           NOT pg_catalog.isfinite(p_grace_ends_at)
        )
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
@@ -203,14 +185,45 @@ BEGIN
         END
     );
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
+    -- Serialize subscription expiry changes with account debits and grants.
     PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
+    FROM bursar.credit_accounts
+    WHERE subject_id = p_subject_id
+      AND account_kind = 'personal'
     FOR UPDATE;
+
+    -- Resolve omitted provider fields under the same locks as the upsert.
+    -- A stored offer pins its catalog revision even after the active one changes.
+    IF p_offer_id IS NULL OR p_provider_customer_id IS NULL OR p_billing_event_id IS NOT NULL THEN
+        SELECT * INTO v_existing
+        FROM bursar.billing_subscriptions
+        WHERE provider = p_provider
+          AND provider_environment = v_environment
+          AND provider_subscription_id = p_provider_subscription_id
+        FOR UPDATE;
+        IF FOUND AND v_existing.subject_id <> p_subject_id THEN
+            RAISE EXCEPTION 'subscription identity conflict' USING ERRCODE = '23505';
+        END IF;
+        p_provider_customer_id := COALESCE(p_provider_customer_id, v_existing.provider_customer_id);
+        p_offer_id := COALESCE(p_offer_id, v_existing.offer_id);
+    END IF;
+
+    IF p_offer_id IS NULL THEN
+        SELECT offer.id, offer.catalog_revision_id INTO p_offer_id, v_revision
+        FROM bursar.catalog_offers AS offer
+        JOIN bursar.catalog_revisions AS revision ON revision.id = offer.catalog_revision_id
+        WHERE offer.offer_key = p_offer_key AND revision.status = 'active';
+    ELSIF p_offer_id = v_existing.offer_id THEN
+        v_revision := v_existing.catalog_revision_id;
+    ELSE
+        SELECT catalog_revision_id INTO v_revision
+        FROM bursar.catalog_offers WHERE id = p_offer_id;
+    END IF;
+    IF v_revision IS NULL THEN
+        RAISE EXCEPTION 'invalid billing subscription offer' USING ERRCODE = '22023';
+    END IF;
 
     -- The subject lock serializes competing webhook upserts. Return a distinct
     -- non-error result so callers can record the conflict inside a transaction
@@ -221,12 +234,7 @@ BEGIN
           AND event.provider = p_provider
           AND event.provider_environment = v_environment
           AND event.event_type IN ('subscription.created', 'checkout.completed')
-    ) AND NOT EXISTS (
-        SELECT 1 FROM bursar.billing_subscriptions AS current_subscription
-        WHERE current_subscription.provider = p_provider
-          AND current_subscription.provider_environment = v_environment
-          AND current_subscription.provider_subscription_id = p_provider_subscription_id
-    ) AND EXISTS (
+    ) AND v_existing.id IS NULL AND EXISTS (
         SELECT 1 FROM bursar.billing_subscriptions AS other
         WHERE other.subject_id = p_subject_id
           AND other.provider = p_provider
@@ -238,16 +246,9 @@ BEGIN
     END IF;
 
     v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN '{}'::jsonb
+        WHEN v_pseudonymized THEN '{}'::jsonb
         ELSE COALESCE(p_metadata, '{}'::jsonb)
     END;
-
-    -- Serialize subscription expiry changes with account debits and grants.
-    PERFORM 1
-    FROM bursar.credit_accounts
-    WHERE subject_id = p_subject_id
-      AND account_kind = 'personal'
-    FOR UPDATE;
 
     INSERT INTO bursar.billing_subscriptions(
         subject_id,provider,provider_subscription_id,provider_customer_id,
@@ -321,9 +322,9 @@ BEGIN
               )
           )
       )
-    RETURNING id INTO v_id;
+    RETURNING * INTO v_existing;
 
-    IF v_id IS NULL THEN
+    IF NOT FOUND THEN
         SELECT *
         INTO v_existing
         FROM bursar.billing_subscriptions
@@ -372,14 +373,8 @@ BEGIN
                 'conflicting subscription state at provider timestamp'
                 USING ERRCODE='23514';
         END IF;
-
-        v_id := v_existing.id;
     END IF;
-
-    SELECT *
-    INTO v_existing
-    FROM bursar.billing_subscriptions
-    WHERE id = v_id;
+    v_id := v_existing.id;
 
     v_expiry := COALESCE(
         v_existing.ended_at,
@@ -397,7 +392,7 @@ BEGIN
     FROM bursar.billing_credit_grants AS credit_grant
     WHERE credit_grant.subscription_id = v_id
       AND lot.source_type = 'subscription_cycle'
-      AND lot.source_id = credit_grant.id
+      AND lot.source_entry_id = credit_grant.ledger_entry_id
       AND lot.expiry_policy_snapshot->>'type' = 'subscription_end'
       AND lot.consumed < lot.granted
       AND lot.expires_at IS DISTINCT FROM v_expiry;
@@ -407,7 +402,7 @@ BEGIN
             SELECT lot.id, lot.granted - lot.consumed AS amount
             FROM bursar.credit_lots AS lot
             JOIN bursar.billing_credit_grants AS credit_grant
-              ON credit_grant.id = lot.source_id
+              ON credit_grant.ledger_entry_id = lot.source_entry_id
              AND credit_grant.subscription_id = v_id
             WHERE lot.source_type = 'subscription_cycle'
               AND lot.expiry_policy_snapshot->>'type' = 'subscription_end'
@@ -430,42 +425,47 @@ END $$;
 
 -- === Subscription grace lifecycle ===
 
--- Return a bounded tenant-scoped batch across environments whose grace deadline elapsed.
+-- The two subscription readers share this projection. Keep internal
+-- reconciliation markers and entitlement decisions off the SDK surface.
+CREATE VIEW bursar.subscription_details AS
+SELECT
+    id,
+    subject_id,
+    provider,
+    provider_subscription_id,
+    provider_customer_id,
+    offer_id,
+    catalog_revision_id,
+    status,
+    current_period_start,
+    current_period_end,
+    trial_end,
+    cancel_at,
+    cancel_at_period_end,
+    ended_at,
+    grace_ends_at,
+    grace_expired_at,
+    provider_updated_at,
+    metadata,
+    created_at
+FROM bursar.billing_subscriptions;
+
+-- List a bounded batch of expired subscriptions in this tenant and environment.
 CREATE FUNCTION bursar.list_expired_grace_subscriptions(
     p_as_of timestamptz DEFAULT now(),
     p_limit integer DEFAULT 100
 )
-RETURNS SETOF bursar.billing_subscriptions
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $$
+RETURNS SETOF bursar.subscription_details
+LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT subscription.*
-    FROM bursar.billing_subscriptions AS subscription
+    FROM bursar.subscription_details AS subscription
     WHERE subscription.status = 'past_due'
-      AND bursar.is_finite_timestamptz(COALESCE(p_as_of, now()))
+      AND pg_catalog.isfinite(COALESCE(p_as_of, now()))
       AND subscription.grace_ends_at IS NOT NULL
       AND subscription.grace_ends_at <= COALESCE(p_as_of, now())
       AND subscription.grace_expired_at IS NULL
     ORDER BY subscription.grace_ends_at, subscription.id
     LIMIT LEAST(GREATEST(COALESCE(p_limit, 100), 1), 1000)
-$$;
-
--- Compare-and-set the grace completion marker against the expected deadline.
-CREATE FUNCTION bursar.mark_subscription_grace_expired(
-    p_subscription_id uuid,
-    p_expected_grace_ends_at timestamptz,
-    p_expired_at timestamptz DEFAULT now()
-)
-RETURNS boolean
-LANGUAGE sql SECURITY DEFINER SET search_path TO '' AS $$
-    UPDATE bursar.billing_subscriptions
-    SET grace_expired_at = GREATEST(p_expired_at, grace_ends_at)
-    WHERE id = p_subscription_id
-      AND bursar.is_finite_timestamptz(p_expected_grace_ends_at)
-      AND bursar.is_finite_timestamptz(p_expired_at)
-      AND status = 'past_due'
-      AND grace_ends_at = p_expected_grace_ends_at
-      AND grace_ends_at <= p_expired_at
-      AND grace_expired_at IS NULL
-    RETURNING true
 $$;
 
 -- === Provider payment truth ===
@@ -490,6 +490,7 @@ CREATE FUNCTION bursar.upsert_billing_payment(
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_id uuid;
     v_environment text := bursar.current_provider_environment();
     v_existing bursar.billing_payments;
@@ -506,7 +507,7 @@ BEGIN
        OR p_purpose IS NULL
        OR p_purpose NOT IN ('subscription', 'credit_topup')
        OR p_status IS NULL
-       OR NOT bursar.is_finite_timestamptz(p_provider_updated_at)
+       OR pg_catalog.isfinite(p_provider_updated_at) IS NOT TRUE
        OR (p_provider_invoice_id IS NOT NULL
            AND NOT bursar.is_nonempty_bounded_text(
                p_provider_invoice_id,
@@ -521,17 +522,10 @@ BEGIN
         RAISE EXCEPTION 'invalid billing payment' USING ERRCODE='22023';
     END IF;
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
-    FOR UPDATE;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
     v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN '{}'::jsonb
+        WHEN v_pseudonymized THEN '{}'::jsonb
         ELSE p_metadata
     END;
 
@@ -540,7 +534,7 @@ BEGIN
     -- catalog quantity; the immutable financial checks below still apply.
     IF p_provider = 'dodo' AND p_purpose = 'credit_topup'
        AND p_status = 'succeeded' AND p_topup_id IS NOT NULL
-       AND NOT bursar.is_subject_pseudonymized(p_subject_id)
+       AND v_pseudonymized IS NOT TRUE
     THEN
         SELECT * INTO v_existing FROM bursar.billing_payments
         WHERE tenant_id = bursar.require_tenant_id()

@@ -191,6 +191,11 @@ class ClickHouseUsageStore:
         self._initialize_lock = threading.Lock()
         self._initialized = False
 
+    @property
+    def tenant_id(self) -> UUID:
+        """Tenant whose usage this store reads and writes."""
+        return self._tenant_id
+
     def initialize(self) -> None:
         if not self._create_table:
             return

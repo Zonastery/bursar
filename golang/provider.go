@@ -155,13 +155,6 @@ type PaymentMethodSetupProvider interface {
 	CreatePaymentMethodSetupSession(context.Context, string, string, string) (string, error)
 }
 
-// PaymentMethodPortalProvider is retained as the combined compatibility
-// contract for callers that require both payment-method flows.
-type PaymentMethodPortalProvider interface {
-	UpdatePaymentMethodProvider
-	PaymentMethodSetupProvider
-}
-
 type CustomerProvider interface {
 	CreateCustomer(context.Context, CreateCustomerRequest) (string, error)
 }
@@ -185,12 +178,6 @@ type SubscriptionCancellationProvider interface {
 
 type SubscriptionReactivationProvider interface {
 	ReactivateSubscription(context.Context, string, string) error
-}
-
-// SubscriptionProvider is retained as the combined compatibility contract.
-type SubscriptionProvider interface {
-	SubscriptionCancellationProvider
-	SubscriptionReactivationProvider
 }
 
 type InvoiceProvider interface {
@@ -236,6 +223,13 @@ func NewProviderRegistry(factoryContext ProviderFactoryContext, factories map[st
 	if err := factoryContext.ProviderEnvironment.Validate(); err != nil {
 		return nil, err
 	}
+	if factoryContext.TenantID != "" {
+		tenant, err := normalizeTenantID(factoryContext.TenantID)
+		if err != nil {
+			return nil, err
+		}
+		factoryContext.TenantID = tenant
+	}
 	if len(factories) == 0 {
 		return nil, errors.New("bursar: at least one payment provider is required")
 	}
@@ -263,8 +257,6 @@ func (r *ProviderRegistry) Configured() []string {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	names := make([]string, 0, len(r.factories))
 	for name := range r.factories {
 		names = append(names, name)
@@ -280,8 +272,6 @@ func (r *ProviderRegistry) Environment() ProviderEnvironment {
 	if r == nil {
 		return ""
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	return r.context.ProviderEnvironment
 }
 
@@ -335,11 +325,17 @@ func (r *ProviderRegistry) Get(ctx context.Context, name string) (PaymentProvide
 
 	provider, err := factory(ctx, r.context)
 	if err == nil {
-		if provider == nil {
+		switch {
+		case isNilDependency(provider):
 			err = fmt.Errorf("bursar: provider factory %q returned nil", name)
-		} else if strings.TrimSpace(provider.Name()) != name {
+		case strings.TrimSpace(provider.Name()) != name:
 			err = fmt.Errorf("bursar: provider factory %q returned provider %q", name, provider.Name())
+		default:
+			_, err = resolveScope(r.context, provider)
 		}
+	}
+	if err != nil {
+		provider = nil
 	}
 
 	r.mu.Lock()

@@ -126,34 +126,41 @@ class DeductionRow(BaseModel):
 
     @model_validator(mode="after")
     def validate_success(self) -> Self:
-        if self.error is None and (self.charge_id is None or self.balance_after is None):
-            raise ValueError("successful usage charges require a receipt and committed balance")
+        if self.error is None and (
+            self.charge_id is None or self.balance_after is None or self.bucket_breakdown is None
+        ):
+            raise ValueError("successful usage charges require a receipt, balance and bucket breakdown")
         if self.error is not None and (
-            self.charge_id is not None or self.entry_id is not None or self.balance_after is not None or self.idempotent
+            self.charge_id is not None
+            or self.entry_id is not None
+            or self.balance_after is not None
+            or self.bucket_breakdown is not None
+            or self.idempotent
         ):
             raise ValueError("failed usage charges cannot expose committed fields")
         return self
 
 
-class ChargeRpcRow(BaseModel):
+class _UsageReceiptRpcRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     charge_id: UUID | None
     ledger_entry_id: UUID | None
-    charged: str | Decimal
-    allowance_covered: str | Decimal
+    balance_after: str | Decimal | None
+    bucket_breakdown: dict[str, str | Decimal] | None
     replayed: StrictBool
     error_code: str | None
 
-    @model_validator(mode="after")
-    def validate_outcome(self) -> Self:
-        if self.error_code is None and self.charge_id is None:
-            raise ValueError("successful usage charges require a receipt")
-        if self.error_code is not None and (
-            self.charge_id is not None or self.ledger_entry_id is not None or self.replayed
-        ):
-            raise ValueError("failed usage charges cannot expose committed fields")
-        return self
+
+class ChargeRpcRow(_UsageReceiptRpcRow):
+    requested: Decimal
+    charged: str | Decimal
+    allowance_covered: str | Decimal
+
+
+class SettleLeaseRpcRow(_UsageReceiptRpcRow):
+    settled_amount: Decimal
+    allowance_covered: Decimal | None
 
 
 class UsageRecordRow(BaseModel):
@@ -161,28 +168,23 @@ class UsageRecordRow(BaseModel):
 
     charge_id: UUID | None
     requested: str | Decimal
+    ledger_entry_id: None
+    charged: Decimal
+    allowance_covered: Decimal
     replayed: StrictBool
     error_code: str | None
+    balance_after: None
+    bucket_breakdown: None
 
     @model_validator(mode="after")
     def validate_success(self) -> Self:
+        if self.charged != 0 or self.allowance_covered != 0:
+            raise ValueError("record-only usage cannot consume credit or allowance")
         if self.error_code is None and self.charge_id is None:
             raise ValueError("successful usage records require a charge receipt")
         if self.error_code is not None and (self.charge_id is not None or self.replayed):
             raise ValueError("failed usage records cannot expose committed fields")
         return self
-
-
-class UsageRecordRpcRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    charge_id: UUID | None
-    requested: str | Decimal
-    ledger_entry_id: UUID | None
-    charged: str | Decimal
-    allowance_covered: str | Decimal
-    replayed: StrictBool
-    error_code: str | None
 
 
 class RefundRow(BaseModel):
@@ -240,17 +242,23 @@ class LeaseRow(BaseModel):
     amount: str | Decimal | None
     minimum_balance: str | Decimal | None
     expires_at: datetime | None
+    available: str | Decimal | None
+    reserved_total: str | Decimal | None
     error: str | None
 
     @model_validator(mode="after")
     def validate_success(self) -> Self:
-        if self.error is None and (
-            self.lease_id is None or self.amount is None or self.minimum_balance is None or self.expires_at is None
-        ):
-            raise ValueError("successful lease acquisition requires lease and policy fields")
-        if self.error is not None and any(
-            value is not None for value in (self.lease_id, self.amount, self.minimum_balance, self.expires_at)
-        ):
+        receipt = (
+            self.lease_id,
+            self.amount,
+            self.minimum_balance,
+            self.expires_at,
+            self.available,
+            self.reserved_total,
+        )
+        if self.error is None and any(value is None for value in receipt):
+            raise ValueError("successful leases require lease, policy and availability fields")
+        if self.error is not None and any(value is not None for value in receipt):
             raise ValueError("failed lease mutations cannot expose committed fields")
         return self
 
@@ -268,6 +276,10 @@ class LeaseAcquireRpcRow(BaseModel):
     lease_id: UUID | None
     status: Literal["active", "settling", "settled", "released", "expired"]
     reserved_amount: str | Decimal
+    expires_at: datetime | None
+    minimum_balance: str | Decimal | None
+    available: str | Decimal | None
+    reserved_total: str | Decimal | None
     error_code: str | None
 
     @model_validator(mode="after")
@@ -282,26 +294,6 @@ class LeaseMutationRpcRow(LeaseAcquireRpcRow):
     def validate_active(self) -> Self:
         if self.error_code is None and self.status != "active":
             raise ValueError("successful lease mutations require an active lease")
-        return self
-
-
-class SettleLeaseRpcRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    ledger_entry_id: UUID | None
-    charge_id: UUID | None
-    settled_amount: str | Decimal
-    replayed: StrictBool
-    error_code: str | None
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> Self:
-        if self.error_code is None and self.charge_id is None:
-            raise ValueError("successful lease settlement requires a charge receipt")
-        if self.error_code is not None and (
-            self.ledger_entry_id is not None or self.charge_id is not None or self.replayed
-        ):
-            raise ValueError("failed lease settlement cannot expose committed fields")
         return self
 
 

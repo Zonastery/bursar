@@ -189,16 +189,13 @@ export class BillingFinancialEventHandlers {
       ) {
         return { handled: false, error: "invalid_topup_quantity" };
       }
-      const grantId = await this.store.createBillingCreditGrant({
+      const posting = await this.store.grantBillingCredit({
         paymentId,
         topupId: topupConfig.topupId,
         configuredCredits: topupConfig.creditsPerUnit,
         quantity,
+        billingEventId: event.billingEventId,
       });
-      const posting = await this.store.grantBillingCredit(
-        grantId,
-        `billing:payment:${paymentId}:topup`,
-      );
       if (posting.errorCode) return { handled: false, error: posting.errorCode };
       const matchedAttempt = await this.store.updateAutoRechargeAttemptByProviderPayment({
         provider: event.provider,
@@ -340,48 +337,21 @@ export class BillingFinancialEventHandlers {
     if (!event.refund) return { handled: false, error: "no_refund_data" };
     const uid = await this.resolveAccountId(event);
     if (!uid) return { handled: false, error: "account_not_found" };
-    if (uid) {
-      const refundId = await this.store.upsertBillingRefund({
-        provider: event.provider,
-        providerRefundId: event.refund.providerRefundId,
-        providerPaymentId: event.refund.providerPaymentId,
-        userId: uid,
-        amountMinor: event.refund.amountMinor,
-        currency: event.refund.currency,
-        reason: event.refund.reason,
-        status: event.refund.status,
-        providerUpdatedAt: event.occurredAt,
-        metadata: event.metadata,
-      });
-      if (event.refund.status === "succeeded") {
-        const payment = await this.store.getBillingPayment(
-          event.provider,
-          event.refund.providerPaymentId,
-        );
-
-        if (payment?.purpose === "credit_topup" && payment.id) {
-          const grantId = await this.store.getBillingCreditGrantByPayment(String(payment.id));
-          if (grantId) {
-            const result = await this.store.postBillingRefund(
-              refundId,
-              grantId,
-              event.refund.amountMinor,
-              `billing:${event.eventId}:refund`,
-            );
-            if (!result.errorCode) return { handled: true, action: "refund_clawback" };
-            if (
-              result.errorCode !== "refund_not_succeeded" &&
-              result.errorCode !== "refund_credit_rounds_to_zero"
-            ) {
-              return { handled: false, error: result.errorCode };
-            }
-          } else {
-            return { handled: false, error: "refund_grant_not_found" };
-          }
-        }
-      }
-    }
-    return { handled: true, action: "refund_recorded" };
+    const action = await this.store.upsertBillingRefund({
+      provider: event.provider,
+      providerRefundId: event.refund.providerRefundId,
+      providerPaymentId: event.refund.providerPaymentId,
+      userId: uid,
+      amountMinor: event.refund.amountMinor,
+      currency: event.refund.currency,
+      reason: event.refund.reason,
+      status: event.refund.status,
+      providerUpdatedAt: event.occurredAt,
+      metadata: event.metadata,
+    });
+    return action === "refund_grant_not_found"
+      ? { handled: false, error: action }
+      : { handled: true, action };
   }
 
   async handleDisputeCreated(event: BillingEvent): Promise<BillingEventResult> {

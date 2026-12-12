@@ -65,7 +65,7 @@ func TestPostgresStoreCatalogPlanQuotaAndMigrationSurface(t *testing.T) {
 	if err != nil || assigned.PlanKey != "pro" || assigned.PlanID == "" {
 		t.Fatalf("set plan = %+v, error = %v", assigned, err)
 	}
-	pinned, err := sdk.Credits.SetPlanRevisionPin(ctx, userID, true)
+	pinned, err := sdk.Catalog.SetRevisionPin(ctx, userID, true)
 	if err != nil || !pinned {
 		t.Fatalf("pin plan = %v, error = %v", pinned, err)
 	}
@@ -73,7 +73,7 @@ func TestPostgresStoreCatalogPlanQuotaAndMigrationSurface(t *testing.T) {
 	if err != nil || !plan.CatalogRevisionPinned || plan.PlanID != assigned.PlanID {
 		t.Fatalf("pinned plan = %+v, error = %v", plan, err)
 	}
-	if _, err := sdk.Credits.SetPlanRevisionPin(ctx, userID, false); err != nil {
+	if _, err := sdk.Catalog.SetRevisionPin(ctx, userID, false); err != nil {
 		t.Fatalf("unpin plan: %v", err)
 	}
 	feature, err := sdk.Credits.CheckFeature(ctx, userID, "missing-feature")
@@ -92,10 +92,10 @@ func TestPostgresStoreCatalogPlanQuotaAndMigrationSurface(t *testing.T) {
 	if _, err := sdk.Credits.ListQuotaEvents(ctx, userID, ListQuotaEventsOptions{AfterID: "cursor-without-time"}); err == nil {
 		t.Fatal("quota event cursor without timestamp accepted")
 	}
-	if _, err := sdk.Credits.ApplyDuePlanChanges(ctx, 10); err != nil {
+	if _, err := sdk.Catalog.ApplyDueChanges(ctx, 10); err != nil {
 		t.Fatalf("apply due plan changes: %v", err)
 	}
-	if _, err := sdk.Credits.ApplyDuePlanChanges(ctx, maxMaintenanceBatchSize+1); err == nil {
+	if _, err := sdk.Catalog.ApplyDueChanges(ctx, maxMaintenanceBatchSize+1); err == nil {
 		t.Fatal("oversized plan change batch accepted")
 	}
 	if _, err := sdk.Credits.StartPlanMigration(ctx, "", ""); err == nil {

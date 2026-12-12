@@ -234,7 +234,7 @@ async function makePgComponents(pool: pg.Pool) {
     providerEnvironment: "test",
   });
   const cm = new CreditsService(cs);
-  await cm.publishAndActivateCatalog(PRICING_DICT);
+  await cm.catalog.publishAndActivate(PRICING_DICT);
   const bs = new PostgresBillingStore({
     postgres: pool,
     tenantId: TEST_TENANT_ID,
@@ -312,7 +312,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     Object.assign(config.commerce.offers.standard_topup.providers, {
       dodo: { type: "dodo_product", product_id: "prod_replay_topup" },
     });
-    await cm.publishAndActivateCatalog(config);
+    await cm.catalog.publishAndActivate(config);
     const callbacks: string[] = [];
     const bm = new BillingService(bs, {
       provisioning: cm,
@@ -1544,14 +1544,17 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       (await bs.getBillingSubscription("stripe", "sub_provider_migration_stripe"))?.status,
     ).toBe("active");
     const selected = await pool.query(
-      `SELECT subscription.provider
-       FROM bursar.billing_entitlement_sources AS source
-       JOIN bursar.billing_subscriptions AS subscription
-         ON subscription.id = source.subscription_id
-       WHERE source.subject_id = $1 AND source.selected`,
+      `SELECT provider, entitlement_selected_at IS NOT NULL AS selected,
+              entitlement_deselected_at IS NOT NULL AS superseded
+       FROM bursar.billing_subscriptions
+       WHERE subject_id = $1
+       ORDER BY provider`,
       [USER_ID2],
     );
-    expect(selected.rows).toEqual([{ provider: "dodo" }]);
+    expect(selected.rows).toEqual([
+      { provider: "dodo", selected: true, superseded: false },
+      { provider: "stripe", selected: true, superseded: true },
+    ]);
   });
 
   it("quarantines a second current subscription for the same provider", async () => {
@@ -2198,7 +2201,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
 
   it("sync offers adds new", async () => {
     const { bs, cm } = await makePgComponents(pool);
-    await cm.publishAndActivateCatalog({
+    await cm.catalog.publishAndActivate({
       ...PRICING_DICT,
       commerce: {
         ...PRICING_DICT.commerce,
@@ -2439,7 +2442,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
 
   it("acknowledges a refund whose proportional credit amount rounds to zero", async () => {
     const { cm, bm } = await makePgComponents(pool);
-    await cm.publishAndActivateCatalog({
+    await cm.catalog.publishAndActivate({
       ...PRICING_DICT,
       commerce: {
         ...PRICING_DICT.commerce,
@@ -2491,7 +2494,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     const { cm, bm } = await makePgComponents(pool);
     const preciseConfig = structuredClone(PRICING_DICT);
     preciseConfig.commerce!.offers.standard_topup.credits_per_unit = "1234.567891";
-    await cm.publishAndActivateCatalog(preciseConfig);
+    await cm.catalog.publishAndActivate(preciseConfig);
 
     const uid = USER_ID5;
     const paymentId = "py_refund_partial_precision";
@@ -2699,7 +2702,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       const config: BursarConfigData = structuredClone(PRICING_DICT);
       if (!config.commerce?.offers) throw new Error("expected commerce configuration");
       config.commerce.offers.standard_topup!.price.tax_behavior = taxBehavior;
-      await cm.publishAndActivateCatalog(config);
+      await cm.catalog.publishAndActivate(config);
       const result = await bm.ingestBillingEvent({
         provider: PROVIDER,
         eventId: "evt_tax_behavior",
@@ -2772,7 +2775,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     const config = structuredClone(PRICING_DICT);
     config.commerce.offers.standard_topup.price.amount_minor = 3;
     config.commerce.offers.standard_topup.credits_per_unit = "0.000001";
-    await cm.publishAndActivateCatalog(config);
+    await cm.catalog.publishAndActivate(config);
     expect(
       await bm.ingestBillingEvent({
         provider: PROVIDER,
@@ -2827,7 +2830,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     const { cm, bm } = await makePgComponents(pool);
     const preciseConfig = structuredClone(PRICING_DICT);
     preciseConfig.commerce!.offers.standard_topup.credits_per_unit = "1234.567892";
-    await cm.publishAndActivateCatalog(preciseConfig);
+    await cm.catalog.publishAndActivate(preciseConfig);
 
     const uid = USER_ID2;
     const paymentId = "py_refund_cumulative_precision";
@@ -3365,7 +3368,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     });
     expect((await cm.getUserPlan(USER_ID)).planId).toBeNull();
 
-    await cm.publishAndActivateCatalog({
+    await cm.catalog.publishAndActivate({
       ...PRICING_DICT,
       catalog: { ...PRICING_DICT.catalog, subscription_end_plan: "free" },
     });
@@ -3410,7 +3413,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     "records noncycle %s financial events without renewing",
     async (provider) => {
       const { cm, bm, bs } = await makePgComponents(pool);
-      await cm.publishAndActivateCatalog({
+      await cm.catalog.publishAndActivate({
         ...PRICING_DICT,
         commerce: {
           ...PRICING_DICT.commerce,
@@ -3497,7 +3500,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
 
   it("reconciles a subscription payment, cycle grant, and invoice together", async () => {
     const { cm, bm } = await makePgComponents(pool);
-    await cm.publishAndActivateCatalog({
+    await cm.catalog.publishAndActivate({
       ...PRICING_DICT,
       commerce: {
         ...PRICING_DICT.commerce,
@@ -3972,7 +3975,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(await bs.getBillingPayment(PROVIDER, "payment_delayed_mapping")).toBeNull();
     const revised = structuredClone(PRICING_DICT);
     revised.commerce.offers.standard_topup.providers.stripe.price_id = "price_later";
-    await cm.publishAndActivateCatalog(revised);
+    await cm.catalog.publishAndActivate(revised);
     expect(await bm.ingestBillingEvent(event)).toEqual({
       handled: true,
       action: "payment_succeeded",
@@ -4052,7 +4055,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
           cooldown: { unit: "hour", count: 1 },
         },
       };
-      await cm.publishAndActivateCatalog(config);
+      await cm.catalog.publishAndActivate(config);
       await bs.upsertBillingCustomer(PROVIDER, "cus_early_recharge", USER_ID, "early@example.com");
       let webhook: BillingEvent | undefined;
       const provider: PaymentProvider = {
@@ -4163,7 +4166,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         cooldown: { unit: "hour", count: 1 },
       },
     };
-    await cm.publishAndActivateCatalog(config);
+    await cm.catalog.publishAndActivate(config);
 
     const outcomes = [
       {
@@ -4283,7 +4286,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         cooldown: { unit: "hour", count: 1 },
       },
     };
-    await cm.publishAndActivateCatalog(config);
+    await cm.catalog.publishAndActivate(config);
 
     const charges = [
       {
@@ -4433,24 +4436,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       providerUpdatedAt: TEST_INSTANT,
       metadata: { email: "pii@example.com" },
     });
-    const tenantClient = await pool.connect();
-    try {
-      await tenantClient.query("BEGIN");
-      await tenantClient.query("SELECT set_config('bursar.tenant_id', $1, true)", [TEST_TENANT_ID]);
-      await tenantClient.query("SELECT set_config('bursar.provider_environment', 'test', true)");
-      await tenantClient.query(
-        `INSERT INTO bursar.external_identities(
-           subject_id, provider, external_subject
-         ) VALUES ($1, 'host', 'external-user-4')`,
-        [USER_ID4],
-      );
-      await tenantClient.query("COMMIT");
-    } catch (error) {
-      await tenantClient.query("ROLLBACK");
-      throw error;
-    } finally {
-      tenantClient.release();
-    }
 
     await expect(bm.pseudonymizeFinancialSubject(USER_ID4)).resolves.toBeUndefined();
     await bs.upsertBillingCustomer(
@@ -4476,11 +4461,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
          subject.pseudonymized_at IS NOT NULL AS pseudonymized,
          customer.email,
          customer.metadata AS customer_metadata,
-         payment.metadata AS payment_metadata,
-         EXISTS (
-           SELECT 1 FROM bursar.external_identities AS identity
-           WHERE identity.subject_id = subject.id
-         ) AS has_external_identity
+         payment.metadata AS payment_metadata
        FROM bursar.subjects AS subject
        JOIN bursar.billing_customers AS customer ON customer.subject_id = subject.id
        JOIN bursar.billing_payments AS payment ON payment.subject_id = subject.id
@@ -4492,7 +4473,6 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       email: null,
       customer_metadata: {},
       payment_metadata: {},
-      has_external_identity: false,
     });
   });
 
@@ -4633,7 +4613,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     });
     try {
       const cm2 = new CreditsService(cs2);
-      await cm2.publishAndActivateCatalog(PRICING_DICT);
+      await cm2.catalog.publishAndActivate(PRICING_DICT);
       const bs2 = new PostgresBillingStore({
         postgres: pool2,
         tenantId: TEST_TENANT_ID,
@@ -4908,7 +4888,7 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         providerEnvironment: "test",
       });
       const cm3 = new CreditsService(cs3);
-      await cm3.publishAndActivateCatalog(PRICING_DICT);
+      await cm3.catalog.publishAndActivate(PRICING_DICT);
       const result = await bm3.ingestBillingEvent({
         provider: PROVIDER,
         eventId: "evt_nocm_1",
@@ -5393,7 +5373,7 @@ describe.runIf(DATABASE_URL)("top-up grant purchase identity", () => {
       const next = structuredClone(PRICING_DICT);
       next.commerce.offers.standard_topup.display_name = "Revised topup";
       next.commerce.offers.standard_topup.credits_per_unit = "2000";
-      await cm.publishAndActivateCatalog(next);
+      await cm.catalog.publishAndActivate(next);
       const afterEvent = await bm.ingestBillingEvent({
         ...event,
         eventId: "review-3",
@@ -5422,7 +5402,7 @@ describe.runIf(DATABASE_URL)("provider-only payment recovery", () => {
         await truncateBursarTables(pool);
         const { cm, bm, bs } = await makePgComponents(pool);
         const fail = vi
-          .spyOn(PostgresBillingStore.prototype, "createBillingCreditGrant")
+          .spyOn(PostgresBillingStore.prototype, "grantBillingCredit")
           .mockRejectedValueOnce(new Error("temporary failure"));
         const event = {
           provider: PROVIDER,
@@ -5448,7 +5428,7 @@ describe.runIf(DATABASE_URL)("provider-only payment recovery", () => {
         expect(await bs.getBillingPayment(PROVIDER, "recover-payment")).toBeNull();
         const next = structuredClone(PRICING_DICT);
         next.commerce.offers.standard_topup.credits_per_unit = "2000";
-        await cm.publishAndActivateCatalog(next);
+        await cm.catalog.publishAndActivate(next);
         const retryEvent = newEventId
           ? { ...event, eventId: "recover-purchase-redelivery" }
           : event;

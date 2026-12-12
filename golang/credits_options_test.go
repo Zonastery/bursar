@@ -62,7 +62,7 @@ func TestCreditsServiceLowBalanceCallbackIsEdgeTriggeredBoundedAndFailureIsolate
 		return DeductionResult{EntryID: "entry-" + userID, UserID: userID, Amount: amount, BalanceAfter: &balanceAfter}
 	}}
 	var callbacks []CreditEvent
-	service, err := NewCreditsService(store, CreditsServiceOptions{LowBalanceConfig: &LowBalanceConfig{
+	service, err := NewCreditsService(store, CreditsServiceOptions{LowBalance: LowBalanceConfig{
 		Thresholds: []Amount{MustAmount("5"), MustAmount("10")},
 		OnTrigger: func(_ context.Context, event CreditEvent) {
 			callbacks = append(callbacks, event)

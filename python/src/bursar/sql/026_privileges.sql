@@ -1,141 +1,136 @@
 -- Migration: 026_privileges.sql
--- Purpose: Establish a fail-closed schema, object, RLS, and default-ACL baseline.
--- Depends on: Every Bursar table, sequence, and function defined through 025.
--- Security: PUBLIC loses schema, table, sequence, and function access; all tables
---   enable RLS before dedicated runtime roles and forced policies are installed.
-
--- Remove implicit PUBLIC reachability from the schema, tables, sequences, and functions.
--- Enum type USAGE keeps PostgreSQL's default ACL; PUBLIC cannot resolve those
--- types without schema USAGE, while later caller roles use them in RPC signatures.
+-- Purpose: Provision Bursar's private runtime owners and caller roles.
+-- Depends on: All Bursar tables and sequences defined through 025.
+-- Security: Close schema access and enable RLS before granting runtime capabilities.
+--   Validate existing cluster-wide roles even on a fresh database.
 
 REVOKE ALL ON SCHEMA bursar FROM PUBLIC;
-
-REVOKE ALL ON ALL TABLES IN SCHEMA bursar FROM PUBLIC;
-
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA bursar FROM PUBLIC;
 
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA bursar FROM PUBLIC;
-
--- Enable RLS on every existing table so missing later policies fail closed.
+-- The runner commits the entire baseline together. Migration 029 revokes the
+-- PUBLIC table and function defaults after the last views and RPCs are defined.
 DO $$
 DECLARE
-    t record;
+    v_table regclass;
 BEGIN
-    FOR t IN
-        SELECT tablename FROM pg_tables WHERE schemaname='bursar'
+    FOR v_table IN
+        SELECT oid::regclass
+        FROM pg_class
+        WHERE relnamespace = 'bursar'::regnamespace AND relkind IN ('r', 'p')
     LOOP
-        EXECUTE format(
-            'ALTER TABLE bursar.%I ENABLE ROW LEVEL SECURITY',
-            t.tablename
-        );
+        EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', v_table);
     END LOOP;
-END $$;
+END
+$$;
 
--- Later migrations revoke PUBLIC EXECUTE on each new migration-owner routine.
--- PostgreSQL's global PUBLIC EXECUTE default cannot be revoked per schema.
-
--- Provision the two private owners before storage and tenant security are
--- defined so later migrations can create their definer boundaries once under
--- their final names. The migration principal receives SET-only membership for
--- ownership transfer; existing cluster-global roles are verified fail closed.
+-- Only the migration principal may assume an owner role. Host logins can
+-- have SET-only access to one caller role (client or operator).
 DO $$
 DECLARE
-    v_migration_role name := current_user;
-    v_owner_role name;
+    v_owners constant name[] := ARRAY['bursar_runtime', 'bursar_operator_runtime', 'bursar_partition_runtime'];
+    v_role name;
 BEGIN
-    FOREACH v_owner_role IN ARRAY ARRAY[
-        'bursar_operator_runtime',
-        'bursar_partition_runtime'
-    ]::name[]
+    FOREACH v_role IN ARRAY v_owners || ARRAY['bursar_client', 'bursar_operator']::name[]
     LOOP
-        IF NOT EXISTS (
-            SELECT 1 FROM pg_roles WHERE rolname = v_owner_role
-        ) THEN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
             EXECUTE format(
-                'CREATE ROLE %I '
-                'NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                'CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 'NOINHERIT NOREPLICATION NOBYPASSRLS',
-                v_owner_role
+                v_role
             );
         END IF;
 
         IF EXISTS (
             SELECT 1
             FROM pg_roles
-            WHERE rolname = v_owner_role
-              AND (
-                  rolcanlogin
-                  OR rolsuper
-                  OR rolcreatedb
-                  OR rolcreaterole
-                  OR rolinherit
-                  OR rolreplication
-                  OR rolbypassrls
-              )
+            WHERE rolname = v_role
+              AND (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
+                   OR rolinherit OR rolreplication OR rolbypassrls)
         ) THEN
-            RAISE EXCEPTION '% has unsafe attributes', v_owner_role
+            RAISE EXCEPTION '% has unsafe attributes', v_role
                 USING ERRCODE = '55000';
         END IF;
 
-        IF EXISTS (
-            SELECT 1
-            FROM pg_auth_members AS membership
-            JOIN pg_roles AS member_role
-              ON member_role.oid = membership.member
-            WHERE member_role.rolname = v_owner_role
-        ) THEN
-            RAISE EXCEPTION '% must not inherit another role', v_owner_role
-                USING ERRCODE = '55000';
-        END IF;
-
-        IF EXISTS (
-            SELECT 1
-            FROM pg_auth_members AS membership
-            JOIN pg_roles AS granted_role
-              ON granted_role.oid = membership.roleid
-            JOIN pg_roles AS member_role
-              ON member_role.oid = membership.member
-            WHERE granted_role.rolname = v_owner_role
-              AND member_role.rolname <> v_migration_role
-        ) THEN
-            RAISE EXCEPTION '% has an unauthorized member', v_owner_role
+        IF EXISTS (SELECT 1 FROM pg_auth_members WHERE member = v_role::regrole) THEN
+            RAISE EXCEPTION '% must not be a member of another role', v_role
                 USING ERRCODE = '55000';
         END IF;
 
         EXECUTE format(
-            'GRANT %I TO %I '
-            'WITH ADMIN FALSE, INHERIT FALSE, SET TRUE',
-            v_owner_role,
-            v_migration_role
+            'GRANT %I TO %I WITH ADMIN FALSE, INHERIT FALSE, SET TRUE',
+            v_role, current_user
         );
 
+        -- A non-superuser creator also holds PostgreSQL's separate ADMIN
+        -- grant. Verify the explicit SET grant without relying on that row.
         IF NOT EXISTS (
-            SELECT 1
-            FROM pg_auth_members AS membership
-            JOIN pg_roles AS granted_role
-              ON granted_role.oid = membership.roleid
-            JOIN pg_roles AS member_role
-              ON member_role.oid = membership.member
-            WHERE granted_role.rolname = v_owner_role
-              AND member_role.rolname = v_migration_role
-              AND NOT membership.admin_option
-              AND NOT membership.inherit_option
-              AND membership.set_option
+            SELECT 1 FROM pg_auth_members
+            WHERE roleid = v_role::regrole
+              AND member = current_user::regrole
+              AND NOT admin_option AND NOT inherit_option AND set_option
         ) THEN
-            RAISE EXCEPTION 'unsafe % membership options', v_owner_role
+            RAISE EXCEPTION 'unsafe % membership options', v_role
                 USING ERRCODE = '55000';
         END IF;
+
+        IF v_role = ANY(v_owners) THEN
+            IF EXISTS (
+                SELECT 1 FROM pg_auth_members
+                WHERE roleid = v_role::regrole AND member <> current_user::regrole
+            ) THEN
+                RAISE EXCEPTION '% has an unauthorized member', v_role
+                    USING ERRCODE = '55000';
+            END IF;
+
+            -- SET-only membership requires changing defaults as each owner.
+            -- A schema-scoped REVOKE cannot remove the global PUBLIC default.
+            EXECUTE format('SET LOCAL ROLE %I', v_role);
+            ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+            RESET ROLE;
+        END IF;
     END LOOP;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_auth_members AS membership
+        JOIN pg_roles AS principal ON principal.oid = membership.member
+        WHERE membership.roleid IN ('bursar_client'::regrole, 'bursar_operator'::regrole)
+          AND membership.member <> current_user::regrole
+          AND (
+              NOT principal.rolcanlogin
+              OR principal.rolsuper
+              OR principal.rolcreatedb
+              OR principal.rolcreaterole
+              OR principal.rolreplication
+              OR principal.rolbypassrls
+              OR membership.admin_option
+              OR membership.inherit_option
+              OR NOT membership.set_option
+              OR pg_has_role(principal.oid, current_user::regrole, 'MEMBER')
+              OR (
+                  pg_has_role(principal.oid, 'bursar_client', 'MEMBER')
+                  AND pg_has_role(principal.oid, 'bursar_operator', 'MEMBER')
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION 'a Bursar caller principal or membership is unsafe'
+            USING ERRCODE = '55000';
+    END IF;
 END
 $$;
 
--- Remove PostgreSQL's global PUBLIC function default from both private owners.
-SET LOCAL ROLE bursar_operator_runtime;
-ALTER DEFAULT PRIVILEGES
-REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-RESET ROLE;
-
-SET LOCAL ROLE bursar_partition_runtime;
-ALTER DEFAULT PRIVILEGES
-REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-RESET ROLE;
+-- All tenant helpers are defined by 025. The later storage helpers run
+-- only for operators. Triggers were attached by the migration owner and
+-- need no direct EXECUTE grant to a runtime role.
+DO $$
+DECLARE
+    v_helpers text;
+BEGIN
+    SELECT string_agg(oid::regprocedure::text, ', ')
+    INTO v_helpers
+    FROM pg_proc
+    WHERE pronamespace = 'bursar'::regnamespace
+      AND NOT prosecdef AND prorettype <> 'trigger'::regtype;
+    EXECUTE 'GRANT EXECUTE ON FUNCTION ' || v_helpers || ' TO bursar_runtime';
+END
+$$;

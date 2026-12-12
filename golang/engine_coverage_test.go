@@ -52,19 +52,12 @@ func TestPricingEngineConstructorsAndDetachedSchema(t *testing.T) {
 		},
 		"credits": map[string]any{},
 	}
-	for name, constructor := range map[string]func(map[string]any) (*PricingEngine, error){
-		"map":  NewPricingEngineFromMap,
-		"dict": NewPricingEngineFromDict,
-	} {
-		t.Run(name, func(t *testing.T) {
-			engine, err := constructor(raw)
-			if err != nil {
-				t.Fatalf("constructor error = %v", err)
-			}
-			if engine.Config() == nil || engine.PricingSchema()["version"] != 1 {
-				t.Fatalf("constructor returned incomplete engine: %#v", engine)
-			}
-		})
+	engine, err := NewPricingEngineFromMap(raw)
+	if err != nil {
+		t.Fatalf("constructor error = %v", err)
+	}
+	if engine.Config() == nil || engine.PricingSchema()["version"] != 1 {
+		t.Fatalf("constructor returned incomplete engine: %#v", engine)
 	}
 	if _, err := NewPricingEngine(nil); err == nil {
 		t.Fatal("NewPricingEngine(nil) succeeded")

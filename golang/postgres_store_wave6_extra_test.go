@@ -344,14 +344,14 @@ func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
 	if _, err := NewPostgresStore(ctx, "postgres://unused", poolAndURL); err == nil {
 		t.Fatal("NewPostgresStore accepted both a URL and a pool")
 	}
-	invalidRole := validOptions
-	invalidRole.Pool = &pgxpool.Pool{}
-	invalidRole.AccessRole = PostgresAccessRole("invalid")
-	if _, err := NewPostgresStore(ctx, "", invalidRole); err == nil {
-		t.Fatal("NewPostgresStore accepted an invalid access role")
+	invalidBackend := validOptions
+	invalidBackend.Pool = &pgxpool.Pool{}
+	invalidBackend.UsageBackend = "invalid"
+	if _, err := NewPostgresStore(ctx, "", invalidBackend); err == nil {
+		t.Fatal("NewPostgresStore accepted an invalid usage backend")
 	}
-	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidRole); err == nil {
-		t.Fatal("NewPostgresStoreFromPool accepted an invalid access role")
+	if _, err := NewPostgresStoreFromPool(&pgxpool.Pool{}, invalidBackend); err == nil {
+		t.Fatal("NewPostgresStoreFromPool accepted an invalid usage backend")
 	}
 	if _, _, _, err := postgresStoreClientOptions(PostgresStoreOptions{TenantID: storageTestTenant, ProviderEnvironment: ProviderEnvironment("invalid")}); err == nil {
 		t.Fatal("postgresStoreClientOptions accepted an invalid provider environment")
@@ -388,6 +388,9 @@ func TestPostgresStoreOptionAndLifecycleSafety(t *testing.T) {
 	}
 	if store.TenantID() != storageTestTenant || store.ProviderEnvironment() != ProviderEnvironmentTest {
 		t.Fatalf("store identity = %q/%q", store.TenantID(), store.ProviderEnvironment())
+	}
+	if store.client.options.AccessRole != PostgresAccessRoleClient {
+		t.Fatalf("tenant store role = %q, want bursar_client", store.client.options.AccessRole)
 	}
 	if _, err := store.DatabaseURL(); err == nil {
 		t.Fatal("borrowed store exposed database URL")
@@ -450,5 +453,33 @@ func TestPostgresClientPureLifecycleAndErrorBranches(t *testing.T) {
 	}
 	if got := normalizePostgresError(errors.New("store failed"), "query", true); got == nil {
 		t.Fatal("generic error was not classified")
+	}
+}
+
+func TestCreditMetadataWireNamesAndConflicts(t *testing.T) {
+	input := CreditMetadata{
+		"reference_type": "purchase", "reference_id": "xyz", "provider_request_id": "abc",
+		"trace_id": "0123456789abcdef0123456789abcdef", "span_id": "fedcba9876543210",
+		"note": nil,
+	}
+	data, err := marshalCreditMetadata(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire CreditMetadata
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) != 5 {
+		t.Fatalf("unexpected metadata: %v", wire)
+	}
+	for _, pair := range metadataAliases {
+		if wire[pair[1]] != input[pair[0]] || input[pair[0]] == nil {
+			t.Errorf("missing canonical key %q in %v", pair[1], wire)
+		}
+	}
+	input["referenceType"] = "other"
+	if _, err := marshalCreditMetadata(input); err == nil {
+		t.Fatal("conflicting aliases accepted")
 	}
 }

@@ -109,7 +109,7 @@ bursar config list
 
 JavaScript developers can instead author locally with `npx bursar-config init bursar.yaml`, `npx bursar-config validate bursar.yaml`, and `npx bursar-config quote bursar.yaml --operation export_report`. The Python operator CLI above publishes the catalog.
 
-The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL; Go loads this compiled catalog via `LoadCatalog`.
+The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL; Go loads this compiled catalog via `Catalog.Load`.
 
 ## 4. Construct the facade
 
@@ -187,7 +187,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := sdk.LoadCatalog(ctx); err != nil {
+	if err := sdk.Catalog.Load(ctx); err != nil {
 		log.Fatal(err)
 	}
 }

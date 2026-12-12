@@ -1,8 +1,7 @@
 import { PricingDecimal } from "../../../pricing-decimal.js";
 import { z } from "zod";
 import type { CallProc } from "../../../shared/postgres-types.js";
-import { DeductionRowSchema } from "./deduction.js";
-import type { DeductionRow } from "./deduction.js";
+import { ChargeReceiptSchema, deductionRow, type DeductionRow } from "./deduction.js";
 import {
   optionalRecordRow,
   postgresUuid,
@@ -11,6 +10,7 @@ import {
 } from "../../../shared/postgres-validation.js";
 import { StoreError } from "../../../errors.js";
 import { quantizeMoney } from "../../../expr.js";
+import { decimalValue } from "../value-mappers.js";
 
 const decimal = z.union([z.string().min(1), z.number().finite()] as const);
 const timestamp = z.union([z.string().min(1), z.date()] as const).transform((value, context) => {
@@ -36,20 +36,43 @@ const LeaseAcquireRpcRowSchema = z
     lease_id: postgresUuid.nullable(),
     status: leaseStatus,
     reserved_amount: decimal,
+    expires_at: timestamp.nullable(),
+    minimum_balance: decimal.nullable(),
+    available: decimal.nullable(),
+    reserved_total: decimal.nullable(),
     error_code: z.string().min(1).nullable(),
   })
   .strict()
   .superRefine((row, context) => {
-    if (row.error_code === null && row.lease_id === null) {
+    if (
+      row.error_code === null &&
+      (row.lease_id === null ||
+        row.expires_at === null ||
+        row.minimum_balance === null ||
+        row.available === null ||
+        row.reserved_total === null)
+    ) {
       context.addIssue({
         code: "custom",
-        message: "successful lease acquisition requires an identity",
+        message: "successful leases require identity, expiry, policy and availability",
+      });
+    }
+    if (
+      row.error_code !== null &&
+      (row.expires_at !== null ||
+        row.minimum_balance !== null ||
+        row.available !== null ||
+        row.reserved_total !== null)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "failed lease mutations cannot expose policy or availability fields",
       });
     }
   });
 
 const LeaseMutationRpcRowSchema = LeaseAcquireRpcRowSchema.superRefine((row, context) => {
-  if (row.error_code === null && (row.lease_id === null || row.status !== "active")) {
+  if (row.error_code === null && row.status !== "active") {
     context.addIssue({
       code: "custom",
       message: "successful lease mutations require an active lease",
@@ -57,76 +80,31 @@ const LeaseMutationRpcRowSchema = LeaseAcquireRpcRowSchema.superRefine((row, con
   }
 });
 
-const SettleLeaseRpcRowSchema = z
-  .object({
-    ledger_entry_id: postgresUuid.nullable(),
-    charge_id: postgresUuid.nullable(),
-    settled_amount: decimal,
-    replayed: z.boolean(),
-    error_code: z.string().min(1).nullable(),
-  })
-  .strict()
-  .superRefine((row, context) => {
-    if (row.error_code === null && row.charge_id === null) {
-      context.addIssue({
-        code: "custom",
-        message: "successful lease settlement requires a charge receipt",
-      });
-    }
-    if (
-      row.error_code !== null &&
-      (row.ledger_entry_id !== null || row.charge_id !== null || row.replayed)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "failed lease settlement cannot expose committed fields",
-      });
-    }
-  });
+const SettleLeaseRpcRowSchema = ChargeReceiptSchema.safeExtend({
+  settled_amount: decimal,
+}).refine(
+  (row) => row.error_code === null || row.allowance_covered === null,
+  "failed settlements cannot consume allowance",
+);
 
-const LeaseRowSchema = z
-  .object({
-    lease_id: postgresUuid.nullable(),
-    user_id: postgresUuid,
-    amount: decimal.nullable(),
-    minimum_balance: decimal.nullable(),
-    expires_at: timestamp.nullable(),
-    error: z.string().min(1).nullable(),
-  })
-  .strict()
-  .superRefine((row, context) => {
-    if (
-      row.error === null &&
-      (row.lease_id === null ||
-        row.amount === null ||
-        row.minimum_balance === null ||
-        row.expires_at === null)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "successful lease acquisition requires lease and policy fields",
-      });
-    }
-    if (
-      row.error !== null &&
-      (row.lease_id !== null ||
-        row.amount !== null ||
-        row.minimum_balance !== null ||
-        row.expires_at !== null)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "failed lease mutations cannot expose committed fields",
-      });
-    }
-  });
+function leaseRow(row: z.infer<typeof LeaseAcquireRpcRowSchema>, userId: string) {
+  const error = row.error_code ?? (row.status === "active" ? null : `${row.status}_lease`);
+  return {
+    user_id: safeParse(postgresUuid, userId, "leaseRow.user_id"),
+    lease_id: error === null ? row.lease_id : null,
+    amount: error === null ? row.reserved_amount : null,
+    expires_at: error === null ? row.expires_at : null,
+    minimum_balance: error === null ? row.minimum_balance : null,
+    available: row.available,
+    reserved_total: row.reserved_total,
+    error,
+  };
+}
 
-const ReleaseRowSchema = z
-  .object({
-    released: z.boolean(),
-    reason: leaseStatus.or(z.literal("missing_lease")).nullable(),
-  })
-  .strict();
+const ReleaseReceiptSchema = z.object({
+  status: leaseStatus,
+  error_code: z.literal("missing_lease").nullable(),
+});
 
 const LeasePricingContextRowSchema = z
   .object({
@@ -146,8 +124,11 @@ const LeasePricingContextRowSchema = z
     }
   });
 
-export type LeaseRow = z.infer<typeof LeaseRowSchema>;
-export type ReleaseRow = z.infer<typeof ReleaseRowSchema>;
+export type LeaseRow = ReturnType<typeof leaseRow>;
+export type ReleaseRow = {
+  released: boolean;
+  reason: z.infer<typeof leaseStatus> | "missing_lease" | null;
+};
 export type LeasePricingContextRow = z.infer<typeof LeasePricingContextRowSchema>;
 
 /** Repository for lease lifecycle operations (admission control). */
@@ -190,37 +171,7 @@ export class LeaseRepository {
       requireRow(rows, "LeaseRepository.createLease"),
       "LeaseRepository.createLease",
     );
-    if (row.error_code !== null || row.status !== "active") {
-      const error = row.error_code ?? `${row.status}_lease`;
-      return safeParse(
-        LeaseRowSchema,
-        {
-          lease_id: null,
-          user_id: params.userId,
-          amount: null,
-          expires_at: null,
-          minimum_balance: null,
-          error,
-        },
-        "LeaseRepository.createLease",
-      );
-    }
-    const lease = optionalRecordRow(
-      await this.callproc("get_credit_lease", [params.userId, row.lease_id]),
-      "LeaseRepository.createLease.details",
-    );
-    return safeParse(
-      LeaseRowSchema,
-      {
-        lease_id: row.lease_id,
-        user_id: params.userId,
-        amount: row.reserved_amount,
-        expires_at: lease?.expires_at,
-        minimum_balance: lease?.minimum_balance,
-        error: null,
-      },
-      "LeaseRepository.createLease",
-    );
+    return leaseRow(row, params.userId);
   }
 
   /** Charge the actual cost against a lease and mark it settled. */
@@ -253,56 +204,16 @@ export class LeaseRepository {
       requireRow(rows, "LeaseRepository.settleLease"),
       "LeaseRepository.settleLease",
     );
-    if (
-      row.error_code === null &&
-      !new PricingDecimal(row.settled_amount).equals(
-        quantizeMoney(new PricingDecimal(params.amount)),
-      )
-    ) {
+    if (row.error_code !== null) return deductionRow(row, params.userId, params.amount);
+    const gross = decimalValue(row.settled_amount);
+    if (!gross.equals(quantizeMoney(new PricingDecimal(params.amount)))) {
       throw new StoreError("LeaseRepository.settleLease: settled amount differs from the request");
     }
-    const charge =
-      row.error_code == null
-        ? optionalRecordRow(
-            await this.callproc("get_credit_operation_details", [
-              params.userId,
-              row.ledger_entry_id ?? null,
-              params.idempotencyKey,
-            ]),
-            "LeaseRepository.settleLease.details",
-          )
-        : null;
-    let netAmount = params.amount;
-    if (row.error_code === null) {
-      const allowance = decimal.safeParse(charge?.allowance_covered);
-      if (!allowance.success) {
-        throw new StoreError("LeaseRepository.settleLease: missing settlement allowance");
-      }
-      try {
-        const gross = new PricingDecimal(row.settled_amount);
-        const covered = new PricingDecimal(allowance.data);
-        if (!gross.isFinite() || !covered.isFinite() || covered.lt(0) || covered.gt(gross))
-          throw new Error("invalid allowance");
-        netAmount = gross.minus(covered).toString();
-      } catch {
-        throw new StoreError("LeaseRepository.settleLease: invalid settlement allowance");
-      }
+    const covered = decimalValue(row.allowance_covered);
+    if (covered.lt(0) || covered.gt(gross)) {
+      throw new StoreError("LeaseRepository.settleLease: invalid settlement allowance");
     }
-    return safeParse(
-      DeductionRowSchema,
-      {
-        charge_id: row.charge_id,
-        user_id: params.userId,
-        entry_id: row.ledger_entry_id,
-        amount: netAmount,
-        allowance_consumed: row.error_code === null ? charge?.allowance_covered : "0",
-        balance_after: row.error_code === null ? charge?.balance_after : null,
-        bucket_breakdown: row.error_code === null ? charge?.bucket_breakdown : null,
-        idempotent: row.replayed,
-        error: row.error_code,
-      },
-      "LeaseRepository.settleLease",
-    );
+    return deductionRow(row, params.userId, gross.minus(covered).toString());
   }
 
   /** Return the immutable pricing context captured at lease admission. */
@@ -316,60 +227,30 @@ export class LeaseRepository {
 
   /** Release a lease without charging — idempotent. */
   async releaseLease(userId: string, leaseId: string): Promise<ReleaseRow> {
-    const rows = await this.callproc("release_lease", [userId, leaseId]);
-    const status = safeParse(
-      leaseStatus.or(z.literal("missing_lease")),
+    const rows = await this.callproc("change_lease", [userId, leaseId, "release"]);
+    const receipt = safeParse(
+      ReleaseReceiptSchema,
       requireRow(rows, "LeaseRepository.releaseLease"),
       "LeaseRepository.releaseLease",
     );
-    return safeParse(
-      ReleaseRowSchema,
-      {
-        released: status === "released",
-        reason: status === "released" ? null : status,
-      },
-      "LeaseRepository.releaseLease",
-    );
+    const status = receipt.error_code ?? receipt.status;
+    return { released: status === "released", reason: status === "released" ? null : status };
   }
 
   /** Extend an active lease without changing its captured policy snapshot. */
   async renewLease(userId: string, leaseId: string, ttlSeconds: number): Promise<LeaseRow> {
-    const rows = await this.callproc("renew_lease", [userId, leaseId, `${ttlSeconds} seconds`]);
+    const rows = await this.callproc("change_lease", [
+      userId,
+      leaseId,
+      "renew",
+      `${ttlSeconds} seconds`,
+    ]);
     const row = safeParse(
       LeaseMutationRpcRowSchema,
       requireRow(rows, "LeaseRepository.renewLease"),
       "LeaseRepository.renewLease",
     );
-    if (row.error_code !== null) {
-      return safeParse(
-        LeaseRowSchema,
-        {
-          lease_id: null,
-          user_id: userId,
-          amount: null,
-          expires_at: null,
-          minimum_balance: null,
-          error: row.error_code,
-        },
-        "LeaseRepository.renewLease",
-      );
-    }
-    const lease = optionalRecordRow(
-      await this.callproc("get_credit_lease", [userId, row.lease_id]),
-      "LeaseRepository.renewLease.details",
-    );
-    return safeParse(
-      LeaseRowSchema,
-      {
-        lease_id: row.lease_id,
-        user_id: userId,
-        amount: row.reserved_amount,
-        expires_at: lease?.expires_at,
-        minimum_balance: lease?.minimum_balance,
-        error: null,
-      },
-      "LeaseRepository.renewLease",
-    );
+    return leaseRow(row, userId);
   }
 
   /** Expire a bounded batch of leases and release their reservations. */

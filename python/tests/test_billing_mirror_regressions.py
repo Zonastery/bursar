@@ -11,6 +11,9 @@ import pytest
 from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import (
     AutoRechargeAttemptUpdate,
+    AutoRechargeProviderPaymentUpdate,
+    BillingCreditGrantCreate,
+    BillingRefundUpsert,
     BillingSubscriptionChangeUpdate,
     CheckoutIntentUpdate,
 )
@@ -27,6 +30,7 @@ from bursar.billing.types import (
     BillingInvoiceInfo,
     BillingOfferResult,
     BillingPaymentInfo,
+    BillingRefundInfo,
     BillingSubscriptionChangeInput,
     BillingSubscriptionInfo,
     BillingSubscriptionState,
@@ -36,11 +40,11 @@ from bursar.billing.types import (
 from bursar.errors import StoreError
 
 
-def test_billing_service_uses_provisioning_from_options() -> None:
+def test_billing_service_accepts_explicit_provisioning() -> None:
     provisioning = MagicMock(spec=BillingProvisioningPort)
     service = BillingService(
         MagicMock(),
-        BillingServiceOptions(provisioning=provisioning),
+        provisioning=provisioning,
     )
 
     assert service._provisioning is provisioning
@@ -221,7 +225,7 @@ def test_async_billing_event_handler_is_awaited() -> None:
 
     service = BillingService(
         MagicMock(),
-        event_handlers={BillingEventType.customer_created: handler},
+        options=BillingServiceOptions(event_handlers={BillingEventType.customer_created: handler}),
     )
     event = BillingEvent(
         provider="stripe",
@@ -397,7 +401,7 @@ def test_stale_renewal_suppresses_cycle_grant_and_callback() -> None:
     service = BillingService(
         store,
         provisioning=MagicMock(spec=BillingProvisioningPort),
-        event_handlers={BillingEventType.subscription_renewed: callback},
+        options=BillingServiceOptions(event_handlers={BillingEventType.subscription_renewed: callback}),
     )
     event = BillingEvent(
         provider="stripe",
@@ -416,7 +420,7 @@ def test_stale_renewal_suppresses_cycle_grant_and_callback() -> None:
     result = service._route_event(event)
 
     assert result == BillingEventResult(handled=True, action="stale_subscription_event")
-    store.create_billing_credit_grant.assert_not_called()
+    store.grant_billing_credit.assert_not_called()
     callback.assert_not_called()
 
 
@@ -490,6 +494,95 @@ def test_falsey_provisioning_adapter_still_enables_atomic_entitlement() -> None:
     assert store.reconcile_subscription_entitlement.call_args.args[6] is True
 
 
+def test_billing_preferences_read_is_subject_scoped() -> None:
+    store = object.__new__(PostgresBillingStore)
+    subject_id = "00000000-0000-0000-0000-000000000001"
+    store._execute = MagicMock(return_value=[])
+    assert store.get_billing_preferences(subject_id) is None
+    sql, params = store._execute.call_args.args
+    assert "FROM bursar.billing_preferences WHERE subject_id = %s::uuid" in sql
+    assert params == [subject_id]
+
+
+def test_billing_credit_grant_posts_in_one_call() -> None:
+    store = object.__new__(PostgresBillingStore)
+    store._execute = MagicMock(return_value=[{"ledger_entry_id": "entry", "balance_after": "25", "replayed": True}])
+    grant = BillingCreditGrantCreate(
+        payment_id="payment", topup_id="topup", configured_credits=Decimal("12.5"), quantity=2, billing_event_id="event"
+    )
+    result = store.grant_billing_credit(grant)
+    assert result.replayed and result.ledger_entry_id == "entry"
+    store._execute.assert_called_once()
+    sql, params = store._execute.call_args.args
+    assert "FROM bursar.grant_billing_credit(" in sql
+    assert params == ["payment", None, "topup", "12.5", 2, "event"]
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["refund_clawback", "refund_recorded", "refund_grant_not_found", "refund_payment_not_found", "unknown"],
+)
+def test_billing_refund_returns_only_known_actions(action: str) -> None:
+    store = object.__new__(PostgresBillingStore)
+    store._execute = MagicMock(return_value=[{"action": action}])
+    refund = BillingRefundUpsert(
+        provider="stripe",
+        provider_payment_id="pay_1",
+        provider_refund_id="re_1",
+        amount_minor=100,
+        status="succeeded",
+        provider_updated_at="2026-07-29T00:00:00Z",
+        user_id="00000000-0000-0000-0000-000000000001",
+        currency="USD",
+    )
+    if action in {"refund_payment_not_found", "unknown"}:
+        with pytest.raises(StoreError) as exc:
+            store.upsert_billing_refund(refund)
+        assert exc.value.retryable == (action == "refund_payment_not_found")
+    else:
+        assert store.upsert_billing_refund(refund) == action
+    store._execute.assert_called_once()
+    sql, params = store._execute.call_args.args
+    assert "bursar.upsert_billing_refund(" in sql
+    assert params == [
+        "stripe",
+        "pay_1",
+        "re_1",
+        100,
+        "succeeded",
+        None,
+        refund.provider_updated_at,
+        refund.user_id,
+        "USD",
+        "{}",
+    ]
+
+
+def test_refund_waiting_for_a_grant_preserves_metadata_for_retry() -> None:
+    store = MagicMock()
+    store.upsert_billing_refund.return_value = "refund_grant_not_found"
+    event = BillingEvent(
+        provider="stripe",
+        event_id="evt_early_grant_refund",
+        event_type=BillingEventType.refund_created,
+        occurred_at="2026-07-29T00:00:00Z",
+        account_id="00000000-0000-0000-0000-000000000001",
+        metadata={"provider_case": "full_clawback"},
+        refund=BillingRefundInfo(
+            provider_payment_id="pay_1",
+            provider_refund_id="re_1",
+            amount_minor=100,
+            currency="USD",
+            status="succeeded",
+        ),
+    )
+    result = BillingService(store)._handle_refund_created(event)
+    assert not result.handled and result.error == "refund_grant_not_found"
+    store.get_billing_payment.assert_not_called()
+    store.upsert_billing_refund.assert_called_once()
+    assert store.upsert_billing_refund.call_args.args[0].metadata == event.metadata
+
+
 def test_get_user_subscription_uses_subsecond_timestamps() -> None:
     rows = [
         _persisted_subscription_row(
@@ -524,7 +617,9 @@ def test_get_user_subscription_uses_subsecond_timestamps() -> None:
 
     assert result is not None
     assert result.provider_subscription_id == "sub_newer"
-    assert "s.provider_updated_at DESC, s.id DESC LIMIT 1" in execute.call_args.args[0]
+    sql = execute.call_args.args[0]
+    assert "LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)" in sql
+    assert "s.provider_updated_at DESC, s.id DESC LIMIT 1" in sql
     assert execute.call_count == 1
 
 
@@ -578,10 +673,11 @@ def test_subscription_change_uses_current_rpc_and_offer_context_shape() -> None:
     to_revision_id = "00000000-0000-0000-0000-000000000016"
     store._execute = MagicMock(
         side_effect=[
-            [{"change_id": change_id, "state": "scheduled", "error_code": None, "created": True}],
             [
                 {
                     "id": change_id,
+                    "created": True,
+                    "error_code": None,
                     "subscription_id": "00000000-0000-0000-0000-000000000011",
                     "from_offer_id": from_offer_id,
                     "from_catalog_revision_id": from_revision_id,
@@ -631,15 +727,18 @@ def test_subscription_change_uses_current_rpc_and_offer_context_shape() -> None:
     )
 
     assert change.subscription_id == "00000000-0000-0000-0000-000000000011"
+    assert change.id == change_id
+    assert change.created is True
     assert change.from_offer.offer_key == "monk_monthly"
     assert change.to_offer.plan == "sage"
     assert change.effective == "renewal"
     assert store._execute.call_args_list[0].args[1][3] == "renewal"
     sql_calls = [call.args[0] for call in store._execute.call_args_list]
+    assert len(sql_calls) == 2
     assert "bursar.open_subscription_change" in sql_calls[0]
-    assert "bursar.get_billing_subscription_change" in sql_calls[1]
-    assert "::bigint" in sql_calls[1]
-    assert "bursar.get_catalog_offer_context" in sql_calls[2]
+    assert "JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)" in sql_calls[1]
+    keys = [str(value) for value in store._execute.call_args_list[1].args[1]]
+    assert keys == [from_offer_id, from_revision_id, to_offer_id, to_revision_id]
     assert all("INSERT INTO bursar.billing_subscription_changes" not in sql for sql in sql_calls)
 
 
@@ -656,6 +755,40 @@ def test_subscription_change_transition_uses_bigint_identifier() -> None:
     assert "bursar.advance_subscription_change" in sql
     assert "%s::bigint" in sql
     assert params[0] == "12"
+
+
+@pytest.mark.parametrize("noncycle", [False, True])
+def test_failed_payment_checks_checkout_owner_and_skips_noncycle_payments(noncycle: bool) -> None:
+    store = MagicMock()
+    now = "2026-07-29T00:00:00Z"
+    store.get_billing_payment.return_value = SimpleNamespace(status="failed", provider_updated_at=now)
+    event = BillingEvent(
+        provider="stripe",
+        event_id="evt_failed",
+        event_type=BillingEventType.payment_failed,
+        occurred_at=now,
+        account_id="00000000-0000-0000-0000-000000000001",
+        metadata={"checkout_intent_id": "intent_1"},
+        payment=BillingPaymentInfo(
+            provider_payment_id="pay_1",
+            amount_minor=100,
+            tax_minor=0,
+            currency="USD",
+            purpose="subscription" if noncycle else "credit_topup",
+            status="failed",
+        ),
+        subscription=(
+            BillingSubscriptionInfo(provider_subscription_id="sub_1", cycle_payment=False) if noncycle else None
+        ),
+    )
+    assert BillingService(store)._handle_payment_failed(event).handled
+    if noncycle:
+        store.update_checkout_intent.assert_not_called()
+    else:
+        store.update_checkout_intent.assert_called_once_with(
+            "intent_1",
+            CheckoutIntentUpdate(status="failed", expected_provider="stripe", expected_account_id=event.account_id),
+        )
 
 
 def test_checkout_intent_updates_only_through_transition_rpc() -> None:
@@ -682,7 +815,7 @@ def test_checkout_intent_updates_only_through_transition_rpc() -> None:
         )
 
 
-def test_auto_recharge_profile_and_attempt_use_current_rpcs() -> None:
+def test_auto_recharge_profile_uses_current_rpcs() -> None:
     store = object.__new__(PostgresBillingStore)
     execute = MagicMock(return_value=[{"updated": True}])
     store._execute = execute
@@ -710,50 +843,35 @@ def test_auto_recharge_profile_and_attempt_use_current_rpcs() -> None:
     assert execute.call_args.args[1] == [profile.user_id, profile.provider, profile.topup_id, 2, Decimal("10")]
     execute.return_value = [{"updated": False}]
     assert store.resume_auto_recharge_profile(profile) is False
-    attempt_row = {
-        "id": "00000000-0000-0000-0000-000000000003",
-        "subject_id": "00000000-0000-0000-0000-000000000001",
-        "provider": "stripe",
-        "idempotency_key": "auto-recharge:test",
-        "provider_attempt_id": None,
-        "topup_id": "00000000-0000-0000-0000-000000000002",
-        "quantity": 2,
-        "window_start": datetime(2025, 1, 1, tzinfo=UTC),
-        "window_end": datetime(2025, 2, 1, tzinfo=UTC),
-        "quoted_amount_minor": None,
-        "currency": None,
-        "failure_code": None,
-        "failure_message": None,
-        "metadata": {},
-        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
-        "updated_at": datetime(2025, 1, 1, tzinfo=UTC),
-    }
-    execute.reset_mock()
-    execute.side_effect = [
-        [{**attempt_row, "state": "claimed"}],
-        [{"advanced": True}],
-        [{"advanced": True}],
-    ]
-    store.update_auto_recharge_attempt(
-        AutoRechargeAttemptUpdate(
-            id="00000000-0000-0000-0000-000000000003",
-            state="processing",
-            provider_attempt_id="pay_1",
-        )
+
+
+def test_auto_recharge_updates_once_by_either_identity() -> None:
+    store = object.__new__(PostgresBillingStore)
+    execute = MagicMock(return_value=[{"outcome": "advanced"}])
+    store._execute = execute
+    update = AutoRechargeAttemptUpdate(
+        id="00000000-0000-0000-0000-000000000003", state="processing", provider_attempt_id="pay_1"
     )
-    assert "bursar.get_auto_recharge_attempt" in execute.call_args_list[0].args[0]
-    assert all("bursar.advance_auto_recharge_attempt" in call.args[0] for call in execute.call_args_list[1:])
+    store.update_auto_recharge_attempt(update)
+    execute.assert_called_once()
+    assert "bursar.advance_auto_recharge_attempt" in execute.call_args.args[0]
+    assert execute.call_args.args[1] == [update.id, "processing", "pay_1", None, None, "{}", None]
 
     execute.reset_mock()
-    execute.side_effect = [[{**attempt_row, "state": "action_required"}], [{"advanced": True}]]
-    store.update_auto_recharge_attempt(
-        AutoRechargeAttemptUpdate(
-            id="00000000-0000-0000-0000-000000000003",
-            state="succeeded",
-            provider_attempt_id="pay_1",
-        )
+    execute.return_value = [{"outcome": "not_found"}]
+    store.update_auto_recharge_attempt_by_provider_payment(
+        AutoRechargeProviderPaymentUpdate(provider="stripe", provider_payment_id="pay_2", state="succeeded")
     )
-    assert len(execute.call_args_list) == 2
+    execute.assert_called_once()
+    assert execute.call_args.args[1] == [None, "succeeded", "pay_2", None, None, "{}", "stripe"]
+    with pytest.raises(StoreError, match="not found"):
+        store.update_auto_recharge_attempt(update)
+    execute.return_value = [{"outcome": "rejected"}]
+    with pytest.raises(StoreError, match="transition rejected"):
+        store.update_auto_recharge_attempt(update)
+    execute.return_value = [{"outcome": None}]
+    with pytest.raises(StoreError, match="invalid outcome"):
+        store.update_auto_recharge_attempt(update)
 
 
 def test_plan_change_advances_only_after_entitlement_version_fence() -> None:
@@ -925,14 +1043,36 @@ def test_busy_billing_claim_is_retryable_by_provider_adapter() -> None:
     assert result.error == "claim_busy"
 
 
-def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() -> None:
-    execute = MagicMock(
-        side_effect=[
-            [],
-            [{"id": "00000000-0000-0000-0000-000000000002"}],
-            [{"id": "00000000-0000-0000-0000-000000000003"}],
+def test_checkout_recovery_reads_the_intent_and_its_catalog_together() -> None:
+    store = object.__new__(PostgresBillingStore)
+    subject_id = "00000000-0000-0000-0000-000000000001"
+    store._execute = MagicMock(
+        return_value=[
+            {
+                "id": "00000000-0000-0000-0000-000000000002",
+                "subject_id": subject_id,
+                "provider": "stripe",
+                "checkout_kind": "subscription",
+                "product_key": "monthly",
+                "request_digest": bytes(32),
+                "status": "open",
+                "expires_at": datetime(2026, 8, 1, tzinfo=UTC),
+                "source_document": {"version": 1},
+            }
         ]
     )
+
+    result = store.find_checkout_intent(subject_id, "checkout-1", provider="dodo")
+    assert result is not None
+    intent, catalog = result
+    assert intent.provider == "stripe" and intent.product_key == "monthly"
+    assert catalog == {"version": 1}
+    store._execute.assert_called_once()
+    assert store._execute.call_args.args[1] == [subject_id, "checkout-1"]
+
+
+def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() -> None:
+    execute = MagicMock(return_value=[{"id": "00000000-0000-0000-0000-000000000003"}])
     repository = BillingSubscriptionRepository(execute)
 
     repository.upsert(
@@ -950,14 +1090,14 @@ def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() 
         )
     )
 
-    assert "get_billing_subscription_by_provider" in execute.call_args_list[0].args[0]
-    assert "resolve_active_catalog_offer" in execute.call_args_list[1].args[0]
-    upsert_sql, upsert_params = execute.call_args_list[2].args
+    execute.assert_called_once()
+    upsert_sql, upsert_params = execute.call_args.args
     assert "bursar.upsert_billing_subscription" in upsert_sql
-    assert len(upsert_params) == 16
+    assert len(upsert_params) == 17
     assert upsert_params[0] == "00000000-0000-0000-0000-000000000001"
     assert upsert_params[3] == "cus_1"
-    assert upsert_params[4] == "00000000-0000-0000-0000-000000000002"
+    assert upsert_params[4] is None
+    assert upsert_params[16] == "monk_monthly"
     assert upsert_params[10:15] == [
         "2026-08-01T00:00:00+00:00",
         "2026-09-01T00:00:00+00:00",
@@ -1013,6 +1153,5 @@ def test_noncycle_financial_document_is_recorded_without_subscription_mutation(p
     assert result.handled
     store.upsert_billing_invoice.assert_called_once()
     service._handle_subscription_renewed.assert_not_called()
-    store.create_billing_credit_grant.assert_not_called()
     store.grant_billing_credit.assert_not_called()
     store.upsert_billing_subscription.assert_not_called()

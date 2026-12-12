@@ -36,13 +36,15 @@ func TestPostgresBillingClaimAndAccountBoundaries(t *testing.T) {
 
 	store := &PostgresStore{client: &PostgresClient{}}
 	var nilStore *PostgresStore
-	if _, err := nilStore.ClaimBillingEvent(context.Background(), base, nil); err == nil {
+	if _, err := nilStore.ClaimBillingEvent(context.Background(), base); err == nil {
 		t.Fatal("nil billing store claimed an event")
 	}
-	if _, err := store.ClaimBillingEvent(context.Background(), base, map[string]any{"bad": func() {}}); err == nil {
+	badEvent := base
+	badEvent.Metadata = map[string]any{"bad": func() {}}
+	if _, err := store.ClaimBillingEvent(context.Background(), badEvent); err == nil {
 		t.Fatal("non-serializable claim envelope accepted")
 	}
-	if _, err := store.ClaimBillingEvent(context.Background(), BillingEvent{}, nil); err == nil {
+	if _, err := store.ClaimBillingEvent(context.Background(), BillingEvent{}); err == nil {
 		t.Fatal("invalid claim event accepted")
 	}
 	if _, err := store.CompleteBillingEvent(context.Background(), "stripe", "evt", storageTestClaim); err == nil {
@@ -291,30 +293,9 @@ func TestCheckoutIntentProjectionRejectsIncompleteFinancialRows(t *testing.T) {
 	}
 }
 
-func TestCheckoutIntentIdentifierAcceptsDriverScalarNames(t *testing.T) {
-	const intentID = "00000000-0000-4000-8000-000000000301"
-	for name, rows := range map[string][]map[string]any{
-		"canonical": {{"create_checkout_intent": intentID}},
-		"driver":    {{"unnamed_scalar": intentID}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			got, err := checkoutIntentIDFromRows(rows)
-			if err != nil || got != intentID {
-				t.Fatalf("checkout intent ID = %q, %v", got, err)
-			}
-		})
-	}
-	for name, rows := range map[string][]map[string]any{
-		"missing row":      nil,
-		"nil row":          {nil},
-		"multiple columns": {{"first": intentID, "second": intentID}},
-		"blank scalar":     {{"unnamed_scalar": " "}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := checkoutIntentIDFromRows(rows); err == nil {
-				t.Fatal("invalid checkout intent result was accepted")
-			}
-		})
+func TestCheckoutIntentRequiresCompleteRows(t *testing.T) {
+	if _, err := checkoutIntentFromRows([]map[string]any{{"create_checkout_intent": storageTestTenant}}); err == nil {
+		t.Fatal("a scalar checkout id was accepted in place of the complete intent")
 	}
 }
 

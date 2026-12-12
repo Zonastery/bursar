@@ -127,7 +127,7 @@ func TestBillingStateRowMappersRejectMalformedFinancialData(t *testing.T) {
 		"amount_paid_minor": int64(100), "amount_due_minor": int64(0), "period_start": now, "period_end": now.Add(time.Hour), "metadata": map[string]any{"x": true},
 	}
 	mappedInvoice, err := commerceStateInvoiceFromRow(invoice, "invoice")
-	if err != nil || mappedInvoice.ID != "in_1" || mappedInvoice.Currency != "USD" || mappedInvoice.AmountPaidMinor != 100 || mappedInvoice.PeriodStart == nil {
+	if err != nil || mappedInvoice.ProviderInvoiceID != "in_1" || mappedInvoice.Currency != "USD" || mappedInvoice.AmountPaidMinor != 100 || mappedInvoice.PeriodStart == nil {
 		t.Fatalf("invoice = %#v, %v", mappedInvoice, err)
 	}
 	for _, tc := range []struct {

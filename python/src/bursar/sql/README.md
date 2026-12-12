@@ -27,11 +27,9 @@ Both server extension packages must be available before migration; the
 migration installs them when absent in the expected `partman` and `extensions`
 schemas and fails loudly when their contracts are unavailable. Bursar does not
 rewrite ambient ACLs for either potentially shared extension schema. Host
-runtime roles receive no `partman` schema access. A dedicated NOLOGIN
-`bursar_partition_runtime` owns only Bursar's payload partitions and private
-pg_partman boundary; `bursar_operator_runtime` owns the caller-facing operator
-wrappers without inheriting that DDL authority. `pg_cron`, S3, and ClickHouse
-remain optional.
+runtime roles receive no `partman` schema access. Only the partition owner
+can use the installed pg_partman routines. Bursar does not grant access to
+unrelated routines in that schema. `pg_cron`, S3, and ClickHouse remain optional.
 
 ## File boundaries
 
@@ -79,31 +77,155 @@ documentation for schemas, tables, columns, and public RPCs is collected in
 ownership-sensitive functions attach their catalog comments in their owning
 migration. Keep both forms aligned with stable caller-visible behavior.
 
-`bursar.provision_subject_account_on_insert()` is an optional host-table
-trigger hook. Bursar never guesses or mutates an application-owned principal
-table; each integration attaches a host-owned wrapper explicitly from its own
-migration. The wrapper must bind `bursar.tenant_id` transaction-locally before
-it calls a Bursar provisioning RPC.
+Hosts can attach `bursar.provision_subject_account_on_insert('tenant-slug')`
+as an `AFTER INSERT FOR EACH ROW` trigger on a principal table with a UUID
+`id`. The hook binds that tenant for the duration of the call and uses the
+same provisioning RPC as the SDKs to assign the default plan and apply
+`account_created` grants once. A failed signup rolls back the host insert.
 
 ## Tenant boundary
 
-Shared-table multi-tenancy is defined directly by the baseline table,
-constraint, index, and storage migrations. Business tables have a mandatory
-`tenant_id` plus tenant-prefixed relationship and uniqueness constraints.
-`029_multitenancy_security.sql` installs forced RLS and grants distinct client
-and operator capabilities. Server adapters bind `bursar.tenant_id` with
-transaction-local `set_config` on the same checked-out connection as the RPC.
-The database never derives this value from PostgREST JWT metadata. Runtime
-connections must not be superusers, have `BYPASSRLS`, or use Supabase's
-`service_role`. Storage maintenance and outbox claiming remain operator-level
-cross-tenant operations, and their exports carry the owning tenant UUID.
+Tenant isolation uses native PostgreSQL. The trusted host authorizes a
+tenant before passing its UUID to an SDK. Each SDK binds that tenant and
+its provider environment locally to the transaction. A caller with
+application credentials can choose a tenant, so keep those credentials
+server-side. No JWT, auth schema, or provider-specific role is required.
+
+- Every business row has a required `tenant_id`. Composite foreign keys
+  match it to the parent tenant, even on optional relationships.
+- Forced RLS scopes each tenant table to the active tenant. The tenant
+  predicate compares `tenant_id` to a scalar subquery so the planner can use
+  a tenant index. Rollup markers only allow tenant inserts. Backend cutover
+  receipts are operator-only.
+- Migrations 029 and 030 grant column-level updates. Neither the tenant
+  nor the cross-tenant operator RPC owner may rewrite `tenant_id`. Grant
+  only the columns an RPC updates or needs for row locking. Catalog
+  projections are insert-only for these roles.
+- Payload access goes through partitioned parents. Only the partition owner
+  reads children directly. pg_partman checks monthly data to plan future
+  partitions, and Bursar checks the default child for misplaced rows.
+
+### Roles and grants
+
+All five roles are `NOLOGIN` and subject to RLS. The SDKs use just the first
+two. Give each server login SET-only membership in one caller role. A tenant
+application needs only `bursar_client`, even when checking its configured
+slug at startup. Keep superusers, schema owners and roles with `BYPASSRLS`
+out of application and operator connection pools.
+
+| Role | Responsibility |
+| --- | --- |
+| `bursar_client` | Execute tenant RPCs, read approved columns and views, and submit plan migration requests |
+| `bursar_operator` | Execute provisioning, storage and outbox RPCs and read queue counts and dead-letter diagnostics |
+| `bursar_runtime` | Own tenant RPCs, read views and the host signup hook |
+| `bursar_operator_runtime` | Own cross-tenant RPCs for provisioning, retention, exports and queues |
+| `bursar_partition_runtime` | Own payload partitions and the bounded partition maintenance RPC |
+
+The three owners supply privileges to `SECURITY DEFINER` functions. Granting
+an owner to a caller would allow direct access to tables outside the RPCs.
+Combining the data owners would let permissive operator policies override
+tenant filters. Only the partition owner needs `CREATE` on the `bursar`
+schema and the ability to alter payload tables after installation.
+
+Keep cross-tenant policies separate from tenant predicates. Where several
+commands see the same rows, one operator policy controls visibility and
+grants restrict SQL commands and columns. Retention uses
+`FOR UPDATE SKIP LOCKED`, which needs an update grant on one column.
+On tables that cleanup only locks and deletes, `WITH CHECK (false)`
+rejects rewrites. Separate insert policies allow imports on usage tables.
+
+Identity columns allocate keys without sequence grants. Migration 026
+grants the tenant owner its invoker helpers before storage functions are
+defined. Migration 029 names the smaller helper set needed for cross-tenant
+work. Attaching usage partitions also requires permission to attach their
+projection trigger.
+
+## Read access
+
+The tenant is the read boundary for the server SDKs. A client can list
+approved columns for every subject in the bound tenant, including balances,
+ledger metadata, customer emails and invoices. The host must authorize each
+end user's access before calling an SDK. Subject and team IDs narrow a query
+and provide no separate database authorization.
+
+`bind_tenant_context` and `require_tenant_id` run as the caller.
+`bound_tenant` uses the tenant runtime's registry policy and checks status
+and provider environment. It exposes the current usage backend as NULL
+during cutover. Neither caller can query the registry itself.
+
+- Migration 029 grants the client named columns before creating shared
+  tenant policies. Billing rows also match the validated environment.
+  Subscription changes inherit that filter from their parent records.
+  Billing grants and refund allocations stay private to the posting RPCs.
+- `catalog_history`, `catalog_offer_context` and `subscription_details`
+  project SDK fields under the tenant runtime's forced RLS. Offer joins
+  match both the offer and its revision.
+- The operator reads `outbox_stats`. Its owner is the tenant runtime, so
+  forced RLS scopes the rows before aggregation, even for an empty queue.
+- The operator can select diagnostic columns of `event_outbox` for the
+  bound tenant's dead letters. Payloads and lease tokens stay private.
+  SDKs pass a timestamp and event ID directly to the ordered index scan,
+  starting at `('-infinity', 0)` for the first page.
+
+The SDKs cap history at 500 summaries and dead-letter pages at 100 items
+plus one lookahead row. These limits govern pagination. A caller with SQL
+access can read all rows allowed by the projection and tenant policy.
+
+## Write access
+
+The client's only direct write grant is `INSERT (from_plan_id, to_plan_id)`
+on `credit_plan_migrations`. The invoker function `start_plan_migration`
+returns the generated ID. RLS checks the tenant and composite foreign keys
+check both plans. Only `migrate_plan_batch` can advance the cursor or change
+assignments. The operator has no direct writes.
+
+- `post_usage` locks the account and checks the idempotency key and quote.
+  Callers must choose `billable` or `record_only`. Only billable usage can
+  consume allowances, update quotas or debit the ledger. A retry cannot
+  change the original disposition.
+- `change_lease` locks an existing account and lease for renewal or release.
+  Settlement also posts usage and updates reserved capacity atomically.
+- `grant_billing_credit` locks the payment or subscription, posts the credit
+  and inserts an immutable receipt with its ledger entry. A retry returns
+  the original entry even if the subscription has since changed offers.
+- `upsert_billing_refund` resolves the payment and applies a successful
+  top-up refund to its original grant in the same call. Even an allocation
+  that rounds to zero contributes to the next partial refund.
+- The tenant outbox entry points validate a required tenant before using
+  the operator's shared claim, completion and failure functions. Each
+  update checks the tenant scope, token and lease where applicable.
 
 ## Function conventions
+
+Use invoker functions for shared queries and calculations. Checkout recovery
+and provider resolution keep session links and payment evidence behind
+keyed checks. Usage listings and analytics check the backend under a
+transaction lock before reading payloads. The reports share one guarded
+aggregate query. Cross-tenant resolution, cutover and exports remain
+operator operations. The signup trigger is the only definer outside the
+two caller interfaces.
 
 Public RPCs must document their purpose, idempotency key, locking assumptions,
 and stable error codes. `SECURITY DEFINER` functions must keep an empty
 `search_path` and schema-qualify every object reference. Internal mutation
 functions must use the `bursar.mutation_context` trigger contract.
+
+The internal mutation trigger protects financial posting and retention paths.
+Timestamp triggers maintain `updated_at` where an SDK or maintenance task
+reads it. Neither trigger implements tenant isolation.
+
+Charges and leases share admission checks under the account lock. Their RPCs
+return the receipt needed by the caller. Checkout creation likewise returns
+the winning intent so the SDK can compare the stored digest before contacting
+the provider. Catalog history lists summaries. A caller that needs the full
+document can fetch it by revision.
+
+Recharge workers report the provider outcome directly. PostgreSQL locks
+the attempt by ID or by provider payment, validates the transition and
+updates the profile in the same transaction. A repeated failure counts
+once. A confirmed success can correct a failure, and a delayed provider
+failure cannot reverse a success. Subscription changes return the saved
+row for both creation and replay.
 
 Catalog publication must accept every omission documented as a model default.
 Defaults must be applied consistently by every SQL projection and reader
@@ -119,9 +241,8 @@ remain UUIDv4 because they are credentials, not row keys.
 
 Business and provider keys are stored as `text`, trimmed/non-empty where
 required, and bounded to 255 characters before they can reach an index.
-Longer external values use `is_nonempty_bounded_text(value, explicit_limit)`;
-do not reuse the 255-character key helper for URLs, object keys, or diagnostic
-text.
+The default bound for `is_nonempty_bounded_text(value)` is 255. Pass the
+explicit limit for URLs, object keys and diagnostic text.
 Currency codes use `text` plus an uppercase ISO-4217-shape check rather than
 blank-padded `char(3)`. Closed internal state machines use enums; provider
 states and workflows expected to evolve use `text` with a named allowlist
@@ -209,10 +330,10 @@ a transaction separate from row cleanup is important because PostgreSQL holds
 DDL locks until transaction commit.
 
 Bursar intentionally leaves `partman.part_config.retention` unset. Retention is
-passed explicitly by the wrapper so `bursar.storage_settings` remains the one
+passed explicitly by the maintenance RPC so `bursar.storage_settings` remains the one
 public policy surface and tests/operators can supply a deterministic `p_now`.
 Do not schedule pg_partman's global maintenance procedure as a substitute for
-the Bursar wrappers.
+the Bursar maintenance RPCs.
 
 The result field `default_partition_has_rows` must normally be false. If it is
 true, investigate timestamp skew or a missed schedule and use pg_partman's
@@ -257,8 +378,8 @@ SELECT cron.schedule(
 `maybe_run_storage_maintenance()` observes
 `maintenance_interval_seconds`; the default is 60 seconds. The work defaults
 to 500 rows per non-partitioned retention class. That batch size and the 100 ms
-partition-DDL lock timeout are configurable with `bursar.configure_storage()`;
-partition retirement is delegated to pg_partman.
+partition-DDL lock timeout are configurable with `bursar.configure_storage()`,
+which returns the updated settings. pg_partman handles partition retirement.
 
 Without `pg_cron`, run the due-check frequently and both partition-maintenance
 calls daily from a single application background timer or an existing worker.

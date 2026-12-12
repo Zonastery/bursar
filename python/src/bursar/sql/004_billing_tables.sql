@@ -17,8 +17,7 @@
 -- Map each tenant subject to at most one customer per provider/environment,
 -- while preserving the provider's externally stable customer identifier.
 CREATE TABLE bursar.billing_customers (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     provider text NOT NULL
@@ -35,9 +34,7 @@ CREATE TABLE bursar.billing_customers (
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (
         tenant_id,
         provider,
@@ -57,9 +54,8 @@ CREATE TABLE bursar.billing_customers (
 -- Keep subscription state pinned to its purchased catalog offer and order
 -- provider events by provider_updated_at rather than delivery time.
 CREATE TABLE bursar.billing_subscriptions (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    id uuid DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     provider text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(provider, 100)),
@@ -76,22 +72,21 @@ CREATE TABLE bursar.billing_subscriptions (
     catalog_revision_id uuid NOT NULL,
     status bursar.billing_subscription_status NOT NULL,
     current_period_start timestamptz CHECK (
-        current_period_start IS NULL OR bursar.is_finite_timestamptz(current_period_start)
+        pg_catalog.isfinite(current_period_start)
     ),
     current_period_end timestamptz CHECK (
-        current_period_end IS NULL OR bursar.is_finite_timestamptz(current_period_end)
+        pg_catalog.isfinite(current_period_end)
     ),
-    trial_end timestamptz CHECK (trial_end IS NULL OR bursar.is_finite_timestamptz(trial_end)),
-    cancel_at timestamptz CHECK (cancel_at IS NULL OR bursar.is_finite_timestamptz(cancel_at)),
+    trial_end timestamptz CHECK (pg_catalog.isfinite(trial_end)),
+    cancel_at timestamptz CHECK (pg_catalog.isfinite(cancel_at)),
     cancel_at_period_end boolean NOT NULL DEFAULT FALSE,
-    ended_at timestamptz CHECK (ended_at IS NULL OR bursar.is_finite_timestamptz(ended_at)),
-    grace_ends_at timestamptz CHECK (grace_ends_at IS NULL OR bursar.is_finite_timestamptz(grace_ends_at)),
-    grace_expired_at timestamptz CHECK (grace_expired_at IS NULL OR bursar.is_finite_timestamptz(grace_expired_at)),
+    ended_at timestamptz CHECK (pg_catalog.isfinite(ended_at)),
+    grace_ends_at timestamptz CHECK (pg_catalog.isfinite(grace_ends_at)),
+    grace_expired_at timestamptz CHECK (pg_catalog.isfinite(grace_expired_at)),
     provider_updated_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(provider_updated_at)),
+    CHECK (pg_catalog.isfinite(provider_updated_at)),
     entitlement_provider_updated_at timestamptz CHECK (
-        entitlement_provider_updated_at IS NULL
-        OR bursar.is_finite_timestamptz(entitlement_provider_updated_at)
+        pg_catalog.isfinite(entitlement_provider_updated_at)
     ),
     entitlement_billing_event_id uuid,
     entitlement_reconciliation_outcome text CHECK (
@@ -101,13 +96,23 @@ CREATE TABLE bursar.billing_subscriptions (
         )
     ),
     status_changed_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(status_changed_at)),
+    CHECK (pg_catalog.isfinite(status_changed_at)),
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
+    -- Selection follows the subscription, independently of provider status.
+    -- A NULL end with a non-NULL start identifies the current source.
+    entitlement_selected_at timestamptz CHECK (
+        pg_catalog.isfinite(entitlement_selected_at)
+    ),
+    entitlement_deselected_at timestamptz CHECK (
+        entitlement_deselected_at IS NULL OR (
+            entitlement_selected_at IS NOT NULL
+            AND pg_catalog.isfinite(entitlement_deselected_at)
+            AND entitlement_deselected_at >= entitlement_selected_at
+        )
+    ),
     UNIQUE (
         tenant_id,
         provider,
@@ -132,15 +137,13 @@ CREATE TABLE bursar.billing_subscriptions (
         grace_expired_at IS NULL
         OR grace_expired_at >= grace_ends_at
     ),
-    CHECK (
-        (entitlement_provider_updated_at IS NULL)::integer
-        + (entitlement_billing_event_id IS NULL)::integer
-        + (entitlement_reconciliation_outcome IS NULL)::integer
-        IN (0, 3)
-    ),
-    UNIQUE (tenant_id, id),
+    CHECK (num_nonnulls(
+        entitlement_provider_updated_at,
+        entitlement_billing_event_id,
+        entitlement_reconciliation_outcome
+    ) IN (0, 3)),
+    PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, id, subject_id),
-    UNIQUE (tenant_id, id, subject_id, provider_environment),
     UNIQUE (tenant_id, id, subject_id, provider, provider_environment),
     FOREIGN KEY (tenant_id, offer_id, catalog_revision_id)
     REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id),
@@ -148,63 +151,13 @@ CREATE TABLE bursar.billing_subscriptions (
     REFERENCES bursar.subjects (tenant_id, id)
 );
 
--- Track which subscription supplies entitlements for a subject/environment;
--- timestamps record each link's latest selection state and later uniqueness picks one.
-CREATE TABLE bursar.billing_entitlement_sources (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
-    subject_id uuid NOT NULL,
-    provider_environment text NOT NULL
-    DEFAULT bursar.current_provider_environment()
-    CHECK (provider_environment IN ('live', 'test', 'sandbox')),
-    subscription_id uuid NOT NULL,
-    selected boolean NOT NULL DEFAULT FALSE,
-    selected_at timestamptz CHECK (selected_at IS NULL OR bursar.is_finite_timestamptz(selected_at)),
-    deselected_at timestamptz CHECK (deselected_at IS NULL OR bursar.is_finite_timestamptz(deselected_at)),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    UNIQUE (
-        tenant_id,
-        subject_id,
-        provider_environment,
-        subscription_id
-    ),
-    CHECK (
-        (
-            selected
-            AND selected_at IS NOT NULL
-            AND deselected_at IS NULL
-        )
-        OR (
-            NOT selected
-            AND (
-                (selected_at IS NULL AND deselected_at IS NULL)
-                OR (
-                    selected_at IS NOT NULL
-                    AND deselected_at IS NOT NULL
-                )
-            )
-        )
-    ),
-    CHECK (
-        deselected_at IS NULL
-        OR (selected_at IS NOT NULL AND deselected_at >= selected_at)
-    ),
-    FOREIGN KEY (tenant_id, subject_id)
-    REFERENCES bursar.subjects (tenant_id, id),
-    FOREIGN KEY (tenant_id, subscription_id, subject_id, provider_environment)
-    REFERENCES bursar.billing_subscriptions (tenant_id, id, subject_id, provider_environment)
-);
-
 -- 2. Payments and webhook ingestion
 
 -- Persist exact minor-unit payment facts and provider lifecycle timestamps;
 -- environment-qualified identity prevents test charges matching live records.
 CREATE TABLE bursar.billing_payments (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    id uuid DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     topup_id uuid,
     provider text NOT NULL
@@ -227,15 +180,13 @@ CREATE TABLE bursar.billing_payments (
     purpose text NOT NULL CHECK (purpose IN ('subscription', 'credit_topup')),
     status bursar.billing_payment_status NOT NULL DEFAULT 'pending',
     provider_updated_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(provider_updated_at)),
+    CHECK (pg_catalog.isfinite(provider_updated_at)),
     status_changed_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(status_changed_at)),
+    CHECK (pg_catalog.isfinite(status_changed_at)),
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (
         tenant_id,
         provider,
@@ -243,8 +194,8 @@ CREATE TABLE bursar.billing_payments (
         provider_payment_id
     ),
     CHECK (topup_id IS NULL OR purpose = 'credit_topup'),
-    UNIQUE (tenant_id, id),
-    UNIQUE (tenant_id, id, subject_id),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, subject_id, id),
     UNIQUE (tenant_id, id, subject_id, provider, provider_environment),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
@@ -283,9 +234,9 @@ CREATE TABLE bursar.billing_events (
     dodo_identity_version smallint CHECK (dodo_identity_version IN (1, 2, 3)),
     envelope_digest bytea NOT NULL CHECK (octet_length(envelope_digest) = 32),
     payload_received_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(payload_received_at)),
+    CHECK (pg_catalog.isfinite(payload_received_at)),
     payload_archived_at timestamptz CHECK (
-        payload_archived_at IS NULL OR bursar.is_finite_timestamptz(payload_archived_at)
+        pg_catalog.isfinite(payload_archived_at)
     ),
     payload_object_key text CHECK (
         payload_object_key IS NULL
@@ -298,22 +249,14 @@ CREATE TABLE bursar.billing_events (
     status bursar.billing_event_status NOT NULL DEFAULT 'processing',
     attempt_count integer NOT NULL DEFAULT 1 CHECK (attempt_count > 0),
     claim_token uuid,
-    claim_expires_at timestamptz CHECK (claim_expires_at IS NULL OR bursar.is_finite_timestamptz(claim_expires_at)),
+    claim_expires_at timestamptz CHECK (pg_catalog.isfinite(claim_expires_at)),
     last_error text CHECK (
         last_error IS NULL
         OR bursar.is_nonempty_bounded_text(last_error, 8192)
     ),
-    completed_at timestamptz CHECK (completed_at IS NULL OR bursar.is_finite_timestamptz(completed_at)),
+    completed_at timestamptz CHECK (pg_catalog.isfinite(completed_at)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
-    UNIQUE (
-        tenant_id,
-        provider,
-        provider_environment,
-        provider_event_id
-    ),
+    CHECK (pg_catalog.isfinite(created_at)),
     CHECK (
         (
             status = 'processing'
@@ -357,15 +300,14 @@ REFERENCES bursar.billing_events (tenant_id, id) ON DELETE RESTRICT;
 -- Keep full provider envelopes in a time-partitioned retention tier, separate
 -- from the durable event digest and processing outcome.
 CREATE TABLE bursar.billing_event_payloads (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     event_id uuid NOT NULL,
     received_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(received_at)),
+    CHECK (pg_catalog.isfinite(received_at)),
     envelope jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(envelope, 1048576)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     PRIMARY KEY (received_at, event_id),
     FOREIGN KEY (tenant_id, event_id, received_at)
     REFERENCES bursar.billing_events (tenant_id, id, payload_received_at) ON DELETE CASCADE
@@ -395,7 +337,7 @@ CREATE TABLE bursar.billing_subscription_conflicts (
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (
         tenant_id,
         provider,
@@ -412,19 +354,17 @@ CREATE TABLE bursar.billing_subscription_conflicts (
 
 -- 3. Credit grants and refunds
 
--- Tie each purchased or subscription-cycle credit grant to its exact catalog
--- configuration and deduplicate nullable source combinations as one receipt.
+-- A purchase pins a top-up. A cycle pins the offer in effect when the grant
+-- was created, even if the subscription changes before posting.
 CREATE TABLE bursar.billing_credit_grants (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    id uuid DEFAULT bursar.uuid_v7(),
     payment_id uuid,
     subject_id uuid NOT NULL,
     topup_id uuid,
     subscription_id uuid,
+    offer_id uuid,
     catalog_revision_id uuid NOT NULL,
-    grant_key text NOT NULL DEFAULT 'default'
-    CHECK (bursar.is_nonempty_bounded_text(grant_key, 255)),
     configured_credits bursar.credit_numeric NOT NULL
     CHECK (configured_credits > 0),
     quantity integer NOT NULL DEFAULT 1 CHECK (quantity > 0),
@@ -439,57 +379,55 @@ CREATE TABLE bursar.billing_credit_grants (
             )
         )
     ),
-    ledger_entry_id uuid,
+    ledger_entry_id uuid NOT NULL,
     billing_event_id uuid,
     cycle_reference text CHECK (
         cycle_reference IS NULL
         OR bursar.is_nonempty_bounded_text(cycle_reference, 512)
     ),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     CHECK (
         (
             payment_id IS NOT NULL
             AND topup_id IS NOT NULL
             AND subscription_id IS NULL
+            AND offer_id IS NULL
             AND cycle_reference IS NULL
         )
         OR
         (
             topup_id IS NULL
             AND subscription_id IS NOT NULL
+            AND offer_id IS NOT NULL
+            AND billing_event_id IS NOT NULL
             AND cycle_reference IS NOT NULL
+            AND (cycle_reference LIKE 'payment:%') = (payment_id IS NOT NULL)
+            AND quantity = 1
         )
     ),
-    UNIQUE NULLS NOT DISTINCT (payment_id, topup_id, billing_event_id, grant_key),
-    UNIQUE (tenant_id, id),
+    PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, billing_event_id)
     REFERENCES bursar.billing_events (tenant_id, id),
     FOREIGN KEY (tenant_id, ledger_entry_id)
     REFERENCES bursar.credit_ledger_entries (tenant_id, id),
+    FOREIGN KEY (tenant_id, offer_id, catalog_revision_id)
+    REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id),
     FOREIGN KEY (tenant_id, payment_id, subject_id)
     REFERENCES bursar.billing_payments (tenant_id, id, subject_id),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
-    FOREIGN KEY (tenant_id, subscription_id, subject_id)
-    REFERENCES bursar.billing_subscriptions (tenant_id, id, subject_id),
+    FOREIGN KEY (tenant_id, subject_id, subscription_id)
+    REFERENCES bursar.billing_subscriptions (tenant_id, subject_id, id),
     FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
     REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
-CREATE UNIQUE INDEX billing_credit_grants_subscription_cycle_idx
-ON bursar.billing_credit_grants (tenant_id, subscription_id, cycle_reference)
-WHERE subscription_id IS NOT NULL AND cycle_reference IS NOT NULL;
-CREATE UNIQUE INDEX billing_credit_grants_subscription_payment_idx
-ON bursar.billing_credit_grants (tenant_id, payment_id)
-WHERE subscription_id IS NOT NULL AND payment_id IS NOT NULL;
-
 -- Store provider refund state in exact minor units with provider ordering data;
 -- later bounds ensure succeeded refunds never exceed their payment.
 CREATE TABLE bursar.billing_refunds (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    id uuid DEFAULT bursar.uuid_v7(),
     payment_id uuid NOT NULL,
     provider text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(provider, 100)),
@@ -510,27 +448,24 @@ CREATE TABLE bursar.billing_refunds (
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     provider_updated_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(provider_updated_at)),
+    CHECK (pg_catalog.isfinite(provider_updated_at)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (
         tenant_id,
         provider,
         provider_environment,
         provider_refund_id
     ),
-    UNIQUE (tenant_id, id),
+    PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, payment_id)
     REFERENCES bursar.billing_payments (tenant_id, id)
 );
 
--- Allocate each refund across original credit grants, coupling money returned
--- to exact credit clawbacks without losing many-grant payment provenance.
+-- A payment funds one grant. Multiple partial refunds may reverse it, each
+-- with its own immutable allocation, even when it rounds to zero credits.
 CREATE TABLE bursar.billing_refund_grants (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     refund_id uuid NOT NULL,
     grant_id uuid NOT NULL,
     amount_minor bigint NOT NULL
@@ -538,7 +473,7 @@ CREATE TABLE bursar.billing_refund_grants (
     credit_amount bursar.credit_numeric NOT NULL
     CHECK (credit_amount >= 0),
     ledger_entry_id uuid,
-    PRIMARY KEY (refund_id, grant_id),
+    PRIMARY KEY (tenant_id, refund_id),
     FOREIGN KEY (tenant_id, grant_id)
     REFERENCES bursar.billing_credit_grants (tenant_id, id),
     FOREIGN KEY (tenant_id, ledger_entry_id)
@@ -552,8 +487,7 @@ CREATE TABLE bursar.billing_refund_grants (
 -- Model a subscription transition as a retryable operation between exact offer
 -- revisions, retaining effective/proration behavior and provider failures.
 CREATE TABLE bursar.billing_subscription_changes (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     subscription_id uuid NOT NULL,
     state text NOT NULL
@@ -564,7 +498,7 @@ CREATE TABLE bursar.billing_subscription_changes (
     from_catalog_revision_id uuid NOT NULL,
     to_offer_id uuid NOT NULL,
     to_catalog_revision_id uuid NOT NULL,
-    effective_at timestamptz CHECK (effective_at IS NULL OR bursar.is_finite_timestamptz(effective_at)),
+    effective_at timestamptz NOT NULL CHECK (pg_catalog.isfinite(effective_at)),
     effective_behavior text NOT NULL
     CONSTRAINT billing_subscription_changes_effective_behavior_check
     CHECK (effective_behavior IN ('immediate', 'renewal')),
@@ -584,15 +518,14 @@ CREATE TABLE bursar.billing_subscription_changes (
         OR bursar.is_nonempty_bounded_text(error_message, 8192)
     ),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(updated_at)),
     quote_fingerprint text CHECK (
         quote_fingerprint IS NULL OR bursar.is_nonempty_bounded_text(quote_fingerprint, 255)
     ),
-    UNIQUE (subscription_id, idempotency_key),
+    UNIQUE (tenant_id, subscription_id, idempotency_key),
     CHECK (from_offer_id <> to_offer_id),
-    CHECK (effective_at IS NOT NULL OR state = 'awaiting_payment'),
     FOREIGN KEY (tenant_id, from_offer_id, from_catalog_revision_id)
     REFERENCES bursar.catalog_offers (tenant_id, id, catalog_revision_id),
     FOREIGN KEY (tenant_id, subscription_id)
@@ -606,8 +539,7 @@ CREATE TABLE bursar.billing_subscription_changes (
 -- Store a subject's environment-specific recharge choice with threshold/rearm
 -- hysteresis, cooldown, rate limits, and a pause-on-failure circuit breaker.
 CREATE TABLE bursar.billing_auto_recharge_profiles (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     subject_id uuid NOT NULL,
     enabled boolean NOT NULL DEFAULT FALSE,
     armed boolean NOT NULL DEFAULT TRUE,
@@ -630,9 +562,9 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     CHECK (max_consecutive_failures > 0),
     consecutive_failures integer NOT NULL DEFAULT 0
     CHECK (consecutive_failures >= 0),
-    last_attempt_at timestamptz CHECK (last_attempt_at IS NULL OR bursar.is_finite_timestamptz(last_attempt_at)),
+    last_attempt_at timestamptz CHECK (pg_catalog.isfinite(last_attempt_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(updated_at)),
     PRIMARY KEY (tenant_id, subject_id, provider_environment),
     CHECK (NOT enabled OR (provider IS NOT NULL AND topup_id IS NOT NULL)),
     CHECK (enabled = (state <> 'disabled')),
@@ -648,8 +580,7 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
 -- Record each asynchronous recharge attempt with a tenant idempotency key and
 -- explicit unknown/action-required states so uncertain charges are not repeated.
 CREATE TABLE bursar.billing_auto_recharge_attempts (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     provider text NOT NULL
@@ -666,9 +597,9 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
     catalog_revision_id uuid NOT NULL,
     quantity integer NOT NULL CHECK (quantity > 0),
     window_start timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(window_start)),
+    CHECK (pg_catalog.isfinite(window_start)),
     window_end timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(window_end)),
+    CHECK (pg_catalog.isfinite(window_end)),
     quoted_amount_minor bigint CHECK (
         quoted_amount_minor IS NULL
         OR bursar.is_nonnegative_safe_integer(quoted_amount_minor)
@@ -689,9 +620,9 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(updated_at)),
     UNIQUE (
         tenant_id,
         subject_id,
@@ -710,9 +641,9 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
 -- Project revision-pinned recharge guardrails, constraining selectable topups,
 -- quantity, balance hysteresis, spend caps, cooldown, and failure action.
 CREATE TABLE bursar.catalog_auto_recharge_policies (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
-    catalog_revision_id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    catalog_revision_id uuid NOT NULL,
+    PRIMARY KEY (tenant_id, catalog_revision_id),
     eligible_topup_keys text [] NOT NULL CHECK (
         cardinality(eligible_topup_keys) > 0
         AND bursar.is_canonical_identifier_array(
@@ -722,7 +653,7 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
         )
     ),
     default_topup_key text NOT NULL
-    CHECK (bursar.is_nonempty_bounded_text(default_topup_key, 255)),
+    CHECK (default_topup_key = any(eligible_topup_keys)),
     quantity_min integer NOT NULL CHECK (quantity_min > 0),
     quantity_max integer NOT NULL CHECK (quantity_max >= quantity_min),
     quantity integer NOT NULL CHECK (quantity BETWEEN quantity_min AND quantity_max),
@@ -738,7 +669,7 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
     ),
     rearm_above bursar.credit_numeric NOT NULL
     CHECK (
-        rearm_above > balance_below
+        rearm_above > balance_max
     ),
     max_purchases integer NOT NULL CHECK (max_purchases > 0),
     max_charge_minor bigint NOT NULL
@@ -750,7 +681,7 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
     CHECK (period_unit IN ('second', 'minute', 'hour', 'day', 'week', 'month', 'year')),
     period_count integer NOT NULL CHECK (period_count > 0),
     period_anchor text NOT NULL CHECK (period_anchor IN ('calendar', 'rolling')),
-    period_timezone text NOT NULL,
+    period_timezone text NOT NULL CHECK (bursar.is_valid_timezone(period_timezone)),
     definition jsonb NOT NULL
     CHECK (
         bursar.is_bounded_json_object(definition, 262144)
@@ -767,11 +698,10 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
 
 -- 6. Checkout, invoices, disputes, and preferences
 
--- Make checkout creation replay-safe per subject/provider/environment while
+-- Make checkout creation replay-safe across providers per subject/environment while
 -- pinning the requested product to the catalog revision used for quoting.
 CREATE TABLE bursar.billing_checkout_intents (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     account_id uuid NOT NULL,
@@ -805,11 +735,11 @@ CREATE TABLE bursar.billing_checkout_intents (
         OR bursar.is_nonempty_bounded_text(checkout_url, 8192)
     ),
     expires_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(expires_at)),
+    CHECK (pg_catalog.isfinite(expires_at)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(updated_at)),
     CONSTRAINT billing_checkout_intents_operation_key_unique
     UNIQUE (
         tenant_id,
@@ -829,8 +759,7 @@ CREATE TABLE bursar.billing_checkout_intents (
 -- Mirror provider invoices in exact minor units and bind any subscription to the
 -- same subject, provider, and environment for safe reconciliation.
 CREATE TABLE bursar.billing_invoices (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     provider text NOT NULL
@@ -848,16 +777,16 @@ CREATE TABLE bursar.billing_invoices (
     amount_paid_minor bigint NOT NULL DEFAULT 0
     CHECK (bursar.is_nonnegative_safe_integer(amount_paid_minor)),
     currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
-    period_start timestamptz CHECK (period_start IS NULL OR bursar.is_finite_timestamptz(period_start)),
-    period_end timestamptz CHECK (period_end IS NULL OR bursar.is_finite_timestamptz(period_end)),
+    period_start timestamptz CHECK (pg_catalog.isfinite(period_start)),
+    period_end timestamptz CHECK (pg_catalog.isfinite(period_end)),
     provider_updated_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(provider_updated_at)),
+    CHECK (pg_catalog.isfinite(provider_updated_at)),
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(updated_at)),
     UNIQUE (
         tenant_id,
         provider,
@@ -878,8 +807,7 @@ CREATE TABLE bursar.billing_invoices (
 -- Preserve dispute lifecycle independently of payment status while ensuring a
 -- linked payment shares subject, provider, and environment identity.
 CREATE TABLE bursar.billing_disputes (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
     provider text NOT NULL
@@ -899,21 +827,19 @@ CREATE TABLE bursar.billing_disputes (
         OR bursar.is_nonempty_bounded_text(reason, 2048)
     ),
     provider_updated_at timestamptz NOT NULL
-    CHECK (bursar.is_finite_timestamptz(provider_updated_at)),
+    CHECK (pg_catalog.isfinite(provider_updated_at)),
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(created_at)),
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
+    CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (
         tenant_id,
         provider,
         provider_environment,
         provider_dispute_id
     ),
-    FOREIGN KEY (tenant_id, payment_id, subject_id, provider, provider_environment)
-    REFERENCES bursar.billing_payments (tenant_id, id, subject_id, provider, provider_environment),
+    FOREIGN KEY (tenant_id, subject_id, payment_id, provider, provider_environment)
+    REFERENCES bursar.billing_payments (tenant_id, subject_id, id, provider, provider_environment),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id)
 );
@@ -921,40 +847,14 @@ CREATE TABLE bursar.billing_disputes (
 -- Keep one tenant-subject notification and protection preference row; billing
 -- automation remains opt-in while overage protection defaults fail-safe.
 CREATE TABLE bursar.billing_preferences (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id()
-    REFERENCES bursar.tenants (id) ON DELETE RESTRICT,
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     subject_id uuid NOT NULL,
     auto_recharge boolean NOT NULL DEFAULT FALSE,
     overage_protection boolean NOT NULL DEFAULT TRUE,
     email_notifications boolean NOT NULL DEFAULT TRUE,
     usage_alerts boolean NOT NULL DEFAULT TRUE,
     invoice_reminders boolean NOT NULL DEFAULT FALSE,
-    updated_at timestamptz NOT NULL DEFAULT now()
-    CHECK (bursar.is_finite_timestamptz(updated_at)),
     PRIMARY KEY (tenant_id, subject_id),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id)
 );
-
--- Permit only one nonterminal/uncertain recharge per subject and environment,
--- closing the concurrency gap before an attempt reaches provider settlement.
-CREATE UNIQUE INDEX billing_auto_recharge_one_active
-ON bursar.billing_auto_recharge_attempts (
-    tenant_id,
-    subject_id,
-    provider_environment
-)
-WHERE state IN (
-    'claimed', 'submitted', 'processing', 'unknown', 'action_required'
-);
-
--- Deduplicate provider attempts once an external identifier is known, while
--- excluding pre-submission rows that legitimately have no identifier yet.
-CREATE UNIQUE INDEX billing_auto_recharge_provider_attempt_unique
-ON bursar.billing_auto_recharge_attempts (
-    tenant_id,
-    provider,
-    provider_environment,
-    provider_attempt_id
-)
-WHERE provider_attempt_id IS NOT NULL;

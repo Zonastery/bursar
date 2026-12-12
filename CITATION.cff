@@ -8,8 +8,8 @@ authors:
 repository-code: https://github.com/Zonastery/bursar
 url: https://zonastery.github.io/bursar/
 license: AGPL-3.0-only
-version: 3.0.0
-date-released: 2026-12-11
+version: 3.1.0
+date-released: 2026-12-12
 keywords:
   - AI SaaS billing
   - usage metering

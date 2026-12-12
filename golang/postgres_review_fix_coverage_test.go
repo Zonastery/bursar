@@ -100,6 +100,53 @@ func TestBillingStateReviewFixEntitlementInputContract(t *testing.T) {
 	}
 }
 
+func TestBillingPreferencesRead(t *testing.T) {
+	mock, tx := newReviewFixTransaction(t)
+	store := &PostgresStore{client: &PostgresClient{}}
+	ctx := context.WithValue(context.Background(), postgresStoreTxKey{}, postgresStoreTxContext{client: store.client, tx: tx})
+	const subjectID = "00000000-0000-4000-8000-000000000401"
+	mock.ExpectQuery(`SELECT subject_id, auto_recharge, overage_protection, email_notifications, usage_alerts, invoice_reminders
+		FROM bursar.billing_preferences WHERE subject_id = $1::uuid`).
+		WithArgs(pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{
+		"subject_id", "auto_recharge", "overage_protection", "email_notifications", "usage_alerts", "invoice_reminders",
+	}).AddRow(subjectID, true, false, true, false, true)).RowsWillBeClosed()
+	prefs, err := store.GetBillingPreferences(ctx, subjectID)
+	if err != nil || prefs == nil || prefs.AccountID != subjectID || !prefs.AutoRecharge || prefs.UsageAlerts {
+		t.Fatalf("billing preferences = %+v, error = %v", prefs, err)
+	}
+}
+
+func TestBillingSubscriptionReadsJoinOfferInOneQuery(t *testing.T) {
+	mock, tx := newReviewFixTransaction(t)
+	store := &PostgresStore{client: &PostgresClient{}}
+	ctx := context.WithValue(context.Background(), postgresStoreTxKey{}, postgresStoreTxContext{client: store.client, tx: tx})
+	now := time.Unix(100, 0).UTC()
+	columns := []string{
+		"id", "subject_id", "provider", "provider_subscription_id", "offer_id", "catalog_revision_id",
+		"status", "provider_updated_at", "cancel_at_period_end", "grace_ends_at",
+		"offer_key", "plan_id", "plan_key", "billing_unit", "billing_count",
+	}
+	first := []any{"a", "user", "stripe", "sub-a", "offer-a", "rev-a", "past_due", now, false, now, "pro_month", "p1", "pro", "month", 1}
+	second := []any{"b", "user", "stripe", "sub-b", "offer-b", "rev-b", "past_due", now, false, now, "pro_year", "p2", "pro", "year", 1}
+	const projection = "SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count FROM "
+	const offerJoin = " AS s LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)"
+	mock.ExpectQuery(projection+"bursar.list_billing_subscriptions(NULL::uuid, $1::text, $2::text)"+offerJoin).
+		WithArgs("stripe", "sub-a").
+		WillReturnRows(pgxmock.NewRows(columns).AddRow(first...)).RowsWillBeClosed()
+	subscription, err := store.GetBillingSubscriptionByProvider(ctx, "stripe", "sub-a")
+	if err != nil || subscription == nil || subscription.OfferKey != "pro_month" {
+		t.Fatalf("provider subscription = %+v, error = %v", subscription, err)
+	}
+
+	mock.ExpectQuery(projection+"bursar.list_expired_grace_subscriptions($1::timestamptz, $2::integer)"+offerJoin+" ORDER BY s.grace_ends_at, s.id").
+		WithArgs(now, 2).
+		WillReturnRows(pgxmock.NewRows(columns).AddRow(first...).AddRow(second...)).RowsWillBeClosed()
+	expired, err := store.ListExpiredGraceSubscriptions(ctx, now, 2)
+	if err != nil || len(expired) != 2 || expired[0].OfferKey != "pro_month" || expired[1].OfferKey != "pro_year" {
+		t.Fatalf("expired subscriptions = %+v, error = %v", expired, err)
+	}
+}
+
 func TestCommerceStateReviewFixTransactionErrors(t *testing.T) {
 	ctx := context.Background()
 	tx := &PostgresTransaction{}
@@ -129,7 +176,7 @@ func TestCommerceStateReviewFixTransactionSuccessAndRejection(t *testing.T) {
 	offerID := "00000000-0000-4000-8000-000000000403"
 	revisionID := "00000000-0000-4000-8000-000000000404"
 	mock, transaction := newReviewFixTransaction(t)
-	mock.ExpectQuery("SELECT * FROM get_open_billing_subscription_change($1, $2)").
+	mock.ExpectQuery("SELECT * FROM find_billing_subscription_change($1, $2)").
 		WithArgs("stripe", "sub-review-fix").
 		WillReturnRows(pgxmock.NewRows([]string{
 			"id", "subscription_id", "to_offer_id", "to_catalog_revision_id",
@@ -140,7 +187,8 @@ func TestCommerceStateReviewFixTransactionSuccessAndRejection(t *testing.T) {
 			time.Unix(1, 0).UTC(), "renewal", "scheduled", "none",
 			time.Unix(1, 0).UTC(), time.Unix(2, 0).UTC(), "review-fix",
 		)).RowsWillBeClosed()
-	mock.ExpectQuery("SELECT * FROM get_catalog_offer_context($1, $2)").
+	mock.ExpectQuery(`SELECT offer_key, plan_id, plan_key, billing_unit, billing_count
+		FROM bursar.catalog_offer_context WHERE offer_id = $1::uuid AND catalog_revision_id = $2::uuid`).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{
 			"offer_key", "plan_key", "plan_id", "billing_unit", "billing_count",
@@ -171,7 +219,7 @@ func TestCommerceStateReviewFixTransactionSuccessAndRejection(t *testing.T) {
 	if err := advanceBillingSubscriptionChangeTx(ctx, transaction, change.ID, 19, "applied", nil, nil); err == nil {
 		t.Fatal("missing transition result was accepted")
 	}
-	mock.ExpectQuery("SELECT * FROM get_open_billing_subscription_change($1, $2)").
+	mock.ExpectQuery("SELECT * FROM find_billing_subscription_change($1, $2)").
 		WithArgs("stripe", "sub-review-fix").
 		WillReturnRows(pgxmock.NewRows([]string{"id"})).
 		RowsWillBeClosed()

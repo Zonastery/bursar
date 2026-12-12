@@ -33,7 +33,7 @@ const prorationBehavior = z.enum(["provider_default", "invoice_immediately", "no
 
 const OpenChangeResultSchema = z
   .object({
-    change_id: positiveBigint.nullable(),
+    id: positiveBigint.nullable(),
     state: changeState.nullable(),
     created: z.boolean(),
     error_code: z
@@ -50,7 +50,7 @@ const OpenChangeResultSchema = z
   .strict()
   .superRefine((row, ctx) => {
     const succeeded = row.error_code === null;
-    if (succeeded !== (row.change_id !== null && row.state !== null)) {
+    if (succeeded !== (row.id !== null && row.state !== null)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "subscription-change result has inconsistent success fields",
@@ -146,7 +146,7 @@ export class BillingSubscriptionChangeRepository {
     input: BillingSubscriptionChangeInput,
   ): Promise<BillingSubscriptionChange> {
     const rows = await this.query(
-      `SELECT * FROM bursar.open_subscription_change(
+      `SELECT (change_record).*, error_code, created FROM bursar.open_subscription_change(
          $1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7, $8
        )`,
       [
@@ -164,7 +164,7 @@ export class BillingSubscriptionChangeRepository {
     const result = safeParse(
       OpenChangeResultSchema,
       {
-        change_id: raw.change_id,
+        id: raw.id,
         state: raw.state,
         error_code: raw.error_code,
         created: raw.created,
@@ -177,27 +177,8 @@ export class BillingSubscriptionChangeRepository {
         details: { errorCode: result.error_code },
       });
     }
-    if (result.change_id === null) {
-      throw new StoreError("subscription change returned no identifier", {
-        indeterminate: true,
-      });
-    }
-    const change = await this.getById(result.change_id);
-    if (change === null) {
-      throw new StoreError("subscription change could not be read after creation", {
-        indeterminate: true,
-        details: { subscriptionChangeId: result.change_id },
-      });
-    }
+    const change = await this.parseChange(raw, "BillingSubscriptionChangeRepository.create", true);
     return { ...change, created: result.created };
-  }
-
-  async getById(id: string): Promise<BillingSubscriptionChange | null> {
-    const rows = await this.query(
-      "SELECT * FROM bursar.get_billing_subscription_change($1::bigint)",
-      [id],
-    );
-    return this.parseOptional(rows, "BillingSubscriptionChangeRepository.getById");
   }
 
   async find(
@@ -216,10 +197,10 @@ export class BillingSubscriptionChangeRepository {
     provider: string,
     providerSubscriptionId: string,
   ): Promise<BillingSubscriptionChange | null> {
-    const rows = await this.query(
-      "SELECT * FROM bursar.get_open_billing_subscription_change($1, $2)",
-      [provider, providerSubscriptionId],
-    );
+    const rows = await this.query("SELECT * FROM bursar.find_billing_subscription_change($1, $2)", [
+      provider,
+      providerSubscriptionId,
+    ]);
     return this.parseOptional(rows, "BillingSubscriptionChangeRepository.getOpen");
   }
 
@@ -248,8 +229,15 @@ export class BillingSubscriptionChangeRepository {
     context: string,
   ): Promise<BillingSubscriptionChange | null> {
     const raw = optionalRecordRow(rows, context);
-    if (raw === null) return null;
-    const row = safeParse(ChangeRowSchema, projectChange(raw), context);
+    return raw === null ? null : this.parseChange(raw, context);
+  }
+
+  private async parseChange(
+    raw: PostgresRow,
+    context: string,
+    indeterminate = false,
+  ): Promise<BillingSubscriptionChange> {
+    const row = safeParse(ChangeRowSchema, projectChange(raw), context, { indeterminate });
     const contexts = await this.getOfferContexts(row, context);
     return {
       id: row.id,
@@ -275,16 +263,14 @@ export class BillingSubscriptionChangeRepository {
     context: string,
   ): Promise<{ from: OfferContextRow; to: OfferContextRow }> {
     const rows = await this.query(
-      `SELECT requested.side, requested.offer_id, offer_context.*
+      `SELECT requested.side, offer.offer_id, offer.offer_key, offer.plan_id, offer.plan_key,
+              offer.billing_unit, offer.billing_count
        FROM (
          VALUES
            ('from', $1::uuid, $2::uuid),
            ('to', $3::uuid, $4::uuid)
        ) AS requested(side, offer_id, catalog_revision_id)
-       CROSS JOIN LATERAL bursar.get_catalog_offer_context(
-         requested.offer_id,
-         requested.catalog_revision_id
-       ) AS offer_context`,
+       JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)`,
       [
         row.from_offer_id,
         row.from_catalog_revision_id,

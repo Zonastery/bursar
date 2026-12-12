@@ -6,7 +6,7 @@
 
 -- === Financial subject lifecycle ===
 
--- Delete application external identities and clear selected PII-bearing fields,
+-- Clear selected PII-bearing fields on the financial subject
 -- while retaining provider financial identifiers and reconciliation records.
 
 CREATE FUNCTION bursar.pseudonymize_financial_subject(
@@ -23,9 +23,6 @@ BEGIN
     IF NOT FOUND THEN
         RETURN false;
     END IF;
-
-    DELETE FROM bursar.external_identities
-    WHERE subject_id = p_subject_id;
 
     UPDATE bursar.billing_customers
     SET email = NULL,
@@ -135,7 +132,7 @@ CREATE FUNCTION bursar.observe_billing_invoice_outcome(
     p_outcome text
 )
 RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+LANGUAGE plpgsql SET search_path TO '' AS $$
 DECLARE
     v_environment text := bursar.current_provider_environment();
 BEGIN
@@ -158,8 +155,7 @@ BEGIN
     RETURN p_outcome = 'paid' OR NOT EXISTS (
         SELECT 1
         FROM bursar.billing_invoices
-        WHERE tenant_id = bursar.require_tenant_id()
-          AND provider = p_provider
+        WHERE provider = p_provider
           AND provider_environment = v_environment
           AND provider_invoice_id = p_provider_invoice_id
           AND status = 'paid'
@@ -185,6 +181,7 @@ CREATE FUNCTION bursar.upsert_billing_invoice(
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_id uuid;
     v_environment text := bursar.current_provider_environment();
     v_existing bursar.billing_invoices;
@@ -203,14 +200,12 @@ BEGIN
            AND p_period_end IS NOT NULL
            AND p_period_end <= p_period_start
        )
-       OR NOT bursar.is_finite_timestamptz(p_provider_updated_at)
+       OR pg_catalog.isfinite(p_provider_updated_at) IS NOT TRUE
        OR (
-           p_period_start IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_period_start)
+           NOT pg_catalog.isfinite(p_period_start)
        )
        OR (
-           p_period_end IS NOT NULL
-           AND NOT bursar.is_finite_timestamptz(p_period_end)
+           NOT pg_catalog.isfinite(p_period_end)
        )
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
@@ -231,17 +226,10 @@ BEGIN
 
     END IF;
 
-    INSERT INTO bursar.subjects(id)
-    VALUES (p_subject_id)
-    ON CONFLICT (tenant_id, id) DO NOTHING;
-
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id = p_subject_id
-    FOR UPDATE;
+    v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
     v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(p_subject_id) THEN '{}'::jsonb
+        WHEN v_pseudonymized THEN '{}'::jsonb
         ELSE COALESCE(p_metadata, '{}'::jsonb)
     END;
 
@@ -354,6 +342,7 @@ CREATE FUNCTION bursar.upsert_billing_dispute(
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 DECLARE
+    v_pseudonymized boolean;
     v_id uuid;
     v_subject uuid;
     v_environment text := bursar.current_provider_environment();
@@ -365,7 +354,7 @@ BEGIN
        OR NOT bursar.is_nonempty_bounded_text(p_provider_dispute_id, 255)
        OR p_payment_id IS NULL
        OR NOT bursar.is_nonempty_bounded_text(p_status, 64)
-       OR NOT bursar.is_finite_timestamptz(p_provider_updated_at)
+       OR pg_catalog.isfinite(p_provider_updated_at) IS NOT TRUE
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
            16384
@@ -387,19 +376,16 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'dispute payment missing' USING ERRCODE='23503';
  END IF;
 
-    PERFORM 1
+    SELECT pseudonymized_at IS NOT NULL INTO v_pseudonymized
     FROM bursar.subjects
     WHERE id = v_subject
     FOR UPDATE;
 
     v_metadata := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject) THEN '{}'::jsonb
+        WHEN v_pseudonymized THEN '{}'::jsonb
         ELSE COALESCE(p_metadata, '{}'::jsonb)
     END;
-    v_reason := CASE
-        WHEN bursar.is_subject_pseudonymized(v_subject) THEN NULL
-        ELSE p_reason
-    END;
+    v_reason := CASE WHEN v_pseudonymized THEN NULL ELSE p_reason END;
 
     INSERT INTO bursar.billing_disputes(
         subject_id,provider,provider_environment,provider_dispute_id,
@@ -471,22 +457,20 @@ CREATE FUNCTION bursar.create_checkout_intent(
     p_product_key text,
     p_request_digest bytea,
     p_expires_at timestamptz,
-    p_provider_session_id text DEFAULT NULL,
-    p_checkout_url text DEFAULT NULL,
     p_region text DEFAULT NULL,
     p_expected_revision uuid DEFAULT NULL,
     p_account_id uuid DEFAULT NULL,
     p_provider_customer_id text DEFAULT NULL
 )
-RETURNS uuid
+RETURNS bursar.billing_checkout_intents
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_id uuid;
+    v_intent bursar.billing_checkout_intents;
+    v_pseudonymized boolean;
     v_revision uuid;
-    v_winner_revision uuid;
     v_environment text := bursar.current_provider_environment();
     v_availability jsonb;
     v_object_type text;
@@ -499,19 +483,8 @@ BEGIN
        OR NOT bursar.is_nonempty_bounded_text(p_product_key, 255)
        OR p_request_digest IS NULL
        OR octet_length(p_request_digest) <> 32
-       OR NOT bursar.is_finite_timestamptz(p_expires_at)
+       OR pg_catalog.isfinite(p_expires_at) IS NOT TRUE
        OR p_expires_at <= now()
-       OR (
-           p_provider_session_id IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(
-               p_provider_session_id,
-               255
-           )
-       )
-       OR (
-           p_checkout_url IS NOT NULL
-           AND NOT bursar.is_nonempty_bounded_text(p_checkout_url, 8192)
-       )
        OR (p_provider_customer_id IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_provider_customer_id, 255))
        OR (
            p_region IS NOT NULL
@@ -527,28 +500,28 @@ BEGIN
     ORDER BY id
     ON CONFLICT (tenant_id, id) DO NOTHING;
 
-    PERFORM 1
-    FROM bursar.subjects
-    WHERE id IN (p_subject_id, COALESCE(p_account_id, p_subject_id))
-    ORDER BY id
-    FOR UPDATE;
-
-    IF bursar.is_subject_pseudonymized(p_subject_id)
-       OR bursar.is_subject_pseudonymized(COALESCE(p_account_id, p_subject_id)) THEN
-        RAISE EXCEPTION 'pseudonymized subject cannot create checkout'
-            USING ERRCODE = '55000';
-    END IF;
+    FOR v_pseudonymized IN
+        SELECT pseudonymized_at IS NOT NULL
+        FROM bursar.subjects
+        WHERE id IN (p_subject_id, p_account_id)
+        ORDER BY id
+        FOR UPDATE
+    LOOP
+        IF v_pseudonymized THEN
+            RAISE EXCEPTION 'pseudonymized subject cannot create checkout' USING ERRCODE = '55000';
+        END IF;
+    END LOOP;
 
     -- Return the immutable winner before consulting today's catalog. The
     -- caller compares its stored digest before any provider side effect.
-    SELECT id, catalog_revision_id INTO v_id, v_winner_revision FROM bursar.billing_checkout_intents
+    SELECT * INTO v_intent FROM bursar.billing_checkout_intents
     WHERE subject_id = p_subject_id
       AND provider_environment = v_environment AND operation_key = p_operation_key;
     IF FOUND THEN
-        IF p_expected_revision IS NOT NULL AND v_winner_revision <> p_expected_revision THEN
+        IF p_expected_revision IS NOT NULL AND v_intent.catalog_revision_id <> p_expected_revision THEN
             RAISE EXCEPTION 'checkout catalog changed' USING ERRCODE = '40001';
         END IF;
-        RETURN v_id;
+        RETURN v_intent;
     END IF;
 
     SELECT id
@@ -618,8 +591,6 @@ BEGIN
         catalog_revision_id,
         request_digest,
         expires_at,
-        provider_session_id,
-        checkout_url,
         provider_customer_id
     )
     VALUES (
@@ -634,8 +605,6 @@ BEGIN
         v_revision,
         p_request_digest,
         p_expires_at,
-        p_provider_session_id,
-        p_checkout_url,
         p_provider_customer_id
     )
     ON CONFLICT (
@@ -645,16 +614,15 @@ BEGIN
         operation_key
     )
     DO NOTHING
-    RETURNING id INTO v_id;
+    RETURNING * INTO v_intent;
 
-    IF v_id IS NULL THEN
+    IF NOT FOUND THEN
         -- A replay returns the immutable winner regardless of whether the new
         -- request matches it. Commerce callers compare the returned stored
         -- digest before any provider side effect and map a mismatch to their
         -- stable checkout-conflict error. Raising a generic uniqueness error
         -- here would bypass that domain contract.
-        SELECT existing.id, existing.catalog_revision_id
-        INTO v_id, v_winner_revision
+        SELECT existing.* INTO v_intent
         FROM bursar.billing_checkout_intents AS existing
         WHERE existing.subject_id = p_subject_id
           AND existing.provider_environment = v_environment
@@ -667,12 +635,12 @@ BEGIN
             RAISE EXCEPTION 'checkout intent replay row is missing'
                 USING ERRCODE = '55000';
         END IF;
-        IF p_expected_revision IS NOT NULL AND v_winner_revision <> p_expected_revision THEN
+        IF p_expected_revision IS NOT NULL AND v_intent.catalog_revision_id <> p_expected_revision THEN
             RAISE EXCEPTION 'checkout catalog changed' USING ERRCODE = '40001';
         END IF;
     END IF;
 
-    RETURN v_id;
+    RETURN v_intent;
 END
 $$;
 
@@ -692,6 +660,7 @@ SET search_path TO ''
 AS $$
 DECLARE
     v_intent bursar.billing_checkout_intents;
+    v_pseudonymized boolean;
 BEGIN
     IF (
            p_status IS NOT NULL
@@ -758,22 +727,17 @@ BEGIN
         RETURN false;
     END IF;
 
+    SELECT EXISTS (
+        SELECT 1 FROM bursar.subjects
+        WHERE id IN (v_intent.subject_id, v_intent.account_id)
+          AND pseudonymized_at IS NOT NULL
+    ) INTO v_pseudonymized;
+
     UPDATE bursar.billing_checkout_intents
     SET status = COALESCE(p_status, status),
-        provider_session_id = COALESCE(
-            CASE
-                WHEN bursar.is_subject_pseudonymized(v_intent.subject_id)
-                  OR bursar.is_subject_pseudonymized(v_intent.account_id) THEN NULL
-                ELSE p_provider_session_id
-            END,
-            provider_session_id
-        ),
-        checkout_url = CASE
-            WHEN bursar.is_subject_pseudonymized(v_intent.subject_id)
-                  OR bursar.is_subject_pseudonymized(v_intent.account_id) THEN NULL
-            ELSE COALESCE(p_checkout_url, checkout_url)
-        END,
-        updated_at = now()
+        provider_session_id = CASE WHEN v_pseudonymized THEN provider_session_id
+            ELSE COALESCE(p_provider_session_id, provider_session_id) END,
+        checkout_url = CASE WHEN NOT v_pseudonymized THEN COALESCE(p_checkout_url, checkout_url) END
     WHERE id = p_intent_id;
 
     RETURN true;

@@ -5,27 +5,23 @@ import json
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
 from bursar.billing.auto_recharge_service import AutoRechargeProcessResult
+from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import (
-    BillingEventSink,
     BillingSubscriptionChangeUpdate,
     CheckoutIntentCreate,
     CheckoutIntentUpdate,
 )
 from bursar.billing.types import (
-    BillingAutoRechargeProfile,
     BillingAutoRechargeStatus,
     BillingCustomerInfo,
     BillingCustomerRecord,
     BillingEvent,
     BillingEventType,
-    BillingInvoiceCursor,
-    BillingInvoicePage,
-    BillingOfferResult,
     BillingPaymentRecord,
     BillingPreferences,
     BillingSubscriptionChange,
@@ -86,15 +82,9 @@ from bursar.config import (
 )
 from bursar.config.availability import offer_is_available
 from bursar.config.types import BursarConfig, CommerceOffer, ProviderReference, SubscriptionChangePolicy
+from bursar.credits.service import CreditsService
 from bursar.credits.types import (
-    AllowanceResult,
-    AvailableResult,
-    BalanceResult,
-    BucketBalancesResult,
     GetUserPlanResult,
-    LedgerEntry,
-    LedgerPage,
-    UsageChargePage,
 )
 from bursar.errors import ProviderResponseError, StoreError
 from bursar.providers.types import (
@@ -126,7 +116,7 @@ from bursar.providers.types import (
 )
 from bursar.shared.diagnostics import persisted_diagnostic_summary
 from bursar.shared.idempotency import require_stable_key, scope_stable_key
-from bursar.shared.logger import NormalizedLogger, normalize_logger
+from bursar.shared.logger import normalize_logger
 from bursar.shared.provider_rejection import is_definitive_provider_rejection
 
 _TERMINAL_CHECKOUT_STATUSES = {
@@ -135,7 +125,6 @@ _TERMINAL_CHECKOUT_STATUSES = {
     "requires_payment_method",
 }
 _CURRENT_SUBSCRIPTION_STATUSES = {"active", "trialing", "past_due", "incomplete"}
-_BLOCKING_SUBSCRIPTION_STATUSES = {"active", "trialing", "past_due", "incomplete"}
 _TERMINAL_SUBSCRIPTION_STATUSES = {"canceled", "unpaid", "paused", "incomplete_expired", "expired"}
 _DEFAULT_PREFERENCES = {
     "auto_recharge": False,
@@ -168,161 +157,6 @@ def _require_capability[Capability](value: Capability | None, message: str) -> C
     if value is None:
         raise CoreBillingDataUnavailableError(message)
     return value
-
-
-class _CommerceAutoRechargePort(Protocol):
-    async def get_status(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-    ) -> BillingAutoRechargeStatus | None: ...
-
-    async def enable(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-        *,
-        balance: Decimal,
-        return_url: str | None,
-    ) -> BillingAutoRechargeStatus | None: ...
-
-    def disable(self, user_id: str) -> None: ...
-
-    async def retry(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-        *,
-        balance: Decimal,
-        return_url: str | None,
-    ) -> AutoRechargeProcessResult: ...
-
-    async def process_if_needed(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-        *,
-        balance: Decimal,
-        return_url: str | None,
-    ) -> AutoRechargeProcessResult: ...
-
-
-class _CommerceBillingPort(BillingEventSink, Protocol):
-    @property
-    def auto_recharge(self) -> _CommerceAutoRechargePort: ...
-
-    def get_active_catalog_document(self) -> dict[str, Any] | None: ...
-
-    def get_active_catalog_revision(self) -> tuple[str, dict[str, Any]] | None:
-        raise NotImplementedError
-
-    def get_user_subscription(self, account_id: str, /) -> BillingSubscriptionState | None: ...
-
-    def get_active_subscription(self, account_id: str, /) -> BillingSubscriptionState | None: ...
-
-    def get_blocking_subscription(self, account_id: str, /) -> BillingSubscriptionState | None: ...
-
-    def list_cancellable_subscriptions(self, account_id: str, /) -> list[BillingSubscriptionState]: ...
-
-    def get_customer_by_user_id(
-        self,
-        account_id: str,
-        provider: str | None = None,
-        /,
-    ) -> BillingCustomerRecord | None: ...
-
-    def create_or_get_checkout_intent(self, input: CheckoutIntentCreate, /) -> CheckoutIntent: ...
-
-    def update_checkout_intent(self, id: str, update: CheckoutIntentUpdate, /) -> None: ...
-
-    def get_checkout_intent(self, id: str, subject_id: str, /) -> CheckoutIntent | None: ...
-
-    def find_checkout_intent(
-        self, subject_id: str, operation_key: str, provider: str | None = None, /
-    ) -> tuple[CheckoutIntent, dict] | None:
-        raise NotImplementedError
-
-    def upsert_customer(
-        self,
-        provider: str,
-        provider_customer_id: str,
-        user_id: str,
-        email: str | None = None,
-        /,
-    ) -> None: ...
-
-    def resolve_offer(
-        self,
-        provider: str,
-        product_id: str | None = None,
-        price_id: str | None = None,
-        /,
-    ) -> BillingOfferResult | None: ...
-
-    def resolve_offer_by_lookup(self, provider: str, lookup_key: str, /) -> BillingOfferResult | None: ...
-
-    def find_billing_subscription_change(
-        self, provider: str, provider_subscription_id: str, operation_key: str, /
-    ) -> BillingSubscriptionChange | None: ...
-
-    def get_open_billing_subscription_change(
-        self,
-        provider: str,
-        provider_subscription_id: str,
-        /,
-    ) -> BillingSubscriptionChange | None: ...
-
-    def create_billing_subscription_change(
-        self,
-        input: BillingSubscriptionChangeInput,
-        /,
-    ) -> BillingSubscriptionChange: ...
-
-    def update_billing_subscription_change(
-        self,
-        id: str,
-        update: BillingSubscriptionChangeUpdate,
-        /,
-    ) -> None: ...
-
-    def get_user_preferences(self, account_id: str, /) -> BillingPreferences | None: ...
-
-    def update_user_preferences(self, prefs: BillingPreferences, /) -> None: ...
-
-    def list_billing_invoices(
-        self, account_id: str, /, *, limit: int = 100, cursor: BillingInvoiceCursor | None = None
-    ) -> BillingInvoicePage: ...
-
-    def has_billing_invoice(self, account_id: str, provider: str, invoice_id: str, /) -> bool: ...
-
-    def get_billing_payment(self, provider: str, provider_payment_id: str, /) -> BillingPaymentRecord | None: ...
-
-    def get_auto_recharge_profile(self, account_id: str, /) -> BillingAutoRechargeProfile | None: ...
-
-
-class _CommerceCreditsPort(Protocol):
-    def get_balance(self, account_id: str, /) -> BalanceResult: ...
-
-    def get_available(self, account_id: str, /) -> AvailableResult: ...
-
-    def get_bucket_balances(self, account_id: str, /) -> BucketBalancesResult: ...
-
-    def get_user_plan(self, account_id: str, /) -> GetUserPlanResult: ...
-
-    def check_allowance(self, account_id: str, /) -> AllowanceResult | None: ...
-
-    def list_ledger_entries(self, account_id: str, /, *, limit: int) -> LedgerPage: ...
-
-    def list_usage_charges(
-        self,
-        account_id: str,
-        /,
-        *,
-        limit: int,
-        include_record_only: bool = True,
-    ) -> UsageChargePage: ...
-
-    def get_ledger_entry(self, account_id: str, entry_id: str, /) -> LedgerEntry | None: ...
 
 
 def _external_id(reference: ProviderReference, environment: str | None) -> str:
@@ -441,17 +275,10 @@ class CommerceAutoRecharge:
 class CommerceService:
     """Framework-independent catalog, billing-state, and provider coordinator."""
 
-    billing: _CommerceBillingPort
-    credits: _CommerceCreditsPort
-    providers: CommerceProviderRegistry
-    auto_recharge: CommerceAutoRecharge
-    logger: NormalizedLogger
-
     def __init__(
         self,
-        billing: _CommerceBillingPort,
-        credits: _CommerceCreditsPort,
-        event_sink: BillingEventSink,
+        billing: BillingService,
+        credits: CreditsService,
         options: CommerceOptions,
     ) -> None:
         self.billing = billing
@@ -463,7 +290,7 @@ class CommerceService:
             CommerceProviderFactoryContext(
                 tenant_id=options.tenant_id,
                 provider_environment=options.provider_environment,
-                event_sink=event_sink,
+                event_sink=billing,
             ),
         )
         self.auto_recharge = CommerceAutoRecharge(self)
@@ -1012,7 +839,7 @@ class CommerceService:
             access_state=access_state,
             is_current=is_current,
             is_entitled=is_entitled,
-            is_blocking_checkout=status in _BLOCKING_SUBSCRIPTION_STATUSES,
+            is_blocking_checkout=is_current,
             is_cancellable=(
                 status in {"active", "trialing", "past_due"}
                 and not bool(subscription and subscription.cancel_at_period_end)

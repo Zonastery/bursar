@@ -104,13 +104,35 @@ def test_constructor_is_a_valid_pricing_operation() -> None:
     assert result.total == 1
 
 
-def test_catalog_is_installed_only_after_publication_succeeds() -> None:
-    original = PricingEngine.from_dict(CONFIG)
-    store = SimpleNamespace(publish_and_activate_catalog=MagicMock(return_value="revision-2"))
-    credits = CreditsService(store=cast(Any, store), engine=original)
+@pytest.mark.parametrize("action", ["publish", "activate"])
+def test_catalog_commit_is_independent_of_the_next_read(action: str) -> None:
+    from bursar.credits.types import CatalogRevision
 
-    assert credits.publish_and_activate_catalog(CONFIG, "release-2") == "revision-2"
-    assert credits.pricing_engine is not original
+    store = SimpleNamespace(
+        publish_and_activate_catalog=MagicMock(return_value="revision-2"),
+        activate_catalog_revision=MagicMock(return_value="revision-2"),
+        get_active_catalog=MagicMock(
+            side_effect=[RuntimeError("read failed"), CatalogRevision(id="revision-2", version=2, config=CONFIG)]
+        ),
+        get_user_plan=MagicMock(return_value=SimpleNamespace(catalog_version=None)),
+    )
+    credits = CreditsService(
+        store=cast(Any, store),
+        engine=PricingEngine.from_dict(CONFIG),
+        options=CreditsServiceOptions(catalog_cache_ttl_ms=0),
+    )
+    catalog = credits.catalog
+    assert catalog.is_loaded
+    revision = catalog.publish_and_activate(CONFIG, "release-2") if action == "publish" else catalog.activate(2)
+    assert revision == "revision-2"
+    assert not catalog.is_loaded
+    store.get_active_catalog.assert_not_called()
+    with pytest.raises(RuntimeError, match="read failed"):
+        catalog.refresh()
+    assert not catalog.is_loaded
+    assert credits._pricing_snapshot("user")[2] == 2
+    assert catalog.is_loaded
+    assert store.get_active_catalog.call_count == 2
 
 
 def test_catalog_publication_failure_keeps_the_committed_engine() -> None:
@@ -119,20 +141,9 @@ def test_catalog_publication_failure_keeps_the_committed_engine() -> None:
     credits = CreditsService(store=cast(Any, store), engine=original)
 
     with pytest.raises(RuntimeError, match="write failed"):
-        credits.publish_and_activate_catalog(CONFIG)
+        credits.catalog.publish_and_activate(CONFIG)
 
-    assert credits.pricing_engine is original
-
-
-def test_catalog_activation_reload_failure_discards_old_engine() -> None:
-    store = SimpleNamespace(
-        activate_catalog_revision=MagicMock(return_value="revision-2"),
-        get_active_catalog=MagicMock(side_effect=RuntimeError("read failed")),
-    )
-    credits = CreditsService(store=cast(Any, store), engine=PricingEngine.from_dict(CONFIG))
-    with pytest.raises(RuntimeError, match="read failed"):
-        credits.activate_catalog_revision(2)
-    assert credits.pricing_engine is None
+    assert credits.catalog._active == (original, None)
 
 
 @pytest.mark.parametrize(
@@ -235,7 +246,7 @@ def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:
     }
     config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"]["charge"]["amount"] = "0"
     store = SimpleNamespace(
-        get_user_plan=MagicMock(return_value=SimpleNamespace(rate_card="standard", plan_id=None)),
+        get_user_plan=MagicMock(return_value=SimpleNamespace(rate_card="standard", plan_id=None, catalog_version=None)),
         deduct_team=MagicMock(
             return_value=TeamDeductionResult(
                 entry_id=None,
@@ -247,9 +258,7 @@ def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:
             )
         ),
     )
-    service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
-    service._active_pricing = (PricingEngine.from_dict(config), None)
+    service = CreditsService(store=cast(Any, store), engine=PricingEngine.from_dict(config))
     service.deduct_team(
         "team",
         "user",
@@ -259,15 +268,16 @@ def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:
             dimensions={"flag": True, "size": Decimal("1.200")},
         ),
         idempotency_key="free",
-        metadata=CreditMetadata(breakdownTotal="spoof"),
+        metadata=CreditMetadata(breakdown_total="spoof"),
     )
     args = store.deduct_team.call_args.args
     assert args[2] == 0
-    assert args[3].model_dump(exclude_none=True) == {
+    assert args[3].model_dump(by_alias=True, exclude_none=True) == {
         "operation": "completion",
         "measures": {"tokens": "9007199254740993.12"},
         "dimensions": {"flag": True, "size": "1.2"},
         "breakdownTotal": "0.000000",
+        "idempotency_key": "free",
     }
 
 
@@ -393,12 +403,12 @@ def test_personal_deduction_sends_canonical_rated_request() -> None:
             dimensions={"flag": True, "size": Decimal("2.00")},
         ),
         idempotency_key="key",
-        metadata=CreditMetadata(breakdownTotal="spoof"),
+        metadata=CreditMetadata(breakdown_total="spoof"),
     )
     request = store.deduct_with_allowance.call_args.kwargs
     assert request["measures"] == {"tokens": "1.23"}
     assert request["dimensions"] == {"flag": True, "size": "2"}
-    assert request["metadata"].model_dump(exclude_none=True) == {
+    assert request["metadata"].model_dump(by_alias=True, exclude_none=True) == {
         "operation": "completion",
         "measures": {"tokens": "1.23"},
         "dimensions": {"flag": True, "size": "2"},
@@ -447,7 +457,7 @@ def test_invalidation_refreshes_planless_catalog_even_with_zero_ttl() -> None:
     )
     service = CreditsService(store=cast(Any, store), options=CreditsServiceOptions(catalog_cache_ttl_ms=0))
     assert service._pricing_snapshot("user")[2] == 1
-    service.invalidate_catalog()
+    service.catalog.invalidate()
     assert service._pricing_snapshot("user")[2] == 2
 
 
@@ -467,11 +477,11 @@ def test_zero_ttl_concurrent_invalidated_refreshes_coalesce() -> None:
         engine=PricingEngine.from_dict(CONFIG),
         options=CreditsServiceOptions(catalog_cache_ttl_ms=0),
     )
-    service.invalidate_catalog()
+    service.catalog.invalidate()
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(service.refresh_catalog_if_stale)
+        first = executor.submit(service.catalog.refresh)
         assert entered.wait(5)
-        second = executor.submit(service.refresh_catalog_if_stale)
+        second = executor.submit(service.catalog.refresh)
         release.set()
         first.result(timeout=5)
         second.result(timeout=5)
@@ -540,9 +550,9 @@ def test_historical_catalog_cache_is_bounded() -> None:
     )
     service = _service(store)
     for version in range(1, 131):
-        service._engine_for_catalog_version(version)
-    assert len(service._version_engines) == 128
-    assert 1 not in service._version_engines
+        service.catalog._engine_for_version(version)
+    assert len(service.catalog._versions) == 128
+    assert 1 not in service.catalog._versions
 
 
 def test_caller_engine_is_reused_with_custom_store_without_second_plan_read() -> None:
@@ -619,10 +629,10 @@ def test_lease_pricing_uses_admission_revision_and_rate_card() -> None:
         )
     )
     service = _service(store)
-    service._engine_for_catalog_version = MagicMock(return_value=pinned)  # type: ignore[method-assign]
-    amount, _ = service._cost_of(UsageMetrics(operation="completion", measures={"tokens": 1}), "user", lease_id="lease")
+    service.catalog._engine_for_version = MagicMock(return_value=pinned)  # type: ignore[method-assign]
+    amount, _ = service._settlement_cost("user", "lease", UsageMetrics(operation="completion", measures={"tokens": 1}))
     assert amount == Decimal("1.000000")
-    service._engine_for_catalog_version.assert_called_once_with(4)
+    service.catalog._engine_for_version.assert_called_once_with(4)
 
 
 def test_lease_pricing_rejects_missing_and_mismatched_context() -> None:
@@ -631,10 +641,8 @@ def test_lease_pricing_rejects_missing_and_mismatched_context() -> None:
     store = SimpleNamespace(get_lease_pricing_context=MagicMock(return_value=None))
     service = _service(store)
     metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
-    with pytest.raises(ValueError, match="user_id"):
-        service._cost_of(metrics, lease_id="lease")
     with pytest.raises(LeaseNotFoundError):
-        service._cost_of(metrics, "user", lease_id="lease")
+        service._settlement_cost("user", "lease", metrics)
     store.get_lease_pricing_context.return_value = LeasePricingContext(
         catalog_version=4,
         plan_id=None,
@@ -643,17 +651,19 @@ def test_lease_pricing_rejects_missing_and_mismatched_context() -> None:
         operation="other",
     )
     with pytest.raises(ValueError, match="reserved operation"):
-        service._cost_of(metrics, "user", lease_id="lease")
+        service._settlement_cost("user", "lease", metrics)
 
 
 def test_metadata_aliases_coalesce_and_reject_conflicts() -> None:
     from bursar.credits.types import CreditMetadata
 
-    metadata = CreditMetadata(reference_id="42", referenceId="42", trace_id="0123456789abcdef0123456789abcdef")
+    metadata = CreditMetadata.model_validate(
+        {"reference_id": "42", "referenceId": "42", "trace_id": "0123456789abcdef0123456789abcdef"}
+    )
     assert metadata.reference_id == "42"
     assert metadata.model_dump(by_alias=True, exclude_none=True)["referenceId"] == "42"
     with pytest.raises(ValueError, match="conflicting metadata fields"):
-        CreditMetadata(reference_id="first", referenceId="second")
+        CreditMetadata.model_validate({"reference_id": "first", "referenceId": "second"})
 
 
 def test_failed_quota_poll_does_not_fail_committed_operation() -> None:
@@ -675,7 +685,7 @@ def test_metadata_rejects_invalid_known_fields(fields: dict[str, object]) -> Non
     from bursar.credits.types import CreditMetadata
 
     with pytest.raises(ValidationError):
-        CreditMetadata(**fields)
+        CreditMetadata.model_validate(fields)
 
 
 def test_canonical_decimal_supports_large_coefficients_with_pure_python_decimal() -> None:
@@ -693,3 +703,79 @@ def test_canonical_decimal_supports_large_coefficients_with_pure_python_decimal(
     with pytest.raises(ValueError, match="maximum encoded size"):
         _canonical_decimal(_pydecimal.Decimal((0, (1,), 16384)))
     assert sys.get_int_max_str_digits() == limit
+
+
+@pytest.mark.parametrize("value", [False, 0.01, -1, "NaN", "Infinity"])
+def test_billed_options_reject_inexact_or_invalid_estimates(value: object) -> None:
+    from bursar import BeginBilledOperationOptions, RunBilledAsyncOptions, RunBilledOptions
+
+    for model in (BeginBilledOperationOptions, RunBilledOptions, RunBilledAsyncOptions):
+        options: dict[str, Any] = {"estimate": value, "operation_key": "job:1"}
+        if model is not BeginBilledOperationOptions:
+            options["do_work"] = MagicMock()
+        with pytest.raises(ValueError, match="estimate"):
+            model.model_validate(options)
+
+
+@pytest.mark.parametrize(("user_id", "lease_id"), [(" ", "lease-1"), ("user-1", "")])
+def test_resume_requires_a_user_and_lease(user_id: str, lease_id: str) -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        _service(object()).resume_billed_operation(user_id, lease_id, "job:1")
+
+
+def test_affordability_and_admission_share_one_plan_read_each_and_the_loaded_revision() -> None:
+    from bursar.credits.types import CatalogRevision
+
+    plan = SimpleNamespace(plan_id=None, catalog_version=2, rate_card="standard")
+    store = SimpleNamespace(
+        get_active_catalog=MagicMock(return_value=CatalogRevision(id="two", version=2, config=CONFIG)),
+        get_catalog_revision=MagicMock(side_effect=AssertionError("loaded revision should be cached")),
+        get_user_plan=MagicMock(return_value=plan),
+        get_available=MagicMock(return_value=SimpleNamespace(available=Decimal("1"))),
+        check_allowance=MagicMock(return_value=None),
+        create_lease=MagicMock(return_value=SimpleNamespace(error="insufficient_credits")),
+    )
+    service = _service(store)
+    service.catalog.load()
+    metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
+    check = service.can_afford("user", metrics)
+    assert check.affordable and check.worst_case == Decimal(1)
+    store.get_user_plan.assert_called_once_with("user")
+    with pytest.raises(InsufficientCreditsError):
+        service.reserve("user", metrics, ReserveOptions(idempotency_key="reserve:one"))
+    assert store.get_user_plan.call_count == 2
+    store.get_catalog_revision.assert_not_called()
+    assert store.create_lease.call_args.args[1] == check.worst_case
+    assert store.create_lease.call_args.args[3].expected_revision_no == 2
+
+
+def test_ordinary_credit_listeners_do_not_trigger_quota_queries() -> None:
+    from bursar import CreditEventEmitter
+
+    emitter = CreditEventEmitter()
+    emitter.on("credits.deducted", MagicMock())
+    store = SimpleNamespace(list_quota_events=MagicMock(return_value=[]))
+    service = CreditsService(store=cast(Any, store), emitter=emitter)
+    service._emit_quota_events("user", "one")
+    store.list_quota_events.assert_not_called()
+    listener = MagicMock()
+    emitter.on("credits.quota_blocked", listener)
+    service._emit_quota_events("user", "two")
+    emitter.off("credits.quota_blocked", listener)
+    service._emit_quota_events("user", "three")
+    store.list_quota_events.assert_called_once()
+    assert store.list_quota_events.call_args.args[1].idempotency_key == "two"
+
+
+@pytest.mark.parametrize("ttl", [True, 1.25, 0, -1])
+def test_renew_requires_a_positive_integer_ttl(ttl: Any) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        _service(object()).renew("user", "lease", ttl)
+
+
+def test_settlement_conflict_does_not_retry_with_different_metadata() -> None:
+    store = SimpleNamespace(settle_lease=MagicMock(return_value=SimpleNamespace(error="settlement_conflict")))
+    with pytest.raises(StoreError, match="settlement_conflict"):
+        _service(store).settle("user", "lease", 1)
+    store.settle_lease.assert_called_once()
+    assert store.settle_lease.call_args.args[3].metadata.idempotency_key == "lease:lease:settle"
