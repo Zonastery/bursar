@@ -1985,7 +1985,7 @@ BEGIN
     );
 
     UPDATE bursar.event_outbox
-    SET claim_expires_at = now() - interval '1 second'
+    SET available_at = now() - interval '1 second'
     WHERE id = v_outbox_id;
 
     v_stale_failed := bursar.fail_outbox_event(

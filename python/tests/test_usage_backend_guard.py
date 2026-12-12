@@ -71,6 +71,11 @@ def test_cutover_replay_and_rollup_deduplication(pg_database_url: str) -> None:
         cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
         cur.execute("DELETE FROM bursar.usage_charge_payloads WHERE charge_id=%s", (charge,))
         cur.execute("SET LOCAL ROLE bursar_operator")
+        cur.execute("SAVEPOINT inconsistent_snapshot")
+        changed = item | {"pricing_snapshot": item["pricing_snapshot"] | {"charged": "42"}}
+        with pytest.raises(psycopg2.errors.ObjectNotInPrerequisiteState, match="differs from retained receipt"):
+            cur.execute("SELECT bursar.import_usage_cutover_item(%s,%s::jsonb)", (TENANT, Json(changed)))
+        cur.execute("ROLLBACK TO SAVEPOINT inconsistent_snapshot")
         cur.execute("SELECT bursar.import_usage_cutover_item(%s,%s::jsonb)", (TENANT, Json(item)))
         assert cur.fetchone()[0] == item
         cur.execute("SELECT bursar.import_usage_cutover_item(%s,%s::jsonb)", (TENANT, Json(item)))

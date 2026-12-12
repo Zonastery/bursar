@@ -63,9 +63,7 @@ BEGIN
     WHERE subject_id = p_subject_id;
 
     UPDATE bursar.billing_auto_recharge_profiles
-    SET enabled = false,
-        armed = true,
-        state = 'disabled'
+    SET armed = true, state = 'disabled'
     WHERE subject_id = p_subject_id;
 
     UPDATE bursar.billing_preferences

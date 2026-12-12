@@ -34,6 +34,19 @@ const REPORT_USER_ID = "00000000-0000-0000-0000-000000000942";
 const CONFIG = {
   version: 1,
   catalog: { default_plan: "pro" },
+  commerce: {
+    providers: { stripe: { type: "stripe" } },
+    offers: {
+      pro_month: {
+        type: "subscription",
+        display_name: "Pro monthly",
+        plan: "pro",
+        billing_interval: { unit: "month", count: 1 },
+        price: { amount_minor: 2000, currency: "USD" },
+        providers: { stripe: { type: "stripe_price", price_id: "price_pro_month" } },
+      },
+    },
+  },
   pricing: {
     operations: {
       completion: {
@@ -772,13 +785,26 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const targetPlanId = targetPlanResult.rows[0]?.id;
     expect(targetPlanId).toBeDefined();
     // A migrated assignment no longer belongs to its prior subscription.
-    await pool.query(
-      `UPDATE bursar.account_plan_assignments AS assignment
-       SET source_type = 'subscription', source_id = $1::uuid
-       FROM bursar.credit_accounts AS account
-       WHERE assignment.account_id = account.id AND account.subject_id = $2::uuid`,
-      ["11111111-1111-4111-8111-111111111111", USER_ID],
+    const linked = await pool.query(
+      `WITH subscription AS (
+         INSERT INTO bursar.billing_subscriptions (
+           tenant_id, subject_id, provider, provider_environment, provider_subscription_id,
+           offer_id, catalog_revision_id, status, provider_updated_at, status_changed_at
+         )
+         SELECT offer.tenant_id, $2, 'stripe', 'test', 'sub_migration',
+                offer.id, offer.catalog_revision_id, 'active', now(), now()
+         FROM bursar.catalog_offers AS offer
+         JOIN bursar.catalog_plans AS plan USING (tenant_id, catalog_revision_id, plan_key)
+         WHERE offer.tenant_id = $1 AND plan.id = $3 AND offer.offer_key = 'pro_month'
+         RETURNING tenant_id, subject_id, id
+       )
+       UPDATE bursar.account_plan_assignments AS assignment
+       SET source_type = 'subscription', source_id = subscription.id
+       FROM subscription JOIN bursar.credit_accounts AS account USING (tenant_id, subject_id)
+       WHERE assignment.account_id = account.id AND assignment.plan_id = $3`,
+      [TEST_TENANT_ID, USER_ID, sourcePlanId],
     );
+    expect(linked.rowCount).toBe(1);
     const migration = await service.startPlanMigration(sourcePlanId, targetPlanId!);
     const batch = await service.migratePlanBatch(migration.migrationId);
     expect(batch.done).toBe(true);
@@ -1678,9 +1704,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       reserved_amount: string;
       settled_amount: string;
     }>(
-      `SELECT status, reserved_amount, settled_amount
-       FROM bursar.credit_leases
-       WHERE id = $1::uuid`,
+      `SELECT lease.status, lease.reserved_amount, charge.requested AS settled_amount
+       FROM bursar.credit_leases AS lease
+       JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id
+       WHERE lease.id = $1::uuid`,
       [lease.leaseId],
     );
     expect(leaseRow.rows[0]).toEqual({
@@ -1808,9 +1835,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       reserved_amount: string;
       settled_amount: string;
     }>(
-      `SELECT status, reserved_amount, settled_amount
-       FROM bursar.credit_leases
-       WHERE id = $1::uuid`,
+      `SELECT lease.status, lease.reserved_amount, charge.requested AS settled_amount
+       FROM bursar.credit_leases AS lease
+       JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id
+       WHERE lease.id = $1::uuid`,
       [lease.leaseId],
     );
     expect(leaseRow.rows[0]).toEqual({

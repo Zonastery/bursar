@@ -89,7 +89,7 @@ LANGUAGE sql STABLE STRICT ROWS 1 SET search_path TO '' AS $$
           AND quota.measure_key = p_measure_key
           AND reservation.released_at IS NULL
           AND reservation.created_at >= p_assignment_starts_at
-          AND lease.status = 'active' AND lease.expires_at > now()
+          AND lease.status = 'active' AND lease.expires_at > p_window_end
     ) AS holds
 $$;
 
@@ -194,19 +194,9 @@ BEGIN
             SET reserved = EXCLUDED.reserved, consumed = EXCLUDED.consumed
             RETURNING id INTO v_window_id;
 
-            INSERT INTO bursar.quota_events(
-                quota_window_id,
-                event_type,
-                idempotency_key
-            )
-            VALUES(v_window_id, 'blocked', p_idempotency_key)
-            ON CONFLICT (
-                tenant_id,
-                quota_window_id,
-                idempotency_key,
-                event_type,
-                threshold_percent
-            ) DO NOTHING;
+            INSERT INTO bursar.quota_events(account_id, quota_window_id, event_type, idempotency_key)
+            VALUES (p_account_id, v_window_id, 'blocked', p_idempotency_key)
+            ON CONFLICT ON CONSTRAINT quota_event_identity DO NOTHING;
             RETURN 'quota_exceeded';
         END IF;
     END LOOP;
@@ -269,9 +259,9 @@ BEGIN
         END IF;
 
         INSERT INTO bursar.credit_lease_quota_reservations(
-            lease_id, catalog_quota_id, quota_window_id, amount
+            lease_id, catalog_quota_id, quota_window_id, amount, created_at
         )
-        VALUES (p_lease.id, v_quota.id, v_window_id, v_amount);
+        VALUES (p_lease.id, v_quota.id, v_window_id, v_amount, p_lease.created_at);
     END LOOP;
 END
 $$;
@@ -311,7 +301,7 @@ BEGIN
         END IF;
 
         UPDATE bursar.credit_lease_quota_reservations
-        SET released_at = now()
+        SET released_at = clock_timestamp()
         WHERE lease_id = v_reservation.lease_id
           AND catalog_quota_id = v_reservation.catalog_quota_id;
     END LOOP;
@@ -464,26 +454,10 @@ BEGIN
                 END IF;
 
                 INSERT INTO bursar.quota_events(
-                    quota_window_id,
-                    usage_charge_id,
-                    event_type,
-                    threshold_percent,
-                    idempotency_key
-                )
-                VALUES(
-                    v_window_id,
-                    p_usage_charge_id,
-                    'threshold',
-                    v_threshold,
-                    p_idempotency_key
-                )
-                ON CONFLICT (
-                    tenant_id,
-                    quota_window_id,
-                    idempotency_key,
-                    event_type,
-                    threshold_percent
-                ) DO NOTHING;
+                    account_id, quota_window_id, usage_charge_id, event_type, threshold_percent, idempotency_key
+                ) VALUES (
+                    p_account_id, v_window_id, p_usage_charge_id, 'threshold', v_threshold, p_idempotency_key
+                ) ON CONFLICT ON CONSTRAINT quota_event_identity DO NOTHING;
             END IF;
         END LOOP;
     END LOOP;
@@ -531,6 +505,28 @@ BEGIN
 END
 $$;
 
+-- The caller holds the account lock. Lock every expired lease before
+-- touching shared windows, matching the worker's lease-before-window order.
+CREATE FUNCTION bursar.expire_account_leases(p_account_id uuid, p_at timestamptz)
+RETURNS void
+LANGUAGE plpgsql SET search_path TO '' AS $$
+DECLARE
+    v_expired_ids uuid[];
+    v_id uuid;
+BEGIN
+    SELECT ARRAY(
+        SELECT id FROM bursar.credit_leases
+        WHERE account_id = p_account_id AND status = 'active' AND expires_at <= p_at
+        ORDER BY expires_at, id
+        FOR UPDATE
+    ) INTO v_expired_ids;
+
+    FOREACH v_id IN ARRAY v_expired_ids LOOP
+        PERFORM bursar.finish_unused_lease(v_id, 'expired');
+    END LOOP;
+END
+$$;
+
 -- Return one subject's account balance, lot state, and active reservation totals.
 CREATE FUNCTION bursar.get_credit_state(
     p_subject_id uuid
@@ -566,7 +562,7 @@ AS $$
         FROM account
         JOIN bursar.credit_leases AS lease ON lease.account_id = account.id
         WHERE lease.status = 'active'
-          AND lease.expires_at > now()
+          AND lease.expires_at > statement_timestamp()
     )
     SELECT
         account.balance - expired.amount,
@@ -581,11 +577,15 @@ $$;
 -- Both posting paths already know the exact charge, including on replay.
 -- Allowance-only charges have no ledger entry or lot allocations.
 CREATE FUNCTION bursar.usage_receipt_details(p_account_id uuid, p_charge_id uuid)
-RETURNS TABLE (allowance_covered numeric, balance_after numeric, bucket_breakdown jsonb)
+RETURNS TABLE (
+    ledger_entry_id uuid, requested numeric, allowance_covered numeric, balance_after numeric, bucket_breakdown jsonb
+)
 LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT
+        charge.ledger_entry_id,
+        charge.requested::numeric,
         charge.allowance_covered::numeric,
-        COALESCE(entry.balance_after, account.balance)::numeric,
+        COALESCE(entry.balance_after, charge.zero_charge_balance)::numeric,
         COALESCE((
             SELECT jsonb_object_agg(bucket.bucket_key, bucket.amount::text)
             FROM (
@@ -598,7 +598,6 @@ LANGUAGE sql STABLE SET search_path TO '' AS $$
             ) AS bucket
         ), '{}'::jsonb)
     FROM bursar.credit_usage_charges AS charge
-    JOIN bursar.credit_accounts AS account ON account.id = charge.account_id
     LEFT JOIN bursar.credit_ledger_entries AS entry ON entry.id = charge.ledger_entry_id
     WHERE charge.id = p_charge_id AND charge.account_id = p_account_id
 $$;
@@ -640,7 +639,6 @@ DECLARE
     v_assignment_start timestamptz;
     v_allowance_window bursar.allowance_windows;
     v_post record;
-    v_ledger_entry uuid;
     v_allowance numeric := 0;
     v_allowance_start timestamptz;
     v_allowance_end timestamptz;
@@ -747,13 +745,8 @@ BEGIN
         END IF;
 
         RETURN QUERY
-        SELECT
-            v_lease.ledger_entry_id,
-            v_lease.usage_charge_id,
-            COALESCE(v_lease.settled_amount, 0)::numeric,
-            true,
-            NULL::text,
-            details.*
+        SELECT details.ledger_entry_id, v_lease.usage_charge_id, details.requested, true, NULL::text,
+               details.allowance_covered, details.balance_after, details.bucket_breakdown
         FROM bursar.usage_receipt_details(v_account, v_lease.usage_charge_id) AS details;
         RETURN;
     END IF;
@@ -770,7 +763,10 @@ BEGIN
         RETURN;
     END IF;
 
-    IF v_lease.status = 'expired' OR v_lease.expires_at <= now() THEN
+    -- A transaction may predate the lease deadline or have waited on a lock.
+    -- Use the same instant to test this lease and release sibling holds.
+    v_event_at := clock_timestamp();
+    IF v_lease.status = 'expired' OR v_lease.expires_at <= v_event_at THEN
         IF v_lease.status = 'active' THEN
             PERFORM bursar.finish_unused_lease(v_lease.id, 'expired');
         END IF;
@@ -780,6 +776,7 @@ BEGIN
         RETURN;
     END IF;
 
+    PERFORM bursar.expire_account_leases(v_account, v_event_at);
     IF v_lease.plan_id IS NOT NULL THEN
         SELECT *
         INTO v_plan
@@ -819,7 +816,7 @@ BEGIN
                     v_plan.credit_allowance_reset_count,
                     v_plan.credit_allowance_reset_anchor,
                     v_plan.credit_allowance_reset_timezone,
-                    clock_timestamp()
+                    v_event_at
                 );
 
                 v_allowance := least(
@@ -885,7 +882,7 @@ BEGIN
         v_lease.operation,
         COALESCE(p_measures, '{}'::jsonb),
         p_idempotency_key,
-        now(),
+        v_event_at,
         false
     );
     IF v_quota_error IS NOT NULL THEN
@@ -900,7 +897,6 @@ BEGIN
     SET status = 'settling'
     WHERE id = v_lease.id;
 
-    v_event_at := now();
     SELECT *
     INTO v_post
     FROM bursar.charge_usage(
@@ -932,8 +928,6 @@ BEGIN
         RETURN NEXT;
         RETURN;
     END IF;
-
-    v_ledger_entry := v_post.ledger_entry_id;
 
     PERFORM bursar.release_lease_quota_reservations(v_lease.id);
     PERFORM bursar.record_operation_quotas(
@@ -973,20 +967,34 @@ BEGIN
 
     UPDATE bursar.credit_leases
     SET status = 'settled',
-        settled_amount = p_actual,
-        settlement_idempotency_key = p_idempotency_key,
         settlement_request_digest = v_settlement_digest,
-        ledger_entry_id = v_ledger_entry,
         usage_charge_id = v_post.charge_id
     WHERE id = v_lease.id;
 
     RETURN QUERY
-    SELECT v_ledger_entry, v_post.charge_id, p_actual, false, NULL::text, details.*
+    SELECT details.ledger_entry_id, v_post.charge_id, details.requested, false, NULL::text,
+           details.allowance_covered, details.balance_after, details.bucket_breakdown
     FROM bursar.usage_receipt_details(v_account, v_post.charge_id) AS details;
 END
 $$;
 
 -- 4. Lease renewal, release, and expiry
+
+-- Creation and renewal both reject overflow and calendar intervals that
+-- compare positive but do not move the actual deadline forward.
+CREATE FUNCTION bursar.lease_deadline(p_at timestamptz, p_ttl interval)
+RETURNS timestamptz
+LANGUAGE plpgsql STABLE STRICT SET search_path TO '' AS $$
+DECLARE
+    v_deadline timestamptz;
+BEGIN
+    v_deadline := p_at + p_ttl;
+    RETURN CASE WHEN isfinite(v_deadline) AND v_deadline > p_at THEN v_deadline END;
+EXCEPTION
+    WHEN datetime_field_overflow THEN
+        RETURN NULL;
+END
+$$;
 
 -- Both actions lock the subject, account and lease in that order. Release
 -- returns the terminal status without computing a fresh balance.
@@ -1013,6 +1021,7 @@ AS $$
 DECLARE
     v_account uuid;
     v_lease record;
+    v_now timestamptz;
     v_new_expires_at timestamptz;
 BEGIN
     status := 'active';
@@ -1028,22 +1037,6 @@ BEGIN
         error_code := 'invalid_request';
         RETURN NEXT;
         RETURN;
-    END IF;
-
-    IF p_action = 'renew' THEN
-        BEGIN
-            v_new_expires_at := now() + p_ttl;
-        EXCEPTION
-            WHEN datetime_field_overflow THEN
-                error_code := 'invalid_request';
-                RETURN NEXT;
-                RETURN;
-        END;
-        IF NOT pg_catalog.isfinite(v_new_expires_at) THEN
-            error_code := 'invalid_request';
-            RETURN NEXT;
-            RETURN;
-        END IF;
     END IF;
 
     v_account := bursar.account_for_subject(p_subject_id, p_create => false);
@@ -1073,7 +1066,14 @@ BEGIN
         RETURN;
     END IF;
 
-    IF status = 'active' AND v_lease.expires_at <= now() THEN
+    v_now := clock_timestamp();
+    v_new_expires_at := bursar.lease_deadline(v_now, p_ttl);
+    IF v_new_expires_at IS NULL THEN
+        error_code := 'invalid_request';
+        RETURN NEXT;
+        RETURN;
+    END IF;
+    IF status = 'active' AND v_lease.expires_at <= v_now THEN
         PERFORM bursar.finish_unused_lease(p_lease_id, 'expired');
         status := 'expired';
     END IF;
@@ -1115,6 +1115,7 @@ DECLARE
     v_released_windows integer;
     v_expired_ids uuid[];
     v_expired_id uuid;
+    v_now timestamptz;
 BEGIN
     IF p_limit IS NULL OR p_limit < 1 OR p_limit > 1000 THEN
         RAISE EXCEPTION 'invalid lease expiry limit'
@@ -1133,11 +1134,12 @@ BEGIN
         )
     );
 
+    v_now := clock_timestamp();
     WITH claimed AS (
         SELECT id
         FROM bursar.credit_leases
         WHERE status = 'active'
-          AND expires_at <= now()
+          AND expires_at <= v_now
         ORDER BY expires_at, id
         FOR UPDATE SKIP LOCKED
         LIMIT p_limit

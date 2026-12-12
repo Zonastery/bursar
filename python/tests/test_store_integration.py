@@ -894,7 +894,12 @@ def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
 
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
-            "SELECT status, reserved_amount, settled_amount FROM bursar.credit_leases WHERE id = %s",
+            """
+            SELECT lease.status, lease.reserved_amount, charge.requested
+            FROM bursar.credit_leases AS lease
+            JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id
+            WHERE lease.id = %s
+            """,
             [lease.lease_id],
         )
         assert cursor.fetchone() == ("settled", Decimal("3.000000"), Decimal("2.000000"))
@@ -1068,7 +1073,12 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
     assert usage_keys == 1
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
-            "SELECT status, reserved_amount, settled_amount FROM bursar.credit_leases WHERE id = %s",
+            """
+            SELECT lease.status, lease.reserved_amount, charge.requested
+            FROM bursar.credit_leases AS lease
+            JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id
+            WHERE lease.id = %s
+            """,
             [lease.lease_id],
         )
         assert cursor.fetchone() == ("settled", Decimal("2.000000"), Decimal("4.000000"))
@@ -1234,6 +1244,7 @@ def test_settlement_reports_net_debit_and_full_allowance_replay(store: PostgresS
     assert (lease.available, lease.reserved_total) == (12, 0)
     options = SettleOptions(idempotency_key="settlement-allowance-settle")
     result = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
+    service.add_credits(USER_ID, Decimal("3"), idempotency_key="settlement-allowance-more")
     replay = service.settle(USER_ID, lease.lease_id, Decimal("4"), options)
     assert result.amount == 0 and result.allowance_consumed == 4 and result.entry_id is None
     assert replay.idempotent and replay.amount == 0 and replay.balance_after == 12
@@ -1314,6 +1325,8 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
     assert charge("pro-rest", 3).allowance_consumed == 3
     paid = charge("paid", 2)
     assert paid.amount == 2 and paid.allowance_consumed == 0
+    free_replay = charge("pro", 2)
+    assert free_replay.idempotent and free_replay.balance_after == 3
     replay = charge("paid", 2)
     assert replay.idempotent and replay.usage_charge_id == paid.usage_charge_id
     assert charge("paid", 1).error == "idempotency_conflict"
