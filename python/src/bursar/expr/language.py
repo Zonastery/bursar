@@ -5,20 +5,6 @@ Defines the supported functions and variables available in pricing expressions.
 
 from __future__ import annotations
 
-ALLOWED_FUNCTIONS = frozenset(
-    {
-        "ceil",
-        "floor",
-        "min",
-        "max",
-        "round",
-        "tier",
-        "clamp",
-        "percentile",
-        "_bursar_if",
-    }
-)
-
 ALLOWED_FUNCTION_ARGS: dict[str, tuple[int, int | None]] = {
     "ceil": (1, 1),
     "floor": (1, 1),
@@ -31,4 +17,4 @@ ALLOWED_FUNCTION_ARGS: dict[str, tuple[int, int | None]] = {
     "_bursar_if": (3, 3),
 }
 
-SAFE_NAMES: frozenset[str] = ALLOWED_FUNCTIONS | {"str"}
+SAFE_NAMES: frozenset[str] = frozenset(ALLOWED_FUNCTION_ARGS) | {"str"}

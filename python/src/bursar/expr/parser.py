@@ -11,50 +11,51 @@ import re
 from decimal import Decimal, InvalidOperation
 
 from bursar.errors import ExpressionError
-from bursar.expr.language import ALLOWED_FUNCTIONS, SAFE_NAMES
+from bursar.expr.language import ALLOWED_FUNCTION_ARGS, SAFE_NAMES
+
+_ALLOWED_NODES = frozenset(
+    {
+        ast.Module,
+        ast.Expression,
+        ast.Expr,
+        ast.BinOp,
+        ast.UnaryOp,
+        ast.Add,
+        ast.Sub,
+        ast.Mult,
+        ast.Div,
+        ast.FloorDiv,
+        ast.Mod,
+        ast.Not,
+        ast.USub,
+        ast.UAdd,
+        ast.Constant,
+        ast.Load,
+        ast.Name,
+        ast.Call,
+        ast.IfExp,
+        ast.Compare,
+        ast.BoolOp,
+        ast.And,
+        ast.Or,
+        ast.Eq,
+        ast.NotEq,
+        ast.Lt,
+        ast.LtE,
+        ast.Gt,
+        ast.GtE,
+        ast.In,
+        ast.NotIn,
+    }
+)
 
 
 def _validate_ast(node: ast.AST) -> None:
     """Recursively validate AST nodes against the allowlist."""
-    allowed = frozenset(
-        {
-            ast.Module,
-            ast.Expression,
-            ast.Expr,
-            ast.BinOp,
-            ast.UnaryOp,
-            ast.Add,
-            ast.Sub,
-            ast.Mult,
-            ast.Div,
-            ast.FloorDiv,
-            ast.Mod,
-            ast.Not,
-            ast.USub,
-            ast.UAdd,
-            ast.Constant,
-            ast.Load,
-            ast.Name,
-            ast.Call,
-            ast.IfExp,
-            ast.Compare,
-            ast.BoolOp,
-            ast.And,
-            ast.Or,
-            ast.Eq,
-            ast.NotEq,
-            ast.Lt,
-            ast.LtE,
-            ast.Gt,
-            ast.GtE,
-            ast.In,
-            ast.NotIn,
-        }
-    )
     node_type = type(node)
     if node_type is ast.Pow:
         raise ExpressionError("exponentiation ('**') is not allowed")
-    if node_type not in allowed:
+    if node_type not in _ALLOWED_NODES:
         raise ExpressionError(f"disallowed node type: {node_type.__name__}")
 
     # Reject chained comparisons (a < b < c). Python's native chaining semantics
@@ -65,8 +66,14 @@ def _validate_ast(node: ast.AST) -> None:
 
     if isinstance(node, ast.Call):
         func_name = node.func.id if isinstance(node.func, ast.Name) else None
-        if func_name is None or func_name not in ALLOWED_FUNCTIONS:
+        if func_name is None or func_name not in ALLOWED_FUNCTION_ARGS:
             raise ExpressionError(f"unknown function: {func_name or 'non-name call'}")
+
+        minimum, maximum = ALLOWED_FUNCTION_ARGS[func_name]
+        count = len(node.args)
+        if count < minimum or (maximum is not None and count > maximum) or (func_name == "tier" and count % 2):
+            name = "if" if func_name == "_bursar_if" else func_name
+            raise ExpressionError(f"{name}() received an invalid number of arguments: {count}")
 
     for child in ast.iter_child_nodes(node):
         _validate_ast(child)
@@ -145,7 +152,7 @@ class NotPrecedenceTransformer(ast.NodeTransformer):
         return node
 
 
-def parse(source: str) -> tuple[ast.Expression, str]:
+def parse(source: str) -> tuple[ast.Expression, str, frozenset[str]]:
     """Parse and validate an expression string into an AST."""
     processed = _IF_RE.sub("_bursar_if(", source)
     try:
@@ -157,17 +164,15 @@ def parse(source: str) -> tuple[ast.Expression, str]:
 
     variables_seen: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id not in SAFE_NAMES:
-            variables_seen.add(node.id)
-
+        if isinstance(node, ast.Name):
+            if node.id in (_DECIMAL_CTOR, "str"):
+                raise ExpressionError(f"'{node.id}' cannot be used as a bare variable — it is a function")
+            if node.id not in SAFE_NAMES:
+                variables_seen.add(node.id)
     if not variables_seen:
         raise ExpressionError("expression references no variables -- must use at least one metric")
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in (_DECIMAL_CTOR, "str"):
-            raise ExpressionError(f"'{node.id}' cannot be used as a bare variable — it is a function")
-
-    return tree, processed
+    return tree, processed, frozenset(variables_seen)
 
 
 def rewrite(tree: ast.Expression, source: str) -> ast.Expression:

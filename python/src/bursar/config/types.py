@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -76,10 +77,12 @@ def _validate_map_keys(values: dict[str, Any], path: str) -> None:
         _validate_identifier(key, f"{path}.{key}")
 
 
-def _validate_aware_datetime(value: datetime, path: str) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise PydanticCustomError("timezone_required", "{path} must include an RFC3339 timezone offset", {"path": path})
-    return value
+def _parse_timestamp(value: object) -> object:
+    # Strict Python-mode validation receives strings from JSON and YAML loaders.
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+ConfigTimestamp = Annotated[AwareDatetime, BeforeValidator(_parse_timestamp)]
 
 
 def _validate_timezone(value: str, path: str) -> str:
@@ -136,24 +139,9 @@ Window = Annotated[CalendarWindow | RollingWindow | PlanAssignmentWindow, Field(
 
 
 class Availability(StrictModel):
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: ConfigTimestamp | None = None
+    ends_at: ConfigTimestamp | None = None
     regions: list[str] = Field(default_factory=list)
-
-    @field_validator("starts_at", "ends_at", mode="before")
-    @classmethod
-    def parse_timestamp(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            try:
-                return datetime.fromisoformat(value)
-            except ValueError as exc:
-                raise ValueError("invalid availability timestamp") from exc
-        return value
-
-    @field_validator("starts_at", "ends_at")
-    @classmethod
-    def validate_timestamp(cls, value: datetime | None, info: Any) -> datetime | None:
-        return None if value is None else _validate_aware_datetime(value, f"availability.{info.field_name}")
 
     @field_validator("regions")
     @classmethod
@@ -193,12 +181,7 @@ class EndOfWindowExpiry(StrictModel):
 
 class FixedExpiry(StrictModel):
     type: Literal["fixed_at"]
-    at: datetime
-
-    @field_validator("at")
-    @classmethod
-    def validate_timestamp(cls, value: datetime) -> datetime:
-        return _validate_aware_datetime(value, "expiry.at")
+    at: ConfigTimestamp
 
 
 class SubscriptionEndExpiry(StrictModel):

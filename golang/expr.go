@@ -821,13 +821,7 @@ func evaluateExpressionCall(name string, args []Amount) (Amount, error) {
 		if err != nil {
 			return decimal.Zero, err
 		}
-		if value.LessThan(minimum) {
-			return minimum, nil
-		}
-		if value.GreaterThan(maximum) {
-			return maximum, nil
-		}
-		return value, nil
+		return decimal.Max(minimum, decimal.Min(value, maximum)), nil
 	case "percentile":
 		percentage, err := requireArg(0)
 		if err != nil {

@@ -2,6 +2,14 @@
   "_comment": "Cross-SDK expression parity fixtures; expected values use 6dp HALF_UP accounting precision.",
   "expression_cases": [
     {
+      "name": "clamp_reversed_bounds",
+      "expr": "clamp(input_tokens, 10, 3)",
+      "vars": {
+        "input_tokens": 20
+      },
+      "expected": "10.000000"
+    },
+    {
       "name": "linear_input",
       "expr": "input_tokens * 0.001",
       "vars": {

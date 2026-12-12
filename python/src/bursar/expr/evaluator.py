@@ -6,12 +6,12 @@ locked-down namespace (no builtins).
 
 from __future__ import annotations
 
-import ast
 import math
 from decimal import ROUND_HALF_UP, Context, Decimal, DivisionByZero, InvalidOperation, localcontext
+from functools import lru_cache
+from types import CodeType
 from typing import Any
 
-from bursar.expr.language import ALLOWED_FUNCTIONS
 from bursar.expr.parser import (
     _DECIMAL_CTOR,
     ExpressionError,
@@ -33,17 +33,11 @@ def _to_decimal(value: Any) -> Decimal:
     raise ExpressionError(f"non-numeric value in expression: {value!r}")
 
 
-def _if(*args: Any) -> Any:
-    if len(args) != 3:
-        raise ExpressionError("if() requires exactly 3 arguments: if(condition, then, else)")
-    return args[1] if args[0] else args[2]
+def _if(condition: Any, then: Any, otherwise: Any) -> Any:
+    return then if condition else otherwise
 
 
 def _tier(*args: Any) -> Decimal:
-    if len(args) < 4 or len(args) % 2 != 0:
-        raise ExpressionError(
-            "tier() requires an even number of arguments >= 4 (value, t1, r1, [t2, r2, ...], default)"
-        )
     val = _to_decimal(args[0])
     for i in range(1, len(args) - 1, 2):
         if val < _to_decimal(args[i]):
@@ -51,16 +45,11 @@ def _tier(*args: Any) -> Decimal:
     return _to_decimal(args[-1])
 
 
-def _clamp(*args: Any) -> Decimal:
-    if len(args) != 3:
-        raise ExpressionError("clamp() requires exactly 3 arguments: clamp(x, min, max)")
-    x, lo, hi = _to_decimal(args[0]), _to_decimal(args[1]), _to_decimal(args[2])
-    return max(lo, min(x, hi))
+def _clamp(x: Any, lo: Any, hi: Any) -> Decimal:
+    return max(_to_decimal(lo), min(_to_decimal(x), _to_decimal(hi)))
 
 
 def _percentile(*args: Any) -> Decimal:
-    if len(args) < 2:
-        raise ExpressionError("percentile() requires at least 2 arguments (p, v1, [v2, ...])")
     p = _to_decimal(args[0])
     if p < 0 or p > 100:
         raise ExpressionError("percentile() requires 0 <= p <= 100")
@@ -93,14 +82,10 @@ def _round(x: Any, ndigits: Any = None) -> Decimal:
 
 
 def _dmin(*args: Any) -> Decimal:
-    if len(args) < 1:
-        raise ExpressionError("min() requires at least 1 argument")
     return min(_to_decimal(a) for a in args)
 
 
 def _dmax(*args: Any) -> Decimal:
-    if len(args) < 1:
-        raise ExpressionError("max() requires at least 1 argument")
     return max(_to_decimal(a) for a in args)
 
 
@@ -127,6 +112,13 @@ def _build_namespace(variables: dict[str, Any]) -> dict[str, Any]:
     return ns
 
 
+@lru_cache(maxsize=256)
+def _compile_expression(expr: str) -> tuple[CodeType, frozenset[str]]:
+    # Cache only the validated program. Values and the decimal context belong to each call.
+    tree, processed, names = parse(expr)
+    return compile(rewrite(tree, processed), "<expr>", "eval"), names
+
+
 def evaluate(expr: str, variables: dict[str, Any]) -> Decimal:
     """Safely evaluate a validated expression in exact Decimal arithmetic.
 
@@ -145,19 +137,12 @@ def evaluate(expr: str, variables: dict[str, Any]) -> Decimal:
     if not variables:
         raise ExpressionError("cannot evaluate: variables dict is empty")
 
-    tree, processed = parse(expr)
-    tree = rewrite(tree, processed)
-
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Name)
-            and node.id not in ALLOWED_FUNCTIONS | {"str", _DECIMAL_CTOR}
-            and node.id not in variables
-        ):
-            raise ExpressionError(f"undefined variable: '{node.id}'")
+    code, names = _compile_expression(expr)
+    missing = names.difference(variables)
+    if missing:
+        raise ExpressionError(f"undefined variable: '{min(missing)}'")
 
     namespace = _build_namespace(variables)
-    code = compile(tree, "<expr>", "eval")
     try:
         with localcontext(Context(prec=50, rounding=ROUND_HALF_UP)) as ctx:
             ctx.traps[DivisionByZero] = True
@@ -187,16 +172,7 @@ def validate(expr: str, known_variables: set[str]) -> None:
     Raises:
         ExpressionError: If the expression contains disallowed constructs.
     """
-    tree, _processed = parse(expr)
-
-    variables_seen: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id not in ALLOWED_FUNCTIONS | {"str", _DECIMAL_CTOR}:
-            variables_seen.add(node.id)
-
-    if not variables_seen:
-        raise ExpressionError("expression references no variables -- must use at least one metric")
-    unknown = variables_seen - known_variables
+    _, names = _compile_expression(expr)
+    unknown = names - known_variables
     if unknown:
-        names = ", ".join(sorted(unknown))
-        raise ExpressionError(f"unknown variable(s): {names}")
+        raise ExpressionError(f"unknown variable(s): {', '.join(sorted(unknown))}")

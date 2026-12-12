@@ -210,6 +210,13 @@ class TestIfRewriteAnchor:
 
 
 class TestHelperArity:
+    @pytest.mark.parametrize(
+        "formula", ["ceil(x, 2)", "round(x, 1, 2)", "clamp(x, 0)", "tier(x, 1, 2, 3, 4)", "x if x else max()"]
+    )
+    def test_rejects_invalid_calls_before_pricing(self, formula: str) -> None:
+        with pytest.raises(ExpressionError, match="arguments"):
+            validate_expression(formula)
+
     def test_clamp_requires_three(self) -> None:
         with pytest.raises(ExpressionError, match="clamp"):
             evaluate_expression("clamp(input_tokens)", {"input_tokens": 1})

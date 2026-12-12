@@ -1,6 +1,44 @@
 {
   "cases": [
     {
+      "name": "fixed_expiry_with_offset",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "credits": {
+          "buckets": {
+            "gifted": {
+              "priority": 10,
+              "expiry": {
+                "type": "fixed_at",
+                "at": "2030-01-01T00:00:00+05:30"
+              }
+            }
+          },
+          "default_bucket": "gifted"
+        }
+      }
+    },
+    {
+      "name": "fixed_expiry_missing_offset",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": {
+          "buckets": {
+            "gifted": {
+              "priority": 10,
+              "expiry": {
+                "type": "fixed_at",
+                "at": "2030-01-01T00:00:00"
+              }
+            }
+          },
+          "default_bucket": "gifted"
+        }
+      }
+    },
+    {
       "name": "typed_catalog_accepted",
       "expect": "accept",
       "config": {
