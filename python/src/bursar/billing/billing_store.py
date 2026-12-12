@@ -71,7 +71,8 @@ class BillingStore(ABC):
     ) -> None: ...
 
     @abstractmethod
-    def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult: ...
+    def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult:
+        raise NotImplementedError
 
     @abstractmethod
     def resolve_billing_offer(
@@ -198,7 +199,8 @@ class BillingStore(ABC):
     def upsert_billing_refund(
         self,
         input: BillingRefundUpsert,
-    ) -> BillingRefundAction: ...
+    ) -> BillingRefundAction:
+        raise NotImplementedError
 
     @abstractmethod
     def upsert_billing_invoice(
