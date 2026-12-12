@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 	"github.com/shopspring/decimal"
 	"os"
 )

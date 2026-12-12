@@ -7,7 +7,7 @@ behaviorally in sync:
   expression engine, PostgreSQL-backed store).
 - `javascript/` — the `@zonastery/bursar` package on npm (TypeScript mirror using
   `decimal.js`).
-- `golang/` — the `github.com/Zonastery/bursar/golang/v2` Go package (Go mirror
+- `golang/` — the `github.com/Zonastery/bursar/golang/v3` Go package (Go mirror
   using `shopspring/decimal`).
 - `tests/parity/expression_cases.json` (repo root) — a shared fixture loaded by
   **all** SDK test suites so a cross-SDK divergence fails CI.
@@ -48,7 +48,7 @@ go test ./...
 ```
 
 The Go SDK requires Go 1.27.4 or newer. It is a versioned source module; use
-`github.com/Zonastery/bursar/golang/v2` from applications. It deliberately provides no
+`github.com/Zonastery/bursar/golang/v3` from applications. It deliberately provides no
 CLI or schema migration command: use the Python `bursar` CLI for the shared SQL
 baseline and tenant administration.
 
@@ -223,8 +223,8 @@ is distributed directly from an immutable nested-module tag:
 
 ```bash
 # tag and push (version must match python/pyproject.toml and javascript/package.json)
-git tag v2.2.0
-git push origin v2.2.0
+git tag v3.0.0
+git push origin v3.0.0
 ```
 
 Tag a commit already merged into `main`. After the full CI gate, preflight
@@ -238,11 +238,11 @@ module tags at the release commit.
 - `release-github` — publishes the GitHub Release after both registries succeed.
 
 The Go SDK lives in `golang/` as the nested module
-`github.com/Zonastery/bursar/golang/v2`. Its `/v2` semantic import suffix is
+`github.com/Zonastery/bursar/golang/v3`. Its `/v3` semantic import suffix is
 verified against the shared release version before anything is published. Once
 the complete release preflight passes, `release-go-tag` creates
-`golang/v2.2.0` and `golang/integrations/googleadk/v2.2.0` at the exact commit
-referenced by `v2.2.0`. A rerun accepts an existing nested tag only when it
+`golang/v3.0.0` and `golang/integrations/googleadk/v3.0.0` at the exact commit
+referenced by `v3.0.0`. A rerun accepts an existing nested tag only when it
 resolves to that same commit; a conflicting tag fails the release. Maintainers
 create and push only the shared root tag—the workflow owns both nested tags. No
 separate Go registry or release CLI is needed.

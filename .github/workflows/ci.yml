@@ -477,8 +477,9 @@ jobs:
           cd /tmp/bursar-go-consumer
           go mod init example.com/bursar-smoke
           version="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/javascript/package.json").version')"
-          go mod edit -require="github.com/Zonastery/bursar/golang/v2@v${version}"
-          go mod edit -replace="github.com/Zonastery/bursar/golang/v2=${GITHUB_WORKSPACE}/golang"
+          module="$(go -C "$GITHUB_WORKSPACE/golang" list -m)"
+          go mod edit -require="$module@v${version}"
+          go mod edit -replace="$module=$GITHUB_WORKSPACE/golang"
           cp "$GITHUB_WORKSPACE"/.github/package-smoke/go-postgres-smoke.go main.go
           go mod tidy
           go run .

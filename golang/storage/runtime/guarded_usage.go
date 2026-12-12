@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	bursar "github.com/Zonastery/bursar/golang/v2"
+	bursar "github.com/Zonastery/bursar/golang/v3"
 )
 
 type usageBackendGuard interface {
