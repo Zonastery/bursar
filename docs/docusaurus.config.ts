@@ -4,6 +4,7 @@ import type * as Preset from "@docusaurus/preset-classic";
 
 const repositoryUrl = "https://github.com/Zonastery/bursar";
 const siteUrl = "https://zonastery.github.io/bursar/";
+const docsVersion = "3.x";
 const siteTitle = "Bursar AI Credits";
 const corpusTitle = "Bursar — Open-source AI credits and usage billing";
 const siteDescription =
@@ -102,7 +103,7 @@ const config: Config = {
       {
         title: corpusTitle,
         description: siteDescription,
-        version: "2.x",
+        version: docsVersion,
         docsDir: "docs",
         generateLLMsTxt: true,
         generateLLMsFullTxt: true,
@@ -185,7 +186,7 @@ const config: Config = {
           lastVersion: "current",
           versions: {
             current: {
-              label: "2.x",
+              label: docsVersion,
               badge: true,
               banner: "none",
             },
@@ -275,8 +276,8 @@ const config: Config = {
         {
           href: `${repositoryUrl}/releases`,
           position: "right",
-          label: "2.x",
-          "aria-label": "Bursar 2.x releases",
+          label: docsVersion,
+          "aria-label": `Bursar ${docsVersion} releases`,
         },
         {
           href: repositoryUrl,
