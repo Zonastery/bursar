@@ -26,24 +26,23 @@ identical accounting and identical bills.
 
 ## Highlights
 
-- **Canonical accounting** — `credit_accounts.balance` is the only stored
-  account balance and `credit_ledger_entries` the only monetary history;
-  per-bucket-lot spend counters in `credit_lots` are the only derived
-  projection, so there are no projected transaction or bucket-balance tables.
+- **Canonical accounting** — each balance change posts to the ledger.
+  Usage receipts also cover free and allowance-funded operations.
 - **Declarative configuration** — operations, rate cards, plans, allowances,
   and billing live in one strict, versioned document, published through the
   SDK and readable by billing and auto-recharge.
 - **Financial safety by default** — reserve-then-settle leases with
   idempotency keys, expiry, and strict-prepaid or overdraft policies.
-- **Safe expressions** — an AST-based evaluator with a strict allowlist: no
-  `eval`, no arbitrary code execution.
+- **Pricing expressions** — a restricted language with allowlisted operators,
+  functions and declared measures.
 - **Identical behavior in Python, JavaScript, and Go** — same config, same
   rounding, same results.
 
 ## Quick start
 
-Requirements: Python 3.12–3.15, Node.js 22+, or Go 1.27.4+; PostgreSQL 16 or 17,
-pg_partman 5.x, and pg_jsonschema 0.3+ available to the database migration role.
+All three SDKs use the Python CLI (Python 3.12–3.15) to manage the schema
+and tenants. Use PostgreSQL 16 or 17 with pg_partman 5.x and pg_jsonschema
+0.3+ available to a dedicated migration owner.
 
 ```bash
 python -m pip install "bursar[postgres]"
@@ -51,93 +50,80 @@ export BURSAR_MIGRATION_DATABASE_URL=postgresql://bursar_migrator@db.example.com
 bursar migrate
 ```
 
-`bursar migrate` applies the ordered SQL baseline and records checksums, so it
-is safe to re-run. Run it as a dedicated migration principal, not with the
-application's runtime credentials.
-
-Go applications use the same Python-owned migration CLI and install the
-versioned SDK module separately:
-
-```bash
-go get github.com/Zonastery/bursar/golang/v3
-```
-
-Go consumers select ordinary module versions such as `@v3.0.0`. Because the
-module is rooted in `golang/`, maintainers publish the corresponding repository
-tag as `golang/v3.0.0`; the release workflow creates and verifies that nested
-tag from the same commit as the shared `v3.0.0` release tag.
-
-Google ADK applications install the optional adapter separately:
-
-```bash
-go get github.com/Zonastery/bursar/golang/integrations/googleadk/v3
-```
-
-The core SDK, web service, and optional ADK adapter require Go 1.27.4 or newer.
-Releases publish the matching
-`golang/integrations/googleadk/v3.0.0` tag from the same commit.
-
-Create a tenant, then build the facade:
+Follow the [CLI guide](https://zonastery.github.io/bursar/docs/cli) to
+provision separate operator and application logins. In a development database,
+create a test tenant and publish the packaged starter in one step.
 
 ```bash
 export BURSAR_OPERATOR_DATABASE_URL=postgresql://bursar_ops@db.example.com/bursar
-bursar tenant create acme --id 018f7f5f-7b4a-7000-8000-000000000001
 export DATABASE_URL=postgresql://bursar_app@db.example.com/bursar
 export BURSAR_TENANT_ID=018f7f5f-7b4a-7000-8000-000000000001
+export BURSAR_PROVIDER_ENVIRONMENT=test
+bursar config init bursar.yaml
+bursar tenant bootstrap acme bursar.yaml
 ```
 
-Provision `bursar_ops` and `bursar_app` as separate SET-only members of
-`bursar_operator` and `bursar_client`, respectively. The
-[CLI guide](https://zonastery.github.io/bursar/docs/cli) has the exact SQL and
-caller-role contract; never use migration-owner or `BYPASSRLS` credentials in
-the application.
+Keep the operator and migration credentials out of the application. The
+starter grants 20 credits on signup and charges 2 for an export. Choose one
+SDK below. A fresh account ends with 18 credits. Replaying the same events
+leaves that balance unchanged.
+
+### Python
 
 ```python
 import os
-from decimal import Decimal
+from bursar import Bursar, PostgresStore, UsageMetrics
 
-from bursar import Bursar, PostgresStore
-
-store = PostgresStore(
+with PostgresStore(
     os.environ["DATABASE_URL"],
     tenant_id=os.environ["BURSAR_TENANT_ID"],
     provider_environment="test",
-)
-bursar = Bursar(credit_store=store)
-
-added = bursar.credits.add_credits(
-    user_id,
-    Decimal("1000"),
-    entry_type="purchase",
-    idempotency_key="checkout:order-42",
-)
-charged = bursar.credits.deduct_credits(
-    user_id,
-    Decimal("25"),
-    idempotency_key="request:job-42",
-)
-entry = bursar.credits.get_ledger_entry(user_id, charged.entry_id)
+) as store:
+    sdk = Bursar(credit_store=store)
+    account_id = "11111111-1111-4111-8111-111111111111"
+    sdk.accounts.on_account_created(account_id, event_key="signup:11111111")
+    charge = sdk.credits.deduct(
+        account_id, UsageMetrics(operation="export_report"), idempotency_key="export:42"
+    )
+    print(charge.balance_after)
 ```
+
+### TypeScript
+
+On Node.js 22 or newer, run `npm install @zonastery/bursar pg`.
 
 ```ts
 import { Bursar, PostgresStore } from "@zonastery/bursar";
 
-const bursar = new Bursar({
-  creditStore: new PostgresStore({
-    postgres: process.env.DATABASE_URL!,
-    tenantId,
-    providerEnvironment: "test",
-  }),
+const store = new PostgresStore({
+  postgres: process.env.DATABASE_URL!,
+  tenantId: process.env.BURSAR_TENANT_ID!,
+  providerEnvironment: "test",
 });
+try {
+  const sdk = new Bursar({ creditStore: store });
+  const accountId = "11111111-1111-4111-8111-111111111111";
+  await sdk.accounts.onAccountCreated({
+    accountId,
+    eventKey: "signup:11111111",
+  });
+  const charge = await sdk.credits.deduct(
+    accountId,
+    { operation: "export_report" },
+    { idempotencyKey: "export:42" },
+  );
+  console.log(charge.balanceAfter.toString());
+} finally {
+  await store.close();
+}
+```
 
-const added = await bursar.credits.addCredits(userId, "1000", {
-  type: "purchase",
-  idempotencyKey: "checkout:order-42",
-});
-const charged = await bursar.credits.deductCredits(userId, "25", {
-  idempotencyKey: "request:job-42",
-});
-const entry = await bursar.credits.getLedgerEntry(userId, charged.entryId);
+### Go
+
+On Go 1.27.4 or newer, install the versioned module.
+
+```bash
+go get github.com/Zonastery/bursar/golang/v3
 ```
 
 ```go
@@ -161,16 +147,31 @@ func main() {
 		log.Fatal(err)
 	}
 	defer store.Close()
-
 	sdk, err := bursar.New(bursar.Options{CreditStore: store})
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := sdk.Catalog.Load(ctx); err != nil {
+	accountID := "11111111-1111-4111-8111-111111111111"
+	_, err = sdk.Accounts.OnAccountCreated(ctx, bursar.AccountCreatedInput{
+		AccountID: accountID, EventKey: "signup:11111111",
+	})
+	if err != nil {
 		log.Fatal(err)
 	}
+	charge, err := sdk.Credits.DeductUsage(ctx, accountID,
+		bursar.UsageMetrics{Operation: "export_report"},
+		bursar.PricedUsageOptions{IdempotencyKey: "export:42"},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Println(charge.BalanceAfter)
 }
 ```
+
+See the [quickstart](https://zonastery.github.io/bursar/docs/quickstart) for
+ledger verification and the [Google ADK guide](https://zonastery.github.io/bursar/docs/guides/google-adk)
+for the optional adapter.
 
 ## SDK structure
 
@@ -178,13 +179,13 @@ The three SDKs group operations by responsibility. Start with the tenant-bound
 `Bursar` facade. Use the runtime when the application also needs startup checks,
 outbox delivery or managed storage connections.
 
-| Service | Responsibility |
-| --- | --- |
-| `accounts` | Provision an account and grant signup credits exactly once per event key |
-| `catalog` | Read revisions, publish pricing and manage rollouts |
-| `credits` | Post adjustments, charge usage, manage leases and read receipts |
-| `billing` | Process verified provider events and manage financial records |
-| `commerce` | Handle checkout, subscription changes and auto-recharge |
+| Service    | Responsibility                                                     |
+| ---------- | ------------------------------------------------------------------ |
+| `accounts` | Apply the default plan and eligible signup grants once per account |
+| `catalog`  | Read revisions, publish pricing and manage rollouts                |
+| `credits`  | Post adjustments, charge usage, manage leases and read receipts    |
+| `billing`  | Process verified provider events and manage financial records      |
+| `commerce` | Handle checkout, subscription changes and auto-recharge            |
 
 Billing requires a billing store. Commerce also requires provider configuration.
 Use `require_billing()` and `require_commerce()` in Python, `requireBilling()`
@@ -193,42 +194,22 @@ and `requireCommerce()` in TypeScript, or `RequireBilling()` and
 
 ## Pricing
 
-Publish and activate a versioned configuration through the catalog service.
-Activation returns the committed revision ID. The next unpinned quote loads the
-active revision. For an explicit reload, use `sdk.catalog.load()` in Python,
-`await sdk.catalog.load()` in TypeScript, or `sdk.Catalog.Load(ctx)` in Go.
+Here is the starter configuration used above. Add measures, rate cards,
+allowances and offers as needed, then validate and publish the revision
+with the [catalog commands](https://zonastery.github.io/bursar/docs/cli).
 
 ```yaml
 version: 1
+catalog: { default_plan: free }
+credits: { on_signup: "20" }
 pricing:
   operations:
-    completion:
-      measures:
-        { input_tokens: { unit: token }, output_tokens: { unit: token } }
-      dimensions: { model: { type: string } }
-  rate_cards:
-    standard:
-      operations:
-        completion:
-          unmatched:
-            action: charge
-            charge:
-              type: sum
-              components:
-                - { type: per_unit, measure: input_tokens, rate: "0.05" }
-                - { type: per_unit, measure: output_tokens, rate: "0.10" }
-credits:
-  buckets:
-    purchased: { priority: 10 }
-  default_bucket: purchased
-```
-
-```python
-bursar.catalog.publish_and_activate(config)
-```
-
-```ts
-await bursar.catalog.publishAndActivate(config);
+    export_report:
+      charge: { type: flat, amount: "2" }
+plans:
+  free:
+    display_name: Free
+    allowed_operations: [export_report]
 ```
 
 ## Documentation

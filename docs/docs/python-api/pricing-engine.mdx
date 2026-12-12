@@ -10,38 +10,45 @@ description: The bursar PricingEngine — database-free pricing from a canonical
 the same canonical configuration as the rest of the SDK and prices
 `UsageMetrics` events without any store, connection, or facade.
 
-## Creating an engine
+## Price an operation
+
+This example charges 0.005 credits per million tokens. An inline charge
+lets a single-rate operation omit a separate rate card.
 
 ```python
-from bursar import PricingEngine
+from decimal import Decimal
 
-engine = PricingEngine.from_dict(config_dict)
-```
+from bursar import PricingEngine, UsageMetrics
 
-`from_dict` accepts a canonical config document and returns an engine, or
-raises `ConfigError`. Unknown fields, undeclared measures or dimensions,
-invalid matcher types, and unsafe cross-references are rejected at
-construction. Credit accounting is a fixed Bursar convention rather than a
-configuration field; plan rank has an authoring default.
-
-The engine is safe to construct from a config you already validated with
-[`load_config_from_dict`](/docs/python-api#package-layout).
-
-## Calculating cost
-
-```python
-from bursar import UsageMetrics
-
+config = {
+    "version": 1,
+    "credits": {},
+    "pricing": {
+        "operations": {
+            "completion": {
+                "measures": {"tokens": {"unit": "token"}},
+                "charge": {
+                    "type": "per_unit",
+                    "measure": "tokens",
+                    "unit_size": "1000000",
+                    "rate": "0.005",
+                },
+            }
+        }
+    },
+}
+engine = PricingEngine.from_dict(config)
 cost = engine.calculate(
-    UsageMetrics(
-        operation="completion",
-        measures={"input_tokens": 500, "output_tokens": 200},
-        dimensions={"model": "gpt-4o"},
-    )
+    UsageMetrics(operation="completion", measures={"tokens": 2_000_000})
 )
-
-print(cost.total)
+assert cost.total == Decimal("0.01")
 ```
+
+`from_dict` validates the document and raises `ConfigError` for invalid
+configuration. If you already have a validated `BursarConfig`, pass it
+directly to `PricingEngine(config)`.
+
+## Rate cards and batches
 
 `calculate(metrics, *, rate_card=None)` prices one event. The optional
 `rate_card` key is required when the config contains more than one rate card
@@ -58,71 +65,6 @@ plan is known.
 
 `pricing_schema` returns the validated, canonicalized config as a dict.
 
-## Example
-
-Using the canonical demo configuration (`pricing.operations.completion`,
-rate card `standard`, per-million-token rates for `gpt-4o`/`gpt-4o-mini`, and
-an expression-based fallback for unmatched models):
-
-```python
-from decimal import Decimal
-
-config = {
-    "version": 1,
-    "pricing": {
-        "operations": {
-            "completion": {
-                "measures": {
-                    "input_tokens": {"unit": "token"},
-                    "output_tokens": {"unit": "token"},
-                    "cache_read_tokens": {"unit": "token"},
-                },
-                "dimensions": {"model": {"type": "string"}},
-            }
-        },
-        "rate_cards": {
-            "standard": {
-                "operations": {
-                    "completion": {
-                        "rules": [
-                            {
-                                "when": {"model": {"op": "in", "values": ["gpt-4o", "gpt-4o-mini"]}},
-                                "charge": {
-                                    "type": "sum",
-                                    "components": [
-                                        {"type": "per_unit", "measure": "input_tokens", "rate": "0.0025", "unit_size": "1000000"},
-                                        {"type": "per_unit", "measure": "output_tokens", "rate": "0.0100", "unit_size": "1000000"},
-                                        {"type": "per_unit", "measure": "cache_read_tokens", "rate": "0.00125", "unit_size": "1000000"},
-                                    ],
-                                },
-                            }
-                        ],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {
-                                "type": "expression",
-                                "formula": "input_tokens * 0.005 + output_tokens * 0.015",
-                            },
-                        },
-                    }
-                }
-            }
-        },
-    },
-    "credits": {},
-}
-
-engine = PricingEngine.from_dict(config)
-cost = engine.calculate(
-    UsageMetrics(
-        operation="completion",
-        measures={"input_tokens": 2_000_000, "output_tokens": 500_000},
-        dimensions={"model": "gpt-4o"},
-    )
-)
-assert cost.total == Decimal("0.01")  # 2,000,000 × 0.0025/M + 500,000 × 0.0100/M
-```
-
 ## UsageMetrics
 
 | Field        | Type                                | Meaning                                                    |
@@ -132,8 +74,7 @@ assert cost.total == Decimal("0.01")  # 2,000,000 × 0.0025/M + 500,000 × 0.010
 | `dimensions` | `dict[str, str \| Decimal \| bool]` | Typed values used to select the first matching rate rule   |
 | `metadata`   | `dict[str, Any]`                    | Caller metadata; it does not participate in pricing        |
 
-Declared measures omitted by the caller are treated as zero. Required
-dimensions must be present. Undeclared measures or dimensions are rejected.
+Declared measures and dimensions are required by default. A missing measure counts as zero only if its definition specifies `required: false`. The engine rejects undeclared inputs.
 
 ## CostBreakdown
 

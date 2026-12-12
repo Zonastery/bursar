@@ -15,7 +15,7 @@
 The Python SDK for [Bursar](https://github.com/Zonastery/bursar). It meters
 usage, prices operations, and manages balances against the shared canonical
 PostgreSQL schema and the same versioned configuration document as the
-JavaScript SDK. Python 3.12 through 3.15 are supported.
+JavaScript and Go SDKs. Python 3.12 through 3.15 are supported.
 
 ## Installation
 
@@ -24,8 +24,9 @@ python -m pip install "bursar[postgres]"
 ```
 
 Extras: `postgres` (default recommended), `stripe` or `dodo` for that payment
-provider, `s3` (optional billing archive), `google-adk` (model-call admission
-and settlement plugin), and `test` (dev/test tooling).
+provider, `s3` (billing archive), `clickhouse` (usage analytics), `opentelemetry`
+(telemetry adapter), `google-adk` (model-call admission and settlement),
+and `test` (dev/test tooling).
 
 Apply the SQL baseline before starting an application:
 
@@ -42,17 +43,23 @@ separate migration, operator, and application credentials.
 
 ## Usage
 
+Follow the [quickstart](https://zonastery.github.io/bursar/docs/quickstart)
+to provision a test tenant and publish the starter. The example below uses a
+sample verified purchase, an administrative debit, and its refund.
+
 ```python
+import os
 from decimal import Decimal
 
 from bursar import Bursar, PostgresStore
 
 store = PostgresStore(
-    database_url,
-    tenant_id=tenant_id,
+    os.environ["DATABASE_URL"],
+    tenant_id=os.environ["BURSAR_TENANT_ID"],
     provider_environment="test",
 )
 bursar = Bursar(credit_store=store)
+user_id = "11111111-1111-4111-8111-111111111111"
 
 grant = bursar.credits.add_credits(
     user_id,

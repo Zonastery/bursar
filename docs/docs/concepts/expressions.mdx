@@ -6,75 +6,55 @@ description: Look up the safe expression language for pricing formulas, includin
 
 # Expression reference
 
-Bursar uses a safe expression language for pricing formulas. The same syntax
-works identically in Python and TypeScript.
-
-All arithmetic is exact decimal (Python `decimal.Decimal`, TypeScript
-`decimal.js`) — never binary floating point. So
-`input_tokens * 0.1 + output_tokens * 0.2` with both equal to `1` evaluates to
-exactly `0.3`, not `0.30000000000000004`, and the result is byte-identical
-across both SDKs. The engine quantizes the final cost to 6 decimal places with
-`ROUND_HALF_UP`; it never truncates a sub-credit cost to zero.
+Python, TypeScript and Go evaluate pricing formulas with decimal arithmetic.
+For example, `input_tokens * 0.1 + output_tokens * 0.2` with both measures
+equal to `1` evaluates to `0.3`. The engine rounds the final cost half-up to
+six decimal places. A cost below `0.0000005` credits rounds to zero.
 
 ## When to use expressions
 
-Rate cards can express most pricing with `per_unit` and `sum` charges — the
-canonical `standard` card prices gpt-4o and gpt-4o-mini entirely that way.
-Expressions handle the non-linear cases: formulas combining several
-measures, or prices that need `tier()`, `clamp()`, or `percentile()`. Every
-expression is validated at config load, so an invalid formula fails validation
-instead of reaching a charge; a wrong function argument count surfaces as an
-`ExpressionError` when the formula is first evaluated.
+Use `per_unit` and `sum` for simple rates. Expressions can combine
+measures or apply functions such as `tier()`, `clamp()` and `percentile()`.
+The SDKs check syntax, variable names and function argument counts when
+loading the configuration. Errors that depend on actual usage values, such
+as a divisor becoming zero, are detected during evaluation.
 
 ## Arithmetic
 
-| Operator | Example                                      | Description            |
-| -------- | -------------------------------------------- | ---------------------- |
-| `+`      | `input_tokens * 0.01 + output_tokens * 0.03` | Addition               |
-| `-`      | `-cache_read_tokens * 0.001`                 | Subtraction / negation |
-| `*`      | `input_tokens * 0.01`                        | Multiplication         |
-| `/`      | `output_tokens * (0.03 / 1000)`              | Division               |
-| `//`     | `input_tokens // 1000`                       | Floor division         |
-| `%`      | `input_tokens % 1000`                        | Modulo                 |
+| Operator | Example                                      | Description                  |
+| -------- | -------------------------------------------- | ---------------------------- |
+| `+`      | `input_tokens * 0.01 + output_tokens * 0.03` | Addition                     |
+| `-`      | `-cache_read_tokens * 0.001`                 | Subtraction / negation       |
+| `*`      | `input_tokens * 0.01`                        | Multiplication               |
+| `/`      | `output_tokens * (0.03 / 1000)`              | Division                     |
+| `//`     | `input_tokens // 1000`                       | Integer division toward zero |
+| `%`      | `input_tokens % 1000`                        | Modulo                       |
 
-:::warning Exponentiation (`**`) is not allowed
-The `**` / exponentiation operator is **rejected at config-load time** in both
-SDKs (it raises `ExpressionError`). This is deliberate DoS hardening: an
-unbounded exponent such as `9 ** 9 ** 9` could allocate gigabytes and hang the
-process. There is no constant-exponent carve-out — use repeated multiplication
-(`x * x`) if you need a power.
-:::
-
-:::warning Division / modulo by zero raises
-`x / 0`, `x // 0` and `x % 0` raise `ExpressionError` in both SDKs. They do
-**not** silently produce `inf`/`NaN` and never flow into a charge. Any
-expression that evaluates to a non-finite result (`inf`/`NaN`) is also
-rejected as an `ExpressionError`.
+:::warning Unsupported operations
+The expression language rejects exponentiation (`**`). Use `x * x` to square a
+measure. Division or modulo by zero and non-finite results also fail before
+a charge can be posted.
 :::
 
 ## Comparisons
 
-| Operator | Example                   |
-| -------- | ------------------------- |
-| `==`     | `output_tokens == 0`      |
-| `!=`     | `output_tokens != 0`      |
-| `<`      | `output_tokens < 1000`    |
-| `<=`     | `output_tokens <= 1000`   |
-| `>`      | `output_tokens > 1000`    |
-| `>=`     | `output_tokens >= 1000`   |
-| `in`     | `"gpt-4" in model`        |
-| `not in` | `"batch" not in job_type` |
+| Operator | Example                 |
+| -------- | ----------------------- |
+| `==`     | `output_tokens == 0`    |
+| `!=`     | `output_tokens != 0`    |
+| `<`      | `output_tokens < 1000`  |
+| `<=`     | `output_tokens <= 1000` |
+| `>`      | `output_tokens > 1000`  |
+| `>=`     | `output_tokens >= 1000` |
 
-`in` / `not in` are substring containment checks (both sides are coerced to
-strings) so the two engines agree byte-for-byte.
+`in` and `not in` compare the text forms of numeric operands. The left
+operand is the text being searched and the right operand is the substring.
+With `tokens = 123`, `tokens in 2` is true and `2 in tokens` is false.
 
-:::warning Chained comparisons (`a < b < c`) are not supported
-Both SDKs reject chained comparisons at parse time with an `ExpressionError`.
-Python's chaining semantics (`a < b and b < c`) cannot be reproduced by the
-TypeScript left-associative parser, so neither engine allows them — this keeps
-the two engines byte-identical. Write the explicit `and` form instead:
-`tool_calls > 0 and tool_calls <= 10`.
-:::
+Use dimension rules to match names such as a model or region. Pricing
+formulas reference numeric measures. For a range test, use an explicit
+`and` such as `tool_calls > 0 and tool_calls <= 10`. The parsers reject
+chained comparisons.
 
 ## Boolean
 
@@ -106,22 +86,17 @@ output_tokens * 0.5 if output_tokens > 1000 else output_tokens * 0.3
 | `clamp(x, lo, hi)`                          | exactly 3          | Range clamp                                            | `clamp(tool_calls, 0, 100)`                    |
 | `percentile(p, v1, v2, ...)`                | ≥ 2, `0 ≤ p ≤ 100` | Percentile of values                                   | `percentile(95, model_cost_1, model_cost_2)`   |
 
-The function set is intentionally small: no `sum`, `abs`, or arbitrary
-math-library access. A wrong arity (and `percentile`'s `p` outside `0..100`)
-raises `ExpressionError` when the formula is evaluated, so a typo fails
-loudly instead of silently mispricing.
+The engine rejects calls outside this list. For `percentile` the first
+argument must be between 0 and 100 inclusive.
 
-`round()` uses `ROUND_HALF_UP` in both SDKs (it deliberately diverges from
-Python's built-in banker's rounding) so the two engines agree to the last
-digit. These are _expression-level_ helpers a config author can call — the
-engine never implicitly rounds the total beyond the final 6dp quantization.
+`round()` uses `ROUND_HALF_UP`. Call it only when the formula requires an
+intermediate rounding step. The engine rounds the final total separately.
 
 ### `tier()` details
 
 Form: `tier(value, t1, r1, [t2, r2, ...], default)` — a `value`, one or more
 `(threshold, rate)` pairs, and a trailing `default`. The argument count must
-therefore be **even and at least 4** (value + N≥1 pairs + default). Odd counts
-(3, 5, 7, …) and fewer than 4 arguments raise `ExpressionError`.
+therefore be **even and at least 4** (value + N≥1 pairs + default). Configuration validation rejects other argument counts.
 
 Returns `r_i` for the **first** threshold where `value < t_i`, else `default`:
 
@@ -174,22 +149,11 @@ when the configuration is loaded.
 
 ## Safety
 
-- **Python:** AST-based validator with a strict node allowlist. The `**`
-  (`ast.Pow`) node is intentionally excluded, as are attribute access,
-  subscripts, lambdas, comprehensions, f-strings, and imports. There is no
-  `exec()`; the only `eval` runs a pre-validated AST in a namespace with no
-  builtins.
-- **TypeScript:** Recursive-descent parser with a strict allowlist. No
-  `eval()`, no `Function()` constructor. Variable lookup uses own-property
-  checks (not the `in` operator), so prototype-chain identifiers
-  (`__proto__`, `constructor`, `prototype`, `toString`, `hasOwnProperty`) are
-  rejected as undefined variables rather than resolving to inherited members.
-- **Variable-name validation:** at config-load time every identifier must be a
-  known metric variable or an allowed function; an unknown name (e.g. a typo
-  like `inputtokens`) raises `ExpressionError` then, not at first runtime use.
-- **Exact decimal, finite results:** all math runs in `Decimal`; `**` is
-  rejected; division/modulo by zero raises; the final result is asserted
-  finite. Non-finite results raise `ExpressionError` and never reach a charge.
+Each SDK validates expressions against the allowed syntax, functions and
+declared measures. Python validates the syntax tree before evaluating it
+with a restricted namespace. TypeScript and Go interpret the expression
+tree. Use the [pricing rules](./pricing.mdx) for dimensions and a `flat`
+charge for constant prices.
 
 ## Related
 

@@ -9,55 +9,23 @@ description: Post grants, purchases, usage charges, refunds, expiry, and revocat
 import Tabs from "@theme/Tabs";
 import TabItem from "@theme/TabItem";
 
-## Prerequisites
-
-- Publish a [validated configuration](../concepts/configuration.mdx) and provision a tenant — see [multi-tenancy](./multitenancy.mdx) and [storage backends](./storage-backends.mdx).
-- Read [credit accounting](../concepts/data-model.mdx) for buckets, lots, allowances, and ledger entries.
-
-## Outcome
-
-- A facade you can run end to end: signup grants, a purchased lot, priced usage, a refund, an expiry sweep, and a revocation — every step auditable in the ledger.
-
-Every credit that enters or leaves an account posts a canonical ledger entry:
-grants, purchases, usage charges, refunds, expiries, and revocations are all
-the same append-only history. Apply the procedures below at the application boundaries that own signup, payments, usage, refunds, and maintenance jobs.
-
-Setup first: publish a [validated configuration](../concepts/configuration.mdx) and bind a facade.
+Use the [quickstart](../quickstart.mdx) through step 4 to publish the
+starter and create the tenant-bound `bursar` facade. Start with a fresh
+account in a test tenant. The examples follow a signup, purchase, export
+and partial refund. Only changes to the monetary balance post ledger entries.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
-from bursar import Bursar, PostgresStore
-from shared import USER_ADA, base_config, publish_config
-
-bursar = publish_config(
-    PostgresStore(
-        database_url,
-        tenant_id=tenant_id,
-        provider_environment="test",
-    ),
-    base_config(),
-)
-user_id = USER_ADA
+user_id = "22222222-2222-4222-8222-222222222222"
 ```
 
   </TabItem>
   <TabItem value="ts" label="TypeScript">
 
 ```ts
-import { Bursar, PostgresStore } from "@zonastery/bursar";
-import { USER_ADA, baseConfig, publishConfig } from "./shared";
-
-const bursar = await publishConfig(
-  new PostgresStore({
-    postgres: databaseUrl,
-    tenantId,
-    providerEnvironment: "test",
-  }),
-  baseConfig(),
-);
-const userId = USER_ADA;
+const userId = "22222222-2222-4222-8222-222222222222";
 ```
 
   </TabItem>
@@ -92,11 +60,14 @@ console.log(result.planKey, result.planAssigned, result.grants);
   </TabItem>
 </Tabs>
 
-The result reports the assigned plan and any grant-program awards. The call is idempotent per account: repeated signup events do not re-anchor the plan or post the grant twice.
+The starter assigns the `free` plan and grants 20 credits once.
 
 ## 2. Buying credits
 
-Post purchased credits only after the payment adapter verifies and normalizes a successful provider event. Credit the account as a `purchase` in the configured bucket, and derive the idempotency key from the provider event identifier so redelivery replays the same entry:
+This example models a verified purchase that your application fulfills
+directly. Derive a stable key from the confirmed purchase. If the
+[billing integration](./subscription-integration.mdx) grants credits for
+this payment, skip the manual grant to avoid fulfilling it twice.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -106,7 +77,7 @@ from decimal import Decimal
 
 grant = bursar.credits.add_credits(
     user_id,
-    Decimal("50000"),
+    Decimal("50"),
     entry_type="purchase",
     idempotency_key="checkout:cs_123456",
 )
@@ -117,7 +88,7 @@ print(grant.entry_id, grant.new_balance, grant.bucket, grant.idempotent)
   <TabItem value="ts" label="TypeScript">
 
 ```ts
-const grant = await bursar.credits.addCredits(userId, "50000", {
+const grant = await bursar.credits.addCredits(userId, "50", {
   type: "purchase",
   idempotencyKey: "checkout:cs_123456",
 });
@@ -127,8 +98,7 @@ console.log(grant.entryId, grant.newBalance, grant.bucket, grant.idempotent);
   </TabItem>
 </Tabs>
 
-In the database this creates a credit lot: the `purchase` ledger entry plus a
-`credit_lots` row that tracks `granted - consumed`. Pass `expires_at` (or
+The purchase brings the balance to 70 credits and creates a credit lot that tracks how much remains available. Pass `expires_at` (or
 `expiresAt`) to give the lot an expiry date — expiring lots are handled by
 the sweep in step 5. TypeScript amounts are `decimal.js` `Decimal` values.
 
@@ -142,20 +112,12 @@ If a priced `deduct` or `reserve` call times out, first look up its receipt usin
   <TabItem value="python" label="Python">
 
 ```python
-from bursar.metrics import UsageMetrics
+from bursar import UsageMetrics
 
 charge = bursar.credits.deduct(
     user_id,
-    UsageMetrics(
-        operation="completion",
-        measures={
-            "input_tokens": 4000,
-            "output_tokens": 1200,
-            "cache_read_tokens": 6000,
-        },
-        dimensions={"model": "gpt-4o-mini"},
-    ),
-    idempotency_key="chat:turn:42",
+    UsageMetrics(operation="export_report"),
+    idempotency_key="export:42",
 )
 print(charge.amount, charge.allowance_consumed, charge.balance_after)
 ```
@@ -166,16 +128,8 @@ print(charge.amount, charge.allowance_consumed, charge.balance_after)
 ```ts
 const charge = await bursar.credits.deduct(
   userId,
-  {
-    operation: "completion",
-    measures: {
-      input_tokens: 4000,
-      output_tokens: 1200,
-      cache_read_tokens: 6000,
-    },
-    dimensions: { model: "gpt-4o-mini" },
-  },
-  { idempotencyKey: "chat:turn:42" },
+  { operation: "export_report" },
+  { idempotencyKey: "export:42" },
 );
 console.log(charge.amount, charge.allowanceConsumed, charge.balanceAfter);
 ```
@@ -183,56 +137,56 @@ console.log(charge.amount, charge.allowanceConsumed, charge.balanceAfter);
   </TabItem>
 </Tabs>
 
-The charge costs 0.000030 credits (the 6dp `ROUND_HALF_UP` total), and the
-free plan's allowance absorbs it: `allowance_consumed` is 0.000030 and the
-balance stays at 50000. Deductions draw allowance first, then debits from
-the balance in bucket priority order — `promotional` (1) before `purchased`
-(10) — so promotional credits burn first. On the Pro plan the 500k
-`output_tokens`/day quota is checked in the same transaction. If the account
-cannot cover the charge, `deduct` raises `InsufficientCreditsError`, which
-projects to HTTP 402 (`payment_required`).
+The starter charges 2 credits and leaves a balance of 68. With a plan allowance,
+the debit can be smaller than the quoted price. Free and fully covered usage
+still produce receipts, but have no ledger debit to refund. An exact replay
+returns the balance recorded at the time of the charge. Use a balance read for
+the current value.
 
 ## 4. Refunds
 
-Refund a charge by its entry identifier. Pass an `amount` only for a partial refund:
+Refund 1 credit of the 2-credit debit. Omit `amount` to refund the remaining
+eligible amount in full. Check for a debit entry before attempting a refund.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
-refund = bursar.credits.refund_credits(
-    charge.entry_id,
-    amount=Decimal("0.000030"),
-    reason="user_reported_bad_output",
-    idempotency_key="refund:chat:turn:42:partial",
-)
-print(refund.refund_entry_id, refund.new_balance)
+if charge.entry_id is not None:
+    refund = bursar.credits.refund_credits(
+        charge.entry_id,
+        amount=Decimal("1"),
+        reason="incomplete_export",
+        idempotency_key="refund:export:42:partial",
+    )
+    print(refund.refund_entry_id, refund.new_balance)
 ```
 
   </TabItem>
   <TabItem value="ts" label="TypeScript">
 
 ```ts
-const refund = await bursar.credits.refundCredits(charge.entryId, {
-  amount: "0.000030",
-  reason: "user_reported_bad_output",
-  idempotencyKey: "refund:chat:turn:42:partial",
-});
-console.log(refund.refundEntryId, refund.newBalance);
+if (charge.entryId !== null) {
+  const refund = await bursar.credits.refundCredits(charge.entryId, {
+    amount: "1",
+    reason: "incomplete_export",
+    idempotencyKey: "refund:export:42:partial",
+  });
+  console.log(refund.refundEntryId, refund.newBalance);
+}
 ```
 
   </TabItem>
 </Tabs>
 
-A refund never rewrites the original entry. It posts a new `refund` ledger
-entry that restores the balance, linked back to the original via
-`reference_entry_id` / `originalEntryId`. The store rejects over-refunds,
-duplicates, and refunds of the wrong entry type with `RefundError`.
+The refund brings the balance to 69 and posts a new ledger entry linked to
+the debit through `reference_entry_id` or `referenceEntryId`. An exact
+retry returns the same refund. The store rejects an over-refund or a
+request to refund an ineligible entry.
 
 ## 5. Expiry
 
-Promotional credits can carry an expiry. First inspect what a sweep would
-expire, then run it:
+A sweep can affect every account in the tenant. On a disposable test tenant, inspect the dry run before applying it. The starter has no expiring lots.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -252,8 +206,8 @@ print(result.expired_count, result.expired_amount)
 const dry = await bursar.credits.sweepExpiredCredits(true);
 console.log(dry.expiredCount, dry.expiredAmount);
 
-const result = await bursar.credits.sweepExpiredCredits();
-console.log(result.expiredCount, result.expiredAmount);
+const sweep = await bursar.credits.sweepExpiredCredits();
+console.log(sweep.expiredCount, sweep.expiredAmount);
 ```
 
   </TabItem>
@@ -321,6 +275,6 @@ while (true) {
 `list_usage_charges` is the same loop against metered usage — each row shows
 the operation, the `requested` and `charged` amounts, and how much the
 allowance covered (`allowance_requested`, `allowance_covered`). Filter by
-entry type or date range in either call; offset pagination is not supported.
+date range in either call. Only the ledger view supports an entry-type filter. Usage pages use a separate cursor ordered by `event_at` and `usage_id`.
 
 After these operations, `get_balance` and the ledger must agree: the balance equals the sum of its entries.

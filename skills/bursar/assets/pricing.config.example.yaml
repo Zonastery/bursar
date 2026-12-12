@@ -73,7 +73,7 @@ pricing:
             action: charge
             charge: # expression charges reference declared measures only
               type: expression
-              formula: input_tokens * 0.005 + output_tokens * 0.015
+              formula: (input_tokens * 0.005 + output_tokens * 0.015) / 1000000
         execution:
           rules:
             - when:
@@ -103,9 +103,8 @@ pricing:
 # ---------------------------------------------------------------------------
 credits:
   buckets:
-    promotional:
-      { priority: 1, expiry: { type: fixed_at, at: 2026-12-31T23:59:59Z } }
-    purchased: { priority: 10 } # lower priority spends first
+    promotional: { priority: 1 }
+    purchased: { priority: 10 } # lower numbers spend first
   default_bucket: purchased
   policies: # floors applied to deductions
     prepaid: { type: prepaid } # floor at zero — structural zero debt
@@ -163,8 +162,8 @@ plans:
       locale: en
     credit_allowance: # free credits that reset on a window
       amount: "10000.000000"
-      priority: 5 # shares the priority namespace with
-      window: { type: calendar, unit: month, count: 1 } # buckets; no collisions
+      priority: 5 # must differ from bucket priorities
+      window: { type: calendar, unit: month, count: 1 }
   pro:
     display_name: Pro
     rank: 1

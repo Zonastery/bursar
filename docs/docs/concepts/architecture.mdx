@@ -23,8 +23,8 @@ flowchart TB
 
 `billing` and `commerce` are present only when you supply a `billing_store`
 (and, for `commerce`, `commerce_options`) at construction. With commerce
-enabled, the facade registers an auto-recharge hook that runs after every
-deduction.
+enabled, the facade registers an auto-recharge hook for newly committed
+deductions. Replays skip this hook.
 
 ## Capabilities
 
@@ -45,10 +45,7 @@ them.
 
 ## Database model
 
-PostgreSQL stores one balance per row in `credit_accounts`. Every purchase,
-grant, deduction, refund, expiry, lease settlement, and team charge passes
-through one locked ledger-posting function and appends to
-`credit_ledger_entries`.
+PostgreSQL stores one balance per row in `credit_accounts`. Balance changes append to `credit_ledger_entries` under the account lock. A free or fully allowance-funded charge records a usage receipt without a debit.
 
 `credit_lots` and `credit_lot_allocations` derive bucket availability and
 expiry. `credit_leases` hold temporary reservations with their policy

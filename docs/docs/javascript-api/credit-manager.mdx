@@ -135,27 +135,27 @@ captured policy snapshot.
 `runBilled(userId, options)` wraps reserve → work → settle in one call:
 `options.estimate` prices the hold, `options.doWork` runs the operation and
 resolves `{ result, actual }`, and any rejection from `doWork` releases the
-lease and re-throws. Long jobs may call `renew` from inside `doWork`; a crash
-between reserve and settle is covered by the lease TTL.
+lease and re-throws. For jobs that need renewal, keep an explicit lease handle. A crash can leave a hold until expiry. After work succeeds, retry settlement alone.
 
 ```ts
-const lease = await bursar.credits.reserve(userId, estimate, {
+const usage = { operation: "export_report" };
+const lease = await bursar.credits.reserve(userId, usage, {
   idempotencyKey: "run:7:reserve",
   ttl: 300,
 });
 // ... do the work ...
-await bursar.credits.settle(userId, lease.leaseId, actual, {
+await bursar.credits.settle(userId, lease.leaseId, usage, {
   idempotencyKey: "run:7:settle",
 });
 ```
 
-| Method      | Parameters                                                                               | Returns                                               |
-| ----------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `reserve`   | `userId: string`, `metricsOrAmount`, `options: ReserveOptions`                           | `Promise<LeaseSuccess>`                               |
-| `settle`    | `userId: string`, `leaseId: string`, `metricsOrAmount`, `options: SettleOptions \| null` | `Promise<DeductionSuccess>`                           |
-| `release`   | `userId: string`, `leaseId: string`                                                      | `Promise<ReleaseResult>`                              |
-| `renew`     | `userId: string`, `leaseId: string`, `ttl?: number \| null`                              | `Promise<LeaseSuccess>`                               |
-| `runBilled` | `userId: string`, `options: RunBilledOptions<T>`                                         | `Promise<{ result: T; deduction: DeductionSuccess }>` |
+| Method      | Parameters                                                                        | Returns                                               |
+| ----------- | --------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `reserve`   | `userId: string`, `metricsOrAmount`, `options: ReserveOptions`                    | `Promise<LeaseSuccess>`                               |
+| `settle`    | `userId: string`, `leaseId: string`, `metricsOrAmount`, `options?: SettleOptions` | `Promise<DeductionSuccess>`                           |
+| `release`   | `userId: string`, `leaseId: string`                                               | `Promise<ReleaseResult>`                              |
+| `renew`     | `userId: string`, `leaseId: string`, `ttl?: number \| null`                       | `Promise<LeaseSuccess>`                               |
+| `runBilled` | `userId: string`, `options: RunBilledOptions<T>`                                  | `Promise<{ result: T; deduction: DeductionSuccess }>` |
 
 `ReserveOptions` carries `idempotencyKey`, `operationType`, `billingMode`,
 `ttl`, `metadata`, `feature`, and `model`; `SettleOptions` carries
@@ -183,27 +183,27 @@ const allowance = await bursar.credits.checkAllowance(userId);
 const voice = await bursar.credits.checkFeature(userId, "voice_mode");
 ```
 
-| Method           | Parameters                                                           | Returns                       |
-| ---------------- | -------------------------------------------------------------------- | ----------------------------- |
-| `setUserPlan`    | `userId: string`, `planKey: string`, `planAssignedAt?: Date \| null` | `Promise<void>`               |
-| `getUserPlan`    | `userId: string`                                                     | `Promise<GetUserPlanResult>`  |
-| `checkAllowance` | `userId: string`                                                     | `Promise<AllowanceResult>`    |
-| `checkFeature`   | `userId: string`, `feature: string`                                  | `Promise<CheckFeatureResult>` |
+| Method           | Parameters                                                           | Returns                            |
+| ---------------- | -------------------------------------------------------------------- | ---------------------------------- |
+| `setUserPlan`    | `userId: string`, `planKey: string`, `planAssignedAt?: Date \| null` | `Promise<SetUserPlanResult>`       |
+| `getUserPlan`    | `userId: string`                                                     | `Promise<GetUserPlanResult>`       |
+| `checkAllowance` | `userId: string`                                                     | `Promise<AllowanceResult \| null>` |
+| `checkFeature`   | `userId: string`, `feature: string`                                  | `Promise<CheckFeatureResult>`      |
 
 ## Ledger and usage charges
 
-All history views share one cursor contract: stable `(createdAt, entryId)`
-ordering, cursor-only pagination, and no offset support. `listLedgerEntries`
-is the full account ledger; `listUsageEntries` filters it to usage entries;
-`listUsageCharges` returns metered usage charges (including allowance-covered
-events).
+Ledger pages use a `(createdAt, entryId)` cursor. `listUsageEntries`
+filters ledger entries to usage debits. `listUsageCharges` uses its own
+`(eventAt, usageId)` cursor and includes allowance-covered and record-only
+events. Pass the cursor back to the same method with the same filters.
 
 ```ts
 let page = await bursar.credits.listLedgerEntries(userId, { limit: 50 });
-const entry = await bursar.credits.getLedgerEntry(
-  userId,
-  page.items[0].entryId,
-);
+const first = page.items[0];
+if (first) {
+  const entry = await bursar.credits.getLedgerEntry(userId, first.entryId);
+  console.log(entry);
+}
 
 while (page.nextCursor) {
   page = await bursar.credits.listLedgerEntries(userId, {
@@ -218,7 +218,7 @@ while (page.nextCursor) {
 | `listLedgerEntries` | `userId: string`, `options?: { entryTypes?, fromDate?, toDate?, limit?, cursor? }` | `Promise<LedgerPage>`          |
 | `getLedgerEntry`    | `userId: string`, `entryId: string`                                                | `Promise<LedgerEntry \| null>` |
 | `listUsageEntries`  | `userId: string`, `options?: { fromDate?, toDate?, limit?, cursor? }`              | `Promise<LedgerPage>`          |
-| `listUsageCharges`  | `userId: string`, `options?: { fromDate?, toDate?, limit?, cursor? }`              | `Promise<UsageChargePage>`     |
+| `listUsageCharges`  | `userId: string`, `options?: ListUsageChargesOptions`                              | `Promise<UsageChargePage>`     |
 
 ## Analytics
 
@@ -250,18 +250,17 @@ rate changes before a retry, the same metrics can produce a conflict. An
 operation removed from pricing can fail before the receipt is consulted.
 
 ```ts
+import { Decimal } from "decimal.js";
+
 const { teamId } = await store.createTeam(ownerId, "Acme", {
+  initialBalance: new Decimal("10"),
   idempotencyKey: "team:create:acme",
 });
 await store.addTeamMember(teamId, userId);
 await bursar.credits.deductTeam(
   teamId,
   userId,
-  {
-    operation: "execution",
-    measures: { jobs: 1 },
-    dimensions: { model: "gpt-4o" },
-  },
+  { operation: "export_report" },
   { idempotencyKey: "team:run:3" },
 );
 ```
