@@ -131,6 +131,11 @@ that claim, and retries with bounded exponential backoff. Custom
 as claim, complete, and fail. Handlers must remain idempotent because an
 external write can succeed immediately before the acknowledgement is lost.
 
+A worker accepts up to 64 distinct topics. Each handler must declare at least
+one topic. The worker trims surrounding whitespace, checks for 1–255
+characters per topic and removes duplicates within each handler. Different
+handlers can subscribe to the same topic.
+
 After Bursar's configured retention cleanup removes the PostgreSQL detail,
 the selected external adapter owns that detail: ClickHouse owns usage
 dimensions and metadata, while S3 owns raw billing envelopes. PostgreSQL

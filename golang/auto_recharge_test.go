@@ -294,7 +294,7 @@ func (s *autoRechargeStoreStub) GetAutoRechargeProfile(context.Context, string) 
 	return cloneAutoRechargeProfile(s.profile), nil
 }
 
-func (s *autoRechargeStoreStub) UpsertAutoRechargeProfile(_ context.Context, profile AutoRechargeProfile, _ AutoRechargeProfileUpsertOptions) error {
+func (s *autoRechargeStoreStub) UpsertAutoRechargeProfile(_ context.Context, profile AutoRechargeProfile) error {
 	s.profile = cloneAutoRechargeProfile(&profile)
 	return nil
 }

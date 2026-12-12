@@ -1,67 +1,42 @@
 ---
 name: bursar
-description: Integrate and review Bursar usage metering, prepaid credits, ledger accounting, plans, allowances, quotas, spend caps, leases, subscriptions, top-ups, auto-recharge, pricing configuration, and billing events in Python or TypeScript applications. Use when work mentions Bursar, @zonastery/bursar, the bursar CLI, PostgresStore, BursarConfig, credit or token metering, replay-safe billing, tenant-scoped ledgers, payment webhooks, or reserve-and-settle workflows.
+description: Integrate or review Bursar metering, credit accounting, leases, and provider billing in Python, TypeScript, or Go. Use for the bursar CLI, @zonastery/bursar, the Bursar Go module, and applications using BursarConfig or Bursar tenant stores.
 ---
 
 # Integrate Bursar
 
-Treat Bursar as the application's financial boundary. Route pricing, credit mutations, admission checks, and provider events through one tenant-bound `Bursar` facade.
+Check the installed version in the application's lockfile or Go module. Use signatures from that release. Reuse the application's tenant resolution, store and provider wiring.
 
-Start new integrations with the packaged starter: `bursar config init bursar.yaml` or `npx bursar-config init bursar.yaml`. Follow the [quickstart](https://zonastery.github.io/bursar/docs/quickstart) for signup replay and a metered charge.
+## Set up a tenant
 
-## Establish the integration context
+- All three SDKs use the Python CLI for migrations and tenant provisioning. Use a dedicated migration owner, a separate operator login for provisioning, and the application login for tenant-scoped operations. Resolve the tenant on the trusted server and bind the store to its UUID and provider environment. Keep pooled tenant context transaction-local.
+- Start with `bursar config init bursar.yaml` or `npx bursar-config init bursar.yaml`. For a multi-plan example with offers, adapt [the complete configuration](assets/pricing.config.example.yaml) and replace the sample prices and provider IDs. Run `bursar config validate FILE` before publication.
+- Use the tenant-bound `Bursar` facade. Route durable signup events through `accounts` for the default plan and one-time grants. A purchase can open an account before signup, so preserve the signup handler.
+- Keep Bursar-owned tables and balances behind the SDK. Use the catalog service or CLI to publish and activate revisions.
 
-1. Read repository instructions before changing code.
-2. Identify the installed Bursar version from `pyproject.toml`, a lockfile, or `package.json`.
-3. Identify the language, web framework, database adapter, tenant source, and payment provider already in use.
-4. Inspect existing Bursar construction, configuration, migrations, and error handling before adding a second path.
-5. Read the smallest canonical source needed from the lookup table below.
+## Choose a credit operation
 
-Do not infer current call signatures from this skill. Confirm them in the installed package or generated API reference.
+| Task | Python | TypeScript | Go |
+| --- | --- | --- | --- |
+| Charge measured usage | `deduct` | `deduct` | `DeductUsage` |
+| Wrap a callback with reservation and settlement | `run_billed` or `run_billed_async` | `runBilled` | `RunBilledUsage` |
+| Reserve estimated usage and settle final metrics | `reserve`, `settle` | `reserve`, `settle` | `ReserveUsage`, `SettleUsage` |
+| Reconcile an ambiguous charge or reservation | `get_operation_receipt` | `getOperationReceipt` | `GetOperationReceipt` |
+| Add an exact grant or purchase | `add_credits` | `addCredits` | `AddCredits` |
+| Reverse an eligible ledger debit | `refund_credits` | `refundCredits` | `RefundCredits` |
 
-## Select the workflow
+Pass credit amounts as exact decimals or accepted decimal strings. Use strings for decimal fields in configuration. A usage receipt can exist without a ledger debit when allowance covers the full charge. Check for a debit entry before refunding it.
 
-Use this decision table before writing code:
+## Keep retries safe
 
-| Requirement | Use | Do not use |
-| --- | --- | --- |
-| Charge work with a known final measurement | `credits.deduct` | Manual price arithmetic followed by a flat debit |
-| Admit work whose final cost is unknown | `credits.reserve`, then `settle` or `release`; prefer `run_billed` when its callback model fits | `can_afford` as an admission gate |
-| Add purchased or granted value | `credits.add_credits` / `addCredits` with a stable idempotency key | Direct balance updates or ledger inserts |
-| Reverse a charge | `credits.refund_credits` / `refundCredits` against the source entry | A compensating balance adjustment without a reference |
-| Process a payment webhook | Verify with the provider adapter, normalize the event, then use the Bursar billing or commerce facade | Crediting from an unverified payload |
-| Preview availability in a user interface | `can_afford` / `canAfford` | Treating the preview as authoritative |
-| Change pricing or plans | Validate, publish, and activate a configuration revision | Scattered pricing constants or direct catalog writes |
-
-## Preserve the financial invariants
-
-Apply every rule below. Stop and explain the conflict if the surrounding application cannot satisfy one.
-
-1. Use exact decimal values. Use `Decimal` in Python and the SDK's accepted decimal representation in TypeScript. Store exact configuration values as strings.
-2. Pass a stable idempotency key to every replayable monetary mutation. Derive webhook keys from verified provider event identifiers and job keys from durable application identifiers.
-3. Reuse an idempotency key only for the same account, operation, and payload. Treat a same-key different-payload result as a conflict.
-4. Construct every store with the resolved `tenant_id`. Keep tenant context transaction-local and never set it at session scope on a shared pool.
-5. Mutate balances only through the SDK. Do not add SQL writes, triggers, counters, or host migrations that alter Bursar-owned tables.
-6. Use `deduct` as the atomic gate for measured immediate work. Use `reserve` as the atomic gate for uncertain-cost or long-running work.
-7. Settle each lease once. Release it when work fails. Renew it before expiry when work continues beyond the original time-to-live.
-8. Preserve the append-only ledger. Post refunds, expiry, revocation, purchases, and charges as linked accounting events.
-9. Retry only errors the SDK marks retryable. Keep the original idempotency key across every retry.
-10. Keep database URLs, provider secrets, signatures, raw payment payloads, and personally identifiable information out of logs and model prompts.
-
-## Follow the implementation sequence
-
-1. Confirm that `bursar migrate` owns schema installation and that the tenant exists.
-2. Validate the candidate `BursarConfig` before publication. Copy `assets/pricing.config.example.yaml` only when the project needs a new complete configuration.
-3. Construct one tenant-bound facade and reuse its `credits`, `catalog`, `accounts`, `billing`, and `commerce` capabilities.
-4. Connect account creation to the application's durable signup event.
-5. Add the selected metering or billing workflow at the application boundary.
-6. Map stable `BursarError` codes and categories into the application's existing error surface.
-7. Add success, failure, retry, and replay tests before broadening the integration.
-8. Update the canonical project documentation if behavior, configuration, or public setup changed.
+- Use a durable operation key for each replayable mutation. Repeat the same account, key and request, including metadata. Treat changed inputs as a conflict. Retry only transient failures on reads or replay-safe writes.
+- An affordability check is advisory. Reserve a worst-case estimate before uncertain work and renew before expiry. Release an unused hold on work failure. After work succeeds, persist the lease, operation key and final metrics and retry settlement alone. The SDK deduplicates charges, but a repeated callback can repeat external work.
+- For an ambiguous metered write, look up the original receipt before retrying. A fresh quote under changed pricing can conflict with the committed request. A lease captures the pricing context at admission.
+- Send the raw webhook body and headers through the provider verification path. Use a single billing event handler for fulfillment. Avoid an additional credit grant when the billing lifecycle already issues one. Keep secrets, raw payloads, signatures and personal data out of logs and model prompts.
 
 ## Consult canonical sources
 
-Prefer a local checkout because its source matches the application lockfile. Use the live documentation when Bursar is only an installed dependency.
+Use the matching release tag for a local checkout. The live guides track the current release.
 
 | Task | Repository source | Live documentation |
 | --- | --- | --- |
@@ -73,19 +48,11 @@ Prefer a local checkout because its source matches the application lockfile. Use
 | Configure tenant isolation | `docs/docs/guides/multitenancy.mdx` | `https://zonastery.github.io/bursar/docs/guides/multitenancy` |
 | Look up exact Python calls | `python/src/bursar/` and generated reference | `https://zonastery.github.io/bursar/docs/python-api` |
 | Look up exact TypeScript calls | `javascript/src/` and generated reference | `https://zonastery.github.io/bursar/docs/javascript-api` |
+| Look up exact Go calls | `golang/` | `https://zonastery.github.io/bursar/docs/go-api` |
 | Inspect the database contract | `python/src/bursar/sql/` | `https://zonastery.github.io/bursar/docs/concepts/database-schema` |
 
 ## Verify the result
 
-Run focused tests for the modified application path, then verify these cases:
+Exercise the paths the change affects. Replay a successful mutation and verify there is only one receipt or posting. Change the payload under the same key and check for a conflict. Verify isolation when tenants reuse account IDs and keys.
 
-- Replay the same successful mutation and assert that no second ledger entry exists.
-- Reuse the key with a changed payload and assert that the operation fails as a conflict.
-- Exercise insufficient credit, quota, entitlement, and concurrency failures without changing the balance.
-- Exercise the worker or webhook retry path with the original key.
-- For leases, test success, application failure, renewal, expiry, and repeated settlement.
-- For provider events, test signature failure, duplicate delivery, out-of-order delivery, and unknown offer mapping.
-- Compare the reported balance with the sum of relevant ledger entries in an integration test.
-- Test two tenants with reused account and idempotency identifiers and assert isolation.
-
-Report which invariant each test protects. Do not declare the integration complete when only the happy path passes.
+For admission changes, test concurrent requests, insufficient funds, quotas, and entitlement denial. For leases, distinguish work failure from an unknown settlement outcome and cover renewal, expiry and repeated settlement. For webhooks, test invalid signatures, duplicate and out-of-order delivery, and unknown offers.

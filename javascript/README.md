@@ -41,36 +41,36 @@ export BURSAR_MIGRATION_DATABASE_URL=postgresql://bursar_migrator@db.example.com
 bursar migrate
 ```
 
-For local configuration authoring, run `npx bursar-config init bursar.yaml`, then `npx bursar-config validate bursar.yaml`. To load a validated publishable catalog in Node:
+Install the same Bursar release as the TypeScript SDK. Follow the
+[quickstart](https://zonastery.github.io/bursar/docs/quickstart) to provision a
+test tenant and publish the starter. Use a dedicated migration principal and a
+separate application login for `DATABASE_URL`.
 
-```typescript
-import { loadConfigFile } from "@zonastery/bursar/node";
-const catalog = await loadConfigFile("bursar.yaml", "test");
-await bursar.catalog.publishAndActivate(catalog);
-```
+For local authoring, run `npx bursar-config init bursar.yaml`, then
+`npx bursar-config validate bursar.yaml`. Publish through the Python CLI or the
+catalog service shown below.
 
 Mapped provider IDs remain in the tenant-wide catalog for all specified environments. Bare IDs are scoped to the explicit environment at loading or publication, so a test-only ID cannot be relabeled live. Publishing a single-environment catalog replaces the active catalog and leaves other environments without that offer.
 
 `bursar.catalog.publicView()` includes offers bound in the current environment and, when commerce is configured, to a registered provider. Use unscoped `projectPublicCatalog(config)` to inspect every configured offer.
 
-The Python operator CLI also handles migrations and publication. The Python migration CLI is intentional. Install the same Bursar release as the
-TypeScript SDK, run migrations with a dedicated migration principal, and use a
-separate least-privilege `DATABASE_URL` in the application.
-
 ## Usage
+
+This example records a sample verified purchase, an administrative debit, and its refund.
 
 ```ts
 import { Bursar, PostgresStore } from "@zonastery/bursar";
 
 const store = new PostgresStore({
   postgres: process.env.DATABASE_URL!,
-  tenantId,
+  tenantId: process.env.BURSAR_TENANT_ID!,
   providerEnvironment: "test",
   connectionTimeoutMs: 10_000,
   statementTimeoutMs: 30_000,
   onPoolError: (error) => console.error("Bursar PostgreSQL pool error", error),
 });
 const bursar = new Bursar({ creditStore: store });
+const userId = "11111111-1111-4111-8111-111111111111";
 
 const grant = await bursar.credits.addCredits(userId, "500", {
   type: "purchase",
@@ -98,6 +98,9 @@ document through the facade — billing and auto-recharge read the same active
 document:
 
 ```ts
+import { loadConfigFile } from "@zonastery/bursar/node";
+
+const config = await loadConfigFile("bursar.yaml", "test");
 await bursar.catalog.publishAndActivate(config);
 ```
 

@@ -23,10 +23,7 @@ of truth for the database schema; the JS integration tests apply the same files.
 ```bash
 git clone https://github.com/Zonastery/bursar.git
 cd bursar/python
-uv sync                       # runtime deps
-uv sync --extra test          # ruff, pyright, pytest, testcontainers
-# or, for the full dev group (notebooks, psycopg2, etc.):
-uv sync --group dev
+uv sync --locked              # includes the default dev group and test tools
 ```
 
 ### JavaScript (`javascript/`)
@@ -72,8 +69,8 @@ pg_partman 5 and pg_jsonschema 0.3**. They read the connection string from
 is available. Without either, local database tests skip with a visible reason;
 CI fails closed if the database cannot start. PostgreSQL 18 is not yet supported:
 its generated NOT NULL constraints are rejected by the immutable bootstrap
-migration. To run both SDK suites against
-the repository's provider-neutral test image:
+migration. To run all three SDK suites against
+the repository's test image, run this from the repository root:
 
 ```bash
 gmake test-integration
@@ -143,8 +140,8 @@ uv run pyright src/
 
 ### JavaScript
 
-- **Formatter**: prettier.
-- **Linter**: eslint (typescript-eslint) + knip for dead-code detection.
+- **Formatter**: Oxfmt.
+- **Linter**: Oxlint with the repository rules, plus Knip for unused code.
 
 ```bash
 cd javascript
@@ -169,13 +166,15 @@ go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
 `lefthook.yml` (repo root) wires all SDKs:
 
-- **pre-commit** — check-only `ruff`, Prettier, ESLint, `gofmt`, and SQLFluff runs on
+- **pre-commit** — check-only `ruff`, Oxfmt, Oxlint, `gofmt`, and SQLFluff runs on
   staged files, plus trailing-whitespace and merge-conflict-marker checks.
   Failed checks print the corresponding fix command so changes stay explicit
   and reviewable before they are re-staged.
 - **pre-push** (parallel) — `pyright` + `pytest` for Python,
   `tsc --noEmit` + `vitest run` + `knip` for JavaScript, and
-  `go vet` + Staticcheck + `go test -race` for Go.
+  `go vet` + Staticcheck + `go test -race` for Go. SQL changes also regenerate
+  the ERD. Set `BURSAR_ERD_DATABASE_URL` to a disposable database migrated
+  from your branch before pushing those changes.
 
 Hooks are convenience only and are bypassable (`--no-verify`); **CI is the
 authoritative gate.** Install them with `lefthook install`.

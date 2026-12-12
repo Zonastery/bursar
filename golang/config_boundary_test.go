@@ -3,7 +3,10 @@
 
 package bursar
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestPricingParserRejectsIncompleteFinancialRules(t *testing.T) {
 	operation := map[string]any{
@@ -455,5 +458,130 @@ func TestCommerceParserRejectsUnsafeProviderAndAutoRechargePolicies(t *testing.T
 				t.Fatal("unsafe commerce policy was accepted")
 			}
 		})
+	}
+}
+
+// Exercise the typed parser directly so a schema rejection cannot mask a
+// misleading field path or an unsafe default applied by the parser itself.
+func TestCatalogParserReportsInvalidPolicyFields(t *testing.T) {
+	type obj = map[string]any
+	feature := func(value any) obj { return obj{"features": obj{"capacity": value}} }
+	policy := func(value any) obj { return obj{"policies": obj{"daily": value}} }
+	cases := []struct {
+		section string
+		value   any
+		want    string
+	}{
+		{"version", true, "version"},
+		{"version", 2, "version must equal 1"},
+		{"catalog", "missing", "catalog"},
+		{"catalog", obj{"default_plan": true}, "catalog.default_plan"},
+		{"catalog", obj{"subscription_end_plan": false}, "catalog.subscription_end_plan"},
+		{"catalog", obj{"default_plan": "typo"}, "default_plan references unknown plan"},
+		{"catalog", obj{"subscription_end_plan": "typo"}, "subscription_end_plan references unknown plan"},
+		{"plans", obj{"basic": obj{"display_name": "Basic"}}, "default_plan is required"},
+		{"credits", obj{"policies": false}, "credits.policies"},
+		{"credits", obj{"grant_programs": []any{}}, "credits.grant_programs"},
+		{"credits", obj{"buckets": obj{"Bad Key": obj{}}}, "credits.buckets.Bad Key"},
+		{"credits", obj{"default_bucket": 1}, "credits.default_bucket"},
+		{"credits", policy(false), "credits.policies.daily"},
+		{"credits", policy(obj{}), "credits.policies.daily.type"},
+		{"credits", obj{"display": "USD"}, "credits.display"},
+		{"credits", obj{"display": obj{"currency": "USD", "units_per_major": true}}, "credits.display.units_per_major"},
+		{"admission", obj{"policies": obj{"Bad Key": obj{}}}, "admission.policies.Bad Key"},
+		{"admission", policy(false), "admission.policies.daily"},
+		{"admission", policy(obj{"max_in_flight": true}), "daily.max_in_flight"},
+		{"admission", policy(obj{"operations": "all"}), "daily.operations"},
+		{"admission", policy(obj{"operations": obj{"Bad Key": obj{}}}), "daily.operations.Bad Key"},
+		{"admission", policy(obj{"operations": obj{"chat": obj{}}}), "daily.operations.chat.max_in_flight"},
+		{"entitlements", feature(true), "features.capacity"},
+		{"entitlements", feature(obj{}), "capacity.type"},
+		{"entitlements", feature(obj{"type": "enum", "default": "large", "values": []any{"small"}}), "default must be one of values"},
+		{"entitlements", feature(obj{"type": "integer", "default": 2, "minimum": 3, "maximum": 1}), "minimum cannot exceed maximum"},
+		{"entitlements", feature(obj{"type": "integer", "default": 2, "maximum": 1}), "default exceeds maximum"},
+		{"entitlements", feature(obj{"type": "string", "default": "small", "pattern": 1}), "capacity.pattern"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			raw := obj{"version": 1, "credits": obj{}}
+			raw[tc.section] = tc.value
+			_, err := parseBursarConfig(raw)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestPlanParserRejectsInvalidAccessAndLimits(t *testing.T) {
+	type obj = map[string]any
+	allowance := obj{"amount": "5", "priority": 1, "window": obj{"type": "calendar", "unit": "month"}}
+	cases := []struct {
+		field string
+		value any
+		want  string
+	}{
+		{"rank", true, "basic.rank"},
+		{"tier", false, "basic.tier"},
+		{"description", 5, "basic.description"},
+		{"rate_card", false, "basic.rate_card"},
+		{"allowed_operations", "any", "allowed_operations is invalid"},
+		{"allowed_operations", []any{false}, "allowed_operations"},
+		{"allowed_operations", []any{}, "must not be empty"},
+		{"allowed_operations", "all", "all requires pricing"},
+		{"allowed_operations", []any{"Bad Key"}, "snake_case"},
+		{"allowed_operations", []any{"chat"}, "unknown operation"},
+		{"features", false, "basic.features"},
+		{"features", obj{"Bad Key": true}, "basic.features.Bad Key"},
+		{"quotas", false, "basic.quotas"},
+		{"quotas", obj{"Bad Key": obj{}}, "basic.quotas.Bad Key"},
+		{"credit_policy", true, "basic.credit_policy"},
+		{"admission_policy", false, "basic.admission_policy"},
+		{"credit_allowance", obj{"amount": true}, "credit_allowance.amount"},
+		{"credit_allowance", obj{"amount": "5"}, "credit_allowance.priority"},
+		{"credit_allowance", obj{"amount": "5", "priority": 1}, "credit_allowance.window"},
+		{"credit_allowance", allowance, "requires credits.default_bucket"},
+		{"evolution", "immediate", "basic.evolution"},
+		{"evolution", obj{}, "evolution.default_rollout"},
+		{"evolution", obj{"default_rollout": "next_renewal"}, "requires a subscription offer"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			plan := obj{"display_name": "Basic", tc.field: tc.value}
+			_, err := parsePlans(obj{"basic": plan}, nil, CreditsConfig{}, EntitlementsConfig{}, AdmissionConfig{}, CommerceConfig{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestAllOperationsRequiresCompletePricing(t *testing.T) {
+	pricing := &PricingConfig{
+		Operations: map[string]OperationDefinition{"chat": {}, "embed": {}},
+		RateCards:  map[string]RateCard{"standard": {Operations: map[string]OperationPricing{"chat": {}}}},
+	}
+	plans := map[string]any{"pro": map[string]any{"display_name": "Pro", "allowed_operations": "all", "rate_card": "standard"}}
+	parse := func() (map[string]PlanDefinition, error) {
+		return parsePlans(plans, pricing, CreditsConfig{}, EntitlementsConfig{}, AdmissionConfig{}, CommerceConfig{})
+	}
+	if _, err := parse(); err == nil || !strings.Contains(err.Error(), "without pricing") {
+		t.Fatalf("incomplete rate card should reject access to all operations, got %v", err)
+	}
+	pricing.RateCards["standard"].Operations["embed"] = OperationPricing{}
+	got, err := parse()
+	if err != nil || got["pro"].OperationAccess != "all" {
+		t.Fatalf("expected full access with complete pricing: %v, %v", got, err)
+	}
+}
+
+func TestLoadConfigRejectsTruncatedDocuments(t *testing.T) {
+	for _, input := range []string{`{"version":1`, `{"version":1, "credits": [1`, `{"plans":[}`, `{"a":1,foo}`, `{} ?`} {
+		if _, err := LoadConfigJSON([]byte(input)); err == nil || !strings.Contains(err.Error(), "invalid JSON") {
+			t.Errorf("malformed JSON %q: %v", input, err)
+		}
+	}
+	if _, err := LoadConfigYAML([]byte("credits: [")); err == nil || !strings.Contains(err.Error(), "invalid YAML") {
+		t.Fatalf("truncated YAML: %v", err)
 	}
 }

@@ -304,7 +304,7 @@ func storageCallArguments(t *testing.T, caller *storageCallerStub, name string, 
 func requireStorageUUIDArgument(t *testing.T, argument any, expected string) {
 	t.Helper()
 	value, ok := argument.(pgtype.UUID)
-	if !ok || !value.Valid || formatUUID(value.Bytes) != expected {
+	if !ok || !value.Valid || value.String() != expected {
 		t.Fatalf("UUID arg = %#v (%T), want %s", argument, argument, expected)
 	}
 }

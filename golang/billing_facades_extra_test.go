@@ -114,7 +114,7 @@ func TestBillingManagementDelegatesOptionalStoreCapabilities(t *testing.T) {
 	if _, err := service.GetAutoRechargeProfile(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.UpsertAutoRechargeProfile(ctx, *autoRechargeActiveProfile(), AutoRechargeProfileUpsertOptions{}); err != nil {
+	if err := service.UpsertAutoRechargeProfile(ctx, *autoRechargeActiveProfile()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.ClaimAutoRechargeAttempt(ctx, AutoRechargeAttemptClaim{UserID: "a"}); err != nil {
@@ -259,7 +259,7 @@ func TestBillingManagementNilFacadeFailsClosedAcrossOptionalCapabilities(t *test
 		{"topup lookup", func() error { _, err := service.ResolveTopupByLookup(ctx, "provider", "lookup"); return err }},
 		{"customer upsert", func() error { return service.UpsertCustomer(ctx, "provider", "customer", "account", "a@example.test") }},
 		{"profile upsert", func() error {
-			return service.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{}, AutoRechargeProfileUpsertOptions{})
+			return service.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{})
 		}},
 		{"attempt claim", func() error { _, err := service.ClaimAutoRechargeAttempt(ctx, AutoRechargeAttemptClaim{}); return err }},
 		{"attempt update", func() error { return service.UpdateAutoRechargeAttempt(ctx, AutoRechargeAttemptUpdate{}) }},

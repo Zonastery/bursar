@@ -778,13 +778,8 @@ class PostgresBillingStore(BillingStore):
     def get_auto_recharge_profile(self, user_id: str) -> BillingAutoRechargeProfile | None:
         return self._auto_recharge_repo.get_profile(user_id)
 
-    def upsert_auto_recharge_profile(
-        self,
-        profile: BillingAutoRechargeProfile,
-        *,
-        reset_cooldown: bool = False,
-    ) -> None:
-        self._auto_recharge_repo.upsert_profile(profile, reset_cooldown=reset_cooldown)
+    def upsert_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> None:
+        self._auto_recharge_repo.upsert_profile(profile)
 
     def claim_auto_recharge_attempt(
         self,

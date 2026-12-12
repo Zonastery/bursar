@@ -153,7 +153,7 @@ GRANT SELECT (account_id, bucket_key, granted, consumed, expires_at)
 ON bursar.credit_lots TO bursar_client;
 GRANT SELECT (
     id, account_id, operation, catalog_revision_id, plan_id, reserved_amount, reserved_allowance,
-    expires_at, status, idempotency_key, usage_charge_id
+    expires_at, status, idempotency_key, usage_charge_id, allowance_window_id
 ) ON bursar.credit_leases TO bursar_client;
 GRANT SELECT (
     id, account_id, amount, kind, operation, reference_entry_id, idempotency_key, metadata, created_at
@@ -185,7 +185,7 @@ GRANT SELECT (catalog_revision_id, feature_key, value_type, default_value)
 ON bursar.catalog_entitlement_features TO bursar_client;
 GRANT SELECT (catalog_revision_id, plan_key, feature_key, feature_value)
 ON bursar.catalog_plan_features TO bursar_client;
-GRANT SELECT (account_id, plan_id, catalog_revision_id, window_start, window_end, consumed, reserved)
+GRANT SELECT (id, account_id, plan_id, catalog_revision_id, window_start, window_end, consumed, reserved)
 ON bursar.allowance_windows TO bursar_client;
 GRANT SELECT (
     id, account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key,
@@ -196,7 +196,7 @@ GRANT SELECT (
 ) ON bursar.quota_events TO bursar_client;
 GRANT SELECT (account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key, event_at, amount)
 ON bursar.quota_usage_events TO bursar_client;
-GRANT SELECT (lease_id, catalog_quota_id, amount, released_at, created_at)
+GRANT SELECT (lease_id, catalog_quota_id, quota_window_id, amount, released_at, created_at)
 ON bursar.credit_lease_quota_reservations TO bursar_client;
 GRANT SELECT (
     id, catalog_revision_id, plan_key, quota_key, operation_key, measure_key,

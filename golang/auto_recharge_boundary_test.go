@@ -26,11 +26,11 @@ func (s *autoRechargeBoundaryStore) GetAutoRechargeProfile(ctx context.Context, 
 	return s.autoRechargeStoreStub.GetAutoRechargeProfile(ctx, userID)
 }
 
-func (s *autoRechargeBoundaryStore) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile, options AutoRechargeProfileUpsertOptions) error {
+func (s *autoRechargeBoundaryStore) UpsertAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile) error {
 	if s.upsertErr != nil {
 		return s.upsertErr
 	}
-	return s.autoRechargeStoreStub.UpsertAutoRechargeProfile(ctx, profile, options)
+	return s.autoRechargeStoreStub.UpsertAutoRechargeProfile(ctx, profile)
 }
 
 func (s *autoRechargeBoundaryStore) ResumeAutoRechargeProfile(ctx context.Context, profile AutoRechargeProfile) (bool, error) {

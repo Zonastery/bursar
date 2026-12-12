@@ -254,13 +254,13 @@ func TestPostgresCommerceStateValidationCoverage(t *testing.T) {
 		{"auto profile user", func() error { _, err := store.GetAutoRechargeProfile(ctx, ""); return err }},
 		{"auto profile uuid", func() error { _, err := store.GetAutoRechargeProfile(ctx, "bad"); return err }},
 		{"auto profile upsert user", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{})
 		}},
 		{"auto profile enabled state", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: postgresStateCoverageTenant, Enabled: true, State: AutoRechargeStateDisabled}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: postgresStateCoverageTenant, Enabled: true, State: AutoRechargeStateDisabled})
 		}},
 		{"auto profile enabled fields", func() error {
-			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: postgresStateCoverageTenant, Enabled: true, State: AutoRechargeStateActive, Provider: "stripe", TopupID: "bad"}, AutoRechargeProfileUpsertOptions{})
+			return store.UpsertAutoRechargeProfile(ctx, AutoRechargeProfile{UserID: postgresStateCoverageTenant, Enabled: true, State: AutoRechargeStateActive, Provider: "stripe", TopupID: "bad"})
 		}},
 		{"auto attempt user", func() error { _, err := store.ClaimAutoRechargeAttempt(ctx, AutoRechargeAttemptClaim{}); return err }},
 		{"auto attempt key", func() error {

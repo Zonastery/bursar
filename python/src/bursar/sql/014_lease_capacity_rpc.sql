@@ -552,7 +552,7 @@ AS $$
         FROM account
         JOIN bursar.credit_lots AS lot ON lot.account_id = account.id
         WHERE lot.consumed < lot.granted
-          AND lot.expires_at <= now()
+          AND lot.expires_at <= statement_timestamp()
     ),
     holds AS (
         SELECT COALESCE(
@@ -827,6 +827,7 @@ BEGIN
                     )
                 );
             ELSIF v_lease.allowance_window_id IS NOT NULL THEN
+                PERFORM bursar.expire_account_leases(v_account, v_event_at);
                 SELECT *
                 INTO v_allowance_window
                 FROM bursar.allowance_windows

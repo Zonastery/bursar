@@ -30,7 +30,9 @@ export interface DodoBetterAuthWebhookCoreOptions extends DodoWebhookBridgeOptio
   adapter: DodoBetterAuthWebhookAdapter;
 }
 
-export function dodoBetterAuthWebhooksCore(options: DodoBetterAuthWebhookCoreOptions) {
+export function dodoBetterAuthWebhooksCore(
+  options: DodoBetterAuthWebhookCoreOptions,
+): DodoBetterAuthWebhookPlugin {
   const { webhookKey, eventHandlers, onProcessed, adapter, ...bridgeOptions } = options;
   const processPayload = createDodoWebhookBridge(bridgeOptions);
   return adapter({

@@ -83,7 +83,7 @@ func TestPostgresStoreScalarAndProjectionHelpers(t *testing.T) {
 			}
 		})
 	}
-	for _, value := range []any{int(1), int8(2), int16(3), int32(4), int64(5), uint(6), uint32(7), uint64(8), "9", []byte("10")} {
+	for _, value := range []any{int(1), int8(2), int16(3), int32(4), int64(5), uint(6), uint32(7), uint64(8), "9", []byte("10"), uint8(11), uint16(12)} {
 		if got, err := rowInt(map[string]any{"value": value}, "value", "int"); err != nil || got < 1 {
 			t.Errorf("rowInt(%T) = %d, %v", value, got, err)
 		}
@@ -118,6 +118,10 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 		{"json number", jsonNumber, "1.230000"},
 		{"bytes", []byte("3.25"), "3.250000"},
 		{"int", int64(4), "4.000000"},
+		{"max unsigned", ^uint64(0), "18446744073709551615.000000"},
+		{"scaled zero", pgtype.Numeric{Int: big.NewInt(0), Exp: 2, Valid: true}, "0.000000"},
+		{"positive exponent", pgtype.Numeric{Int: big.NewInt(-123), Exp: 2, Valid: true}, "-12300.000000"},
+		{"small amount", pgtype.Numeric{Int: big.NewInt(123), Exp: -5, Valid: true}, "0.001230"},
 		{"numeric", pgtype.Numeric{Int: big.NewInt(1234), Exp: -3, Valid: true, InfinityModifier: pgtype.Finite}, "1.234000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,24 +136,11 @@ func TestPostgresStoreAmountAndJSONBoundaries(t *testing.T) {
 			t.Errorf("parseAmount(%#v) accepted", value)
 		}
 	}
-	for _, tc := range []struct {
-		integer  string
-		exponent int32
-		want     string
-	}{
-		{"123", 2, "12300"},
-		{"-123", 2, "-12300"},
-		{"123", -2, "1.23"},
-		{"123", -5, "0.00123"},
-		{"-123", -2, "-1.23"},
-	} {
-		if got := numericText(new(big.Int).SetInt64(0), 0); got != "0" {
-			t.Fatalf("numericText zero = %q", got)
-		}
-		integer, _ := new(big.Int).SetString(tc.integer, 10)
-		if got := numericText(integer, tc.exponent); got != tc.want {
-			t.Errorf("numericText(%s, %d) = %q, want %q", tc.integer, tc.exponent, got, tc.want)
-		}
+	coefficient, _ := new(big.Int).SetString("-12345678901234567890123456789", 10)
+	amount, err := parseAmount(pgtype.Numeric{Int: coefficient, Exp: -6, Valid: true}, "amount")
+	coefficient.SetInt64(0)
+	if err != nil || amount.String() != "-12345678901234567890123.456789" {
+		t.Fatalf("decimal must retain its full value independently of the driver: %v, %v", amount, err)
 	}
 
 	original := map[string]any{"number": json.Number("1.25"), "nested": map[string]any{"ok": true}}

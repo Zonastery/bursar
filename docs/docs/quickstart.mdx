@@ -21,7 +21,7 @@ This tutorial creates an isolated Bursar tenant, publishes one pricing rule, gra
 Prepare these dependencies before continuing:
 
 - Python 3.12 through 3.15 for the Bursar command-line interface (CLI)
-- PostgreSQL 16 or newer with `pg_partman` 5.x and `pg_jsonschema` 0.3+ available to the migration role
+- PostgreSQL 16 or 17 with `pg_partman` 5.x and `pg_jsonschema` 0.3+ available to the migration role
 - A PostgreSQL migration-owner connection and permission to create two
   least-privilege login roles
 - Node.js 22 or newer if you will use the TypeScript example
@@ -35,7 +35,7 @@ Prepare these dependencies before continuing:
 
 ## 1. Install the package and schema
 
-Install the Python package with PostgreSQL support. The package supplies the CLI used by both SDK integrations.
+Install the Python package with PostgreSQL support. The package supplies the CLI used by all three SDKs.
 
 ```bash title="Terminal"
 python -m pip install "bursar[postgres]"
@@ -107,13 +107,13 @@ bursar config set bursar.yaml --label "quickstart"
 bursar config list
 ```
 
-JavaScript developers can instead author locally with `npx bursar-config init bursar.yaml`, `npx bursar-config validate bursar.yaml`, and `npx bursar-config quote bursar.yaml --operation export_report`. The Python operator CLI above publishes the catalog.
+JavaScript developers can instead author locally with `npx bursar-config init bursar.yaml`, `npx bursar-config validate bursar.yaml`, and `npx bursar-config quote bursar.yaml --operation export_report`. Run `bursar config set` with the application login to publish the catalog.
 
 The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL; Go loads this compiled catalog via `Catalog.Load`.
 
 ## 4. Construct the facade
 
-Read the connection and tenant identifiers from the environment, then bind one store to the tenant.
+Read the connection and tenant identifiers from the environment, then bind one store to the tenant. Use the same SDK for the rest of this tutorial. For Go, insert the following steps inside `main` after loading the catalog.
 
 <Tabs groupId="language">
   <TabItem value="python" label="Python">
@@ -251,13 +251,9 @@ Record one export. The starter charges 2 credits, leaving 18.
   <TabItem value="python" label="Python">
 
 ```python
-from bursar.metrics import UsageMetrics
+from bursar import UsageMetrics
 
-usage = UsageMetrics(
-    operation="export_report",
-    measures={},
-    dimensions={},
-)
+usage = UsageMetrics(operation="export_report")
 charge = bursar.credits.deduct(
     account_id,
     usage,
@@ -270,11 +266,7 @@ print(charge.amount, charge.balance_after, charge.entry_id)
   <TabItem value="typescript" label="TypeScript">
 
 ```typescript
-const usage = {
-  operation: "export_report",
-  measures: {},
-  dimensions: {},
-};
+const usage = { operation: "export_report" };
 const charge = await bursar.credits.deduct(accountId, usage, {
   idempotencyKey: "request:quickstart:0195",
 });
@@ -285,26 +277,10 @@ console.log(charge.amount, charge.balanceAfter, charge.entryId);
   <TabItem value="go" label="Go">
 
 ```go
-engine, err := sdk.Catalog.Engine()
-if err != nil {
-	log.Fatal(err)
-}
-quote, err := engine.Calculate(bursar.UsageMetrics{
-	Operation:  "export_report",
-	Measures:   map[string]bursar.Amount{},
-	Dimensions: map[string]any{},
-})
-if err != nil {
-	log.Fatal(err)
-}
-charge, err := sdk.Credits.Deduct(ctx, accountID, quote.Total, bursar.DeductWithAllowanceOptions{
-	Operation:      "export_report",
-	IdempotencyKey: "request:quickstart:0195",
-	OperationUsageOptions: bursar.OperationUsageOptions{
-		Measures:   map[string]bursar.Amount{},
-		Dimensions: map[string]any{},
-	},
-})
+charge, err := sdk.Credits.DeductUsage(ctx, accountID,
+	bursar.UsageMetrics{Operation: "export_report"},
+	bursar.PricedUsageOptions{IdempotencyKey: "request:quickstart:0195"},
+)
 if err != nil {
 	log.Fatal(err)
 }
@@ -314,7 +290,7 @@ log.Println(charge.Amount, charge.EntryID)
   </TabItem>
 </Tabs>
 
-Call `deduct` again with the same idempotency key and payload while pricing is unchanged. Bursar returns the original result without adding another ledger entry. Reusing the key with a different priced request returns a conflict. If pricing changes, the same metrics can produce a conflict; if the operation is removed, pricing can fail before the receipt lookup. Retain the original receipt when you need it after catalog changes.
+Repeat the charge with the same idempotency key and payload while pricing is unchanged. Bursar returns the original result without adding another ledger entry. Reusing the key with a different priced request returns a conflict. If pricing changes, the same metrics can produce a conflict; if the operation is removed, pricing can fail before the receipt lookup. Retain the original receipt when you need it after catalog changes.
 
 ## 7. Verify the ledger
 
@@ -367,7 +343,7 @@ for _, entry := range page.Items {
   </TabItem>
 </Tabs>
 
-The ledger is the accounting history. Do not maintain a second application-level balance counter.
+Close the store when the script finishes with `store.close()` in Python or `await store.close()` in TypeScript. The Go example already defers `store.Close()`. In a server, reuse the tenant-bound store until shutdown.
 
 ## Continue with a production workflow
 

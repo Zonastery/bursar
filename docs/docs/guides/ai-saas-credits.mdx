@@ -18,8 +18,8 @@ request's final token, model, tool, or compute cost. A production credit system
 must therefore do more than subtract a number from a balance: it must admit work
 atomically, measure the result, survive retries, and leave an auditable history.
 
-Bursar provides that boundary as an embedded, open-source Python and TypeScript
-SDK backed by PostgreSQL.
+Bursar provides that boundary as an embedded, open-source SDK for Python, TypeScript,
+and Go backed by PostgreSQL.
 
 ## Outcome
 
@@ -30,7 +30,7 @@ This architecture gives an AI SaaS application:
 - Atomic enforcement of balance floors, quotas, entitlements, allowances, and concurrency
 - Reservations for work whose final cost is not known at admission
 - Idempotent charges, refunds, provider events, and job retries
-- One tenant-isolated, append-only PostgreSQL ledger shared by Python and TypeScript services
+- One tenant-isolated, append-only PostgreSQL ledger shared by Python, TypeScript, and Go services
 
 ## Put accounting behind one boundary
 
@@ -76,9 +76,7 @@ lock for every tenant.
 
 ## Implementation path
 
-1. **Install and migrate.** Install `bursar[postgres]` for Python or
-   `@zonastery/bursar` plus `pg` for TypeScript. Apply the SQL baseline with a
-   dedicated migration principal.
+1. **Install and migrate.** Use the Python CLI in `bursar[postgres]` to apply the SQL baseline with a dedicated migration principal. Install the [SDK for your application](../quickstart.mdx).
 2. **Provision tenants.** Give every store an explicit tenant identifier and
    connect the application with a least-privilege runtime principal. Follow the
    [multi-tenancy guide](./multitenancy.mdx).

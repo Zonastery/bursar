@@ -17,24 +17,19 @@ replaying the ledger.
 
 ## The append-only ledger
 
-Every monetary event is one row in `credit_ledger_entries`: a signed `amount`,
-the exact `balance_after` after posting, an idempotency key, and a
-`reference_entry_id` for reversals. Kinds are `grant`, `purchase`, `usage`,
-`expiry`, `revocation`, `refund`, `adjustment`, `reservation`, `release`, and
-`refund_clawback`. Positive kinds post credits; `usage`, `expiry`, and
-`reservation` post debits; `adjustment` can go either way. A refund reverses
-its source: the refund entry restores the spent balance, and a
-`refund_clawback` entry reverses the original debits.
+Each `credit_ledger_entries` row records a nonzero signed `amount`, the
+resulting `balance_after` and an account-scoped idempotency key. A refund
+credits the account and references the original debit. A `refund_clawback`
+debits credits associated with a refunded payment.
 
 ## Lots and allocations
 
-Every positive entry becomes a `credit_lots` row: the amount, its bucket,
-priority, and expiry. Debits consume lots in priority order — bucket tiering
-is `credit_lot_allocations` rows fanning out of the debit entry. When credits
-expire or are revoked, the remaining lot balance is allocated as `expiry` or
-`revocation` and the account balance moves by exactly that amount. Refunds
-restore the source lots that the original debit consumed, not the account
-globally, so expiry semantics survive refunds.
+A grant or purchase can repay debt and fund a new or existing lot.
+`credit_lot_sources` tracks contributions, including credits merged into
+one lot. Debits consume available lots in priority order, with the lowest
+priority number first. `credit_lot_allocations` records the split.
+Refunds restore allocations in reverse spend order. Expiry and revocation
+post debits for the affected remaining value.
 
 ## Leases
 
@@ -50,9 +45,8 @@ account. That receipt supplies the final cost and any ledger entry on retry.
 
 Plans are non-monetary. `account_plan_assignments` records which plan an
 account holds against which catalog revision; `allowance_windows` and
-`quota_windows` track usage windows and consumption keyed by account. The
-allowance is real money _available_ to the account, but it never enters the
-balance — `DeductionResult.allowance_consumed` tells you the split.
+`quota_windows` track usage windows and consumption keyed by account. A plan
+allowance offsets qualifying charges without increasing the account balance.
 
 ## Usage charges
 
@@ -83,9 +77,8 @@ from the receipt. Daily reports aggregate charges by UTC day, account and model.
 ## The three money invariants
 
 1. **One locked balance per account.** `credit_accounts.balance` is written
-   only by the ledger-posting path, guarded by `version`; nothing mutates it
-   directly.
-2. **Balance equals the ledger.** Every mutation appends an entry whose
+   only by the ledger-posting path.
+2. **Balance equals the ledger.** Each balance change posts an entry whose
    `balance_after` equals the resulting account balance — reading history and
    reading the balance always agree.
 3. **The ledger is append-only and idempotent.** Entries are never updated or

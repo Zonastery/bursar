@@ -6,9 +6,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -75,13 +77,18 @@ func TestRunListenError(t *testing.T) {
 	}
 	defer occupied.Close()
 
-	a, err := Build(context.Background(), testConfig(occupied.Addr().String()))
+	cfg := testConfig(occupied.Addr().String())
+	cfg.DatabaseURL = "postgres://127.0.0.1:1/bursar"
+	a, err := Build(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
 	err = a.Run(context.Background())
 	if err == nil {
 		t.Fatal("Run() succeeded on an occupied address, want error")
+	}
+	if _, acquireErr := a.pool.Acquire(t.Context()); acquireErr == nil || !strings.Contains(acquireErr.Error(), "closed") {
+		t.Fatalf("pool left open after listen failure: %v", acquireErr)
 	}
 	if !strings.Contains(err.Error(), "listen") {
 		t.Errorf("error = %q, want it to mention listen failure", err.Error())
@@ -138,6 +145,12 @@ func TestRunShutdownTimesOutOnActiveConnection(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run() did not return after cancellation")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("undrained connection left open after shutdown: %v", err)
 	}
 }
 

@@ -114,13 +114,15 @@ export class OutboxWorker {
       if (handler.topics.length === 0) {
         throw new TypeError("Outbox handlers must declare at least one topic");
       }
-      for (const topic of handler.topics) {
-        if (!topic.trim()) throw new TypeError("Outbox topics must not be empty");
+      for (const topic of new Set(handler.topics.map((name) => name.trim()))) {
+        if (!topic || Array.from(topic).length > 255)
+          throw new TypeError("Outbox topics must contain between 1 and 255 characters");
         const topicHandlers = this.handlers.get(topic) ?? [];
         topicHandlers.push(handler);
         this.handlers.set(topic, topicHandlers);
       }
     }
+    if (this.handlers.size > 64) throw new TypeError("OutboxWorker supports at most 64 topics");
     this.topics = [...this.handlers.keys()].sort();
     this.options = {
       ...parsedOptions,
@@ -130,8 +132,8 @@ export class OutboxWorker {
   }
 
   async start(): Promise<void> {
-    if (this.started) return;
     if (this.stopped) throw new Error("OutboxWorker cannot be restarted after stop");
+    if (this.started) return;
     this.started = true;
     this.schedule(0);
   }
@@ -185,7 +187,7 @@ export class OutboxWorker {
     const result: OutboxRunResult = { claimed: 0, delivered: 0, failed: 0, claimLost: 0 };
     let remainingBudget = this.options.batchSize;
 
-    while (remainingBudget > 0) {
+    while (remainingBudget > 0 && !this.stopped) {
       const availableSlots = Math.min(this.options.concurrency, remainingBudget);
       const events = await this.store.claim(this.topics, availableSlots, this.options.leaseSeconds);
       if (events.length === 0) break;

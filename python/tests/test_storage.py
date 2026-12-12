@@ -264,7 +264,7 @@ def test_outbox_worker_claims_registered_topics_and_acknowledges() -> None:
     handled: list[OutboxEvent] = []
     worker = OutboxWorker(
         store,
-        [FakeHandler(("usage.charge_recorded",), handled.append)],
+        [FakeHandler(("usage.charge_recorded", "usage.charge_recorded"), handled.append)],
     )
 
     assert worker.run_once() == OutboxRunResult(claimed=1, delivered=1, failed=0, claim_lost=0)
@@ -284,7 +284,9 @@ def test_concurrent_outbox_stops_wait_for_active_dispatch() -> None:
         entered.set()
         assert release.wait(5)
 
-    worker = OutboxWorker(store, [FakeHandler(("usage.charge_recorded",), handle)])
+    worker = OutboxWorker(
+        store, [FakeHandler(("usage.charge_recorded",), handle)], OutboxWorkerOptions(batch_size=2, concurrency=1)
+    )
     run = threading.Thread(target=worker.run_once)
     run.start()
     assert entered.wait(5)
@@ -300,6 +302,21 @@ def test_concurrent_outbox_stops_wait_for_active_dispatch() -> None:
         for stop in stops:
             stop.join(5)
     assert all(done.is_set() for done in completed)
+    assert len(store.claim_calls) == 1
+
+
+@pytest.mark.parametrize("topics", [("x" * 256,), tuple(str(index) for index in range(65))])
+def test_worker_rejects_topics_outside_postgres_limits(topics: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="topics"):
+        OutboxWorker(FakeOutboxStore([]), [FakeHandler(topics, lambda _: None)])
+
+
+def test_started_worker_cannot_restart_after_stop() -> None:
+    worker = OutboxWorker(FakeOutboxStore([]), [FakeHandler(("usage",), lambda _: None)])
+    worker.start()
+    worker.stop()
+    with pytest.raises(RuntimeError, match="restarted"):
+        worker.start()
 
 
 def test_runtime_and_worker_options_reject_coerced_or_non_finite_values() -> None:

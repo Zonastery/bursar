@@ -1063,7 +1063,14 @@ AS $$
         ELSE greatest(
             current_window.allowance
             - COALESCE(allowance_window.consumed, 0)
-            - COALESCE(allowance_window.reserved, 0),
+            -- A read must ignore expired holds even before the next writer or sweep.
+            - CASE WHEN allowance_window.reserved > 0 THEN (
+                SELECT COALESCE(sum(lease.reserved_allowance), 0)
+                FROM bursar.credit_leases AS lease
+                WHERE lease.account_id = current_window.account_id
+                  AND lease.allowance_window_id = allowance_window.id
+                  AND lease.status = 'active' AND lease.expires_at > statement_timestamp()
+            ) ELSE 0 END,
             0
         ) END,
         current_window.window_start,
@@ -1136,7 +1143,14 @@ AS $$
             quota.quota_limit, quota.enforcement, quota.emit_at_percent,
             period.window_start, period.window_end,
             COALESCE(rolling.consumed, fixed.consumed, 0) AS consumed,
-            COALESCE(rolling.reserved, fixed.reserved, 0) AS reserved
+            CASE WHEN fixed.reserved > 0 THEN (
+                SELECT COALESCE(sum(hold.amount), 0)
+                FROM bursar.credit_leases AS lease
+                JOIN bursar.credit_lease_quota_reservations AS hold ON hold.lease_id = lease.id
+                WHERE lease.account_id = assigned.account_id
+                  AND lease.status = 'active' AND lease.expires_at > statement_timestamp()
+                  AND hold.quota_window_id = fixed.id AND hold.released_at IS NULL
+            ) ELSE COALESCE(rolling.reserved, 0) END AS reserved
         FROM assigned
         JOIN bursar.catalog_plan_quotas AS quota
           ON quota.catalog_revision_id = assigned.catalog_revision_id

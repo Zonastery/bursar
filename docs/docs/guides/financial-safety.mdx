@@ -9,34 +9,16 @@ import TabItem from "@theme/TabItem";
 
 # Protect financial invariants
 
-## Prerequisites
-
-- Provision a tenant and a store first — see [multi-tenancy](./multitenancy.mdx) and [storage backends](./storage-backends.mdx).
-- Read [credit accounting](../concepts/data-model.mdx) for the entries and balances these invariants protect.
-- Read [billing concepts](../concepts/billing.mdx) if you plan to use provider webhook ids as idempotency keys.
-
-## Outcome
-
-- A billing path you can retry: the same idempotency key always replays the same ledger entry.
-- Leases that admit long-running work without charging it twice.
-- Refunds and expiry posted as auditable reversal entries, never silent write-offs.
-
-Bursar enforces financial invariants at the canonical account boundary:
-
-- Each mutation locks the account before calculating a new balance.
-- An idempotency key maps to one ledger entry per account.
-- The account balance must equal the sum of its ledger entries.
-- Available lot amounts must equal derived bucket totals.
-- A strict-prepaid operation cannot cross its minimum balance.
-- Leases reserve capacity and can settle only once.
-- Refunds and expiry are reversal entries, never projection rewrites.
+Use the [quickstart](../quickstart.mdx) through step 4 to construct the
+tenant-bound `bursar` facade. Use a fresh test account and a verified
+purchase for the example grant. The examples show how to replay a posting,
+handle uncertain settlement outcomes and bound a refund.
 
 ## Idempotency keys
 
-Every monetary mutation accepts an idempotency key. The store indexes
-`(account, idempotency_key)` uniquely, so a retry with the same key and the
-same request replays the original entry — the result is returned with
-`idempotent=True` and no second ledger row is created:
+Give each replayable mutation a stable key from the durable event that
+triggered it. Repeating the same grant on the same account returns the
+original ledger entry and marks the result as a replay.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -44,6 +26,7 @@ same request replays the original entry — the result is returned with
 ```python
 from decimal import Decimal
 
+user_id = "33333333-3333-4333-8333-333333333333"
 first = bursar.credits.add_credits(
     user_id, Decimal("100"), entry_type="purchase", idempotency_key="checkout:42"
 )
@@ -57,6 +40,7 @@ assert first.entry_id == replay.entry_id and replay.idempotent
   <TabItem value="ts" label="TypeScript">
 
 ```ts
+const userId = "33333333-3333-4333-8333-333333333333";
 const first = await bursar.credits.addCredits(userId, "100", {
   type: "purchase",
   idempotencyKey: "checkout:42",
@@ -71,88 +55,38 @@ console.assert(first.entryId === replay.entryId && replay.idempotent);
   </TabItem>
 </Tabs>
 
-Reusing a key with a different request is a conflict, not a silent pass:
-the store rejects it, because two different payloads cannot share one ledger
-row. Use provider event ids as keys in webhook handlers so redelivery is a
-no-op — never a double charge. Keys are scoped per account.
+Changing the payload under the same key causes a conflict. When a metered
+charge or reservation times out, [check its receipt](./credit-lifecycle.mdx#3-spending)
+before retrying. Pricing can change between attempts. A charge fully covered
+by allowance has a usage receipt even without a ledger entry.
 
 ## Leases: the safe path for long-running AI work
 
-When the final cost is only known after the work runs, charge through a
-lease instead of guessing at admission:
+When a callback owns the whole operation, use `run_billed` or `runBilled`.
+The SDK reserves the estimate and runs the work. It attempts to release
+the hold if the callback fails. On success, it retries transient settlement
+errors with the original key and a bounded attempt count.
 
-1. `reserve` prices a worst-case estimate, enforces entitlement, quota, and
-   allowance, and atomically creates the lease — the only admission gate.
-2. Do the work. Call `renew` before the TTL elapses on long jobs.
-3. `settle` bills the actual cost and finalizes the lease; `release` returns
-   an unused hold on failure.
-
-<Tabs groupId="lang">
-  <TabItem value="python" label="Python">
-
-```python
-from bursar.credits.service_types import ReserveOptions, SettleOptions
-
-lease = bursar.credits.reserve(
-    user_id,
-    estimate_metrics,
-    ReserveOptions(idempotency_key="job:42:reserve"),
-)
-try:
-    actual = run_completion()
-    result = bursar.credits.settle(
-        user_id,
-        lease.lease_id,
-        actual,
-        SettleOptions(idempotency_key="job:42:settle"),
-    )
-except Exception:
-    bursar.credits.release(user_id, lease.lease_id)
-    raise
-```
-
-  </TabItem>
-  <TabItem value="ts" label="TypeScript">
-
-```ts
-const lease = await bursar.credits.reserve(userId, estimateMetrics, {
-  idempotencyKey: "job:42:reserve",
-});
-try {
-  const actual = await runCompletion();
-  const result = await bursar.credits.settle(userId, lease.leaseId, actual, {
-    idempotencyKey: "job:42:settle",
-  });
-} catch (err) {
-  await bursar.credits.release(userId, lease.leaseId);
-  throw err;
-}
-```
-
-  </TabItem>
-</Tabs>
-
-The lease captures its `minimum_balance` and pricing snapshot at admission.
-Settlement honors that captured policy even if the user changes plans while
-the work is in flight, so a plan change can never strand approved work — or
-let it bypass the policy it was admitted under. A lease settles exactly once;
-a settled or released lease cannot be charged again.
-
-`run_billed` wraps reserve → work → settle in one call: on a `do_work`
-exception the lease is released automatically, and settlement is retried
-with a bounded attempt count because the outcome of a failed settle may be
-unknown:
+The example uses the starter's flat export price. For metered work, reserve
+a worst-case estimate and return the actual measurements from the callback.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
+from bursar import RunBilledOptions, UsageMetrics
+
+
+def run_export():
+    return "report.csv", UsageMetrics(operation="export_report")
+
+
 outcome = bursar.credits.run_billed(
     user_id,
     RunBilledOptions(
         operation_key="job:42",
-        estimate=estimate_metrics,
-        do_work=run_completion,
+        estimate=UsageMetrics(operation="export_report"),
+        do_work=run_export,
     ),
 )
 ```
@@ -163,24 +97,38 @@ outcome = bursar.credits.run_billed(
 ```ts
 const outcome = await bursar.credits.runBilled(userId, {
   operationKey: "job:42",
-  estimate: estimateMetrics,
-  doWork: runCompletion,
+  estimate: { operation: "export_report" },
+  doWork: async () => ({
+    result: "report.csv",
+    actual: { operation: "export_report" },
+  }),
 });
 ```
 
   </TabItem>
 </Tabs>
 
-A crashed worker leaves the lease to expire: the TTL plus the store's
-`expire_leases` reaper reclaims the hold without ever charging it.
+### Handle work and settlement failures separately
+
+A lease captures its pricing context and balance floor at admission.
+Renew it before expiry while work continues. If the work fails without
+producing billable usage, release the unused hold.
+
+**After work succeeds, keep the hold and retry settlement alone.** A timeout
+can occur after the database commits. Repeating the callback can repeat
+external work even when the charge itself is replay-safe. For jobs that
+cross processes, persist the account ID, operation key, lease ID, feature,
+metadata and final usage. Resume the same operation with
+[Python](../python-api/credit-manager.mdx#leases) or
+[TypeScript](../javascript-api/credit-manager.mdx#leases) to retry settlement
+with the same input. If the lease has expired, reconcile the job before
+attempting another charge.
 
 ## Refund bounds
 
-`refund_credits(entry_id, amount=...)` refunds against the original entry,
-not the running balance. The store enforces the bounds: never more than the
-remaining original amount, no duplicate refunds, and only refundable entry
-kinds. Sources are preserved — the refund entry carries the original entry
-id — so the audit trail always shows which charge a refund reverses.
+Reference the original debit. The store checks that the entry is eligible
+and the refund fits within its remaining amount. This example refunds 5
+credits of a 10-credit administrative debit.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -218,16 +166,16 @@ console.log(refund.amount, refund.newBalance);
 
 ## Invariant checklist
 
-| Invariant                                  | Enforcement                                      |
-| ------------------------------------------ | ------------------------------------------------ |
-| Balance equals the ledger sum              | Account row lock + transactional postings        |
-| One entry per (account, idempotency key)   | Unique index, checked under the row lock         |
-| Same key, different request                | Rejected as a conflict                           |
-| No balance below minimum in strict-prepaid | Floor checked at admission and settlement        |
-| Lease settles at most once                 | Lease status machine (`settling` → `settled`)    |
-| Plan changes cannot strand leased work     | Minimum balance captured at reserve              |
-| Refund never exceeds the original          | Refunded-amount bounds on the source entry       |
-| Expiry is an accounting event              | `expiry` ledger entries, never silent write-offs |
+| Invariant                                    | Enforcement                                      |
+| -------------------------------------------- | ------------------------------------------------ |
+| Balance equals the ledger sum                | Account row lock + transactional postings        |
+| At most one ledger entry per account and key | Unique index, checked under the row lock         |
+| Same key, different request                  | Rejected as a conflict                           |
+| No balance below minimum in strict-prepaid   | Floor checked at admission and settlement        |
+| Lease settles at most once                   | Lease status machine (`settling` → `settled`)    |
+| A plan change preserves the lease floor      | Minimum balance captured at reserve              |
+| Refund never exceeds the original            | Refunded-amount bounds on the source entry       |
+| Expiry is an accounting event                | `expiry` ledger entries, never silent write-offs |
 
 Team charges use the same posting path: `deduct_team` debits the team pool
 with the member stored as the ledger actor, and member spend caps are

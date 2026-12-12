@@ -11,7 +11,7 @@ keywords:
 
 # Configuration and catalog revisions
 
-`BursarConfig` brings the pricing, credit, access, and commerce models together in one strict versioned document. Python and TypeScript validate the same schema, so one active catalog revision produces the same policy decisions in both SDKs.
+`BursarConfig` brings the pricing, credit, access, and commerce models together in one strict versioned document. The Python, TypeScript and Go SDKs share one configuration schema.
 
 ## Start with a configuration file
 
@@ -37,7 +37,7 @@ Keeping these domains in one document lets validation reject broken cross-refere
 
 ## Validation is shared across SDKs
 
-Pydantic defines the Python contract and generates the published JSON Schema. TypeScript validates the same contract with Ajv. Unknown fields and legacy shapes are rejected instead of being ignored.
+Pydantic defines the Python contract and generates the published JSON Schema. TypeScript validates the schema with Ajv. Go embeds it and validates with `jsonschema/v6`. Unknown fields and legacy shapes are rejected instead of being ignored.
 
 The validation boundary also enforces these accounting rules:
 

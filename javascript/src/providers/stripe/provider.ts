@@ -110,8 +110,26 @@ function savedPaymentStatus(
   }
 }
 
-function requestOptions(idempotencyKey: string): Stripe.RequestOptions {
-  return { idempotencyKey };
+function scheduleOptions(
+  key: string,
+  action: "create" | "update" | "release",
+): Stripe.RequestOptions {
+  return { idempotencyKey: scopedStableKey(key, `schedule-${action}`), maxNetworkRetries: 1 };
+}
+
+function subscriptionItem(
+  subscription: Stripe.Subscription,
+  operation: string,
+): Stripe.SubscriptionItem {
+  const { data, has_more } = subscription.items;
+  const item = data[0];
+  if (!item || data.length !== 1 || has_more) {
+    throw new ProviderResponseError("stripe", operation, {
+      details: { field: "subscription.items" },
+    });
+  }
+  requireStripeText(item.id, operation, "subscription.items.id");
+  return item;
 }
 
 function expandableId(value: string | { id: string } | null | undefined): string | undefined {
@@ -240,10 +258,9 @@ export class StripeProvider implements PaymentProvider {
         metadata: { bursar_account_id: params.accountId },
       };
       if (params.email) customerParams.email = params.email;
-      const customer = await stripe.customers.create(
-        customerParams,
-        requestOptions(scopedStableKey(idempotencyKey, "customer")),
-      );
+      const customer = await stripe.customers.create(customerParams, {
+        idempotencyKey: scopedStableKey(idempotencyKey, "customer"),
+      });
       customerId = customer.id;
     }
 
@@ -276,10 +293,7 @@ export class StripeProvider implements PaymentProvider {
     };
     if (trialDays !== undefined && sessionOpts.subscription_data)
       sessionOpts.subscription_data.trial_period_days = trialDays;
-    const session = await stripe.checkout.sessions.create(
-      sessionOpts,
-      requestOptions(idempotencyKey),
-    );
+    const session = await stripe.checkout.sessions.create(sessionOpts, { idempotencyKey });
 
     return {
       url: requireStripeText(session.url, "createCheckoutSession", "url"),
@@ -538,7 +552,7 @@ export class StripeProvider implements PaymentProvider {
         name: params.name,
         metadata: params.metadata,
       },
-      requestOptions(idempotencyKey),
+      { idempotencyKey },
     );
     return {
       customerId: requireStripeText(customer.id, "createCustomer", "id"),
@@ -563,34 +577,12 @@ export class StripeProvider implements PaymentProvider {
     const idempotencyKey = requireStableKey(params.idempotencyKey);
     const stripe = this.getStripe();
     const subscription = await stripe.subscriptions.retrieve(params.providerSubscriptionId);
-    const item = subscription.items.data[0];
-    if (!item) {
-      throw new ProviderResponseError("stripe", "changePlan", {
-        details: { field: "subscription.items" },
-      });
-    }
+    const item = subscriptionItem(subscription, "changePlan");
     if (params.effectiveAt === "next_billing_date") {
-      // Retry the exact request immediately while Stripe's idempotency key is
-      // fresh; a later replay cannot assume that key is still retained.
-      const retryImmediately = async <T>(request: () => Promise<T>): Promise<T> => {
-        try {
-          return await request();
-        } catch (cause) {
-          if (isDefinitiveProviderRejection(cause)) throw cause;
-          try {
-            return await request();
-          } catch (retryCause) {
-            throw new Error("Stripe request outcome remains unknown after retry", {
-              cause: retryCause,
-            });
-          }
-        }
-      };
-      const schedule = await retryImmediately(() =>
-        stripe.subscriptionSchedules.create(
-          { from_subscription: params.providerSubscriptionId },
-          requestOptions(scopedStableKey(idempotencyKey, "schedule-create")),
-        ),
+      const schedules = stripe.subscriptionSchedules;
+      const schedule = await schedules.create(
+        { from_subscription: params.providerSubscriptionId },
+        scheduleOptions(idempotencyKey, "create"),
       );
       // From this point the schedule already exists. Even an explicit failure
       // of the next request leaves provider state changed and needs recovery.
@@ -598,7 +590,7 @@ export class StripeProvider implements PaymentProvider {
       let updateStarted = false;
       try {
         const currentPhase = schedule.phases[0];
-        if (!currentPhase) {
+        if (!currentPhase || schedule.phases.length !== 1) {
           throw new ProviderResponseError("stripe", "changePlan", {
             details: { field: "schedule.phases" },
           });
@@ -609,33 +601,22 @@ export class StripeProvider implements PaymentProvider {
           proration_behavior: "none",
         };
         if (params.metadata) nextPhase.metadata = params.metadata;
+        const phases = [schedulePhaseParams(currentPhase), nextPhase];
         updateStarted = true;
-        await retryImmediately(() =>
-          stripe.subscriptionSchedules.update(
-            schedule.id,
-            {
-              phases: [schedulePhaseParams(currentPhase), nextPhase],
-              proration_behavior: "none",
-            },
-            requestOptions(scopedStableKey(idempotencyKey, "schedule-update")),
-          ),
+        await schedules.update(
+          scheduleId,
+          { phases, proration_behavior: "none" },
+          scheduleOptions(idempotencyKey, "update"),
         );
         return { providerOperationId: scheduleId };
       } catch (cause) {
         if (!updateStarted || isDefinitiveProviderRejection(cause)) {
           try {
-            await retryImmediately(() =>
-              stripe.subscriptionSchedules.release(
-                scheduleId,
-                {},
-                requestOptions(scopedStableKey(idempotencyKey, "schedule-release")),
-              ),
-            );
-            throw cause;
+            await schedules.release(scheduleId, {}, scheduleOptions(idempotencyKey, "release"));
           } catch (releaseError) {
-            if (releaseError === cause) throw cause;
             throw new ProviderOperationOutcomeUnknownError(scheduleId, releaseError);
           }
+          throw cause;
         }
         throw new ProviderOperationOutcomeUnknownError(scheduleId, cause);
       }
@@ -653,11 +634,9 @@ export class StripeProvider implements PaymentProvider {
         params.onPaymentFailure === "apply_change" ? "allow_incomplete" : "pending_if_incomplete",
     };
     if (params.metadata) updateParams.metadata = params.metadata;
-    const updated = await stripe.subscriptions.update(
-      params.providerSubscriptionId,
-      updateParams,
-      requestOptions(scopedStableKey(idempotencyKey, "subscription-update")),
-    );
+    const updated = await stripe.subscriptions.update(params.providerSubscriptionId, updateParams, {
+      idempotencyKey: scopedStableKey(idempotencyKey, "subscription-update"),
+    });
     const latestInvoiceId = expandableId(updated.latest_invoice);
     return latestInvoiceId === undefined ? {} : { providerOperationId: latestInvoiceId };
   }
@@ -665,14 +644,13 @@ export class StripeProvider implements PaymentProvider {
   async previewChangePlan(params: PreviewChangePlanParams): Promise<ChangePlanPreview> {
     const stripe = this.getStripe();
     const subscription = await stripe.subscriptions.retrieve(params.providerSubscriptionId);
-    const item = subscription.items.data[0];
-    if (!item) {
-      throw new ProviderResponseError("stripe", "previewChangePlan", {
-        details: { field: "subscription.items" },
-      });
-    }
+    const item = subscriptionItem(subscription, "previewChangePlan");
     const invoice = await stripe.invoices.createPreview({
-      customer: String(subscription.customer),
+      customer: requireStripeText(
+        expandableId(subscription.customer),
+        "previewChangePlan",
+        "subscription.customer",
+      ),
       subscription: params.providerSubscriptionId,
       subscription_details: {
         items: [

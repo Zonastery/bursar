@@ -87,8 +87,30 @@ func Build(ctx context.Context, cfg config.Config) (*App, error) {
 
 // Run serves traffic until ctx is cancelled or the listener fails, then
 // drains connections, closes the database pool, flushes telemetry, and
-// returns the first fatal error encountered (nil for a clean shutdown).
+// returns any serving and shutdown errors (nil for a clean shutdown).
 func (a *App) Run(ctx context.Context) error {
+	runErr := a.serve(ctx)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
+	defer cancel()
+	if err := a.server.Shutdown(shutdownCtx); err != nil {
+		// Shutdown leaves active connections open when its deadline expires.
+		runErr = errors.Join(runErr, fmt.Errorf("shutdown server: %w", err), a.server.Close())
+	}
+	if a.pool != nil {
+		a.pool.Close()
+	}
+	if err := a.telemetry.Shutdown(shutdownCtx); err != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("shutdown telemetry: %w", err))
+	}
+	if runErr == nil {
+		a.logger.Info("shutdown complete")
+	} else {
+		a.logger.Error("shutdown with error", slog.Any("error", runErr))
+	}
+	return runErr
+}
+
+func (a *App) serve(ctx context.Context) error {
 	listener, err := net.Listen("tcp", a.cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", a.cfg.Addr, err)
@@ -103,32 +125,14 @@ func (a *App) Run(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- a.server.Serve(listener) }()
 
-	var runErr error
 	select {
 	case err := <-serveErr:
 		if !errors.Is(err, http.ErrServerClosed) {
-			runErr = err
+			return err
 		}
 	case <-ctx.Done():
 	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
-	defer cancel()
-	if err := a.server.Shutdown(shutdownCtx); err != nil && runErr == nil {
-		runErr = fmt.Errorf("shutdown server: %w", err)
-	}
-	if a.pool != nil {
-		a.pool.Close()
-	}
-	if err := a.telemetry.Shutdown(shutdownCtx); err != nil && runErr == nil {
-		runErr = fmt.Errorf("shutdown telemetry: %w", err)
-	}
-	if runErr == nil {
-		a.logger.Info("shutdown complete")
-	} else {
-		a.logger.Error("shutdown with error", slog.Any("error", runErr))
-	}
-	return runErr
+	return nil
 }
 
 // Addr reports the bound listener address after Run starts serving, or an

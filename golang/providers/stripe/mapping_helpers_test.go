@@ -210,6 +210,7 @@ func TestStripeMappingErrorsAndRequestClassification(t *testing.T) {
 		{Items: &stripego.SubscriptionItemList{Data: []*stripego.SubscriptionItem{nil}}},
 		{Items: &stripego.SubscriptionItemList{Data: []*stripego.SubscriptionItem{{}}}},
 		{Items: &stripego.SubscriptionItemList{Data: []*stripego.SubscriptionItem{{ID: "one"}, {ID: "two"}}}},
+		{Items: &stripego.SubscriptionItemList{ListMeta: stripego.ListMeta{HasMore: true}, Data: []*stripego.SubscriptionItem{{ID: "one"}}}},
 	} {
 		if _, err := stripeSubscriptionItem(subscription, "subscription"); err == nil {
 			t.Fatal("expected subscription item validation")

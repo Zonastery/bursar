@@ -245,7 +245,7 @@ BEGIN
     FROM bursar.credit_lots
     WHERE account_id = v_account
       AND consumed < granted
-      AND credit_lots.expires_at <= now();
+      AND credit_lots.expires_at <= v_at;
 
     -- Check headroom and both concurrency limits against the same active leases.
     SELECT

@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "Bursar — AI credits and usage billing",
-  "description": "Open-source PostgreSQL credit ledger, usage metering, and reserve-settle billing SDK for AI SaaS, with synchronized Python and TypeScript clients.",
+  "description": "Open-source PostgreSQL credit ledger, usage metering, and reserve-settle billing SDK for AI SaaS, with Python, TypeScript, and Go clients.",
   "folders": ["docs/docs", "skills/bursar"],
   "excludeFolders": [
     "**/.docusaurus",
@@ -17,9 +17,9 @@
   ],
   "excludeFiles": ["package-lock.json", "bun.lock", "uv.lock"],
   "rules": [
-    "Use the bursar package for Python and @zonastery/bursar for JavaScript or TypeScript.",
-    "Run the Bursar database migrations before using a PostgreSQL-backed store.",
-    "Use the same versioned configuration document with both SDKs; the Python and JavaScript clients share the canonical PostgreSQL schema and behavioral contracts.",
-    "Treat PostgreSQL as authoritative; S3 and ClickHouse are optional analytics delivery backends."
+    "Use bursar for Python, @zonastery/bursar for JavaScript or TypeScript, and github.com/Zonastery/bursar/golang/v3 for Go.",
+    "Use the Python CLI for migrations and tenant provisioning across all SDKs. Bind each store to its tenant UUID and provider environment.",
+    "Use one versioned configuration document across all three SDKs.",
+    "Treat PostgreSQL as authoritative; S3 archives billing payloads and ClickHouse projects usage for analytics."
   ]
 }

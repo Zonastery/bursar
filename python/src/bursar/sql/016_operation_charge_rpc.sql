@@ -102,7 +102,9 @@ BEGIN
     WHERE c.account_id = v_account AND c.idempotency_key = p_idempotency_key
     FOR UPDATE;
 
-    IF FOUND AND v_receipt.billing_disposition <> p_billing_disposition THEN
+    IF FOUND AND (
+        v_receipt.billing_disposition <> p_billing_disposition OR v_receipt.requested <> p_requested
+    ) THEN
         error_code := 'idempotency_conflict';
         RETURN NEXT;
         RETURN;

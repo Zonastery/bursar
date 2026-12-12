@@ -694,6 +694,28 @@ describe("payment provider adapter contracts", () => {
     });
   });
 
+  it.each([
+    { data: [], has_more: false },
+    { data: [{ id: "one" }, { id: "two" }], has_more: false },
+    { data: [{ id: "one" }], has_more: true },
+  ])("requires a single unambiguous Stripe subscription item (%j)", async (items) => {
+    const stripe = testStripeClient({ subscriptions: { retrieve: async () => ({ items }) } });
+    const provider = new StripeProvider({
+      getClient: () => stripe,
+      webhookSecret: "secret",
+      eventSink: sink,
+    });
+    const preview = {
+      providerSubscriptionId: "sub_1",
+      productId: "price_new",
+      prorationBillingMode: "do_not_bill" as const,
+    };
+    await expect(provider.previewChangePlan(preview)).rejects.toBeInstanceOf(ProviderResponseError);
+    await expect(
+      provider.changePlan({ ...preview, idempotencyKey: "change" }),
+    ).rejects.toBeInstanceOf(ProviderResponseError);
+  });
+
   it("uses Stripe's current checkout-status and subscription-schedule APIs", async () => {
     const subscriptionUpdate = vi.fn(async () => ({ latest_invoice: "in_1" }));
     const scheduleCreate = vi.fn(async () => ({
@@ -768,7 +790,7 @@ describe("payment provider adapter contracts", () => {
     ).resolves.toEqual({ providerOperationId: "sub_sched_1" });
     expect(scheduleCreate).toHaveBeenCalledWith(
       { from_subscription: "sub_1" },
-      { idempotencyKey: "plan_1:schedule-create" },
+      { idempotencyKey: "plan_1:schedule-create", maxNetworkRetries: 1 },
     );
     expect(scheduleUpdate).toHaveBeenCalledWith(
       "sub_sched_1",
@@ -785,22 +807,9 @@ describe("payment provider adapter contracts", () => {
           }),
         ],
       }),
-      { idempotencyKey: "plan_1:schedule-update" },
+      { idempotencyKey: "plan_1:schedule-update", maxNetworkRetries: 1 },
     );
 
-    scheduleUpdate.mockRejectedValueOnce(new Error("connection reset after acceptance"));
-    await expect(
-      provider.changePlan({
-        providerSubscriptionId: "sub_1",
-        productId: "price_new",
-        prorationBillingMode: "do_not_bill",
-        effectiveAt: "next_billing_date",
-        idempotencyKey: "plan_recover",
-      }),
-    ).resolves.toEqual({ providerOperationId: "sub_sched_1" });
-    expect(scheduleUpdate).toHaveBeenLastCalledWith("sub_sched_1", expect.anything(), {
-      idempotencyKey: "plan_recover:schedule-update",
-    });
     scheduleUpdate.mockRejectedValueOnce(Object.assign(new Error("declined"), { statusCode: 400 }));
     await expect(
       provider.changePlan({
@@ -816,6 +825,7 @@ describe("payment provider adapter contracts", () => {
       {},
       {
         idempotencyKey: "plan_partial:schedule-release",
+        maxNetworkRetries: 1,
       },
     );
 
@@ -832,6 +842,7 @@ describe("payment provider adapter contracts", () => {
       name: "ProviderOperationOutcomeUnknownError",
       providerOperationId: "sub_sched_1",
     });
+    expect(scheduleUpdate).toHaveBeenCalledTimes(3);
     expect(scheduleRelease).toHaveBeenCalledTimes(1);
     scheduleUpdate.mockReset();
     scheduleUpdate.mockRejectedValueOnce(Object.assign(new Error("declined"), { statusCode: 400 }));

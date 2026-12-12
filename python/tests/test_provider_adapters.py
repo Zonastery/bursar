@@ -18,11 +18,11 @@ from stripe import StripeClient, StripeObject
 from stripe._http_client import HTTPClient
 
 from bursar.billing.types import BillingEvent, BillingEventResult, BillingEventType, BillingInvoiceInfo
-from bursar.errors import StoreUnavailableError
+from bursar.errors import ProviderResponseError, StoreUnavailableError
 from bursar.providers._shared import call_billing_event_sink
 from bursar.providers.dodo.provider import DodoProvider
 from bursar.providers.mock.provider import MockPaymentProvider
-from bursar.providers.stripe.provider import StripeProvider, _scoped_idempotency_key, _stripe_dict
+from bursar.providers.stripe.provider import StripeProvider, _stripe_dict
 from bursar.providers.types import (
     ChangePlanLineItem,
     ChangePlanParams,
@@ -430,13 +430,13 @@ def test_provider_mutation_keys_are_not_silently_trimmed() -> None:
 
 
 def test_stripe_scoped_keys_hash_overlong_candidates_without_prefix_collisions() -> None:
-    first = _scoped_idempotency_key(f"{'x' * 254}a", "customer")
-    second = _scoped_idempotency_key(f"{'x' * 254}b", "customer")
+    first = scope_stable_key(f"{'x' * 254}a", "customer")
+    second = scope_stable_key(f"{'x' * 254}b", "customer")
 
     assert first.startswith("bursar:customer:")
     assert len(first) <= 255
     assert first != second
-    assert _scoped_idempotency_key("checkout-1", "customer") == "checkout-1:customer"
+    assert scope_stable_key("checkout-1", "customer") == "checkout-1:customer"
 
 
 def test_scoped_keys_encode_dynamic_identity_boundaries() -> None:
@@ -1075,11 +1075,29 @@ def test_stripe_http_404_resource_missing_maps_to_empty_checkout_status() -> Non
     assert transport.requests == [("GET", "/v1/checkout/sessions/cs_missing", {})]
 
 
+@pytest.mark.parametrize(("count", "has_more"), [(0, False), (2, False), (1, True)])
+async def test_stripe_plan_change_requires_one_unambiguous_item(count: int, has_more: bool) -> None:
+    class Subscriptions:
+        async def retrieve_async(self, subscription_id: str) -> SimpleNamespace:
+            items = [SimpleNamespace(id=f"si_{index}") for index in range(count)]
+            return SimpleNamespace(items=SimpleNamespace(data=items, has_more=has_more))
+
+    client = SimpleNamespace(v1=SimpleNamespace(subscriptions=Subscriptions()))
+    provider = StripeProvider(event_sink=Sink(), webhook_secret="secret", get_client=lambda: cast(StripeClient, client))
+    preview = PreviewChangePlanParams(
+        provider_subscription_id="sub_1", product_id="price_new", proration_billing_mode="do_not_bill"
+    )
+    with pytest.raises(ProviderResponseError):
+        await provider.preview_change_plan(preview)
+    with pytest.raises(ProviderResponseError):
+        await provider.change_plan(ChangePlanParams(**preview.model_dump(), idempotency_key="change"))
+
+
 def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() -> None:
-    subscription_updates: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
-    schedule_creates: list[tuple[dict[str, Any], dict[str, str] | None]] = []
-    schedule_updates: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
-    schedule_releases: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
+    subscription_updates: list[tuple[str, dict[str, Any], stripe.RequestOptions | None]] = []
+    schedule_creates: list[tuple[dict[str, Any], stripe.RequestOptions | None]] = []
+    schedule_updates: list[tuple[str, dict[str, Any], stripe.RequestOptions | None]] = []
+    schedule_releases: list[tuple[str, dict[str, Any], stripe.RequestOptions | None]] = []
 
     class Checkout:
         async def retrieve_async(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1111,7 +1129,7 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             self,
             subscription_id: str,
             params: dict[str, Any],
-            options: dict[str, str] | None = None,
+            options: stripe.RequestOptions | None = None,
         ) -> SimpleNamespace:
             subscription_updates.append((subscription_id, params, options))
             return SimpleNamespace(latest_invoice="in_1")
@@ -1122,7 +1140,7 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
         async def create_async(
             self,
             params: dict[str, Any],
-            options: dict[str, str] | None = None,
+            options: stripe.RequestOptions | None = None,
         ) -> SimpleNamespace:
             schedule_creates.append((params, options))
             return SimpleNamespace(
@@ -1140,7 +1158,7 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             self,
             schedule_id: str,
             params: dict[str, Any],
-            options: dict[str, str] | None = None,
+            options: stripe.RequestOptions | None = None,
         ) -> SimpleNamespace:
             schedule_updates.append((schedule_id, params, options))
             if self.failure is not None:
@@ -1151,7 +1169,7 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
             self,
             schedule_id: str,
             params: dict[str, Any],
-            options: dict[str, str] | None = None,
+            options: stripe.RequestOptions | None = None,
         ) -> SimpleNamespace:
             schedule_releases.append((schedule_id, params, options))
             return SimpleNamespace()
@@ -1186,10 +1204,12 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
         )
     )
     assert scheduled.provider_operation_id == "sub_sched_1"
-    assert schedule_creates == [({"from_subscription": "sub_1"}, {"idempotency_key": "plan_1:schedule-create"})]
+    assert schedule_creates == [
+        ({"from_subscription": "sub_1"}, {"idempotency_key": "plan_1:schedule-create", "max_network_retries": 1})
+    ]
     schedule_id, schedule_kwargs, schedule_options = schedule_updates[0]
     assert schedule_id == "sub_sched_1"
-    assert schedule_options == {"idempotency_key": "plan_1:schedule-update"}
+    assert schedule_options == {"idempotency_key": "plan_1:schedule-update", "max_network_retries": 1}
     assert schedule_kwargs["phases"][0]["items"] == [{"price": "price_old", "quantity": 1}]
     assert schedule_kwargs["phases"][1] == {
         "items": [{"price": "price_new", "quantity": 1}],
@@ -1246,7 +1266,11 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
     )
     with pytest.raises(RuntimeError, match="declined"):
         run(provider.change_plan(request))
-    assert schedule_releases[-1] == ("sub_sched_1", {}, {"idempotency_key": "decline:schedule-release"})
+    assert schedule_releases[-1] == (
+        "sub_sched_1",
+        {},
+        {"idempotency_key": "decline:schedule-release", "max_network_retries": 1},
+    )
 
     release_count = len(schedule_releases)
     schedule_api.failure = TimeoutError("unknown")
@@ -1254,6 +1278,7 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
         run(provider.change_plan(request.model_copy(update={"idempotency_key": "unknown"})))
     assert caught.value.provider_operation_id == "sub_sched_1"
     assert len(schedule_releases) == release_count
+    assert len(schedule_updates) == 3  # One SDK call per operation, including the timeout.
 
 
 def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts() -> None:

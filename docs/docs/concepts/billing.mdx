@@ -186,6 +186,10 @@ policy sets `effective` (`immediate` or `renewal`), `proration` (`prorated` or
 `none`), and `payment_failure` (`prevent_change` or `apply_change`): a
 downgrade may wait for renewal, while an upgrade applies immediately.
 
+Stripe plan previews and changes require a subscription with exactly one item.
+The adapter rejects multiple items and incomplete item lists before selecting
+a price to replace.
+
 Keep offer keys stable when republishing a catalog: selecting the current key
 with the same plan and interval is unchanged even if its provider ID or price
 changes. Give an alternative offer a distinct key. A change to a different key

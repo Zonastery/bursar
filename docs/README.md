@@ -36,7 +36,7 @@ Generated paths are build artifacts. Edit their source instead.
 
 Install these runtimes:
 
-- Node.js 22 or newer and npm
+- Node.js 22.13 or newer and npm
 - Bun 1.4.5 (the JavaScript SDK's pinned `packageManager`; TypeDoc runs from this directory's own dependencies)
 - Python 3.12 through 3.15 and uv
 
@@ -62,7 +62,7 @@ Run the Docusaurus development server from this directory:
 npm start
 ```
 
-The `prestart` hook regenerates API, notebook, and database artifacts before Docusaurus starts. Edit a source notebook or SDK source, then restart generation when that source changes.
+The `prestart` hook copies the configuration schema and regenerates API and notebook content. After a schema migration, set `BURSAR_ERD_DATABASE_URL` to a disposable database migrated from the same revision and run `npm run generate:erd` separately. The Python integration suite compares the committed diagram with the migrated database.
 
 ## Verification
 

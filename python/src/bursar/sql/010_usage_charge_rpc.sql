@@ -334,8 +334,8 @@ BEGIN
 
         v_ledger_entry := v_post.entry_id;
     ELSE
-        SELECT balance INTO STRICT v_zero_charge_balance
-        FROM bursar.credit_accounts WHERE id = v_account;
+        SELECT state.balance INTO STRICT v_zero_charge_balance
+        FROM bursar.get_credit_state(p_subject_id) AS state;
     END IF;
 
     PERFORM set_config('bursar.mutation_context','internal',true);

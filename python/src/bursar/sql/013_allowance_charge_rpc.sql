@@ -100,6 +100,7 @@ BEGIN
         RETURN;
     END IF;
 
+    PERFORM bursar.expire_account_leases(p_account_id, p_at);
     error_code := bursar.check_operation_quotas(
         p_account_id, p_plan.id, p_plan.catalog_revision_id, p_plan.plan_key,
         p_starts_at, p_operation, p_measures, p_idempotency_key, p_at

@@ -35,11 +35,15 @@ pricing:
         cache_read_tokens: { unit: token }
       dimensions:
         model: { type: string }
+    execution:
+      measures:
+        jobs: { unit: job }
+      dimensions:
+        model: { type: string }
 ```
 
 Dimensions keep provider-specific attributes (model names, region, batch
-flags) out of the schema. Measures are non-negative exact numbers; a required
-dimension must be present on every event for the operation.
+flags) out of the schema. Declared measures and dimensions are required by default. Set `required: false` on a measure to treat an omitted value as zero. Measures must be non-negative.
 
 ## Rate cards
 
@@ -102,7 +106,7 @@ rate_cards:
           charge:
             {
               type: expression,
-              formula: input_tokens * 0.005 + output_tokens * 0.015,
+              formula: (input_tokens * 0.005 + output_tokens * 0.015) / 1000000,
             }
       execution:
         rules:
@@ -134,8 +138,7 @@ tier's rate to the whole amount.
 
 ## The PricingEngine
 
-`PricingEngine` is the stateless, database-free evaluation core. Both SDKs
-construct it from the same canonical document:
+`PricingEngine` prices operations without a database. The examples below use the same configuration in each SDK.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -182,13 +185,12 @@ const cost = engine.calculate(
 The engine:
 
 - validates measures and dimensions against the operation definition —
-  undeclared names, missing required dimensions, and wrong dimension types
+  undeclared names, missing required inputs, and wrong dimension types
   raise `ConfigError`;
 - selects the first matching rule, or the unmatched policy, or rejects;
 - evaluates every charge in exact decimal and quantizes the result to six
   decimal places with `ROUND_HALF_UP`;
-- rejects negative or non-finite costs, and never truncates a sub-credit
-  charge to zero.
+- rejects negative or non-finite costs. A positive total below `0.0000005` credits rounds to zero.
 
 `calculate_batch(metrics, rate_card=...)` / `calculateBatch(metrics, {rateCard})`
 evaluates a list of events with the same card selection.

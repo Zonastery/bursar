@@ -8,18 +8,17 @@ description: Look up migration, tenant, and configuration commands and their req
 
 The `bursar` CLI is the operator interface for migrations, tenant lifecycle,
 and the canonical configuration. Connection values and the financial
-environment come from environment variables, never the command line:
+environment for database operations come from environment variables.
 
-| Variable                        | Required for                                                                                                          |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `BURSAR_MIGRATION_DATABASE_URL` | `migrate`; use a dedicated migration owner or administrator                                                           |
-| `BURSAR_OPERATOR_DATABASE_URL`  | `tenant create`, `tenant status`, and the provisioning half of `tenant bootstrap`                                     |
-| `DATABASE_URL`                  | Database-backed `config` commands, the config half of `tenant bootstrap`, and the application runtime                 |
-| `BURSAR_TENANT_ID`              | Database-backed `config` commands and `tenant bootstrap` without `--id`; not local `validate` or `schema`             |
-| `BURSAR_PROVIDER_ENVIRONMENT`   | `tenant create`, `tenant bootstrap`, and every database-backed `config` command; exactly `live`, `test`, or `sandbox` |
+| Variable                        | Required for                                                                                                                  |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `BURSAR_MIGRATION_DATABASE_URL` | `migrate`; use a dedicated migration owner or administrator                                                                   |
+| `BURSAR_OPERATOR_DATABASE_URL`  | Tenant commands, `usage-cutover`, and `usage-cutover-abort`                                                                   |
+| `DATABASE_URL`                  | Database-backed `config` commands, the config half of `tenant bootstrap`, and the application runtime                         |
+| `BURSAR_TENANT_ID`              | Database-backed `config` commands, `tenant bootstrap` without `--id`, and usage cutovers without `--tenant-id`                |
+| `BURSAR_PROVIDER_ENVIRONMENT`   | `tenant create`, `tenant bootstrap`, `usage-cutover`, and database-backed `config` commands. Use `live`, `test`, or `sandbox` |
 
-`config validate` and `config schema` are local operations. They do not need a
-database connection, tenant ID, or provider environment.
+`config init`, `config validate`, `config quote` and `config schema` run locally without database credentials or a tenant ID. To select provider bindings for an offline quote, pass `--environment test`, `live` or `sandbox`.
 
 ## Migrate
 
@@ -101,14 +100,14 @@ print the schema locally without any of those values:
 
 ```bash title="Terminal"
 bursar config init ./bursar.yaml        # create the packaged starter
-bursar config validate ./pricing.yaml   # validate without applying (--json for CI)
+bursar config validate ./bursar.yaml   # validate without applying (--json for CI)
 bursar config quote ./bursar.yaml --operation export_report # calculate offline
 bursar config schema                     # print the config JSON Schema
 ```
 
 Configuration files accept one JSON or YAML document with string mapping keys. Duplicate keys, YAML aliases, and YAML version directives are rejected. Quote monetary amounts to preserve their exact decimal value.
 
-JavaScript developers can run `npx bursar-config init`, `npx bursar-config validate`, and `npx bursar-config quote` locally.
+With `@zonastery/bursar` installed, the local equivalents are `npx bursar-config init bursar.yaml`, `npx bursar-config validate bursar.yaml`, and `npx bursar-config quote bursar.yaml --operation export_report`.
 The JavaScript quote prints JSON with a six-decimal `total` string and a `breakdown` object. On failure, the JavaScript CLI exits with status 1 and writes a JSON `error` object to stderr; its `code` is `CONFIG_ERROR` for configuration errors and `CLI_ERROR` for other failures.
 
 Then select the database-backed financial namespace:
@@ -118,7 +117,7 @@ export DATABASE_URL=postgresql://bursar_app@db.example.com/bursar
 export BURSAR_TENANT_ID=018f7f5f-7b4a-7000-8000-000000000001
 export BURSAR_PROVIDER_ENVIRONMENT=test
 
-bursar config set ./pricing.yaml         # publish + activate a new version (--label, --rollout)
+bursar config set ./bursar.yaml         # publish + activate a new version (--label, --rollout)
 bursar config get                        # print the active version as JSON
 bursar config list                       # list all versions (* = active)
 bursar config activate 3                 # switch the active version (--rollout)
@@ -129,9 +128,9 @@ bursar config export 3                   # dump one version as JSON
 bursar config diff 2 3                   # unified diff between two versions
 ```
 
-`config set` always creates a new version and no-ops when the payload is
-identical to the active one — the command reports "No changes" and does not
-churn versions. `validate`, `set`, and `tenant bootstrap` accept `-` to read
+`config set` publishes and activates the supplied configuration. An identical
+active configuration reports "No changes" unless a plan rollout needs to be
+applied. `validate`, `quote`, `set`, and `tenant bootstrap` accept `-` to read
 from stdin. `list` marks the active version with `*` and shows labels and
 timestamps; `diff` compares two canonicalized versions and `schema` prints
 the JSON Schema for editor autocompletion and CI validation. `export` takes
@@ -140,7 +139,7 @@ the version number and dumps that one immutable version as JSON.
 ### Per-release rollout
 
 Each plan's `evolution.default_rollout` controls normal revision adoption. To
-override selected plans for one catalog publication, save a rollout manifest:
+override selected plans for one catalog publication, save a rollout manifest. This example requires a subscription-backed `pro` plan in `bursar.yaml`.
 
 ```yaml title="rollout.yaml"
 plans:
@@ -152,7 +151,7 @@ plans:
 Pass it while publishing or activating:
 
 ```bash title="Terminal"
-bursar config set ./pricing.yaml --rollout ./rollout.yaml
+bursar config set ./bursar.yaml --rollout ./rollout.yaml
 bursar config activate 3 --rollout ./rollout.yaml
 ```
 

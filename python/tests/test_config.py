@@ -193,6 +193,22 @@ def test_fixed_accounting_is_not_user_configurable() -> None:
         load_config_from_dict(data)
 
 
+def test_fixed_expiry_round_trips_an_offset_timestamp() -> None:
+    config = base_config()
+    expiry = {"type": "fixed_at", "at": "2030-01-01T00:00:00+05:30"}
+    config["credits"]["buckets"]["gifted"]["expiry"] = expiry
+    parsed = load_config_from_dict(config)
+    assert canonical_bursar_config_dict(parsed)["credits"]["buckets"]["gifted"]["expiry"] == expiry
+
+
+@pytest.mark.parametrize("at", ["2030-01-01T00:00:00", "not-a-date", "1700000000", 1700000000])
+def test_fixed_expiry_requires_an_offset_timestamp(at: object) -> None:
+    config = base_config()
+    config["credits"]["buckets"]["gifted"]["expiry"] = {"type": "fixed_at", "at": at}
+    with pytest.raises(ConfigError):
+        load_config_from_dict(config)
+
+
 def test_canonicalizes_credit_decimals_without_losing_precision() -> None:
     canonical = canonical_bursar_config_dict(base_config())
     assert canonical["credits"]["policies"]["invoice"]["limit"] == "500"

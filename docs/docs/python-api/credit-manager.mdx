@@ -43,18 +43,18 @@ through to the store, so administrative deductions are replay-safe too.
 
 Use `deduct` to price and charge metered usage.
 
-| Method                | Parameters                                                                                                                                            | Returns                |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| `add_credits`         | `user_id: str`, `amount: Decimal \| int \| str`, `idempotency_key: str`, `entry_type="adjustment"`, `metadata=None`, `expires_at=None`, `bucket=None` | `AddCreditsResult`     |
-| `deduct_credits`      | `user_id: str`, `amount: Decimal \| int \| str`, `*, entry_type="adjustment"`, `bucket`, `metadata`, `idempotency_key`                                | `AddCreditsResult`     |
-| `refund_credits`      | `entry_id: str`, `amount=None`, `reason`, `metadata`, `idempotency_key`                                                                               | `RefundResult`         |
-| `get_balance`         | `user_id: str`                                                                                                                                        | `BalanceResult`        |
-| `get_available`       | `user_id: str`                                                                                                                                        | `AvailableResult`      |
-| `get_bucket_balances` | `user_id: str`                                                                                                                                        | `BucketBalancesResult` |
+| Method                | Parameters                                                                                                                                                 | Returns                |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `add_credits`         | `user_id: str`, `amount: Decimal \| int \| str`, `*`, `idempotency_key: str`, `entry_type="adjustment"`, `metadata=None`, `expires_at=None`, `bucket=None` | `AddCreditsResult`     |
+| `deduct_credits`      | `user_id: str`, `amount: Decimal \| int \| str`, `*`, `idempotency_key`, `entry_type="adjustment"`, `bucket=None`, `metadata=None`                         | `AddCreditsResult`     |
+| `refund_credits`      | `entry_id: str`, `*`, `idempotency_key`, `amount=None`, `reason=None`, `metadata=None`                                                                     | `RefundResult`         |
+| `get_balance`         | `user_id: str`                                                                                                                                             | `BalanceResult`        |
+| `get_available`       | `user_id: str`                                                                                                                                             | `AvailableResult`      |
+| `get_bucket_balances` | `user_id: str`                                                                                                                                             | `BucketBalancesResult` |
 
 ## Metered charging
 
-`deduct(user_id, metrics, idempotency_key, metadata=None, *, feature=None)`
+`deduct(user_id, metrics, *, idempotency_key, metadata=None, feature=None)`
 prices a `UsageMetrics` event with the active pricing engine and charges the
 cost in one atomic, idempotency-keyed transaction. The idempotency key is
 **the** replay guard for metered usage. Reusing a key with the same request
@@ -75,6 +75,8 @@ Custom `CreditStore` implementations must accept and enforce the
 the corresponding fields in `CreateLeaseOptions`) to provide this guarantee.
 
 ```python
+from bursar import UsageMetrics
+
 result = bursar.credits.deduct(
     user_id,
     UsageMetrics(
@@ -102,12 +104,12 @@ charge or reservation after an ambiguous outcome. It returns an
 `OperationReceipt` or `None` when no matching subject-owned record exists.
 The lookup reads the recorded outcome; it does not validate a new request.
 
-| Method                         | Parameters                                                                                          | Returns               |
-| ------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------- |
-| `deduct`                       | `user_id: str`, `metrics: UsageMetrics`, `idempotency_key: str`, `metadata=None`, `*, feature=None` | `DeductionResult`     |
-| `deduct_flat_job`              | `user_id: str`, `job_name: str`, `idempotency_key: str`, `metadata=None`, `feature=None`            | `DeductionResult`     |
-| `revoke_credits_by_entry_type` | `user_id: str`, `entry_type: str`                                                                   | `RevokeCreditsResult` |
-| `sweep_expired_credits`        | `dry_run=False`                                                                                     | `SweepResult`         |
+| Method                         | Parameters                                                                                            | Returns               |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------- | --------------------- |
+| `deduct`                       | `user_id: str`, `metrics: UsageMetrics`, `*`, `idempotency_key: str`, `metadata=None`, `feature=None` | `DeductionResult`     |
+| `deduct_flat_job`              | `user_id: str`, `job_name: str`, `*`, `idempotency_key: str`, `metadata=None`, `feature=None`         | `DeductionResult`     |
+| `revoke_credits_by_entry_type` | `user_id: str`, `entry_type: str`                                                                     | `RevokeCreditsResult` |
+| `sweep_expired_credits`        | `dry_run=False`                                                                                       | `SweepResult`         |
 
 ## AI and batch usage accounting
 
@@ -145,22 +147,21 @@ captured policy snapshot.
 `run_billed(user_id, options)` wraps reserve → work → settle in one call:
 `options.estimate` prices the hold, `options.do_work` runs the operation and
 returns `(result, actual)`, and any exception from `do_work` releases the
-lease and re-raises. Long jobs may call `renew` from inside `do_work`; a crash
-between reserve and settle is covered by the lease TTL.
+lease and re-raises. For jobs that need renewal, keep an explicit lease handle. A crash can leave a hold until expiry. After work succeeds, retry settlement alone.
 
 ```python
-from bursar.credits.service_types import ReserveOptions, SettleOptions
+from bursar import ReserveOptions, SettleOptions, UsageMetrics
 
 lease = bursar.credits.reserve(
     user_id,
-    UsageMetrics(operation="completion", measures={"input_tokens": 1000}),
+    UsageMetrics(operation="export_report"),
     ReserveOptions(idempotency_key="run:7:reserve", ttl=300),
 )
 # ... do the work ...
 bursar.credits.settle(
     user_id,
     lease.lease_id,
-    actual_metrics,
+    UsageMetrics(operation="export_report"),
     SettleOptions(idempotency_key="run:7:settle"),
 )
 ```
@@ -187,7 +188,7 @@ reserving again. Call `settle`, `renew` or `release` on the handle.
 
 ## Plans
 
-`set_user_plan(user_id, plan_key, plan_assigned_at=None)` assigns a plan from
+`set_user_plan(user_id, plan_key, *, plan_assigned_at=None)` assigns a plan from
 the active catalog and emits `credits.plan_changed`. `get_user_plan` returns
 the current plan. `check_allowance` reports the plan's credit allowance
 (bucket + window) state, and `check_feature` resolves a feature value against
@@ -199,24 +200,24 @@ allowance = bursar.credits.check_allowance(user_id)
 voice = bursar.credits.check_feature(user_id, "voice_mode")
 ```
 
-| Method            | Parameters                                               | Returns              |
-| ----------------- | -------------------------------------------------------- | -------------------- |
-| `set_user_plan`   | `user_id: str`, `plan_key: str`, `plan_assigned_at=None` | `SetUserPlanResult`  |
-| `get_user_plan`   | `user_id: str`                                           | `GetUserPlanResult`  |
-| `check_allowance` | `user_id: str`                                           | `AllowanceResult`    |
-| `check_feature`   | `user_id: str`, `feature: str`                           | `CheckFeatureResult` |
+| Method            | Parameters                                                    | Returns                   |
+| ----------------- | ------------------------------------------------------------- | ------------------------- |
+| `set_user_plan`   | `user_id: str`, `plan_key: str`, `*`, `plan_assigned_at=None` | `SetUserPlanResult`       |
+| `get_user_plan`   | `user_id: str`                                                | `GetUserPlanResult`       |
+| `check_allowance` | `user_id: str`                                                | `AllowanceResult \| None` |
+| `check_feature`   | `user_id: str`, `feature: str`                                | `CheckFeatureResult`      |
 
 ## Ledger and usage charges
 
-All history views share one cursor contract: stable `(created_at, entry_id)`
-ordering, cursor-only pagination, and no offset support. `list_ledger_entries`
-is the full account ledger; `list_usage_entries` filters it to usage entries;
-`list_usage_charges` returns metered usage charges (including
-allowance-covered events).
+Ledger pages use a `(created_at, entry_id)` cursor. `list_usage_entries`
+filters ledger entries to usage debits. `list_usage_charges` uses its own
+`(event_at, usage_id)` cursor and includes allowance-covered and record-only
+events. Pass the cursor back to the same method with the same filters.
 
 ```python
 page = bursar.credits.list_ledger_entries(user_id, limit=50)
-entry = bursar.credits.get_ledger_entry(user_id, page.items[0].entry_id)
+if page.items:
+    entry = bursar.credits.get_ledger_entry(user_id, page.items[0].entry_id)
 
 while page.next_cursor:
     page = bursar.credits.list_ledger_entries(
@@ -224,12 +225,12 @@ while page.next_cursor:
     )
 ```
 
-| Method                | Parameters                                                                                      | Returns               |
-| --------------------- | ----------------------------------------------------------------------------------------------- | --------------------- |
-| `list_ledger_entries` | `user_id: str`, `entry_types=None`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None` | `LedgerPage`          |
-| `get_ledger_entry`    | `user_id: str`, `entry_id: str`                                                                 | `LedgerEntry \| None` |
-| `list_usage_entries`  | `user_id: str`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`                     | `LedgerPage`          |
-| `list_usage_charges`  | `user_id: str`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`                     | `UsageChargePage`     |
+| Method                | Parameters                                                                                                   | Returns               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------ | --------------------- |
+| `list_ledger_entries` | `user_id: str`, `*`, `entry_types=None`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`         | `LedgerPage`          |
+| `get_ledger_entry`    | `user_id: str`, `entry_id: str`                                                                              | `LedgerEntry \| None` |
+| `list_usage_entries`  | `user_id: str`, `*`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`                             | `LedgerPage`          |
+| `list_usage_charges`  | `user_id: str`, `*`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`, `include_record_only=True` | `UsageChargePage`     |
 
 ## Analytics
 
@@ -257,18 +258,23 @@ changed request under the same key raises `IdempotencyConflictError`. Zero-cost
 usage creates a replay receipt without a debit ledger entry.
 
 ```python
-store.create_team(team_id, display_name="Acme")
-store.add_team_member(team_id, user_id)
+from decimal import Decimal
+from bursar import UsageMetrics
+
+team = store.create_team(
+    owner_id, "Acme", initial_balance=Decimal("10"), idempotency_key="team:create:acme"
+)
+store.add_team_member(team.team_id, user_id)
 bursar.credits.deduct_team(
-    team_id, user_id,
-    UsageMetrics(operation="execution", measures={"jobs": 1}, dimensions={"model": "gpt-4o"}),
+    team.team_id, user_id,
+    UsageMetrics(operation="export_report"),
     idempotency_key="team:run:3",
 )
 ```
 
-| Method        | Parameters                                                                                       | Returns               |
-| ------------- | ------------------------------------------------------------------------------------------------ | --------------------- |
-| `deduct_team` | `team_id: str`, `user_id: str`, `metrics: UsageMetrics`, `idempotency_key: str`, `metadata=None` | `TeamDeductionResult` |
+| Method        | Parameters                                                                                            | Returns               |
+| ------------- | ----------------------------------------------------------------------------------------------------- | --------------------- |
+| `deduct_team` | `team_id: str`, `user_id: str`, `metrics: UsageMetrics`, `*`, `idempotency_key: str`, `metadata=None` | `TeamDeductionResult` |
 
 See [Credit lifecycle](/docs/guides/credit-lifecycle) for the full account
 model, and [Leases and financial safety](/docs/guides/financial-safety) for

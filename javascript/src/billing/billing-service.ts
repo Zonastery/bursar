@@ -193,11 +193,8 @@ export class BillingService {
     await this.store.pseudonymizeFinancialSubject(userId);
   }
 
-  upsertAutoRechargeProfile(
-    profile: BillingAutoRechargeProfile,
-    options?: { resetCooldown?: boolean },
-  ): Promise<void> {
-    return this.store.upsertAutoRechargeProfile(profile, options);
+  upsertAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<void> {
+    return this.store.upsertAutoRechargeProfile(profile);
   }
 
   claimAutoRechargeAttempt(

@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type OutboxEventOutcomeStatus string
@@ -188,22 +190,22 @@ func NewOutboxWorker(store OutboxStore, handlers []OutboxHandler, options Outbox
 		if len(topics) == 0 {
 			return nil, outboxConfigError("outbox handlers must declare at least one topic")
 		}
+		seen := make(map[string]bool, len(topics))
 		for _, topic := range topics {
 			topic = strings.TrimSpace(topic)
-			if topic == "" || len(topic) > 255 {
+			if topic == "" || utf8.RuneCountInString(topic) > 255 {
 				return nil, outboxConfigError("outbox topics must contain between 1 and 255 characters")
 			}
-			byTopic[topic] = append(byTopic[topic], handler)
+			if !seen[topic] {
+				byTopic[topic] = append(byTopic[topic], handler)
+				seen[topic] = true
+			}
 		}
 	}
 	if len(byTopic) > 64 {
 		return nil, outboxConfigError("OutboxWorker supports at most 64 topics")
 	}
-	topics := make([]string, 0, len(byTopic))
-	for topic := range byTopic {
-		topics = append(topics, topic)
-	}
-	sort.Strings(topics)
+	topics := slices.Sorted(maps.Keys(byTopic))
 	return &OutboxWorker{store: store, handlers: byTopic, topics: topics, options: normalized}, nil
 }
 
@@ -433,6 +435,15 @@ func (w *OutboxWorker) dispatchOnce(ctx context.Context) (OutboxRunResult, error
 	var result OutboxRunResult
 	remaining := w.options.BatchSize
 	for remaining > 0 {
+		w.mu.Lock()
+		stopped := w.stopped
+		w.mu.Unlock()
+		if stopped {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		available := min(w.options.Concurrency, remaining)
 		events, err := w.store.Claim(ctx, append([]string(nil), w.topics...), available, w.options.LeaseSeconds)
 		if err != nil {
@@ -448,7 +459,6 @@ func (w *OutboxWorker) dispatchOnce(ctx context.Context) (OutboxRunResult, error
 		remaining -= len(events)
 		outcomes := make(chan OutboxEventOutcomeStatus, len(events))
 		for _, event := range events {
-			event := event
 			go func() { outcomes <- w.dispatchEvent(ctx, event) }()
 		}
 		for range events {
@@ -479,7 +489,6 @@ func (w *OutboxWorker) dispatchEvent(ctx context.Context, event OutboxEvent) Out
 	} else {
 		failures := make(chan error, len(handlers))
 		for _, handler := range handlers {
-			handler := handler
 			go func() { failures <- invokeOutboxHandler(ctx, handler, event) }()
 		}
 		for range handlers {
