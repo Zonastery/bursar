@@ -641,7 +641,11 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		}
 	}
 	if payment.Purpose == "subscription" && event.Subscription != nil {
-		invoice := BillingInvoice{ProviderInvoiceID: providerInvoiceID, Provider: event.Provider, Status: "paid", AmountPaidMinor: payment.AmountMinor, AmountDueMinor: payment.AmountMinor, Currency: payment.Currency, PeriodStart: event.Subscription.PeriodStart, PeriodEnd: event.Subscription.PeriodEnd}
+		if payment.TaxMinor > safeIntegerMax-payment.AmountMinor {
+			return BillingEventResult{}, NewStoreError("subscription payment total exceeds the safe integer limit", ErrorOptions{})
+		}
+		totalMinor := payment.AmountMinor + payment.TaxMinor
+		invoice := BillingInvoice{ProviderInvoiceID: providerInvoiceID, Provider: event.Provider, Status: "paid", AmountPaidMinor: totalMinor, AmountDueMinor: totalMinor, Currency: payment.Currency, PeriodStart: event.Subscription.PeriodStart, PeriodEnd: event.Subscription.PeriodEnd}
 		event.Invoice = &invoice
 		if err := p.persistInvoice(ctx, event, accountID); err != nil {
 			return BillingEventResult{}, err

@@ -75,23 +75,24 @@ describe("payment provider adapter contracts", () => {
     },
   );
 
-  it("keeps a legacy retry claim retryable", async () => {
-    await expect(
-      callBillingEventSink(
-        {
-          ingestBillingEvent: vi
-            .fn()
-            .mockResolvedValue({ handled: false, error: "claim_failed_retry" }),
-        },
-        {
-          provider: "stripe",
-          eventId: "evt_claim_retry",
-          eventType: "invoice.paid",
-          occurredAt: "2026-07-29T12:00:00.000Z",
-        },
-      ),
-    ).rejects.toBeInstanceOf(StoreUnavailableError);
-  });
+  it.each(["claim_failed_retry", "subscription_lifecycle_pending"])(
+    "keeps %s retryable",
+    async (error) => {
+      await expect(
+        callBillingEventSink(
+          {
+            ingestBillingEvent: vi.fn().mockResolvedValue({ handled: false, error }),
+          },
+          {
+            provider: "stripe",
+            eventId: "evt_claim_retry",
+            eventType: "invoice.paid",
+            occurredAt: "2026-07-29T12:00:00.000Z",
+          },
+        ),
+      ).rejects.toBeInstanceOf(StoreUnavailableError);
+    },
+  );
 
   it("maps Dodo requests, idempotency, and response DTOs", async () => {
     const calls: ExternalValue[][] = [];

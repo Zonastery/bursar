@@ -437,6 +437,32 @@ describe("CommerceService", () => {
     },
   );
 
+  it("validates the resolved offer and product before creating a provider session", async () => {
+    const validateCheckout = vi.fn(async () => {
+      throw new Error("price mismatch");
+    });
+    const { service, alpha } = harness({ options: { validateCheckout } });
+    await expect(
+      service.createCheckout({
+        subjectId: "actor",
+        accountId: "account",
+        offerKey: "basic_month",
+        type: "subscription",
+        returnUrl: "https://return.test",
+        cancelUrl: "https://cancel.test",
+        operationKey: "validate-price",
+      }),
+    ).rejects.toThrow("price mismatch");
+    expect(validateCheckout).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "alpha",
+        productId: "alpha-basic-month",
+        offer: expect.objectContaining({ price: expect.objectContaining({ amountMinor: 1000 }) }),
+      }),
+    );
+    expect(alpha.createCheckoutSession).not.toHaveBeenCalled();
+  });
+
   it("enforces region availability and forwards configured trials", async () => {
     const { service, billing, alpha } = harness();
     const config = catalog();

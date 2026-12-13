@@ -22,6 +22,7 @@ const InvoiceRowSchema = z.object({
   currency: z.string().regex(/^[A-Z]{3}$/),
   period_start: BillingTimestamp.nullable(),
   period_end: BillingTimestamp.nullable(),
+  created_at: BillingTimestamp,
 });
 
 export class BillingInvoiceRepository {
@@ -48,7 +49,8 @@ export class BillingInvoiceRepository {
     // Format the cursor in PostgreSQL: pg's Date conversion truncates
     // microseconds and can otherwise skip invoices at the page boundary.
     const rows = await this.query(
-      `SELECT i.*, to_char(COALESCE(i.period_end, i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_sort_at
+      `SELECT i.*,
+         to_char(COALESCE(i.period_end, i.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_sort_at
          FROM bursar.list_billing_invoices($1::uuid, $2::timestamptz, $3::uuid, $4) i
          ORDER BY COALESCE(i.period_end, i.created_at) DESC, i.id DESC`,
       [userId, beforeSortAt, beforeId, pageSize + 1],
@@ -64,6 +66,7 @@ export class BillingInvoiceRepository {
         currency: parsed.currency,
         periodStart: parsed.period_start,
         periodEnd: parsed.period_end,
+        createdAt: parsed.created_at,
       } satisfies BillingInvoiceRecord;
     });
     const last = rows[pageSize - 1];

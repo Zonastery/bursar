@@ -77,7 +77,24 @@ function parseSubscription(row: PostgresRow): SubscriptionRow {
 }
 
 function subscriptionWithOfferSql(source: string): string {
-  return `SELECT s.*, to_char(s.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS provider_updated_at,
+  // Drivers commonly parse timestamptz into JS Dates, truncating microseconds.
+  // Preserve every timestamp that can be read back into a subsequent upsert.
+  const exactTimestamps = [
+    "current_period_start",
+    "current_period_end",
+    "trial_end",
+    "cancel_at",
+    "ended_at",
+    "grace_ends_at",
+    "grace_expired_at",
+    "provider_updated_at",
+  ]
+    .map(
+      (column) =>
+        `to_char(s.${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS ${column}`,
+    )
+    .join(", ");
+  return `SELECT s.*, ${exactTimestamps},
     offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count, offer.cycle_grant_amount
     FROM ${source} s
     LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)`;

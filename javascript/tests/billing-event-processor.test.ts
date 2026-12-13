@@ -12,6 +12,7 @@ import { BillingEventRepository } from "../src/billing/postgres/repositories/eve
 import { BillingSubscriptionRepository } from "../src/billing/postgres/repositories/subscription.js";
 import type {
   BillingEvent,
+  BillingSubscriptionState,
   BillingEventClaim,
   BillingPaymentInfo,
   BillingSubscriptionInfo,
@@ -66,6 +67,66 @@ function event(eventId: string, eventType: BillingEventType): BillingEvent {
 }
 
 describe("BillingEventProcessor lifecycle acknowledgements", () => {
+  it("defers a Dodo cycle payment without consuming a claim until the lifecycle arrives", async () => {
+    let persisted: BillingSubscriptionState | null = null;
+    const store = testStore({
+      ...claimedStore(),
+      getBillingSubscription: vi.fn(async () => persisted),
+      upsertBillingSubscription: vi.fn(async (state: BillingSubscriptionState) => {
+        persisted = {
+          ...state,
+          subscriptionId: "00000000-0000-0000-0000-000000000002",
+          cycleGrantCredits: null,
+        };
+      }),
+      upsertBillingPayment: vi.fn().mockResolvedValue("payment-1"),
+      getBillingPayment: vi.fn().mockResolvedValue({ status: "succeeded" }),
+      reconcileSubscriptionEntitlement: vi.fn().mockResolvedValue("applied"),
+      upsertBillingInvoice: vi.fn(),
+      updateCheckoutIntent: vi.fn(),
+    });
+    store.withBillingEventTransaction = async (action) => action(store);
+    const processor = new BillingEventProcessor(store);
+    const payload: BillingEvent = {
+      ...event("payment-first", BillingEventType.PAYMENT_SUCCEEDED),
+      provider: "dodo",
+      accountId: "user-1",
+      subscription: { providerSubscriptionId: "sub-1", status: "active" },
+      payment: {
+        providerPaymentId: "pay-1",
+        amountMinor: 399,
+        taxMinor: 72,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+      },
+    };
+    expect(await processor.ingestBillingEvent(payload)).toEqual({
+      handled: false,
+      error: "subscription_lifecycle_pending",
+    });
+    expect(store.claimBillingEvent).not.toHaveBeenCalled();
+    expect(store.upsertBillingSubscription).not.toHaveBeenCalled();
+
+    // SAFETY: The fixture supplies the fields read by the renewal path; other
+    // persistence fields are irrelevant to this ordering test.
+    persisted = {
+      provider: "dodo",
+      providerSubscriptionId: "sub-1",
+      userId: "user-1",
+      status: "active",
+      subscriptionId: "00000000-0000-0000-0000-000000000002",
+      cycleGrantCredits: null,
+    } as BillingSubscriptionState;
+    expect(await processor.ingestBillingEvent(payload)).toEqual({
+      handled: true,
+      action: "payment_succeeded",
+    });
+    expect(store.claimBillingEvent).toHaveBeenCalledOnce();
+    expect(store.upsertBillingInvoice).toHaveBeenCalledWith(
+      expect.objectContaining({ amountPaidMinor: 471, amountDueMinor: 471 }),
+    );
+  });
   it.each([
     ["stripe", "owner", true],
     ["stripe", "other", false],
@@ -878,7 +939,7 @@ describe("subscription plan-change provisioning", () => {
         payment: {
           providerPaymentId: "pay-stale",
           amountMinor: 1000,
-          taxMinor: 0,
+          taxMinor: 180,
           currency: "USD",
           purpose: "subscription",
           status: "succeeded",
@@ -886,7 +947,9 @@ describe("subscription plan-change provisioning", () => {
       }),
     ).resolves.toEqual({ handled: true, action: "payment_succeeded" });
     expect(updateCheckoutIntent).toHaveBeenCalled();
-    expect(upsertBillingInvoice).toHaveBeenCalled();
+    expect(upsertBillingInvoice).toHaveBeenCalledWith(
+      expect.objectContaining({ amountPaidMinor: 1180, amountDueMinor: 1180 }),
+    );
     expect(callback).toHaveBeenCalled();
   });
 

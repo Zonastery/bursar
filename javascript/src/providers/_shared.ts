@@ -101,8 +101,8 @@ export async function callBillingEventSink(
     throw cause;
   }
 
-  if (result.error === "claim_failed_retry") {
-    throw new StoreUnavailableError("Billing event claim could not be acquired", {
+  if (result.error === "claim_failed_retry" || result.error === "subscription_lifecycle_pending") {
+    throw new StoreUnavailableError("Billing event is waiting for a prerequisite", {
       details: { reason: result.error },
     });
   }

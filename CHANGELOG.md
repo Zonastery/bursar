@@ -8,6 +8,23 @@ page after the Python and TypeScript packages are published successfully.
 
 See the [comparison with 3.1.3](https://github.com/Zonastery/bursar/compare/v3.1.3...HEAD).
 
+### Changed
+
+- Validate checkout offers against the selected provider product from the
+  checkout intent's pinned catalog revision.
+
+### Fixed
+
+- Defer Dodo subscription receipts until their lifecycle event is recorded,
+  preserving subscription conflict checks, billing dates, and activation hooks.
+- Include tax in paid and due subscription invoice totals across all SDKs, and
+  project historical Dodo receipts consistently.
+
+### Database rollout
+
+- Migration 031 normalizes historical Dodo receipt totals in invoice queries.
+  Run the standard Bursar migration command before deploying this release.
+
 ## [3.1.3] - 2026-12-13
 
 ### Changed

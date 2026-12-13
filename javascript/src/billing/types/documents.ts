@@ -20,6 +20,7 @@ export interface BillingInvoiceInfo {
 /** Persisted invoice document returned from account-level billing queries. */
 export interface BillingInvoiceRecord extends BillingInvoiceInfo {
   provider: string;
+  createdAt?: string;
 }
 
 export interface BillingInvoiceCursor {

@@ -38,6 +38,28 @@ export class BillingEventProcessor {
 
   async ingestBillingEvent(event: BillingEvent): Promise<BillingEventResult> {
     assertBillingEvent(event);
+    // Dodo can deliver the receipt before the lifecycle event. Never create a
+    // subscription from that receipt: lifecycle handling owns duplicate checks,
+    // period dates and activation callbacks. Defer before claiming so provider
+    // retries cannot exhaust the event's finite claim-attempt budget.
+    if (
+      event.provider === "dodo" &&
+      event.eventType === BillingEventType.PAYMENT_SUCCEEDED &&
+      event.payment?.purpose === "subscription" &&
+      event.subscription &&
+      event.subscription.cyclePayment !== false &&
+      !(await this.store.getBillingSubscription(
+        event.provider,
+        event.subscription.providerSubscriptionId,
+      ))
+    ) {
+      this.logger.warn("[BillingService] payment awaits subscription lifecycle", {
+        provider: event.provider,
+        eventId: event.eventId,
+        providerSubscriptionId: event.subscription.providerSubscriptionId,
+      });
+      return { handled: false, error: "subscription_lifecycle_pending" };
+    }
     this.logger.debug("[BillingService] ingestBillingEvent", {
       eventId: event.eventId,
       provider: event.provider,

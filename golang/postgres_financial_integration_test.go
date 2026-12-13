@@ -288,7 +288,7 @@ func TestPostgresNonCycleFinancialDocumentsPreserveSubscription(t *testing.T) {
 		t.Fatalf("payment: %v", err)
 	}
 	syntheticID := "synthetic-payment-" + runID
-	synthetic := BillingEvent{EventID: "synthetic-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(4 * time.Minute), AccountID: accountID, Subscription: &noncycle, Payment: &BillingPayment{ProviderPaymentID: syntheticID, Purpose: "subscription", Status: "succeeded", Currency: "USD", AmountMinor: 100}}
+	synthetic := BillingEvent{EventID: "synthetic-" + runID, Provider: "alpha", Type: BillingEventPaymentSucceeded, OccurredAt: now.Add(4 * time.Minute), AccountID: accountID, Subscription: &noncycle, Payment: &BillingPayment{ProviderPaymentID: syntheticID, Purpose: "subscription", Status: "succeeded", Currency: "USD", AmountMinor: 100, TaxMinor: 25}}
 	if _, err := sdk.IngestBillingEvent(ctx, synthetic); err != nil {
 		t.Fatalf("synthetic payment: %v", err)
 	}
@@ -319,6 +319,9 @@ func TestPostgresNonCycleFinancialDocumentsPreserveSubscription(t *testing.T) {
 	seen := map[string]bool{}
 	for _, invoice := range invoices.Items {
 		seen[invoice.ProviderInvoiceID] = true
+		if invoice.ProviderInvoiceID == syntheticID && (invoice.AmountPaidMinor != 125 || invoice.AmountDueMinor != 125) {
+			t.Fatalf("subscription invoice total excludes tax: %+v", invoice)
+		}
 	}
 	if !seen[invoiceID] || !seen[syntheticID] {
 		t.Fatalf("missing linked invoices: %+v", invoices)

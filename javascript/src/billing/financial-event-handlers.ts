@@ -144,14 +144,17 @@ export class BillingFinancialEventHandlers {
           const renewalResult = await this.handleSubscriptionRenewed(event);
           if (!renewalResult.handled) return renewalResult;
         }
+        const totalMinor = event.payment.amountMinor + event.payment.taxMinor;
+        if (!Number.isSafeInteger(totalMinor))
+          return { handled: false, error: "payment_amount_out_of_bounds" };
         await this.store.upsertBillingInvoice({
           provider: event.provider,
           providerInvoiceId: subscriptionInvoiceId,
           providerSubscriptionId: event.subscription.providerSubscriptionId,
           userId: uid,
           status: "paid",
-          amountPaidMinor: event.payment.amountMinor,
-          amountDueMinor: event.payment.amountMinor,
+          amountPaidMinor: totalMinor,
+          amountDueMinor: totalMinor,
           currency: event.payment.currency,
           periodStart: event.subscription.periodStart,
           periodEnd: event.subscription.periodEnd,
