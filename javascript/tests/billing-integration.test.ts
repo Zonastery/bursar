@@ -1007,6 +1007,24 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         requestDigest: "33".repeat(32),
         expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       });
+      if (provider === "dodo") {
+        const lifecycle = await service.ingestBillingEvent({
+          provider,
+          eventId: "evt_concurrent_subscription_created",
+          eventType: BillingEventType.SUBSCRIPTION_CREATED,
+          occurredAt: "2026-08-20T10:01:00.000Z",
+          accountId: USER_ID,
+          metadata: {},
+          subscription: {
+            providerSubscriptionId: "sub_concurrent_payment",
+            status: "active",
+            periodStart: "2026-08-20T10:01:00.000Z",
+            periodEnd: "2026-09-20T10:01:00.000Z",
+            refs: { productId: DODO_PRODUCT_ID },
+          },
+        });
+        expect(lifecycle.handled).toBe(true);
+      }
       const event = (kind: "failure" | "success"): BillingEvent => ({
         provider,
         eventId: `evt_concurrent_payment_${kind}`,
@@ -1098,7 +1116,10 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         expect(visiblePayment.rows).toEqual([]);
         release();
         const results = await Promise.all([firstResult, secondResult]);
-        expect(results.every((result) => result.handled)).toBe(true);
+        expect(
+          results.every((result) => result.handled),
+          JSON.stringify(results),
+        ).toBe(true);
       } finally {
         release();
         upsert.mockRestore();

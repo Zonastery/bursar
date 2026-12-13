@@ -32,7 +32,7 @@ import type {
   WebhookResult,
 } from "../src/providers/types.js";
 import { TEST_TENANT_ID, applyMigrations, truncateBursarTables } from "./helpers/bootstrap.js";
-import { mapDodoEvent } from "./helpers/dodo-fixtures.js";
+import { DODO_SUBSCRIPTION_ACTIVE, mapDodoEvent } from "./helpers/dodo-fixtures.js";
 
 const DATABASE_URL = inject("DATABASE_URL");
 
@@ -2472,7 +2472,7 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
     },
     120000,
   );
-  it("provisions a Dodo payment-first checkout through the provider mapper", async () => {
+  it("defers a Dodo receipt until lifecycle and resolves its pinned checkout offer", async () => {
     const pool = new pg.Pool({ connectionString: DATABASE_URL!, max: 2 });
     try {
       await applyMigrations(pool);
@@ -2556,6 +2556,19 @@ describe.runIf(DATABASE_URL)("checkout settlement terms", () => {
         mapDodoEvent("payment.succeeded", payment, USER_ID, metadata, sink),
       ).rejects.toThrow();
       expect(outcomes.every((handled) => !handled)).toBe(true);
+      outcomes.length = 0;
+      await mapDodoEvent(
+        "subscription.active",
+        {
+          ...DODO_SUBSCRIPTION_ACTIVE,
+          subscription_id: "dodo-sub",
+          product_id: "prod_pinned",
+        },
+        USER_ID,
+        metadata,
+        sink,
+      );
+      expect(outcomes).toEqual([true]);
       outcomes.length = 0;
       await mapDodoEvent(
         "payment.succeeded",
