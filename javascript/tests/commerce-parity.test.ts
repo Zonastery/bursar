@@ -131,12 +131,16 @@ describe("shared commerce parity fixture", () => {
       "utf8",
     );
     const typesSource = readFileSync(new URL("../src/commerce/types.ts", import.meta.url), "utf8");
+    const publicInputTypes = typesSource.replace(
+      /export interface CommerceOptions \{[\s\S]*?\n\}/,
+      "",
+    );
 
     expect(serviceSource).not.toMatch(
       /\b(Zonastery|seeker|monk|sage|gifted|purchased)\b|from ["']next|https?:\/\//,
     );
     expect(serviceSource).not.toMatch(/defaultProvider\s*(?:\?\?|=)\s*["']dodo["']/);
-    expect(typesSource).not.toMatch(/\b(productId|quoteHash)\b/);
+    expect(publicInputTypes).not.toMatch(/\b(productId|quoteHash)\b/);
   });
 
   it("validates provider factories and preserves newer loads when a cleared load fails", async () => {

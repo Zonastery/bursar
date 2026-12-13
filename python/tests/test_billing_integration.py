@@ -1506,6 +1506,8 @@ class TestFinancialReadModels:
         assert [(invoice.provider_invoice_id, invoice.status) for invoice in invoices] == [
             ("pay_subscription_reconciliation", "paid")
         ]
+        assert invoices[0].amount_paid_minor == 1100
+        assert invoices[0].amount_due_minor == 1100
         completed = service.get_checkout_intent(intent.id, USER_ID)
         assert completed is not None
         assert completed.status == "completed"

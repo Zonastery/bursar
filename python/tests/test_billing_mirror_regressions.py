@@ -1142,7 +1142,7 @@ def test_noncycle_financial_document_is_recorded_without_subscription_mutation(p
             payment=BillingPaymentInfo(
                 provider_payment_id="pay_1",
                 amount_minor=100,
-                tax_minor=0,
+                tax_minor=25,
                 currency="USD",
                 purpose="subscription",
                 status="succeeded",
@@ -1152,6 +1152,9 @@ def test_noncycle_financial_document_is_recorded_without_subscription_mutation(p
         store.upsert_billing_payment.assert_called_once()
     assert result.handled
     store.upsert_billing_invoice.assert_called_once()
+    invoice = store.upsert_billing_invoice.call_args.args[0]
+    assert invoice.amount_paid_minor == (125 if provider == "dodo" else 100)
+    assert invoice.amount_due_minor == (125 if provider == "dodo" else 100)
     service._handle_subscription_renewed.assert_not_called()
     store.grant_billing_credit.assert_not_called()
     store.upsert_billing_subscription.assert_not_called()

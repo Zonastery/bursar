@@ -25,6 +25,7 @@ import type { BillingEventSink } from "../billing/contracts.js";
 import type { AutoRechargeOutcome } from "../billing/auto-recharge-service.js";
 import type { Logger } from "../shared/logger.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
+import type { CommerceOffer } from "../config/types.js";
 
 export interface CommerceProviderFactoryContext {
   tenantId?: string;
@@ -51,6 +52,12 @@ export interface CommerceOptions {
   providers: Record<string, CommerceProviderFactory>;
   defaultProvider?: string;
   checkoutIntentTtlMs?: number;
+  /** Validate the resolved, revision-pinned offer immediately before creating a session. */
+  validateCheckout?: (input: {
+    provider: string;
+    productId: string;
+    offer: CommerceOffer;
+  }) => Promise<void>;
   preferenceDefaults?: Partial<CommercePreferenceDefaults>;
   logger?: Logger | null;
 }

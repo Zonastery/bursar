@@ -477,6 +477,28 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     expect(await bs.getBillingSubscription(PROVIDER, "nonexistent_sub")).toBeNull();
   });
 
+  it("round-trips precise subscription timestamps on an equal-time event", async () => {
+    const { bs } = await makePgComponents(pool);
+    await bs.upsertBillingSubscription({
+      userId: USER_ID,
+      provider: PROVIDER,
+      providerSubscriptionId: SUB_ID,
+      offerKey: "pro_monthly",
+      status: "active",
+      currentPeriodStart: "2025-01-01T00:00:00.123456Z",
+      currentPeriodEnd: "2025-02-01T00:00:00.654321Z",
+      providerUpdatedAt: "2025-01-01T00:00:00.333444Z",
+      cancelAtPeriodEnd: false,
+    });
+    const stored = await bs.getBillingSubscription(PROVIDER, SUB_ID);
+    expect(stored).toMatchObject({
+      currentPeriodStart: "2025-01-01T00:00:00.123456Z",
+      currentPeriodEnd: "2025-02-01T00:00:00.654321Z",
+      providerUpdatedAt: "2025-01-01T00:00:00.333444Z",
+    });
+    await expect(bs.upsertBillingSubscription(stored!)).resolves.toBeUndefined();
+  });
+
   it("subscription update", async () => {
     const { bs } = await makePgComponents(pool);
     await bs.upsertBillingSubscription({
@@ -3188,6 +3210,63 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
   });
 
   // ── Invoice + Dispute ───────────────────────────────────────────────────
+
+  it("projects historical Dodo tax in both invoice totals without double counting", async () => {
+    const { bs } = await makePgComponents(pool);
+    await bs.upsertBillingSubscription({
+      userId: USER_ID,
+      provider: "dodo",
+      providerSubscriptionId: "sub_tax",
+      offerKey: "pro_monthly",
+      status: "active",
+      providerUpdatedAt: TEST_INSTANT,
+      cancelAtPeriodEnd: false,
+    });
+    for (const [id, total] of [
+      ["old", 399],
+      ["new", 471],
+    ] as const) {
+      const paymentId = `pay_tax_${id}`;
+      await bs.upsertBillingPayment({
+        provider: "dodo",
+        providerPaymentId: paymentId,
+        providerInvoiceId: paymentId,
+        userId: USER_ID,
+        amountMinor: 399,
+        taxMinor: 72,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+        providerUpdatedAt: TEST_INSTANT,
+      });
+      await bs.upsertBillingInvoice({
+        provider: "dodo",
+        providerInvoiceId: paymentId,
+        providerSubscriptionId: "sub_tax",
+        userId: USER_ID,
+        status: "paid",
+        amountPaidMinor: total,
+        amountDueMinor: total,
+        currency: "USD",
+        providerUpdatedAt: TEST_INSTANT,
+      });
+    }
+    const page = await bs.listBillingInvoices(USER_ID);
+    expect(page.items.filter((item) => item.provider === "dodo")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          providerInvoiceId: "pay_tax_old",
+          amountPaidMinor: 471,
+          amountDueMinor: 471,
+        }),
+        expect.objectContaining({
+          providerInvoiceId: "pay_tax_new",
+          amountPaidMinor: 471,
+          amountDueMinor: 471,
+        }),
+      ]),
+    );
+  });
 
   it("invoice upsert and dispute upsert", async () => {
     const { bs } = await makePgComponents(pool);

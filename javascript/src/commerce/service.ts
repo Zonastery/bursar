@@ -668,6 +668,11 @@ export class CommerceService {
       checkoutParams.trial = resolved.offer.trial;
     if (intent.providerCustomerId) checkoutParams.customerId = intent.providerCustomerId;
     if (input.email) checkoutParams.email = input.email;
+    await this.options.validateCheckout?.({
+      provider: provider.provider,
+      productId,
+      offer: resolved.offer,
+    });
     const session = await provider.createCheckoutSession(checkoutParams);
     // Complete every fallible local write before publishing the session on the
     // intent. If either write fails, an exact replay reaches the provider with
