@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import Link from "@docusaurus/Link";
-import useBaseUrl from "@docusaurus/useBaseUrl";
 import Layout from "@theme/Layout";
 import Heading from "@theme/Heading";
 import Tabs from "@theme/Tabs";
@@ -8,201 +7,244 @@ import TabItem from "@theme/TabItem";
 import CodeBlock from "@theme/CodeBlock";
 import styles from "./index.module.css";
 
-const paths = [
+const languages = [
   {
-    number: "01",
-    title: "Quickstart",
-    description:
-      "Install Bursar, configure pricing, and record a first charge.",
-    to: "/docs/quickstart",
+    id: "python",
+    name: "Python",
+    version: "Python 3.12–3.15",
+    command: 'pip install "bursar[postgres]"',
+    api: "/docs/python-api",
   },
   {
-    number: "02",
-    title: "Tutorials",
-    description:
-      "Explore the system through executable, step-by-step examples.",
-    to: "/docs/tutorials",
+    id: "ts",
+    name: "TypeScript",
+    version: "Node.js 22+",
+    command: "npm install @zonastery/bursar pg",
+    api: "/docs/javascript-api",
   },
   {
-    number: "03",
-    title: "Guides",
-    description:
-      "Implement tenancy, credit controls, subscriptions, and observability.",
-    to: "/docs/guides",
-  },
-  {
-    number: "04",
-    title: "Concepts",
-    description: "Understand the ledger, pricing, plans, and billing model.",
-    to: "/docs/concepts",
+    id: "go",
+    name: "Go",
+    version: "Go 1.27.4+",
+    command: "go get github.com/Zonastery/bursar/golang/v3",
+    api: "/docs/go-api",
   },
 ];
 
+function LedgerIllustration() {
+  return (
+    <svg
+      className={styles.illustration}
+      viewBox="0 0 520 340"
+      fill="none"
+      aria-hidden="true"
+    >
+      <defs>
+        <pattern
+          id="home-dots"
+          width="16"
+          height="16"
+          patternUnits="userSpaceOnUse"
+        >
+          <circle cx="1" cy="1" r="1" fill="currentColor" opacity=".18" />
+        </pattern>
+        <radialGradient id="home-fade">
+          <stop stopColor="white" />
+          <stop offset="1" stopColor="white" stopOpacity="0" />
+        </radialGradient>
+        <mask id="home-mask">
+          <rect width="520" height="340" fill="url(#home-fade)" />
+        </mask>
+      </defs>
+      <rect
+        width="520"
+        height="340"
+        fill="url(#home-dots)"
+        mask="url(#home-mask)"
+      />
+      <g stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round">
+        <g opacity=".35" strokeDasharray="3 6">
+          <path d="M112 106v112M256 39v221M408 105v113" />
+          <path d="M112 218l144 72 152-72" />
+        </g>
+        <path
+          className={styles.layerSide}
+          d="M112 222l144 72 152-72v-15l-152 72-144-72z"
+        />
+        <path className={styles.layerBase} d="M112 207l144-71 152 71-152 72z" />
+        <path d="M143 207l113-55 121 55-121 57z" opacity=".55" />
+        <path
+          d="M174 207l82-40 90 40-90 42zM205 207l51-25 58 25-58 27z"
+          opacity=".35"
+        />
+        <path
+          className={styles.layerSide}
+          d="M130 172l126 63 134-63v-14l-134 63-126-63z"
+        />
+        <path
+          className={styles.layerMiddle}
+          d="M130 158l126-62 134 62-134 63z"
+        />
+        <path d="M155 158l101-49 109 49-109 51z" opacity=".5" />
+        <path
+          d="M177 158l28-14 35 17-28 14zM222 136l48 23M232 131l48 23M245 175l65-31M255 180l65-31M265 185l65-31"
+          opacity=".65"
+        />
+        <path
+          className={styles.layerSide}
+          d="M147 111l109 54 117-54V98l-117 54-109-54z"
+        />
+        <path className={styles.layerTop} d="M147 98l109-53 117 53-117 54z" />
+        <path d="M170 98l86-42 94 42-94 43z" opacity=".55" />
+        <path
+          d="M192 94l29-14M201 99l29-14M210 104l29-14M219 109l29-14M254 72l67 31M243 77l67 31M232 82l67 31"
+          opacity=".6"
+        />
+        <path d="M282 117l29-14 14 7-29 14z" fill="#d9a94e" stroke="#bd8832" />
+        <circle cx="112" cy="106" r="3" fill="var(--bursar-accent)" />
+        <circle cx="408" cy="105" r="3" fill="var(--bursar-accent)" />
+      </g>
+    </svg>
+  );
+}
+
 export default function Home(): ReactNode {
-  const diagram = useBaseUrl("/img/diagrams/overview.png");
   return (
     <Layout
-      title="Credits and usage billing"
-      description="PostgreSQL-native credits and usage billing for applications, with Python, TypeScript, and Go SDKs."
+      title="Documentation"
+      description="PostgreSQL-native credits and usage billing for Python, TypeScript, and Go."
     >
-      <main>
+      <main className={styles.main}>
         <header className={styles.hero}>
-          <div className={`container ${styles.heroInner}`}>
-            <div>
+          <div className={styles.wrap + " " + styles.heroGrid}>
+            <div className={styles.heroCopy}>
               <p className={styles.eyebrow}>
                 Open-source billing infrastructure
               </p>
-              <Heading as="h1">Bursar</Heading>
+              <Heading as="h1">Bursar documentation</Heading>
               <p className={styles.lead}>
-                Credits and usage billing in your PostgreSQL database. Integrate
-                metering, prepaid credits, plans, and subscriptions with Python,
-                TypeScript, or Go.
+                Bursar meters usage and manages credits, pricing, and
+                entitlements in PostgreSQL. Your payment provider handles
+                checkout, subscriptions, and invoices.
               </p>
               <div className={styles.actions}>
-                <Link className="button button--primary" to="/docs/quickstart">
-                  Get started →
+                <Link className={styles.primary} to="/docs/quickstart">
+                  Quickstart <span aria-hidden="true">→</span>
                 </Link>
                 <Link
-                  className="button button--outline button--secondary"
-                  to="/docs/intro"
+                  className={styles.secondary}
+                  to="/docs/concepts/architecture"
                 >
-                  Introduction →
+                  Architecture <span aria-hidden="true">→</span>
                 </Link>
               </div>
               <p className={styles.meta}>
-                PostgreSQL 16 and 17 <span> / </span> AGPL-3.0-only
+                PostgreSQL 16 &amp; 17 <span>/</span> AGPL-3.0-only
               </p>
             </div>
-            <div className={styles.example}>
-              <div className={styles.exampleTitle}>Record a metered charge</div>
-              <Tabs groupId="lang">
-                <TabItem value="python" label="Python">
-                  <CodeBlock language="python">{`key = "request:0195"
-usage = UsageMetrics(
-    operation="export_report",
-)
-charge = bursar.credits.deduct(
-    account_id,
-    usage,
-    idempotency_key=key,
-)`}</CodeBlock>
-                </TabItem>
-                <TabItem value="ts" label="TypeScript">
-                  <CodeBlock language="typescript">{`const key = "request:0195";
-const usage = { operation: "export_report" };
-const charge = await bursar.credits.deduct(
-  accountId,
-  usage,
-  { idempotencyKey: key },
-);`}</CodeBlock>
-                </TabItem>
-                <TabItem value="go" label="Go">
-                  <CodeBlock language="go">{`key := "request:0195"
-usage := bursar.UsageMetrics{
-  Operation: "export_report",
-}
-options := bursar.PricedUsageOptions{
-  IdempotencyKey: key,
-}
-charge, err := sdk.Credits.DeductUsage(
-  ctx, accountID, usage, options,
-)`}</CodeBlock>
-                </TabItem>
-              </Tabs>
-              <p>
-                See the <Link to="/docs/quickstart">quickstart</Link> for setup
-                and complete examples.
-              </p>
-            </div>
+            <LedgerIllustration />
           </div>
         </header>
-        <section className={styles.section} aria-labelledby="start-heading">
-          <div className={`container ${styles.sectionLayout}`}>
+        <section className={styles.install} aria-labelledby="install-heading">
+          <div className={styles.wrap + " " + styles.installGrid}>
             <div>
-              <p className={styles.eyebrow}>Documentation</p>
-              <Heading as="h2" id="start-heading">
-                From first charge to production
+              <Heading as="h2" id="install-heading">
+                Install the SDK
               </Heading>
-              <p className={styles.intro}>
-                Choose a starting point based on what you need to accomplish.
+              <p className={styles.description}>
+                Install the Python, TypeScript, or Go SDK and explore its API.
               </p>
             </div>
-            <div className={styles.pathList}>
-              {paths.map((path) => (
-                <Link className={styles.path} key={path.number} to={path.to}>
-                  <span className={styles.number}>{path.number}</span>
-                  <span>
-                    <strong>{path.title}</strong>
-                    <span className={styles.pathDescription}>
-                      {path.description}
-                    </span>
-                  </span>
-                  <span className={styles.arrow} aria-hidden="true">
-                    →
-                  </span>
-                </Link>
-              ))}
+            <div className={styles.installPanel}>
+              <Tabs groupId="lang">
+                {languages.map((language) => (
+                  <TabItem
+                    key={language.id}
+                    value={language.id}
+                    label={language.name}
+                  >
+                    <div className={styles.command}>
+                      <CodeBlock language="bash">{language.command}</CodeBlock>
+                    </div>
+                    <div className={styles.installFooter}>
+                      <span>{language.version}</span>
+                      <Link to={language.api}>
+                        {language.name} API reference{" "}
+                        <span aria-hidden="true">→</span>
+                      </Link>
+                    </div>
+                  </TabItem>
+                ))}
+              </Tabs>
             </div>
           </div>
         </section>
         <section
-          className={`${styles.section} ${styles.architecture}`}
-          aria-labelledby="architecture-heading"
+          className={styles.resources}
+          aria-labelledby="resources-heading"
         >
-          <div className={`container ${styles.sectionLayout}`}>
-            <div>
-              <p className={styles.eyebrow}>Architecture</p>
-              <Heading as="h2" id="architecture-heading">
-                Credits and usage in PostgreSQL
-              </Heading>
-              <p className={styles.intro}>
-                Bursar stores credits and usage in your PostgreSQL database.
-                Optional payment providers handle checkout and subscription
-                events, which Bursar uses to update billing state and credits.
-              </p>
-              <Link
-                className={styles.textLink}
-                to="/docs/concepts/architecture"
-              >
-                Explore the architecture →
-              </Link>
+          <div className={styles.wrap}>
+            <div className={styles.sectionHeading}>
+              <div>
+                <Heading as="h2" id="resources-heading">
+                  Explore Bursar
+                </Heading>
+              </div>
             </div>
-            <figure className={styles.figure}>
-              <img
-                src={diagram}
-                alt="Overview of the Bursar application and PostgreSQL boundary"
-              />
-              <figcaption>
-                Application, Bursar, and storage boundaries
-              </figcaption>
-            </figure>
-          </div>
-        </section>
-        <section className={styles.section} aria-labelledby="reference-heading">
-          <div className={`container ${styles.sectionLayout}`}>
-            <div>
-              <p className={styles.eyebrow}>SDK reference</p>
-              <Heading as="h2" id="reference-heading">
-                Work in your language
-              </Heading>
-              <p className={styles.intro}>
-                Find installation instructions and API details for each
-                supported SDK.
-              </p>
-            </div>
-            <div className={styles.sdkList}>
-              <Link to="/docs/python-api">
-                <strong>Python</strong>
-                <span>SDK and API reference →</span>
-              </Link>
-              <Link to="/docs/javascript-api">
-                <strong>TypeScript</strong>
-                <span>SDK and API reference →</span>
-              </Link>
-              <Link to="/docs/go-api">
-                <strong>Go</strong>
-                <span>SDK and API reference →</span>
-              </Link>
+            <div className={styles.resourceGrid}>
+              <div className={styles.resource}>
+                <Link className={styles.resourceTitle} to="/docs/concepts">
+                  Concepts <span aria-hidden="true">→</span>
+                </Link>
+                <p>Learn about pricing rules, plans, and the ledger.</p>
+                <div className={styles.topicLinks}>
+                  <Link to="/docs/concepts/architecture">Architecture</Link>
+                  <Link to="/docs/concepts/pricing">Pricing</Link>
+                  <Link to="/docs/concepts/data-model">Data model</Link>
+                </div>
+              </div>
+              <div className={styles.resource}>
+                <Link className={styles.resourceTitle} to="/docs/guides">
+                  Guides <span aria-hidden="true">→</span>
+                </Link>
+                <p>Set up tenants, credits, and webhooks.</p>
+                <div className={styles.topicLinks}>
+                  <Link to="/docs/guides/credit-lifecycle">
+                    Credit lifecycle
+                  </Link>
+                  <Link to="/docs/guides/multitenancy">Multitenancy</Link>
+                  <Link to="/docs/guides/subscription-integration">
+                    Subscriptions
+                  </Link>
+                </div>
+              </div>
+              <div className={styles.resource}>
+                <Link className={styles.resourceTitle} to="/docs/tutorials">
+                  Tutorials <span aria-hidden="true">→</span>
+                </Link>
+                <p>Work through executable Python notebooks.</p>
+                <div className={styles.topicLinks}>
+                  <Link to="/docs/notebooks/first_pricing_config">
+                    First pricing configuration
+                  </Link>
+                  <Link to="/docs/notebooks/credit_lifecycle">
+                    Credit lifecycle
+                  </Link>
+                </div>
+              </div>
+              <div className={styles.resource}>
+                <Link className={styles.resourceTitle} to="/docs/reference">
+                  Tools &amp; reference <span aria-hidden="true">→</span>
+                </Link>
+                <p>Find CLI commands and database tables.</p>
+                <div className={styles.topicLinks}>
+                  <Link to="/docs/cli">CLI</Link>
+                  <Link to="/docs/agent-skills">Agent skill</Link>
+                  <Link to="/docs/concepts/database-schema">
+                    Database schema
+                  </Link>
+                </div>
+              </div>
             </div>
           </div>
         </section>

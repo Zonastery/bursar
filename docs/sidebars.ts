@@ -14,7 +14,7 @@ const sidebars: SidebarsConfig = {
       link: {
         type: "generated-index",
         slug: "tutorials",
-        title: "Learn Bursar through executable tutorials",
+        title: "Tutorials",
         description:
           "Run the Python notebooks in order or choose the workflow you need. Each tutorial uses an isolated PostgreSQL environment.",
       },
@@ -33,8 +33,7 @@ const sidebars: SidebarsConfig = {
             type: "generated-index",
             slug: "guides/storage-and-tenancy",
             title: "Configure Bursar's data boundary",
-            description:
-              "Bind isolated tenants and choose PostgreSQL-only or optional external storage adapters.",
+            description: "Isolate tenant data and configure storage backends.",
           },
           items: ["guides/multitenancy", "guides/storage-backends"],
         },
@@ -47,7 +46,7 @@ const sidebars: SidebarsConfig = {
             slug: "guides/credits-and-billing",
             title: "Operate credits and billing",
             description:
-              "Protect monetary operations, manage the credit lifecycle, and connect subscriptions and payments.",
+              "Manage credits safely and connect subscriptions and payments.",
           },
           items: [
             "guides/ai-saas-credits",
@@ -65,7 +64,7 @@ const sidebars: SidebarsConfig = {
             slug: "guides/integrations-and-tooling",
             title: "Integrate and observe Bursar",
             description:
-              "Add host-owned OpenTelemetry, meter Google ADK calls, and install the Bursar skill in supported coding agents.",
+              "Trace operations, meter Google ADK calls, and use Bursar with coding agents.",
           },
           items: ["guides/opentelemetry", "guides/google-adk", "agent-skills"],
         },
@@ -74,6 +73,7 @@ const sidebars: SidebarsConfig = {
     {
       type: "category",
       label: "Concepts",
+      collapsed: false,
       link: { type: "doc", id: "concepts/index" },
       items: [
         "concepts/architecture",
@@ -90,14 +90,16 @@ const sidebars: SidebarsConfig = {
       link: {
         type: "generated-index",
         slug: "reference",
-        title: "Look up commands, APIs, and schema details",
+        title: "API and CLI reference",
         description:
-          "Exact command, software development kit, and database reference generated from the maintained source surfaces.",
+          "Find SDK methods, CLI commands, pricing expressions, and database tables.",
       },
       items: [
         {
           type: "category",
           label: "Python API",
+          description:
+            "Use the Python SDK to price usage, manage credits, and configure stores.",
           link: { type: "doc", id: "python-api/index" },
           items: [
             "python-api/pricing-engine",
@@ -115,6 +117,8 @@ const sidebars: SidebarsConfig = {
         {
           type: "category",
           label: "TypeScript API",
+          description:
+            "Use the TypeScript SDK to price usage, manage credits, and configure stores.",
           link: { type: "doc", id: "javascript-api/index" },
           items: [
             "javascript-api/pricing-engine",
@@ -132,6 +136,8 @@ const sidebars: SidebarsConfig = {
         {
           type: "category",
           label: "Go API",
+          description:
+            "Use the Go SDK to integrate pricing and credit operations.",
           link: { type: "doc", id: "go-api/index" },
           items: [],
         },

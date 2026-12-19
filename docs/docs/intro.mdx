@@ -9,13 +9,15 @@ keywords:
   - PostgreSQL ledger
 ---
 
+import Diagram from "@site/src/components/Diagram";
+
 # What Bursar manages
 
 Bursar is an embedded library for usage pricing, credit accounting, and payment workflows. Python, TypeScript, and Go services use a tenant-bound facade backed by PostgreSQL. A service can grant credits, admit work under a plan, and record the resulting charge against an account.
 
 ## Responsibilities {/* #the-boundary-bursar-owns */}
 
-[![The application connects to the Bursar SDK, which uses PostgreSQL and can connect to a payment provider](../static/img/diagrams/overview.png)](../static/img/diagrams/overview.png)
+<Diagram name="overview" />
 
 - **Application** authenticates and authorizes users, runs work, measures usage, and owns the user interface.
 - **Bursar** applies local policy, plans, pricing, and entitlements. It records usage, credits, and account state in PostgreSQL.

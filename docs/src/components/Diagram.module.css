@@ -1,0 +1,202 @@
+.figure {
+  margin: 2rem 0;
+  padding: 1.4rem;
+  border: 1px solid var(--bursar-border);
+  border-radius: 12px;
+  background: var(--bursar-surface-subtle);
+  color: var(--bursar-ink);
+  container-type: inline-size;
+}
+.caption {
+  margin-bottom: 1.2rem;
+  color: var(--bursar-muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.flow {
+  max-width: 32rem;
+  margin: auto;
+}
+.row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  justify-items: center;
+}
+.node {
+  width: 92%;
+  min-height: 3.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2rem;
+  padding: 0.7rem;
+  border: 1px solid var(--bursar-border);
+  border-radius: 8px;
+  background: var(--ifm-background-surface-color);
+  text-align: center;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.node span {
+  color: var(--bursar-muted);
+  font-size: 0.78rem;
+}
+.service {
+  border-color: var(--bursar-accent);
+  background: color-mix(
+    in srgb,
+    var(--bursar-accent) 9%,
+    var(--ifm-background-surface-color)
+  );
+}
+.service strong {
+  color: var(--bursar-accent-strong);
+}
+.external {
+  border-color: #b48649;
+  background: color-mix(
+    in srgb,
+    #b48649 9%,
+    var(--ifm-background-surface-color)
+  );
+}
+.database {
+  border-style: double;
+}
+.connection {
+  height: 40px;
+  position: relative;
+  color: var(--bursar-accent);
+}
+.lines {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.lines path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.edgeLabel {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  left: var(--edge-x);
+  padding: 0 0.25rem;
+  background: var(--bursar-surface-subtle);
+  color: var(--bursar-muted);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+@container (min-width: 680px) {
+  .linear {
+    max-width: none;
+    display: flex;
+    align-items: stretch;
+  }
+  .linear .row {
+    flex: 1;
+    min-width: 0;
+  }
+  .linear .node {
+    width: 100%;
+    font-size: 0.8rem;
+    padding: 0.6rem 0.35rem;
+  }
+  .linear .connection {
+    flex: 0 0 34px;
+    height: auto;
+    align-self: stretch;
+  }
+  .linear .lines {
+    position: absolute;
+    top: 50%;
+    left: -3px;
+    width: 40px;
+    height: 34px;
+    transform: translateY(-50%) rotate(-90deg);
+  }
+}
+/* Paths scale with the layout while arrowheads retain a fixed size. */
+.single .node {
+  width: min(100%, 15rem);
+}
+.arrowEnd,
+.arrowStart {
+  position: absolute;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  left: var(--edge-x);
+  transform: translateX(-50%);
+}
+.arrowEnd {
+  bottom: 0;
+  border-top: 7px solid currentColor;
+}
+.arrowStart {
+  top: 0;
+  border-bottom: 7px solid currentColor;
+}
+.multiply .lines,
+.multiply .arrowEnd,
+.multiply .arrowStart {
+  visibility: hidden;
+}
+.multiply .edgeLabel {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--bursar-accent);
+}
+@container (min-width: 680px) {
+  .linear .single .node {
+    width: 100%;
+  }
+  .linear .arrowEnd {
+    top: 50%;
+    bottom: auto;
+    left: auto;
+    right: 0;
+    transform: translateY(-50%);
+    border: 4px solid transparent;
+    border-left: 7px solid currentColor;
+  }
+  .linear .arrowStart {
+    top: 50%;
+    left: 0;
+    transform: translateY(-50%);
+    border: 4px solid transparent;
+    border-right: 7px solid currentColor;
+  }
+  .linear .multiply .edgeLabel {
+    top: 50%;
+    left: 50%;
+    width: auto;
+    font-size: 1rem;
+  }
+}
+
+@media (max-width: 400px) {
+  .figure {
+    padding: 1rem 0.6rem;
+  }
+  .node {
+    padding: 0.6rem 0.3rem;
+    font-size: 0.8rem;
+  }
+}

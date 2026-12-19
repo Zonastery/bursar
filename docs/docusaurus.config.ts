@@ -51,7 +51,7 @@ const structuredData = {
 const config: Config = {
   title: siteTitle,
   tagline: "PostgreSQL-native credits, usage metering, and billing for AI SaaS",
-  favicon: "img/logo.png",
+  favicon: "img/logo.svg",
 
   url: "https://zonastery.github.io",
   baseUrl: "/bursar/",
@@ -187,7 +187,7 @@ const config: Config = {
           versions: {
             current: {
               label: docsVersion,
-              badge: true,
+              badge: false,
               banner: "none",
             },
           },
@@ -219,7 +219,7 @@ const config: Config = {
       { name: "twitter:card", content: "summary_large_image" },
       { property: "og:type", content: "website" },
       { property: "og:site_name", content: "Bursar" },
-      { name: "theme-color", content: "#102a43" },
+      { name: "theme-color", content: "#08796b" },
     ],
     mermaid: {
       theme: { light: "neutral", dark: "dark" },
@@ -230,7 +230,7 @@ const config: Config = {
     docs: {
       sidebar: {
         hideable: true,
-        autoCollapseCategories: true,
+        autoCollapseCategories: false,
       },
     },
     tableOfContents: {
@@ -244,39 +244,42 @@ const config: Config = {
     navbar: {
       title: "Bursar",
       logo: {
-        alt: "Bursar",
-        src: "img/logo.png",
+        alt: "",
+        src: "img/logo.svg",
         width: 32,
         height: 32,
       },
-      hideOnScroll: true,
+      hideOnScroll: false,
       items: [
         {
           to: "/docs/intro",
           activeBaseRegex: "^/bursar/docs/(intro|quickstart)/?$",
           position: "left",
-          label: "Get started",
+          label: "Docs",
+        },
+        {
+          to: "/docs/guides",
+          position: "left",
+          label: "Guides",
         },
         {
           to: "/docs/tutorials",
+          activeBaseRegex: "^/bursar/docs/(tutorials|notebooks)(/|$)",
           position: "left",
           label: "Tutorials",
         },
         {
-          label: "SDKs & reference",
+          label: "API reference",
           position: "left",
           items: [
+            { label: "Reference overview", to: "/docs/reference" },
             { label: "Python", to: "/docs/python-api" },
             { label: "TypeScript", to: "/docs/javascript-api" },
             { label: "Go", to: "/docs/go-api" },
             { label: "Command-line interface", to: "/docs/cli" },
+            { label: "Expressions", to: "/docs/concepts/expressions" },
             { label: "Database schema", to: "/docs/concepts/database-schema" },
           ],
-        },
-        {
-          to: "/docs/agent-skills",
-          position: "left",
-          label: "Agent skill",
         },
         {
           href: `${repositoryUrl}/releases`,

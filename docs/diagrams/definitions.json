@@ -242,12 +242,12 @@
       "nodes": [
         {
           "id": "provider",
-          "label": "Provider\nSigns webhook\nIssues official invoices",
+          "label": "Provider\nSigns webhooks and issues official invoices",
           "kind": "external"
         },
         {
           "id": "app",
-          "label": "Application\nRoutes raw webhook",
+          "label": "Application\nRoutes raw body and headers",
           "kind": "client"
         },
         {

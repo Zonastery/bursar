@@ -1,11 +1,11 @@
 :root {
-  --ifm-color-primary: #14628f;
-  --ifm-color-primary-dark: #125880;
-  --ifm-color-primary-darker: #115379;
-  --ifm-color-primary-darkest: #0e4564;
-  --ifm-color-primary-light: #176c9e;
-  --ifm-color-primary-lighter: #1871a5;
-  --ifm-color-primary-lightest: #1b80bb;
+  --ifm-color-primary: #08796b;
+  --ifm-color-primary-dark: #076d60;
+  --ifm-color-primary-darker: #06675b;
+  --ifm-color-primary-darkest: #05554b;
+  --ifm-color-primary-light: #098677;
+  --ifm-color-primary-lighter: #098d7d;
+  --ifm-color-primary-lightest: #0b9e8c;
   --ifm-code-font-size: 92%;
   --ifm-font-family-base:
     Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
@@ -13,15 +13,15 @@
   --ifm-heading-font-family: var(--ifm-font-family-base);
   --ifm-heading-font-weight: 720;
   --ifm-navbar-height: 4rem;
-  --ifm-toc-border-color: #d9e2ec;
-  --docusaurus-highlighted-code-line-bg: rgba(20, 98, 143, 0.1);
-  --bursar-ink: #102a43;
-  --bursar-muted: #52667a;
-  --bursar-accent: #e58a16;
-  --bursar-accent-strong: #a94f08;
-  --bursar-border: #dfe7ee;
-  --bursar-border-strong: #bcccdc;
-  --bursar-surface-subtle: #f7fafc;
+  --ifm-toc-border-color: #dce6e1;
+  --docusaurus-highlighted-code-line-bg: rgba(8, 121, 107, 0.1);
+  --bursar-ink: #202b2a;
+  --bursar-muted: #5f6d6a;
+  --bursar-accent: #08796b;
+  --bursar-accent-strong: #065d53;
+  --bursar-border: #e1e8e5;
+  --bursar-border-strong: #bbc9c4;
+  --bursar-surface-subtle: #f6f9f7;
 }
 
 html {
@@ -69,17 +69,25 @@ button:focus-visible,
 
 .navbar__brand {
   gap: 0.5rem;
+  align-items: center;
 }
 
 .navbar__title {
   color: var(--bursar-ink);
-  font-size: 1rem;
-  font-weight: 760;
-  letter-spacing: -0.015em;
+  font-size: 1.16rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+
+.navbar__logo {
+  height: 2rem;
+  margin-right: 0;
 }
 
 .navbar__logo img {
-  border-radius: 0.42rem;
+  display: block;
+  width: 2rem;
+  height: 2rem;
 }
 
 .button {
@@ -90,10 +98,6 @@ button:focus-visible,
     border-color 150ms ease,
     color 150ms ease,
     box-shadow 150ms ease;
-}
-
-.button--primary {
-  box-shadow: 0 8px 22px rgba(20, 98, 143, 0.18);
 }
 
 .theme-doc-markdown > p:first-of-type {
@@ -124,7 +128,7 @@ button:focus-visible,
 .theme-code-block {
   border: 1px solid var(--bursar-border);
   border-radius: 0.7rem;
-  box-shadow: 0 8px 22px rgba(16, 42, 67, 0.055);
+  box-shadow: none;
 }
 
 .pagination-nav__link {
@@ -146,11 +150,11 @@ button:focus-visible,
 }
 
 .footer--dark {
-  --ifm-footer-background-color: #102a43;
-  --ifm-footer-color: #d9e2ec;
-  --ifm-footer-link-color: #f0f4f8;
+  --ifm-footer-background-color: #1c2523;
+  --ifm-footer-color: #bbc9c4;
+  --ifm-footer-link-color: #dce6e1;
   --ifm-footer-title-color: #ffffff;
-  border-top: 1px solid #243b53;
+  border-top: 1px solid #303d3a;
 }
 
 .header-github-link::before {
@@ -165,32 +169,32 @@ button:focus-visible,
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --ifm-color-primary: #70c1e8;
-  --ifm-color-primary-dark: #50b3e1;
-  --ifm-color-primary-darker: #40acde;
-  --ifm-color-primary-darkest: #228fc3;
-  --ifm-color-primary-light: #90cfee;
-  --ifm-color-primary-lighter: #a0d6f1;
-  --ifm-color-primary-lightest: #cfeaf8;
-  --ifm-background-color: #091826;
-  --ifm-background-surface-color: #102a43;
-  --ifm-toc-border-color: #334e68;
-  --docusaurus-highlighted-code-line-bg: rgba(112, 193, 232, 0.13);
-  --bursar-ink: #f0f4f8;
-  --bursar-muted: #bcccdc;
-  --bursar-accent: #f6ad55;
-  --bursar-accent-strong: #fbd38d;
-  --bursar-border: #243b53;
-  --bursar-border-strong: #486581;
-  --bursar-surface-subtle: #0d2235;
+  --ifm-color-primary: #83d9c2;
+  --ifm-color-primary-dark: #66cdb1;
+  --ifm-color-primary-darker: #56c7a9;
+  --ifm-color-primary-darkest: #39ae8e;
+  --ifm-color-primary-light: #a0e4d1;
+  --ifm-color-primary-lighter: #afe9d9;
+  --ifm-color-primary-lightest: #d7f5eb;
+  --ifm-background-color: #151b1a;
+  --ifm-background-surface-color: #202b2a;
+  --ifm-toc-border-color: #42524d;
+  --docusaurus-highlighted-code-line-bg: rgba(131, 217, 194, 0.13);
+  --bursar-ink: #e9f1ee;
+  --bursar-muted: #bbc9c4;
+  --bursar-accent: #83d9c2;
+  --bursar-accent-strong: #a0e4d1;
+  --bursar-border: #303d3a;
+  --bursar-border-strong: #566a63;
+  --bursar-surface-subtle: #1c2523;
 }
 
 [data-theme="dark"] .navbar {
-  background: #091826;
+  background: #151b1a;
 }
 
 [data-theme="dark"] .theme-doc-markdown thead {
-  background: #0d2235;
+  background: #1c2523;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -210,9 +214,6 @@ button:focus-visible,
   max-width: min(100%, 56rem);
   height: auto;
   margin: 2rem auto;
-  background: #fff;
-  border: 1px solid var(--bursar-border);
-  border-radius: 0.5rem;
 }
 .theme-doc-markdown {
   line-height: 1.75;
@@ -314,5 +315,152 @@ button:focus-visible,
   }
   .navbar__item {
     padding-inline: 0.45rem;
+  }
+}
+
+/* Shared documentation chrome */
+.navbar__link {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.theme-doc-sidebar-container {
+  border-color: var(--bursar-border) !important;
+}
+.theme-doc-sidebar-menu .menu__link {
+  border-radius: 0.3rem;
+}
+.theme-doc-sidebar-menu .menu__link--active:not(.menu__link--sublist) {
+  background: var(--bursar-surface-subtle);
+  color: var(--ifm-color-primary);
+}
+.theme-doc-sidebar-menu .menu__list-item-collapsible > .menu__link {
+  font-weight: 600;
+  color: var(--bursar-ink);
+}
+.theme-doc-markdown {
+  max-width: 52rem;
+}
+.footer__title {
+  font-size: 0.85rem;
+}
+.footer__link-item,
+.footer__copyright {
+  font-size: 0.85rem;
+}
+
+/* Documentation navigation and generated indexes */
+:root {
+  --ifm-navbar-search-input-placeholder-color: #53645e;
+}
+[data-theme="dark"] {
+  --ifm-navbar-search-input-placeholder-color: #bbc9c4;
+}
+.navbar__search-input {
+  border-radius: 0.4rem;
+}
+.theme-doc-sidebar-menu {
+  padding-right: 0.8rem;
+}
+.theme-doc-sidebar-menu > .menu__list-item {
+  margin-top: 0.5rem;
+}
+.theme-doc-sidebar-menu .menu__caret {
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  justify-content: center;
+  padding: 0;
+}
+.theme-doc-markdown h1,
+.theme-doc-markdown > header h1,
+.theme-doc-markdown h1:first-child {
+  font-size: 2.25rem;
+  line-height: 1.2;
+}
+.theme-doc-markdown h2 {
+  font-size: 1.55rem;
+}
+.theme-doc-markdown h3 {
+  font-size: 1.2rem;
+}
+.bursar-doc-card {
+  display: block;
+  height: 100%;
+  padding: 1.1rem 1.2rem;
+  border: 1px solid var(--bursar-border);
+  border-radius: 0.4rem;
+  color: var(--bursar-ink);
+  text-decoration: none;
+}
+.bursar-doc-card:hover {
+  border-color: var(--ifm-color-primary);
+  color: var(--ifm-color-primary);
+  text-decoration: none;
+  background: var(--bursar-surface-subtle);
+}
+.bursar-doc-card__title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 1rem;
+  font-weight: 650;
+  margin: 0;
+}
+.bursar-doc-card__arrow {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  flex: none;
+}
+.bursar-doc-card__description {
+  color: var(--bursar-muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  margin: 0.4rem 0 0;
+}
+.footer .container {
+  max-width: 72rem;
+}
+@media (min-width: 997px) {
+  .theme-doc-sidebar-container + main .container {
+    padding-left: 2.5rem;
+    padding-right: 2.5rem;
+  }
+}
+@media (max-width: 996px) {
+  .footer__links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem;
+  }
+  .footer__col {
+    margin: 0;
+  }
+}
+
+/* Generated index pages use their own theme container. */
+[class*="generatedIndexPage_"] > header h1 {
+  font-size: 2.25rem;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+  color: var(--bursar-ink);
+}
+[class*="generatedIndexPage_"] > header p {
+  color: var(--bursar-muted);
+  font-size: 1.05rem;
+  line-height: 1.7;
+}
+.theme-doc-sidebar-menu .menu__caret::before,
+.theme-doc-sidebar-menu .menu__link--sublist-caret::after {
+  background-size: 1.25rem 1.25rem;
+  flex: 0 0 1.25rem;
+}
+@media (max-width: 600px) {
+  .theme-doc-markdown h1,
+  [class*="generatedIndexPage_"] > header h1 {
+    font-size: 2rem;
   }
 }

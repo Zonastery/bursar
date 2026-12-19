@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 export default function SchemaErd({ children }: { children: React.ReactNode }) {
   const viewport = useRef<HTMLDivElement>(null);
   const [tables, setTables] = useState<string[]>([]);
+  const [diagram, setDiagram] = useState<SVGSVGElement | null>(null);
   const [selected, setSelected] = useState("credit_accounts");
 
   const navigate = useCallback((name: string) => {
@@ -38,6 +39,7 @@ export default function SchemaErd({ children }: { children: React.ReactNode }) {
         .map((node) => node.id.match(/-entity-(.+)-\d+$/)?.[1])
         .filter((name): name is string => Boolean(name))
         .sort();
+      setDiagram(svg);
       setTables((previous) =>
         previous.join("\0") === names.join("\0") ? previous : names,
       );
@@ -56,7 +58,7 @@ export default function SchemaErd({ children }: { children: React.ReactNode }) {
     details?.addEventListener("toggle", showSelection);
     showSelection();
     return () => details?.removeEventListener("toggle", showSelection);
-  }, [navigate, selected, tables]);
+  }, [diagram, navigate, selected, tables]);
 
   return (
     <>

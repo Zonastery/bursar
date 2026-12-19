@@ -6,7 +6,7 @@ description: Create provider-backed checkouts and process signature-verified web
 
 import Tabs from "@theme/Tabs";
 import TabItem from "@theme/TabItem";
-import useBaseUrl from "@docusaurus/useBaseUrl";
+import Diagram from "@site/src/components/Diagram";
 
 # Integrate subscriptions and payments
 
@@ -339,18 +339,7 @@ Python uses `BillingEventType.subscription_created` and
 
 ## Subscription lifecycle
 
-<a href={useBaseUrl("/img/diagrams/subscriptions.png")}>
-  <picture>
-    <source
-      media="(max-width: 650px)"
-      srcSet={useBaseUrl("/img/diagrams/subscriptions-mobile.png")}
-    />
-    <img
-      src={useBaseUrl("/img/diagrams/subscriptions.png")}
-      alt="The application routes a signed webhook to Bursar, where a provider adapter verifies it and Bursar deduplicates it before conditionally updating entitlements in PostgreSQL. The provider issues official invoices."
-    />
-  </picture>
-</a>
+<Diagram name="subscriptions" />
 
 Verified provider events update subscription state and can trigger credit grants under the configured policy.
 
