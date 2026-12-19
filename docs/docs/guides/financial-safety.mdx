@@ -4,6 +4,8 @@ sidebar_label: Protect monetary operations
 description: Apply exact money, atomic leases, and idempotent mutations at the account boundary.
 ---
 
+import Diagram from "@site/src/components/Diagram";
+
 import Tabs from "@theme/Tabs";
 import TabItem from "@theme/TabItem";
 
@@ -62,7 +64,7 @@ by allowance has a usage receipt even without a ledger entry.
 
 ## Leases: the safe path for long-running AI work
 
-[![Lease admission, work, settlement, and release](../../static/img/diagrams/lease.png)](../../static/img/diagrams/lease.png)
+<Diagram name="lease" />
 
 A lease holds capacity during work. Settlement records measured usage, while release returns an unused hold.
 

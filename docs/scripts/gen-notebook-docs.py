@@ -223,6 +223,7 @@ def _write_categories() -> None:
         category = {
             "label": values["label"],
             "position": values["position"],
+            "description": values["description"],
             "link": {
                 "type": "generated-index",
                 "title": values["title"],

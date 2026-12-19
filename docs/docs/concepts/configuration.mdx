@@ -9,6 +9,8 @@ keywords:
   - pricing configuration
 ---
 
+import Diagram from "@site/src/components/Diagram";
+
 # Configuration and catalog revisions
 
 `BursarConfig` brings the pricing, credit, access, and commerce models together in one strict versioned document. The Python, TypeScript and Go SDKs share one configuration schema.
@@ -94,7 +96,7 @@ A single rate card is selected automatically regardless of its name. When multip
 
 Publishing validates the document and stores an immutable catalog revision. Activation selects the revision used for new pricing and policy decisions within one tenant.
 
-[![Configuration is validated, published, and activated for new requests while open leases retain their pinned revision](../../static/img/diagrams/catalog.png)](../../static/img/diagrams/catalog.png)
+<Diagram name="catalog" />
 
 Each revision has a SHA-256 digest of its canonical document. Publishing the same digest reuses the existing revision, while activation records history and leaves prior revisions available for audit and rollback.
 

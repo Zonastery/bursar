@@ -11,6 +11,8 @@ keywords:
   - reserve and settle billing
 ---
 
+import Diagram from "@site/src/components/Diagram";
+
 # Build a prepaid credit system for AI SaaS
 
 An AI product usually knows whether a request may start before it knows the
@@ -37,7 +39,7 @@ This architecture gives an AI SaaS application:
 Keep identity and product workflows in the application. Route every operation
 that changes financial state through one tenant-bound Bursar facade.
 
-[![An AI product measures 2,000 tokens, priced at 0.001 credit per token, and records a 2-credit usage receipt](../../static/img/diagrams/usage.png)](../../static/img/diagrams/usage.png)
+<Diagram name="usage" />
 
 | Your application owns                       | Bursar owns                                                    |
 | ------------------------------------------- | -------------------------------------------------------------- |

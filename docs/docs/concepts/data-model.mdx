@@ -4,6 +4,8 @@ sidebar_label: Credit accounting
 description: Understand accounts, the append-only ledger, credit lots, leases, allowances, and the invariants that connect them.
 ---
 
+import Diagram from "@site/src/components/Diagram";
+
 # Credit accounting model
 
 Bursar records monetary state in one tenant-isolated PostgreSQL schema. This page explains the accounting entities and invariants. Use the database schema and SDK references for exact tables and method signatures.
@@ -50,7 +52,7 @@ allowance offsets qualifying charges without increasing the account balance.
 
 ## Usage charges
 
-[![A priced operation allocates usage by spend priority and records a receipt, with a ledger debit for credit-funded usage](../../static/img/diagrams/accounting.png)](../../static/img/diagrams/accounting.png)
+<Diagram name="accounting" />
 
 Eligible credit buckets and allowance are consumed in spend-priority order. Buckets with a lower numeric priority than the allowance are consumed first. Credit-funded usage produces a ledger debit, and all charge paths record a usage receipt.
 
