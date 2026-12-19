@@ -7,19 +7,11 @@ description: The Bursar facade and its capabilities — credits, catalog, accoun
 # Architecture
 
 `Bursar` is the application boundary. Integrations construct one facade and
-use its capabilities; they never wire credit and billing services together
-independently.
+use its capabilities for credit and billing workflows.
 
 ## Facade
 
-```mermaid
-flowchart TB
-    B["Bursar"] --> C1["credits — CreditStore (PostgresStore)"]
-    B --> C2["catalog — active BursarConfig"]
-    B --> C3["accounts — account lifecycle (default plan + signup grants)"]
-    B --> C4["billing — BillingStore + payment provider (optional)"]
-    B --> C5["commerce — checkout, subscriptions, auto-recharge (optional)"]
-```
+The facade binds application calls to tenant-scoped stores and the active catalog. Credits are available with a credit store. Billing and commerce require additional configuration.
 
 `billing` and `commerce` are present only when you supply a `billing_store`
 (and, for `commerce`, `commerce_options`) at construction. With commerce
@@ -34,8 +26,8 @@ deductions. Replays skip this hook.
   billing never owns configuration writes.
 - **accounts** — assigns the default plan and executes `account_created`
   grant programs on signup.
-- **billing** — provider-agnostic lifecycle: subscription events, invoices,
-  and subscription changes.
+- **billing** — records provider-reported subscription, payment, and invoice events.
+  The payment provider issues official invoices.
 - **commerce** — checkout intents, offers (subscriptions and topups), and
   auto-recharge guardrails.
 
@@ -52,8 +44,8 @@ expiry. `credit_leases` hold temporary reservations with their policy
 snapshot. Plan membership is non-monetary state in `account_plan_assignments`;
 usage windows and allowance consumption are keyed by account.
 
-All rows carry a mandatory `tenant_id`; tenant-prefixed unique constraints and
-composite foreign keys keep tenants isolated even under buggy code. See
+Tenant-scoped business rows carry a mandatory `tenant_id`. Tenant-prefixed unique
+constraints and composite foreign keys enforce tenant relationships. See
 [Multi-tenancy](../guides/multitenancy.mdx) for provisioning and
 [Storage backends](../guides/storage-backends.mdx) for the store interface.
 
@@ -68,9 +60,9 @@ Stores and facades never create database objects. Use the [CLI reference](../cli
 The hot path is one atomic store transaction: allowance consumption,
 entitlement, quota enforcement, and the debit commit or roll back together.
 Lease admission (`reserve`) enforces policy in the same transaction as the
-hold, so availability checks and the actual bill cannot disagree. Every
-mutation is idempotency-keyed per account, and the ledger is append-only, so
-retries and webhook redeliveries replay instead of double-posting.
+hold. The estimate can differ from the final cost. Settlement prices measured
+usage. Account-local replayable mutations use stable idempotency keys, and the
+ledger is append-only. Matching retries replay their original results.
 
 ## Optional storage
 

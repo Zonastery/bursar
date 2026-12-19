@@ -6,7 +6,7 @@ description: Understand accounts, the append-only ledger, credit lots, leases, a
 
 # Credit accounting model
 
-Bursar records monetary state in one tenant-isolated PostgreSQL schema. This page explains the accounting entities and invariants; use the database schema and SDK references for exact tables and method signatures.
+Bursar records monetary state in one tenant-isolated PostgreSQL schema. This page explains the accounting entities and invariants. Use the database schema and SDK references for exact tables and method signatures.
 
 ## Accounts
 
@@ -49,6 +49,10 @@ account holds against which catalog revision; `allowance_windows` and
 allowance offsets qualifying charges without increasing the account balance.
 
 ## Usage charges
+
+[![A priced operation allocates usage by spend priority and records a receipt, with a ledger debit for credit-funded usage](../../static/img/diagrams/accounting.png)](../../static/img/diagrams/accounting.png)
+
+Eligible credit buckets and allowance are consumed in spend-priority order. Buckets with a lower numeric priority than the allowance are consumed first. Credit-funded usage produces a ledger debit, and all charge paths record a usage receipt.
 
 Each `credit_usage_charges` receipt records the operation, amounts, billing
 disposition and applicable catalog revision, plan and rate card. For billable
@@ -93,7 +97,7 @@ Every monetary mutation runs in one store transaction that locks the account bef
 
 The account balance is the canonical posted value. Availability subtracts active lease holds, and bucket balances divide spendable credits by priority and expiry policy. Availability reads are suitable for display, but only an atomic deduction or reservation can authorize work under concurrency.
 
-Use the [credit lifecycle guide](../guides/credit-lifecycle.mdx) for balance and ledger procedures. Use the Python or TypeScript API reference for exact query signatures.
+Use the [credit lifecycle guide](../guides/credit-lifecycle.mdx) for balance and ledger procedures. Use the [Python](../python-api/credit-manager.mdx), [TypeScript](../javascript-api/credit-manager.mdx), or [Go](../go-api/index.mdx) API reference for exact query signatures.
 
 ## Related
 

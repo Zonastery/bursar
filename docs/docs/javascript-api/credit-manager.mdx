@@ -30,8 +30,8 @@ const refund = await bursar.credits.refundCredits(charge.entryId, {
 });
 ```
 
-`addCredits` and `deductCredits` move a raw amount; `refundCredits` reverses a
-prior entry. Every successful monetary result identifies its canonical ledger
+`addCredits` grants or purchases an exact amount and `deductCredits` debits a
+raw amount. `refundCredits` refunds an eligible debit entry, optionally in part. Every successful monetary result identifies its canonical ledger
 row (`entryId` for adjustments, `refundEntryId` for refunds). `getBalance`,
 `getAvailable`, and `getBucketBalances` are advisory reads.
 
@@ -102,6 +102,17 @@ The lookup reads the recorded outcome; it does not validate a new request.
 | `revokeCreditsByEntryType` | `userId: string`, `entryType: string`                                | `Promise<RevokeCreditsResult>` |
 | `sweepExpiredCredits`      | `dryRun = false`                                                     | `Promise<SweepResult>`         |
 
+## Recover a failed usage charge
+
+Look up the original charge receipt with `getOperationReceipt(userId, key, "charge")`.
+Use its `usageChargeId` with `reverseUsageCharge(userId, chargeId, options)`
+and a stable `idempotencyKey` to reverse the complete charge, including allowance
+and quota usage. An allowance-covered charge may have no ledger debit. A partial
+`refundCredits` against an eligible debit does not restore allowance usage. If
+no receipt is found, reconcile the original outcome before retrying the charge.
+See [financial safety](/docs/guides/financial-safety) and the
+[Python recovery example](/docs/python-api/credit-manager#metered-charging).
+
 ## AI and batch usage accounting
 
 Bursar records financial events, not workflow execution state. Charge a
@@ -157,7 +168,14 @@ await bursar.credits.settle(userId, lease.leaseId, usage, {
 | `renew`     | `userId: string`, `leaseId: string`, `ttl?: number \| null`                       | `Promise<LeaseSuccess>`                               |
 | `runBilled` | `userId: string`, `options: RunBilledOptions<T>`                                  | `Promise<{ result: T; deduction: DeductionSuccess }>` |
 
-`ReserveOptions` carries `idempotencyKey`, `operationType`, `billingMode`,
+For receipt-priced inference, set `estimatedAmount` to a non-negative minimum
+hold when the catalog estimate can be zero. Admission holds the greater of the
+floor and the priced estimate. The floor is not the final charge. Reconcile the
+provider cost and settle actual metrics. Persist the lease, settlement key and
+metrics to retry settlement without repeating work. Inspect the lease receipt
+status and expiry when reconciling an uncertain outcome.
+
+`ReserveOptions` carries `estimatedAmount`, `idempotencyKey`, `operationType`, `billingMode`,
 `ttl`, `metadata`, `feature`, and `model`; `SettleOptions` carries
 `idempotencyKey`, `metadata`, and `feature`. A caller-supplied settlement key
 is validated like every other replay key; if it is omitted, Bursar derives the

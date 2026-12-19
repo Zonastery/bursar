@@ -62,6 +62,10 @@ by allowance has a usage receipt even without a ledger entry.
 
 ## Leases: the safe path for long-running AI work
 
+[![Lease admission, work, settlement, and release](../../static/img/diagrams/lease.png)](../../static/img/diagrams/lease.png)
+
+A lease holds capacity during work. Settlement records measured usage, while release returns an unused hold.
+
 When a callback owns the whole operation, use `run_billed` or `runBilled`.
 The SDK reserves the estimate and runs the work. It attempts to release
 the hold if the callback fails. On success, it retries transient settlement

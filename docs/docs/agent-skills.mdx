@@ -1,87 +1,65 @@
 ---
-title: Install the Bursar agent skill
-sidebar_label: Install the agent skill
-description: Install the compact Bursar skill so coding agents follow the project workflow and financial safety rules.
+title: Use the Bursar agent skill
+sidebar_label: Agent skill
+description: Install and use the Bursar agent skill for integration, recovery, and billing work.
 keywords:
   - Agent Skills
   - coding agents
   - Bursar integration
 ---
 
-# Install the Bursar agent skill
+# Use the Bursar agent skill
 
-The Bursar repository publishes an Agent Skill for coding agents that integrate metering, credits, plans, leases, and billing. The skill contains agent-specific procedure and safety policy; this site remains the canonical source for tutorials, concepts, and API reference.
+The `bursar` Agent Skill provides coding agents with integration guidance for Python, TypeScript, and Go. It directs agents to inspect the installed SDK version and use the corresponding API and migration guidance.
 
-## Install the skill
+## Install
 
-Install the `bursar` skill at project scope with the Skills command-line interface (CLI):
+The Skills CLI requires Node.js 22.20 or later. Install the skill in the application project so the team can review and version it with the application.
 
 ```bash title="Terminal"
 npx skills add zonastery/bursar@bursar
 ```
 
-Project scope lets your team review and version the installed skill with the application that uses it. Pass `--global` only when every project on the workstation should use the skill.
+For a workstation-wide installation, use `npx skills add zonastery/bursar@bursar --global`. Update a project-scoped installation after a release with `npx skills update bursar --project`. Consult the [Skills CLI documentation](https://github.com/vercel-labs/skills) for supported agents and options.
 
-```bash title="Terminal"
-npx skills add zonastery/bursar@bursar --global
-```
+## Use the skill
 
-Update project-scoped skills after a Bursar release:
+In Codex, invoke the skill with `$bursar` and provide the relevant application context. Other agents may use different invocation syntax. Review the proposed changes and run the affected tests before deployment.
 
-```bash title="Terminal"
-npx skills update --project
-```
-
-See the [Skills CLI repository](https://github.com/vercel-labs/skills) for supported coding agents and installation options.
-
-## What the skill contains
-
-The package uses progressive disclosure so a coding agent loads only the context needed for the task:
-
-| File                                 | Purpose                                                                                    |
-| ------------------------------------ | ------------------------------------------------------------------------------------------ |
-| `SKILL.md`                           | Trigger description, integration workflow, source lookup order, and financial safety gates |
-| `agents/openai.yaml`                 | User-facing metadata for clients that support skill catalogs                               |
-| `assets/pricing.config.example.yaml` | A complete configuration template that an agent can copy and adapt                         |
-
-The skill does not copy the quickstart, API tables, billing guide, or configuration reference. It links to the maintained documentation and tells an agent to inspect the installed SDK version before writing code.
-
-## Invoke the skill
-
-Refer to `$bursar` when you want an agent to apply the integration workflow explicitly. Example requests include:
+### Recover a timed-out settlement
 
 ```text
-Use $bursar to add replay-safe token usage charges to this API route.
+Use $bursar to reconcile this export settlement timeout using the persisted
+account ID, operation key, lease ID, and final usage.
 ```
+
+Inspect the original receipt and lease before retrying. Resume settlement with the original input rather than rerunning the export or creating a new reservation. Verify that retries produce one charge. If pricing has changed, preserve the original receipt and reconcile the operation before a new charge.
+
+### Reverse an allowance-only charge
 
 ```text
-Use $bursar to review this checkout webhook for double-credit risks.
+Use $bursar to reverse this failed job’s allowance-only usage charge.
 ```
+
+Look up the receipt by its original operation key and reverse the complete usage charge using its usage charge ID and a deterministic reversal key. An allowance-only charge may have no ledger debit to refund. Verify the reversal and its replay. A partial credit refund applies to an eligible debit and does not reverse allowance consumption.
+
+### Change payment providers
 
 ```text
-Use $bursar to add a reserve and settle flow around this background job.
+Use $bursar to plan a provider switch for existing subscriptions.
 ```
 
-The skill should cause the agent to identify the installed Bursar version, inspect the relevant local types, preserve tenant isolation, and verify idempotency before changing code.
+Review the installed adapters, [subscription integration guide](./guides/subscription-integration.mdx), and both providers' migration documentation. Treat existing subscriptions as separate until a supported migration transfers them. Retain the old integration and verified webhook processing until subscriptions and outstanding events are reconciled. Verify duplicate and out-of-order events and prevent duplicate fulfillment.
 
-## Source ownership
+## Verify integration changes
 
-Each subject has one maintained owner:
+For credit mutations, replay the same request and verify one receipt or posting. Confirm that changed input under the same key conflicts and that tenant boundaries hold. For long-running work, test failed work, renewal, expiry, and ambiguous settlement separately. Where usage depends on a provider receipt, a minimum hold is an admission floor rather than the final charge. Settle measured usage and reconcile missing costs.
 
-| Subject                                               | Canonical source                               |
-| ----------------------------------------------------- | ---------------------------------------------- |
-| Integration procedure and non-negotiable agent checks | `skills/bursar/SKILL.md`                       |
-| Tutorials, how-to guides, and concepts                | This documentation site                        |
-| Python, TypeScript and Go signatures                  | Generated references and installed SDKs        |
-| PostgreSQL schema                                     | Ordered migrations in `python/src/bursar/sql/` |
-| Configuration shape                                   | Generated JSON Schema                          |
-| Executable learning material                          | `samples/python/notebooks/`                    |
-
-This separation prevents the skill and documentation from drifting while keeping the skill useful when an agent works inside a repository checkout.
+For existing installations, check the release-specific upgrade path before applying migrations. A greenfield baseline does not establish an upgrade path from an older version.
 
 ## Related resources
 
-- Read [Create your first metered charge](./quickstart.mdx) for the supported setup path
-- Read [Financial safety](./guides/financial-safety.mdx) for the invariants the skill enforces
-- Review the [Agent Skills specification](https://agentskills.io/specification) for the portable folder format
-- Open the [Bursar skill source](https://github.com/zonastery/bursar/tree/main/skills/bursar) to review every instruction and bundled asset
+- [Quickstart](./quickstart.mdx) for setup and a first charge
+- [Financial safety](./guides/financial-safety.mdx) for leases and retry behavior
+- [Credit lifecycle](./guides/credit-lifecycle.mdx) for receipts, reversals, and refunds
+- [Skill source](https://github.com/zonastery/bursar/tree/main/skills/bursar) for instructions and the configuration example

@@ -28,7 +28,11 @@ bursar migrate
 ```
 
 The command applies pending ordered SQL files, records checksums, and fails
-if an already-applied file changed. A second run is a no-op.
+if an already-applied file changed. A second run is a no-op. Review the
+migration guidance for the installed release before upgrading an existing
+database. A greenfield baseline does not establish an upgrade path from an
+earlier release. Back up the database and verify recovery before applying
+schema changes.
 
 ## Provision caller principals
 

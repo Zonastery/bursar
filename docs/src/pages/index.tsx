@@ -1,282 +1,207 @@
 import type { ReactNode } from "react";
 import Link from "@docusaurus/Link";
-import Head from "@docusaurus/Head";
+import useBaseUrl from "@docusaurus/useBaseUrl";
 import Layout from "@theme/Layout";
-import CodeBlock from "@theme/CodeBlock";
 import Heading from "@theme/Heading";
+import Tabs from "@theme/Tabs";
+import TabItem from "@theme/TabItem";
+import CodeBlock from "@theme/CodeBlock";
 import styles from "./index.module.css";
 
-const capabilities = [
+const paths = [
   {
     number: "01",
-    title: "Price every operation",
+    title: "Quickstart",
     description:
-      "Define metered operations, exact-decimal rates, and plan-specific pricing in one validated configuration.",
-    to: "/docs/concepts/pricing",
+      "Install Bursar, configure pricing, and record a first charge.",
+    to: "/docs/quickstart",
   },
   {
     number: "02",
-    title: "Control spend before work starts",
+    title: "Tutorials",
     description:
-      "Enforce allowances, quotas, entitlements, and concurrency limits in the same transaction as admission.",
-    to: "/docs/guides/financial-safety",
+      "Explore the system through executable, step-by-step examples.",
+    to: "/docs/tutorials",
   },
   {
     number: "03",
-    title: "Maintain an auditable ledger",
+    title: "Guides",
     description:
-      "Record grants, purchases, charges, refunds, and expiry as immutable entries with replay-safe mutations.",
-    to: "/docs/concepts/data-model",
+      "Implement tenancy, credit controls, subscriptions, and observability.",
+    to: "/docs/guides",
   },
   {
     number: "04",
-    title: "Connect payments when needed",
-    description:
-      "Map provider events to subscriptions, top-ups, plan changes, and guarded auto-recharge workflows.",
-    to: "/docs/guides/subscription-integration",
+    title: "Concepts",
+    description: "Understand the ledger, pricing, plans, and billing model.",
+    to: "/docs/concepts",
   },
 ];
 
-const pythonExample = `from bursar import Bursar, PostgresStore
-
-store = PostgresStore(
-    database_url,
-    tenant_id=tenant_id,
-    provider_environment="test",
-)
-bursar = Bursar(credit_store=store)
-
-charge = bursar.credits.deduct(
-    account_id,
-    usage_metrics,
-    idempotency_key="request:0195",
-)`;
-
-const typescriptExample = `import { Bursar, PostgresStore } from "@zonastery/bursar";
-
-const store = new PostgresStore({
-  postgres: process.env.DATABASE_URL!,
-  tenantId,
-  providerEnvironment: "test",
-});
-const bursar = new Bursar({ creditStore: store });
-
-const charge = await bursar.credits.deduct(accountId, usageMetrics, {
-  idempotencyKey: "request:0195",
-});`;
-
-function CapabilityGrid(): ReactNode {
-  return (
-    <div className={styles.capabilityGrid}>
-      {capabilities.map((capability) => (
-        <Link
-          className={styles.capabilityCard}
-          key={capability.number}
-          to={capability.to}
-        >
-          <span className={styles.capabilityNumber} aria-hidden="true">
-            {capability.number}
-          </span>
-          <Heading as="h3">{capability.title}</Heading>
-          <p>{capability.description}</p>
-          <span className={styles.cardLink}>Read the guide</span>
-        </Link>
-      ))}
-    </div>
-  );
-}
-
-function SystemDiagram(): ReactNode {
-  return (
-    <div
-      className={styles.systemDiagram}
-      role="img"
-      aria-label="Application usage, pricing configuration, and provider events flow through Bursar into a tenant-isolated PostgreSQL ledger"
-    >
-      <div className={styles.diagramSources}>
-        <span>Application usage</span>
-        <span>Pricing config</span>
-        <span>Provider events</span>
-      </div>
-      <div className={styles.diagramConnector} aria-hidden="true">
-        <span />
-      </div>
-      <div className={styles.diagramCore}>
-        <span className={styles.diagramEyebrow}>Application boundary</span>
-        <strong>Bursar</strong>
-        <span>Credits · Catalog · Accounts · Billing · Commerce</span>
-      </div>
-      <div className={styles.diagramConnector} aria-hidden="true">
-        <span />
-      </div>
-      <div className={styles.diagramStore}>
-        <strong>PostgreSQL</strong>
-        <span>Tenant isolation · Append-only ledger · Exact decimals</span>
-      </div>
-    </div>
-  );
-}
-
 export default function Home(): ReactNode {
+  const diagram = useBaseUrl("/img/diagrams/overview.png");
   return (
     <Layout
-      title="Open-source AI credits and usage billing"
-      description="Bursar is a PostgreSQL-native credit ledger, usage metering, and reserve-settle billing system for AI SaaS, with Python and TypeScript SDKs."
+      title="Credits and usage billing"
+      description="PostgreSQL-native credits and usage billing for applications, with Python, TypeScript, and Go SDKs."
     >
-      <Head>
-        <title>Bursar — Open-source AI credits and usage billing</title>
-      </Head>
       <main>
         <header className={styles.hero}>
-          <div className={`container ${styles.heroGrid}`}>
-            <div className={styles.heroCopy}>
+          <div className={`container ${styles.heroInner}`}>
+            <div>
               <p className={styles.eyebrow}>
-                PostgreSQL-native Python and TypeScript SDKs
+                Open-source billing infrastructure
               </p>
-              <Heading as="h1">
-                Open-source credits and usage billing for AI SaaS
-              </Heading>
+              <Heading as="h1">Bursar</Heading>
               <p className={styles.lead}>
-                Bursar gives AI products one exact ledger for usage pricing,
-                prepaid credits, plans, allowances, and subscriptions.
+                Credits and usage billing in your PostgreSQL database. Integrate
+                metering, prepaid credits, plans, and subscriptions with Python,
+                TypeScript, or Go.
               </p>
               <div className={styles.actions}>
-                <Link
-                  className="button button--primary button--lg"
-                  to="/docs/quickstart"
-                >
-                  Read the quickstart
+                <Link className="button button--primary" to="/docs/quickstart">
+                  Get started →
                 </Link>
                 <Link
-                  className="button button--outline button--secondary button--lg"
-                  href="https://github.com/zonastery/bursar"
+                  className="button button--outline button--secondary"
+                  to="/docs/intro"
                 >
-                  View on GitHub
+                  Introduction →
                 </Link>
               </div>
-              <ul
-                className={styles.supportList}
-                aria-label="Supported platforms"
-              >
-                <li>Python 3.12+</li>
-                <li>Node.js 22+</li>
-                <li>PostgreSQL 16+</li>
-                <li>AGPL-3.0</li>
-              </ul>
+              <p className={styles.meta}>
+                PostgreSQL 16 and 17 <span> / </span> AGPL-3.0-only
+              </p>
             </div>
-            <div className={styles.heroCode}>
-              <div className={styles.codeHeader}>
-                <span>One workflow, two SDKs</span>
-                <span className={styles.status}>Current stable</span>
-              </div>
-              <CodeBlock language="python" title="Python">
-                {pythonExample}
-              </CodeBlock>
+            <div className={styles.example}>
+              <div className={styles.exampleTitle}>Record a metered charge</div>
+              <Tabs groupId="lang">
+                <TabItem value="python" label="Python">
+                  <CodeBlock language="python">{`key = "request:0195"
+usage = UsageMetrics(
+    operation="export_report",
+)
+charge = bursar.credits.deduct(
+    account_id,
+    usage,
+    idempotency_key=key,
+)`}</CodeBlock>
+                </TabItem>
+                <TabItem value="ts" label="TypeScript">
+                  <CodeBlock language="typescript">{`const key = "request:0195";
+const usage = { operation: "export_report" };
+const charge = await bursar.credits.deduct(
+  accountId,
+  usage,
+  { idempotencyKey: key },
+);`}</CodeBlock>
+                </TabItem>
+                <TabItem value="go" label="Go">
+                  <CodeBlock language="go">{`key := "request:0195"
+usage := bursar.UsageMetrics{
+  Operation: "export_report",
+}
+options := bursar.PricedUsageOptions{
+  IdempotencyKey: key,
+}
+charge, err := sdk.Credits.DeductUsage(
+  ctx, accountID, usage, options,
+)`}</CodeBlock>
+                </TabItem>
+              </Tabs>
+              <p>
+                See the <Link to="/docs/quickstart">quickstart</Link> for setup
+                and complete examples.
+              </p>
             </div>
           </div>
         </header>
-
-        <section
-          className={styles.section}
-          aria-labelledby="capabilities-heading"
-        >
-          <div className="container">
-            <div className={styles.sectionHeading}>
-              <p className={styles.eyebrow}>Complete billing lifecycle</p>
-              <Heading id="capabilities-heading" as="h2">
-                Keep pricing, access, and money state consistent
+        <section className={styles.section} aria-labelledby="start-heading">
+          <div className={`container ${styles.sectionLayout}`}>
+            <div>
+              <p className={styles.eyebrow}>Documentation</p>
+              <Heading as="h2" id="start-heading">
+                From first charge to production
               </Heading>
-              <p>
-                Each capability shares the same versioned configuration, tenant
-                boundary, and transactional ledger.
+              <p className={styles.intro}>
+                Choose a starting point based on what you need to accomplish.
               </p>
             </div>
-            <CapabilityGrid />
+            <div className={styles.pathList}>
+              {paths.map((path) => (
+                <Link className={styles.path} key={path.number} to={path.to}>
+                  <span className={styles.number}>{path.number}</span>
+                  <span>
+                    <strong>{path.title}</strong>
+                    <span className={styles.pathDescription}>
+                      {path.description}
+                    </span>
+                  </span>
+                  <span className={styles.arrow} aria-hidden="true">
+                    →
+                  </span>
+                </Link>
+              ))}
+            </div>
           </div>
         </section>
-
         <section
-          className={`${styles.section} ${styles.systemSection}`}
-          aria-labelledby="system-heading"
+          className={`${styles.section} ${styles.architecture}`}
+          aria-labelledby="architecture-heading"
         >
-          <div className={`container ${styles.systemGrid}`}>
-            <div className={styles.sectionHeading}>
-              <p className={styles.eyebrow}>One system of record</p>
-              <Heading id="system-heading" as="h2">
-                Put the financial boundary behind one facade
+          <div className={`container ${styles.sectionLayout}`}>
+            <div>
+              <p className={styles.eyebrow}>Architecture</p>
+              <Heading as="h2" id="architecture-heading">
+                Credits and usage in PostgreSQL
               </Heading>
-              <p>
-                Bursar prices usage, checks policy, and commits the result in
-                one transaction. Payment integrations remain optional.
+              <p className={styles.intro}>
+                Bursar stores credits and usage in your PostgreSQL database.
+                Optional payment providers handle checkout and subscription
+                events, which Bursar uses to update billing state and credits.
               </p>
               <Link
                 className={styles.textLink}
                 to="/docs/concepts/architecture"
               >
-                Explore the architecture
+                Explore the architecture →
               </Link>
             </div>
-            <SystemDiagram />
+            <figure className={styles.figure}>
+              <img
+                src={diagram}
+                alt="Overview of the Bursar application and PostgreSQL boundary"
+              />
+              <figcaption>
+                Application, Bursar, and storage boundaries
+              </figcaption>
+            </figure>
           </div>
         </section>
-
-        <section className={styles.section} aria-labelledby="sdk-heading">
-          <div className="container">
-            <div className={styles.sectionHeading}>
-              <p className={styles.eyebrow}>Behavioral parity</p>
-              <Heading id="sdk-heading" as="h2">
-                Use the same model from Python and TypeScript
-              </Heading>
-              <p>
-                Both SDKs share the configuration schema, expression fixtures,
-                PostgreSQL migrations, rounding rules, and error contract.
-              </p>
-            </div>
-            <div className={styles.sdkGrid}>
-              <div className={styles.sdkPanel}>
-                <div className={styles.sdkPanelHeader}>
-                  <strong>Python</strong>
-                  <code>python -m pip install "bursar[postgres]"</code>
-                </div>
-                <CodeBlock language="python">{pythonExample}</CodeBlock>
-                <Link to="/docs/python-api">Browse the Python API</Link>
-              </div>
-              <div className={styles.sdkPanel}>
-                <div className={styles.sdkPanelHeader}>
-                  <strong>TypeScript</strong>
-                  <code>npm install @zonastery/bursar pg</code>
-                </div>
-                <CodeBlock language="typescript">{typescriptExample}</CodeBlock>
-                <Link to="/docs/javascript-api">Browse the TypeScript API</Link>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section className={styles.cta} aria-labelledby="cta-heading">
-          <div className={`container ${styles.ctaInner}`}>
+        <section className={styles.section} aria-labelledby="reference-heading">
+          <div className={`container ${styles.sectionLayout}`}>
             <div>
-              <p className={styles.eyebrow}>Start with an isolated ledger</p>
-              <Heading id="cta-heading" as="h2">
-                Build the first metered charge
+              <p className={styles.eyebrow}>SDK reference</p>
+              <Heading as="h2" id="reference-heading">
+                Work in your language
               </Heading>
-              <p>
-                Install the schema, publish a config, create an account, and
-                inspect the resulting ledger entry.
+              <p className={styles.intro}>
+                Find installation instructions and API details for each
+                supported SDK.
               </p>
             </div>
-            <div className={styles.actions}>
-              <Link
-                className="button button--primary button--lg"
-                to="/docs/quickstart"
-              >
-                Open the quickstart
+            <div className={styles.sdkList}>
+              <Link to="/docs/python-api">
+                <strong>Python</strong>
+                <span>SDK and API reference →</span>
               </Link>
-              <Link
-                className="button button--outline button--secondary button--lg"
-                to="/docs/tutorials"
-              >
-                Browse tutorials
+              <Link to="/docs/javascript-api">
+                <strong>TypeScript</strong>
+                <span>SDK and API reference →</span>
+              </Link>
+              <Link to="/docs/go-api">
+                <strong>Go</strong>
+                <span>SDK and API reference →</span>
               </Link>
             </div>
           </div>

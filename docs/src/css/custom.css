@@ -103,8 +103,9 @@ button:focus-visible,
 }
 
 .theme-doc-markdown table {
-  display: table;
-  width: 100%;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .theme-doc-markdown thead {
@@ -200,5 +201,118 @@ button:focus-visible,
   .button,
   .pagination-nav__link {
     transition: none;
+  }
+}
+
+/* Preserve diagram contrast in both color modes. */
+.theme-doc-markdown img {
+  display: block;
+  max-width: min(100%, 56rem);
+  height: auto;
+  margin: 2rem auto;
+  background: #fff;
+  border: 1px solid var(--bursar-border);
+  border-radius: 0.5rem;
+}
+.theme-doc-markdown {
+  line-height: 1.75;
+  color: var(--ifm-font-color-base);
+}
+.theme-doc-markdown h2 {
+  margin-top: 2.5rem;
+  letter-spacing: -0.015em;
+}
+.theme-doc-markdown h3 {
+  letter-spacing: -0.015em;
+}
+.menu__link--active:not(.menu__link--sublist) {
+  font-weight: 700;
+}
+.tabs__item:focus-visible {
+  outline: 3px solid var(--ifm-color-primary);
+  outline-offset: -3px;
+}
+@media (max-width: 600px) {
+  .theme-doc-markdown img {
+    margin: 1.25rem auto;
+  }
+}
+
+.theme-doc-markdown h1 {
+  color: var(--bursar-ink);
+  letter-spacing: -0.025em;
+}
+.theme-doc-markdown h2,
+.theme-doc-markdown h3 {
+  color: var(--bursar-ink);
+}
+.theme-doc-markdown th,
+.theme-doc-markdown td {
+  padding: 0.7rem 0.9rem;
+  border-color: var(--bursar-border-strong);
+  vertical-align: top;
+}
+.theme-doc-markdown th {
+  color: var(--bursar-ink);
+}
+.theme-doc-markdown tbody tr:nth-child(even) {
+  background: var(--bursar-surface-subtle);
+}
+.table-of-contents {
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+.table-of-contents__link--active {
+  font-weight: 700;
+}
+.theme-doc-sidebar-menu {
+  font-size: 0.9rem;
+}
+.theme-code-block pre {
+  line-height: 1.6;
+}
+.navbar__link:focus-visible,
+.menu__link:focus-visible {
+  outline-offset: -3px;
+}
+
+/* The complete schema is navigated at its natural scale. */
+.markdown h3[id^="table-"] {
+  font-size: 1rem;
+  margin: 1rem 0 0.25rem;
+}
+.schema-erd select {
+  font: inherit;
+  padding-inline: 0.5rem;
+  border-radius: 0.25rem;
+  max-width: 100%;
+  min-height: 2.75rem;
+}
+.schema-erd select:focus-visible {
+  outline: 2px solid var(--ifm-color-primary);
+  outline-offset: 2px;
+}
+.schema-erd-viewport {
+  height: min(32rem, 65vh);
+  overflow: auto;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  margin-top: 0.75rem;
+}
+.schema-erd-viewport .docusaurus-mermaid-container {
+  width: max-content;
+}
+.schema-erd-viewport svg.erDiagram {
+  max-width: none !important;
+}
+.schema-erd-viewport:focus-visible {
+  outline: 2px solid var(--ifm-color-primary);
+  outline-offset: 2px;
+}
+@media (min-width: 997px) and (max-width: 1200px) {
+  .header-release-link {
+    display: none;
+  }
+  .navbar__item {
+    padding-inline: 0.45rem;
   }
 }
