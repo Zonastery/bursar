@@ -97,6 +97,28 @@ func TestCreditsServiceReserveScopesIdempotencyAndPolicy(t *testing.T) {
 	}
 }
 
+func TestReserveMonetaryMinimum(t *testing.T) {
+	var got Amount
+	store := &creditStoreStub{createLease: func(_ context.Context, userID string, amount Amount, _ string, _ CreateLeaseOptions) (LeaseResult, error) {
+		got = amount
+		return committedLease(userID, amount), nil
+	}}
+	service, err := NewCreditsService(store, CreditsServiceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ base, minimum, want string }{{"2", "5", "5"}, {"2", "1", "2"}, {"0", "-0", "0"}} {
+		minimum := MustAmount(tc.minimum)
+		if _, err := service.Reserve(context.Background(), "user", MustAmount(tc.base), ReserveOptions{IdempotencyKey: "key", EstimatedAmount: &minimum}); err != nil || !got.Equal(MustAmount(tc.want)) {
+			t.Fatalf("minimum %s: got %s, err %v", tc.minimum, got, err)
+		}
+	}
+	negative := MustAmount("-1")
+	if _, err := service.Reserve(context.Background(), "user", DecimalZero, ReserveOptions{IdempotencyKey: "key", EstimatedAmount: &negative}); err == nil {
+		t.Fatal("negative minimum accepted")
+	}
+}
+
 func TestBilledOperationUsesScopedReplayKeys(t *testing.T) {
 	t.Parallel()
 	var reserveKey string

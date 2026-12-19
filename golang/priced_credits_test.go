@@ -225,8 +225,9 @@ func TestRunBilledUsagePricesEstimateAndActualFromCapturedCatalogs(t *testing.T)
 	}
 
 	result, err := service.RunBilledUsage(context.Background(), "user-1", RunBilledUsageOptions{
-		Estimate:     pricedCreditsMetrics("2000"),
-		OperationKey: "completion-42",
+		Estimate:        pricedCreditsMetrics("2000"),
+		EstimatedAmount: new(MustAmount("0.005")),
+		OperationKey:    "completion-42",
 		DoWork: func(context.Context) (any, UsageMetrics, error) {
 			return "generated", pricedCreditsMetrics("1500"), nil
 		},
@@ -237,7 +238,7 @@ func TestRunBilledUsagePricesEstimateAndActualFromCapturedCatalogs(t *testing.T)
 	if result.Result != "generated" {
 		t.Fatalf("work result = %#v", result.Result)
 	}
-	assertAmount(t, store.reserveAmount, "0.002000")
+	assertAmount(t, store.reserveAmount, "0.005000")
 	assertAmount(t, store.settleAmount, "0.006000")
 	if store.reserveOpts.IdempotencyKey != "completion-42:reserve" || store.settleOptions.IdempotencyKey != "completion-42:settle" {
 		t.Fatalf("replay keys = %q / %q", store.reserveOpts.IdempotencyKey, store.settleOptions.IdempotencyKey)

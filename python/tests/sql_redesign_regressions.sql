@@ -166,9 +166,11 @@ DECLARE
     v_plan uuid;
     v_direct_subject uuid := '00000000-0000-0000-0000-000000000124';
     v_lease_subject uuid := '00000000-0000-0000-0000-000000000125';
+    v_zero_subject uuid := '00000000-0000-0000-0000-000000000126';
     v_charge record;
     v_lease record;
     v_settlement record;
+    v_receipt record;
     v_gifted_consumed numeric;
     v_purchased_consumed numeric;
 BEGIN
@@ -305,6 +307,31 @@ BEGIN
         RAISE EXCEPTION
             'direct charge did not consume purchased credits last: %',
             v_purchased_consumed;
+    END IF;
+
+    -- Receipt-priced work may have tokens at admission but zero quoted cost.
+    PERFORM bursar.assign_plan(v_zero_subject, v_plan, now(), NULL);
+    PERFORM bursar.post_credit(v_zero_subject, 'purchase', 40, 'seed',
+        'zero-estimate-purchase', '{}'::jsonb, 'purchased', v_revision);
+    SELECT * INTO v_lease FROM bursar.create_lease_for_operation(
+        v_zero_subject, 'chat', 0, 'zero-estimate-create');
+    IF v_lease.error_code IS NOT NULL OR (SELECT allowance_window_id IS NULL
+        FROM bursar.credit_leases WHERE id = v_lease.lease_id) THEN
+        RAISE EXCEPTION 'zero estimate failed to pin allowance: %', row_to_json(v_lease);
+    END IF;
+    SELECT * INTO v_settlement FROM bursar.settle_lease(
+        v_zero_subject, v_lease.lease_id, 20, 'zero-estimate-settle');
+    SELECT * INTO v_charge FROM bursar.credit_usage_charges
+    WHERE idempotency_key = 'zero-estimate-settle'
+      AND account_id = bursar.account_for_subject(v_zero_subject);
+    SELECT * INTO v_receipt FROM bursar.get_operation_receipt(v_zero_subject, 'zero-estimate-create', 'lease');
+    IF v_receipt.requested <> 20 OR v_receipt.charged <> 0
+       OR v_receipt.allowance_amount <> 20 OR v_receipt.status <> 'settled' THEN
+        RAISE EXCEPTION 'settled lease receipt has incorrect totals: %', row_to_json(v_receipt);
+    END IF;
+    IF v_settlement.error_code IS NOT NULL OR v_charge.allowance_covered <> 20
+       OR v_charge.charged <> 0 THEN
+        RAISE EXCEPTION 'zero estimate settlement missed allowance: %', row_to_json(v_charge);
     END IF;
 
     PERFORM bursar.assign_plan(v_lease_subject, v_plan, now(), NULL);

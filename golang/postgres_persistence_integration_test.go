@@ -404,3 +404,41 @@ func TestPostgresCreditPersistenceSurface(t *testing.T) {
 		t.Fatalf("catalog revision = %+v, error = %v", revision, err)
 	}
 }
+
+func TestPostgresUsageChargeReversal(t *testing.T) {
+	ctx, cancel, config := financialContext(t)
+	defer cancel()
+	store := openPostgresIntegrationStore(t, ctx, config, config.tenantID)
+	defer store.Close()
+	sdk, err := New(Options{CreditStore: store, BillingStore: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Close()
+	userID := uuid.NewString()
+	if _, err := sdk.Credits.AddCredits(ctx, userID, MustAmount("5"), AddCreditsOptions{Type: "purchase", Bucket: "purchased", IdempotencyKey: integrationKey("reverse-fund")}); err != nil {
+		t.Fatal(err)
+	}
+	chargeKey := integrationKey("reverse-charge")
+	charge, err := sdk.Credits.Deduct(ctx, userID, MustAmount("1"), DeductWithAllowanceOptions{Operation: "completion", IdempotencyKey: chargeKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, chargeKey, OperationReceiptCharge)
+	if err != nil || receipt == nil || receipt.UsageChargeID != charge.UsageChargeID {
+		t.Fatalf("receipt = %+v, %v", receipt, err)
+	}
+	options := ReverseUsageChargeOptions{IdempotencyKey: integrationKey("reverse"), Reason: "failed job"}
+	result, err := sdk.Credits.ReverseUsageCharge(ctx, userID, receipt.UsageChargeID, options)
+	if err != nil || result.Replayed || result.ReversalID == "" {
+		t.Fatalf("reversal = %+v, %v", result, err)
+	}
+	replay, err := sdk.Credits.ReverseUsageCharge(ctx, userID, receipt.UsageChargeID, options)
+	if err != nil || !replay.Replayed || replay.ReversalID != result.ReversalID {
+		t.Fatalf("replay = %+v, %v", replay, err)
+	}
+	options.IdempotencyKey = integrationKey("conflict")
+	if _, err = sdk.Credits.ReverseUsageCharge(ctx, userID, receipt.UsageChargeID, options); err == nil {
+		t.Fatal("accepted conflicting reversal")
+	}
+}

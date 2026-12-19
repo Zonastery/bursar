@@ -63,13 +63,19 @@ BEGIN
     WHERE account_id = v_account
     FOR UPDATE;
 
-    -- Same-key refreshes keep their pinned revision and existing dates unless
-    -- the caller supplies a new interval.
+    -- A continuous same-plan subscription keeps its assignment anchor across
+    -- renewals and provider switches. Explicit manual intervals remain editable.
     IF v_current.plan_key = v_plan.plan_key AND v_starts_at <= now() THEN
         IF p_starts_at IS NULL AND p_ends_at IS NULL THEN
             p_ends_at := v_current.ends_at;
         END IF;
-        v_starts_at := COALESCE(p_starts_at, v_current.starts_at);
+        v_starts_at := CASE
+            WHEN p_subscription_id IS NOT NULL
+                 AND v_current.source_type = 'subscription'
+                 AND (v_current.ends_at IS NULL OR v_current.ends_at > now())
+            THEN v_current.starts_at
+            ELSE COALESCE(p_starts_at, v_current.starts_at)
+        END;
         PERFORM set_config('bursar.assignment_reason', p_reason, true);
 
         UPDATE bursar.account_plan_assignments
@@ -508,7 +514,20 @@ BEGIN
         RETURN 'stale';
     END IF;
 
-    IF NOT p_apply_entitlement THEN
+    -- A deselected subscription cannot reclaim access while another is selected.
+    IF NOT p_apply_entitlement OR (
+        p_expected_status IN ('active', 'trialing')
+        AND v_subscription.entitlement_deselected_at IS NOT NULL
+        AND EXISTS (
+            SELECT 1 FROM bursar.billing_subscriptions AS selected
+            WHERE selected.tenant_id = v_tenant_id
+              AND selected.subject_id = p_subject_id
+              AND selected.provider_environment = v_environment
+              AND selected.id <> p_subscription_id
+              AND selected.entitlement_selected_at IS NOT NULL
+              AND selected.entitlement_deselected_at IS NULL
+        )
+    ) THEN
         UPDATE bursar.billing_subscriptions
         SET entitlement_provider_updated_at = p_expected_provider_updated_at,
             entitlement_billing_event_id = p_billing_event_id,

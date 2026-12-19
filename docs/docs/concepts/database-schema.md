@@ -695,6 +695,7 @@ erDiagram
         bursar_credit_numeric requested
         bursar_credit_numeric charged
         bursar_credit_numeric allowance_requested
+        uuid allowance_window_id FK
         bursar_credit_numeric allowance_covered
         text billing_disposition
         uuid catalog_revision_id FK
@@ -787,6 +788,7 @@ erDiagram
         bursar_credit_numeric amount
         timestamp_with_time_zone event_at
         uuid usage_charge_id FK
+        uuid quota_window_id FK
         uuid correction_of_event_id FK
         text idempotency_key
         bytea request_digest
@@ -867,6 +869,20 @@ erDiagram
         text region
         jsonb dimensions
         jsonb metadata
+        timestamp_with_time_zone created_at
+    }
+    usage_charge_reversals {
+        uuid tenant_id FK
+        uuid id PK
+        uuid account_id FK
+        uuid charge_id FK
+        text idempotency_key
+        bytea request_digest
+        uuid refund_entry_id FK
+        text reason
+        jsonb metadata
+        bursar_credit_numeric refunded_amount
+        bursar_credit_numeric allowance_restored
         timestamp_with_time_zone created_at
     }
     usage_daily_rollups {
@@ -959,7 +975,7 @@ erDiagram
     credit_leases ||--o{ credit_lease_quota_reservations : "tenant_id, lease_id to tenant_id, id"
     quota_windows |o--o{ credit_lease_quota_reservations : "tenant_id, quota_window_id to tenant_id, id"
     credit_accounts ||--o{ credit_leases : "tenant_id, account_id to tenant_id, id"
-    allowance_windows |o--o{ credit_leases : "tenant_id, allowance_window_id to tenant_id, id"
+    allowance_windows |o--o{ credit_leases : "tenant_id, allowance_window_id, account_id to tenant_id, id, account_id"
     catalog_revisions ||--o{ credit_leases : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_plans |o--o{ credit_leases : "tenant_id, catalog_revision_id, plan_id to tenant_id, catalog_revision_id, id"
     credit_usage_charges |o--o| credit_leases : "tenant_id, usage_charge_id, account_id to tenant_id, id, account_id"
@@ -988,9 +1004,10 @@ erDiagram
     credit_team_members ||--o{ credit_team_usage_charges : "tenant_id, team_id, subject_id to tenant_id, team_id, subject_id"
     subjects ||--o| credit_teams : "tenant_id, subject_id to tenant_id, id"
     credit_accounts ||--o{ credit_usage_charges : "tenant_id, account_id to tenant_id, id"
+    allowance_windows |o--o{ credit_usage_charges : "tenant_id, allowance_window_id, account_id to tenant_id, id, account_id"
     catalog_revisions |o--o{ credit_usage_charges : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_plans |o--o{ credit_usage_charges : "tenant_id, catalog_revision_id, plan_id to tenant_id, catalog_revision_id, id"
-    credit_ledger_entries |o--o| credit_usage_charges : "tenant_id, ledger_entry_id to tenant_id, id"
+    credit_ledger_entries |o--o| credit_usage_charges : "tenant_id, ledger_entry_id, account_id to tenant_id, id, account_id"
     tenants ||--o{ event_outbox : "tenant_id to id"
     catalog_grant_awards ||--o{ grant_award_executions : "tenant_id, catalog_grant_award_id, grant_program_id to tenant_id, id, grant_program_id"
     grant_program_events ||--o{ grant_award_executions : "tenant_id, grant_event_id, grant_program_id to tenant_id, id, grant_program_id"
@@ -1005,6 +1022,7 @@ erDiagram
     quota_windows ||--o{ quota_events : "tenant_id, account_id, quota_window_id to tenant_id, account_id, id"
     credit_usage_charges |o--o{ quota_events : "tenant_id, usage_charge_id, account_id to tenant_id, id, account_id"
     credit_accounts ||--o{ quota_usage_events : "tenant_id, account_id to tenant_id, id"
+    quota_windows |o--o{ quota_usage_events : "tenant_id, account_id, quota_window_id to tenant_id, account_id, id"
     catalog_plan_quotas ||--o{ quota_usage_events : "tenant_id, catalog_quota_id to tenant_id, id"
     quota_usage_events |o--o{ quota_usage_events : "tenant_id, correction_of_event_id to tenant_id, id"
     catalog_plans ||--o{ quota_usage_events : "tenant_id, plan_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
@@ -1014,6 +1032,8 @@ erDiagram
     tenants ||--o{ subjects : "tenant_id to id"
     credit_usage_charges ||--o| usage_backend_cutover_items : "tenant_id, charge_id, event_at to tenant_id, id, event_at"
     credit_usage_charges ||--o| usage_charge_payloads : "event_at, charge_id, tenant_id to event_at, id, tenant_id"
+    credit_usage_charges ||--o| usage_charge_reversals : "tenant_id, charge_id, account_id to tenant_id, id, account_id"
+    credit_ledger_entries |o--o{ usage_charge_reversals : "tenant_id, refund_entry_id, account_id to tenant_id, id, account_id"
     credit_accounts ||--o{ usage_daily_rollups : "tenant_id, account_id to tenant_id, id"
     credit_usage_charges ||--o| usage_rollup_contributions : "event_at, tenant_id, charge_id to event_at, tenant_id, id"
 ```

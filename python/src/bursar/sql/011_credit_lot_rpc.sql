@@ -555,6 +555,47 @@ $$;
 -- Resolve replay and the remaining refundable amount under one account lock.
 -- Restore lots and their sources in reverse spend order. Only a full refund
 -- reverses measured quota usage.
+-- Correct the uncorrected quota for a charge once, retaining its original
+-- fixed-window identity even when a catalog rollout moves that window.
+CREATE FUNCTION bursar.reverse_charge_quotas(p_charge_id uuid)
+RETURNS void LANGUAGE plpgsql SET search_path TO '' AS $$
+DECLARE
+    v_event record;
+BEGIN
+    FOR v_event IN
+        SELECT event.*, event.amount + COALESCE(sum(correction.amount), 0) AS remaining_amount
+        FROM bursar.quota_usage_events AS event
+        LEFT JOIN bursar.quota_usage_events AS correction
+          ON correction.tenant_id = event.tenant_id AND correction.correction_of_event_id = event.id
+        WHERE event.usage_charge_id = p_charge_id AND event.correction_of_event_id IS NULL
+        GROUP BY event.tenant_id, event.id
+        HAVING event.amount + COALESCE(sum(correction.amount), 0) > 0
+    LOOP
+        INSERT INTO bursar.quota_usage_events (
+            account_id, plan_id, catalog_revision_id, catalog_quota_id, quota_key, operation_key,
+            measure_key, amount, event_at, usage_charge_id, quota_window_id, correction_of_event_id,
+            idempotency_key, request_digest, metadata
+        ) VALUES (
+            v_event.account_id, v_event.plan_id, v_event.catalog_revision_id, v_event.catalog_quota_id,
+            v_event.quota_key, v_event.operation_key, v_event.measure_key, -v_event.remaining_amount,
+            v_event.event_at, p_charge_id, v_event.quota_window_id, v_event.id,
+            'usage-reversal:' || v_event.id::text,
+            pg_catalog.sha256(convert_to(jsonb_build_object('charge_id', p_charge_id,
+                'quota_event_id', v_event.id, 'amount', bursar.digest_numeric_text(-v_event.remaining_amount))::text, 'UTF8')),
+            jsonb_build_object('source', 'usage_reversal', 'usage_charge_id', p_charge_id)
+        );
+        IF v_event.quota_window_id IS NOT NULL THEN
+            UPDATE bursar.quota_windows SET consumed = consumed - v_event.remaining_amount
+            WHERE id = v_event.quota_window_id AND account_id = v_event.account_id
+              AND consumed >= v_event.remaining_amount;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'original quota window is inconsistent' USING ERRCODE = '23514';
+            END IF;
+        END IF;
+    END LOOP;
+END
+$$;
+
 CREATE FUNCTION bursar.refund_credit_by_entry(
     p_original_entry_id uuid,
     p_amount numeric,
@@ -584,8 +625,6 @@ DECLARE
     v_refund_amount numeric;
     v_refunded numeric;
     v_request_digest bytea;
-    v_quota_event record;
-    v_correction_event_id uuid;
     v_remaining numeric;
     v_take numeric;
     v_restored numeric;
@@ -928,105 +967,11 @@ BEGIN
         VALUES(v_new_lot,v_entry,v_remaining,'refund');
     END IF;
 
-    -- Quota usage measures the work represented by a usage charge, not
-    -- its monetary value. Reverse that usage only once the charge has
-    -- been refunded in full; a partial credit refund must not erase an
-    -- entire invocation from quota accounting.
+    -- A partial monetary refund does not erase the work from quota.
     IF v_refunded + v_refund_amount = -v_original.amount THEN
-        FOR v_quota_event IN
-            SELECT
-                event.*,
-                event.amount + COALESCE(sum(correction.amount), 0) AS remaining_amount
-            FROM bursar.quota_usage_events AS event
-            JOIN bursar.credit_usage_charges AS charge
-              ON charge.id = event.usage_charge_id
-            LEFT JOIN bursar.quota_usage_events AS correction
-              ON correction.correction_of_event_id = event.id
-            WHERE charge.ledger_entry_id = p_original_entry_id
-              AND event.correction_of_event_id IS NULL
-            GROUP BY event.tenant_id, event.id
-            HAVING event.amount + COALESCE(sum(correction.amount), 0) > 0
-        LOOP
-            v_correction_event_id := NULL;
-
-            INSERT INTO bursar.quota_usage_events(
-                account_id,
-                plan_id,
-                catalog_revision_id,
-                catalog_quota_id,
-                quota_key,
-                operation_key,
-                measure_key,
-                amount,
-                event_at,
-                usage_charge_id,
-                correction_of_event_id,
-                idempotency_key,
-                request_digest,
-                metadata
-            )
-            VALUES(
-                v_quota_event.account_id,
-                v_quota_event.plan_id,
-                v_quota_event.catalog_revision_id,
-                v_quota_event.catalog_quota_id,
-                v_quota_event.quota_key,
-                v_quota_event.operation_key,
-                v_quota_event.measure_key,
-                -v_quota_event.remaining_amount,
-                v_quota_event.event_at,
-                v_quota_event.usage_charge_id,
-                v_quota_event.id,
-                concat_ws(
-                    ':',
-                    'refund-quota',
-                    v_entry,
-                    v_quota_event.id
-                ),
-                pg_catalog.sha256(
-                    convert_to(
-                        jsonb_build_object(
-                            'refund_entry_id', v_entry,
-                            'quota_event_id', v_quota_event.id,
-                            'amount', bursar.digest_numeric_text(
-                                -v_quota_event.remaining_amount
-                            )
-                        )::text,
-                        'UTF8'
-                    )
-                ),
-                jsonb_strip_nulls(
-                    COALESCE(p_metadata, '{}'::jsonb)
-                    || jsonb_build_object(
-                        'original_entry_id', p_original_entry_id,
-                        'refund_entry_id', v_entry,
-                        'reason', p_reason
-                    )
-                )
-            )
-            ON CONFLICT (
-                account_id,
-                catalog_quota_id,
-                idempotency_key
-            ) DO NOTHING
-            RETURNING id INTO v_correction_event_id;
-
-            -- Non-rolling quotas use quota_windows as their admission cache.
-            -- Rolling quotas read the immutable event stream directly.
-            IF v_correction_event_id IS NOT NULL THEN
-                UPDATE bursar.quota_windows
-                SET consumed = greatest(
-                    0,
-                    consumed - v_quota_event.remaining_amount
-                )
-                WHERE account_id = v_quota_event.account_id
-                  AND plan_id = v_quota_event.plan_id
-                  AND catalog_revision_id = v_quota_event.catalog_revision_id
-                  AND quota_key = v_quota_event.quota_key
-                  AND v_quota_event.event_at >= window_start
-                  AND v_quota_event.event_at < window_end;
-            END IF;
-        END LOOP;
+        PERFORM bursar.reverse_charge_quotas(charge.id)
+        FROM bursar.credit_usage_charges AS charge
+        WHERE charge.ledger_entry_id = p_original_entry_id;
     END IF;
 
     SELECT account.balance INTO v_balance

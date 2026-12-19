@@ -2088,3 +2088,35 @@ def test_team_rpc_rejects_tiny_negative_before_rounding(store: PostgresStore) ->
         assert cursor.fetchone() == (0,)
     balance = store.get_team_balance(team.team_id)
     assert balance is not None and balance.balance == Decimal("0")
+
+
+def test_reverse_usage_charge_sdk_replays_and_rejects_conflicts(store: PostgresStore) -> None:
+    user_id = str(uuid4())
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
+    service.add_credits(user_id, Decimal("5"), entry_type="purchase", idempotency_key="reversal-fund")
+    charge = store.deduct_with_allowance(
+        user_id, Decimal("1"), operation="completion", idempotency_key="reversal-charge"
+    )
+    receipt = service.get_operation_receipt(user_id, "reversal-charge", "charge")
+    assert receipt is not None and receipt.usage_charge_id == charge.usage_charge_id
+    result = service.reverse_usage_charge(user_id, receipt.usage_charge_id, "reversal-key", reason="failed job")
+    assert result.refunded_amount == Decimal("1") and not result.replayed
+    replay = service.reverse_usage_charge(user_id, receipt.usage_charge_id, "reversal-key", reason="failed job")
+    assert replay.replayed and replay.reversal_id == result.reversal_id
+    with pytest.raises(IdempotencyConflictError, match="idempotency_conflict"):
+        service.reverse_usage_charge(user_id, receipt.usage_charge_id, "different-key", reason="failed job")
+
+
+def test_reverse_zero_usage_charge_without_ledger_entry(store: PostgresStore) -> None:
+    user_id = str(uuid4())
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
+    charge = store.deduct_with_allowance(
+        user_id, Decimal("0"), operation="completion", idempotency_key="zero-reversal-charge"
+    )
+    assert charge.usage_charge_id is not None and charge.entry_id is None
+    reversal = service.reverse_usage_charge(user_id, charge.usage_charge_id, "zero-reversal")
+    assert reversal.refund_entry_id is None
+    assert reversal.refunded_amount == 0
+    assert not reversal.replayed

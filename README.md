@@ -19,10 +19,11 @@
 </p>
 
 Bursar is Zonastery's open-source credit-ledger and billing SDK for AI SaaS
-platforms. It meters usage, prices operations, manages balances, and bills
-customers from one canonical PostgreSQL schema and one versioned configuration
-document. The Python, TypeScript, and Go SDKs share both, so they produce
-identical accounting and identical bills.
+platforms. It meters usage, prices operations, and manages credits and
+entitlements in your PostgreSQL database using one versioned configuration. The
+Python, TypeScript, and Go SDKs share the same accounting model. Your application
+owns account identities and provider integration. Payment providers collect
+payments and own subscriptions and official invoices.
 
 ## Highlights
 
@@ -32,13 +33,31 @@ identical accounting and identical bills.
   and billing live in one strict, versioned document, published through the
   SDK and readable by billing and auto-recharge.
 - **Financial safety by default** — reserve-then-settle leases with
-  idempotency keys, expiry, and strict-prepaid or overdraft policies.
-- **Pricing expressions** — a restricted language with allowlisted operators,
-  functions and declared measures.
+  idempotency keys, expiry, and strict-prepaid or overdraft policies. Reserve an
+  estimated hold before uncertain work and settle the actual measured cost.
+- **Simple pricing** — use flat or per-unit prices for common operations. A
+  restricted expression language handles more complex pricing.
 - **Identical behavior in Python, JavaScript, and Go** — same config, same
   rounding, same results.
 
 ## Quick start
+
+### Try it with Docker
+
+From a repository checkout, run this command to build a disposable PostgreSQL
+with the required extensions and the packaged Python CLI. It creates separate
+local setup and limited application logins, runs the starter example twice,
+and removes the isolated database on exit. Docker is the only prerequisite.
+
+```bash
+./examples/docker/run.sh
+```
+
+The first run prints a balance of 20 before the export and 18 afterward. The
+second run leaves the balance at 18. Each invocation starts a fresh database.
+The example uses local demo passwords and exposes no database port.
+
+### Connect your application
 
 All three SDKs use the Python CLI (Python 3.12–3.15) to manage the schema
 and tenants. Use PostgreSQL 16 or 17 with pg_partman 5.x and pg_jsonschema

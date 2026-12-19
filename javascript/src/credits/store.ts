@@ -52,6 +52,7 @@ import type {
   TopUserRow,
   LedgerEntry,
   OperationReceipt,
+  UsageChargeReversal,
 } from "./types/index.js";
 import type { BursarConfigData, CatalogRollout } from "../config.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
@@ -59,6 +60,7 @@ import type {
   AddCreditsOptions,
   DeductTeamOptions,
   RefundCreditsOptions,
+  ReverseUsageChargeOptions,
 } from "./service-types.js";
 
 export interface OperationUsageOptions {
@@ -117,6 +119,13 @@ export interface SettleLeaseOptions extends OperationUsageOptions {
  *    throws {@link CapabilityNotSupportedError} instead of forcing a stub.
  */
 export abstract class CreditStore {
+  async reverseUsageCharge(
+    _userId: string,
+    _chargeId: string,
+    _options: ReverseUsageChargeOptions,
+  ): Promise<UsageChargeReversal> {
+    throw new CapabilityNotSupportedError("reverseUsageCharge is not supported by this store");
+  }
   async getOperationReceipt(
     _userId: string,
     _key: string,

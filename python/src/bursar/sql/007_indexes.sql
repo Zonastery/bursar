@@ -142,7 +142,7 @@ ON bursar.credit_usage_charges (account_id, event_at DESC, id DESC)
 WHERE billing_disposition = 'billable';
 
 -- Cover allowance reconciliation only for charges that consumed allowance,
--- keeping the partial index small and allowing index-only plans when visible.
+-- keeping the partial index small and covering tenant RLS and reversal lookups.
 CREATE INDEX usage_charge_allowance_window_idx
 ON bursar.credit_usage_charges (
     account_id,
@@ -150,7 +150,7 @@ ON bursar.credit_usage_charges (
     catalog_revision_id,
     event_at
 )
-INCLUDE (allowance_covered)
+INCLUDE (allowance_covered, tenant_id, id)
 WHERE allowance_covered > 0;
 
 -- The retention worker processes record-only telemetry across all tenants.
@@ -209,7 +209,7 @@ WHERE status = 'dead_letter';
 
 -- A debit can back only one usage charge; zero-charge facts have no link.
 CREATE UNIQUE INDEX credit_usage_charges_ledger_entry_idx
-ON bursar.credit_usage_charges (tenant_id, ledger_entry_id)
+ON bursar.credit_usage_charges (tenant_id, ledger_entry_id, account_id)
 WHERE ledger_entry_id IS NOT null;
 
 -- 3. Plan, quota, and lease operations
@@ -554,7 +554,7 @@ ON bursar.credit_lease_quota_reservations (tenant_id, quota_window_id)
 WHERE quota_window_id IS NOT null;
 
 CREATE INDEX credit_leases_allowance_window_fk_idx
-ON bursar.credit_leases (tenant_id, allowance_window_id)
+ON bursar.credit_leases (tenant_id, allowance_window_id, account_id)
 WHERE allowance_window_id IS NOT null;
 
 CREATE INDEX credit_usage_charges_revision_plan_idx
@@ -612,3 +612,15 @@ ON bursar.plan_assignment_changes (tenant_id, account_id);
 
 CREATE INDEX billing_checkout_intents_account_fk_idx
 ON bursar.billing_checkout_intents (tenant_id, account_id);
+
+-- Reversal and funding-window foreign key lookups.
+CREATE INDEX credit_usage_charges_allowance_window_idx
+ON bursar.credit_usage_charges (tenant_id, allowance_window_id, account_id)
+WHERE allowance_window_id IS NOT null;
+CREATE INDEX usage_charge_reversals_refund_entry_idx
+ON bursar.usage_charge_reversals (tenant_id, refund_entry_id, account_id)
+WHERE refund_entry_id IS NOT null;
+
+CREATE INDEX quota_usage_events_window_idx
+ON bursar.quota_usage_events (tenant_id, account_id, quota_window_id)
+WHERE quota_window_id IS NOT null;

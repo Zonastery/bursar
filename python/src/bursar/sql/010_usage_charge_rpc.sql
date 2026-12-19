@@ -109,7 +109,8 @@ CREATE FUNCTION bursar.charge_usage(
     p_minimum_balance numeric DEFAULT NULL,
     p_event_at timestamptz DEFAULT NULL,
     p_measures jsonb DEFAULT '{}'::jsonb,
-    p_dimensions jsonb DEFAULT '{}'::jsonb
+    p_dimensions jsonb DEFAULT '{}'::jsonb,
+    p_allowance_window_id uuid DEFAULT NULL
 )
 RETURNS TABLE (
     charge_id uuid,
@@ -342,14 +343,14 @@ BEGIN
 
     INSERT INTO bursar.credit_usage_charges(
         id,account_id,operation,event_at,requested,charged,
-        allowance_requested,allowance_covered,billing_disposition,
+        allowance_requested,allowance_covered,allowance_window_id,billing_disposition,
         catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,zero_charge_balance,
         idempotency_key,request_digest
     )
     VALUES(
         v_id,v_account,p_operation,p_event_at,
         p_requested,p_requested-p_allowance,
-        p_allowance_requested,p_allowance,'billable',v_revision,v_plan,v_rate_card,
+        p_allowance_requested,p_allowance,p_allowance_window_id,'billable',v_revision,v_plan,v_rate_card,
         v_ledger_entry,v_zero_charge_balance,p_idempotency_key,v_digest
     )
     RETURNING * INTO v_receipt;

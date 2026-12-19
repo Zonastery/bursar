@@ -43,6 +43,15 @@ def _parse_exact_amount(value: object, field_name: str) -> Decimal:
         raise ValueError(f"{field_name} must be a valid decimal string") from error
 
 
+def _validate_estimated_amount(value: object) -> object:
+    if value is None:
+        return None
+    amount = _parse_exact_amount(value, "estimated_amount")
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("estimated_amount must be finite and non-negative")
+    return amount
+
+
 class _CreditsServiceModel(BaseModel):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
@@ -94,6 +103,13 @@ class CreditsServiceOptions(_CreditsServiceModel):
 
 
 class ReserveOptions(_CreditsServiceModel):
+    estimated_amount: ExactAmount | None = None
+
+    @field_validator("estimated_amount", mode="before")
+    @classmethod
+    def validate_estimated_amount(cls, value: object) -> object:
+        return _validate_estimated_amount(value)
+
     idempotency_key: StableKey
     operation_type: str | None = None
     billing_mode: BillingMode | None = None
@@ -123,6 +139,13 @@ class GrantSubscriptionCycleOptions(_CreditsServiceModel):
 
 
 class BeginBilledOperationOptions(_CreditsServiceModel):
+    estimated_amount: ExactAmount | None = None
+
+    @field_validator("estimated_amount", mode="before")
+    @classmethod
+    def validate_estimated_amount(cls, value: object) -> object:
+        return _validate_estimated_amount(value)
+
     estimate: MetricsOrAmount
     operation_key: StableKey
     operation_type: str | None = None
