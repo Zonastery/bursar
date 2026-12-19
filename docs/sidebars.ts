@@ -6,8 +6,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Get started",
       collapsed: false,
-      link: { type: "doc", id: "intro" },
-      items: ["quickstart"],
+      items: ["intro", "quickstart"],
     },
     {
       type: "category",
@@ -96,9 +95,6 @@ const sidebars: SidebarsConfig = {
           "Exact command, software development kit, and database reference generated from the maintained source surfaces.",
       },
       items: [
-        "cli",
-        "concepts/expressions",
-        "concepts/database-schema",
         {
           type: "category",
           label: "Python API",
@@ -139,6 +135,9 @@ const sidebars: SidebarsConfig = {
           link: { type: "doc", id: "go-api/index" },
           items: [],
         },
+        "cli",
+        "concepts/expressions",
+        "concepts/database-schema",
       ],
     },
   ],

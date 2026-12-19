@@ -1,27 +1,19 @@
-# Agent skills
+# Bursar agent skill
 
-This repository publishes one portable [Agent Skill](https://agentskills.io/specification): [`bursar`](bursar/SKILL.md).
+The portable [`bursar` skill](bursar/SKILL.md) helps coding agents integrate and review metering, credit operations, leases, and provider billing across the Python, TypeScript, and Go SDKs. It points agents to the installed release and its exact APIs before making changes.
 
-The skill guides coding agents through Bursar integration and review work. It contains only agent-specific procedure, source lookup order, financial invariants, and verification gates. Tutorials and API details remain in the [Bursar documentation](https://zonastery.github.io/bursar/docs/) so maintainers update each fact in one place.
+## Install and use
 
-## Install
-
-Install the Bursar skill at project scope:
+The Skills CLI requires Node.js 22.20 or later. Install at project scope so the skill can be reviewed alongside the application.
 
 ```bash
 npx skills add zonastery/bursar@bursar
 ```
 
-Install it globally only when every local project should use the skill:
+For a workstation-wide installation, add `--global`. Update the project-scoped Bursar skill with `npx skills update bursar --project`. See the [Skills CLI](https://github.com/vercel-labs/skills) for supported agents and options.
 
-```bash
-npx skills add zonastery/bursar@bursar --global
-```
+In Codex, invoke the skill explicitly with a task such as `Use $bursar to reconcile a timed-out settlement without rerunning the job.` Other agents may use different invocation syntax. The [agent skill guide](https://zonastery.github.io/bursar/docs/agent-skills) includes recovery and provider migration examples.
 
-Update project-scoped skills after a release:
+## Maintain
 
-```bash
-npx skills update --project
-```
-
-Review the [Skills CLI](https://github.com/vercel-labs/skills) documentation for supported agents and non-interactive options.
+Keep `bursar/SKILL.md` concise and aligned with supported releases. Preserve `bursar/agents/openai.yaml` metadata and validate `bursar/assets/pricing.config.example.yaml` with `bursar config validate` when changing the example. Check the skill against the [Agent Skills specification](https://agentskills.io/specification), installed SDK signatures, and current financial safety guidance when changing behavior.

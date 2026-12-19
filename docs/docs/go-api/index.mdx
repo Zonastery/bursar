@@ -190,6 +190,20 @@ outcome without validating a new request. `AllowanceAmount` is consumed for a
 charge and reserved for a lease; check `ExpiresAt` alongside the stored lease
 status.
 
+For a failed job already charged, use the charge receipt's `UsageChargeID` with
+`Credits.ReverseUsageCharge(ctx, userID, chargeID, options)` and a stable
+`ReverseUsageChargeOptions.IdempotencyKey`. This reverses the complete usage
+charge, including allowance and quota usage, even when no ledger debit exists.
+A partial refund of an eligible debit does not restore allowance consumption.
+See the [Python recovery example](/docs/python-api/credit-manager#metered-charging)
+and [financial safety](/docs/guides/financial-safety).
+
+For receipt-priced inference, set `ReserveOptions.EstimatedAmount` to a
+non-negative minimum hold when the catalog estimate can be zero. Admission
+holds the greater of the floor and the priced estimate. Settle actual metrics
+after reconciling provider cost. Persist the lease, settlement key and metrics
+so an uncertain settlement can be retried without repeating work.
+
 ## Billing management and provider events
 
 `BillingService` owns durable event claim/complete/fail processing and the

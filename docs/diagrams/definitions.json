@@ -1,0 +1,292 @@
+{
+  "style": "clean",
+  "direction": "DOWN",
+  "diagrams": {
+    "overview": {
+      "nodes": [
+        {
+          "id": "app",
+          "label": "Application\nIdentity and usage",
+          "kind": "client"
+        },
+        {
+          "id": "sdk",
+          "label": "Bursar SDK\nPricing, credits and admission",
+          "kind": "service"
+        },
+        {
+          "id": "db",
+          "label": "PostgreSQL\nLedger and policy",
+          "kind": "database"
+        },
+        {
+          "id": "provider",
+          "label": "Payment provider\nPayments, subscriptions\nand invoices",
+          "kind": "external"
+        }
+      ],
+      "edges": [
+        {
+          "from": "app",
+          "to": "sdk",
+          "startArrowhead": "triangle",
+          "endArrowhead": "triangle"
+        },
+        {
+          "from": "sdk",
+          "to": "db",
+          "startArrowhead": "triangle",
+          "endArrowhead": "triangle"
+        },
+        {
+          "from": "sdk",
+          "to": "provider",
+          "label": "optional",
+          "startArrowhead": "triangle",
+          "endArrowhead": "triangle"
+        }
+      ]
+    },
+    "accounting": {
+      "nodes": [
+        {
+          "id": "operation",
+          "label": "Priced operation",
+          "kind": "service"
+        },
+        {
+          "id": "allowance",
+          "label": "Allocate by spend priority",
+          "kind": "default"
+        },
+        {
+          "id": "remaining",
+          "label": "Remaining cost?",
+          "kind": "decision"
+        },
+        {
+          "id": "ledger",
+          "label": "Debit credit ledger",
+          "kind": "database"
+        },
+        {
+          "id": "covered",
+          "label": "No ledger debit",
+          "kind": "default"
+        },
+        {
+          "id": "receipt",
+          "label": "Usage receipt",
+          "kind": "terminal"
+        }
+      ],
+      "edges": [
+        {
+          "from": "operation",
+          "to": "allowance"
+        },
+        {
+          "from": "allowance",
+          "to": "remaining"
+        },
+        {
+          "from": "remaining",
+          "to": "ledger",
+          "label": "Yes"
+        },
+        {
+          "from": "remaining",
+          "to": "covered",
+          "label": "No"
+        },
+        {
+          "from": "ledger",
+          "to": "receipt"
+        },
+        {
+          "from": "covered",
+          "to": "receipt"
+        }
+      ]
+    },
+    "lease": {
+      "nodes": [
+        {
+          "id": "reserve",
+          "label": "Reserve estimated cost",
+          "kind": "service"
+        },
+        {
+          "id": "work",
+          "label": "Run operation",
+          "kind": "default"
+        },
+        {
+          "id": "settle",
+          "label": "Settle actual usage\nRelease unused hold",
+          "kind": "service"
+        },
+        {
+          "id": "release",
+          "label": "Release hold",
+          "kind": "service"
+        }
+      ],
+      "edges": [
+        {
+          "from": "reserve",
+          "to": "work"
+        },
+        {
+          "from": "work",
+          "to": "settle",
+          "label": "Success"
+        },
+        {
+          "from": "work",
+          "to": "release",
+          "label": "Failure"
+        }
+      ]
+    },
+    "catalog": {
+      "nodes": [
+        {
+          "id": "config",
+          "label": "Validate configuration",
+          "kind": "client"
+        },
+        {
+          "id": "publish",
+          "label": "Publish revision",
+          "kind": "service"
+        },
+        {
+          "id": "activate",
+          "label": "Activate revision",
+          "kind": "service"
+        },
+        {
+          "id": "latest",
+          "label": "New requests\nUse active revision",
+          "kind": "terminal"
+        },
+        {
+          "id": "pinned",
+          "label": "Open leases\nKeep pinned revision",
+          "kind": "terminal"
+        }
+      ],
+      "edges": [
+        {
+          "from": "config",
+          "to": "publish"
+        },
+        {
+          "from": "publish",
+          "to": "activate"
+        },
+        {
+          "from": "activate",
+          "to": "latest"
+        },
+        {
+          "from": "activate",
+          "to": "pinned"
+        }
+      ]
+    },
+    "usage": {
+      "nodes": [
+        {
+          "id": "measure",
+          "label": "2,000 tokens",
+          "kind": "client"
+        },
+        {
+          "id": "rate",
+          "label": "0.001 credit per token",
+          "kind": "service"
+        },
+        {
+          "id": "price",
+          "label": "Price: 2 credits",
+          "kind": "default"
+        },
+        {
+          "id": "receipt",
+          "label": "Usage receipt",
+          "kind": "terminal"
+        }
+      ],
+      "edges": [
+        {
+          "from": "measure",
+          "to": "rate",
+          "label": "×"
+        },
+        {
+          "from": "rate",
+          "to": "price"
+        },
+        {
+          "from": "price",
+          "to": "receipt"
+        }
+      ]
+    },
+    "subscriptions-mobile": {
+      "direction": "DOWN",
+      "style": "clean",
+      "layerSpacing": 38,
+      "nodes": [
+        {
+          "id": "provider",
+          "label": "Provider\nSigns webhook\nIssues official invoices",
+          "kind": "external"
+        },
+        {
+          "id": "app",
+          "label": "Application\nRoutes raw webhook",
+          "kind": "client"
+        },
+        {
+          "id": "adapter",
+          "label": "Provider adapter\nVerifies signature",
+          "kind": "service"
+        },
+        {
+          "id": "bursar",
+          "label": "Bursar\nDeduplicates event",
+          "kind": "service"
+        },
+        {
+          "id": "db",
+          "label": "PostgreSQL\nConditional entitlement update",
+          "kind": "database"
+        }
+      ],
+      "edges": [
+        {
+          "from": "provider",
+          "to": "app"
+        },
+        {
+          "from": "app",
+          "to": "adapter"
+        },
+        {
+          "from": "adapter",
+          "to": "bursar"
+        },
+        {
+          "from": "bursar",
+          "to": "db"
+        }
+      ]
+    }
+  },
+  "subscriptions": {
+    "mermaid": "sequenceDiagram\nparticipant P as Provider\nparticipant A as Application\nparticipant B as Bursar\nparticipant D as PostgreSQL\nNote over P: Official invoices\nP->>A: Signed webhook\nA->>B: Raw body + headers\nNote over B: Verify via adapter and deduplicate\nB->>D: Conditional entitlement update"
+  }
+}

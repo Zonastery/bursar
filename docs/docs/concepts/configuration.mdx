@@ -94,14 +94,7 @@ A single rate card is selected automatically regardless of its name. When multip
 
 Publishing validates the document and stores an immutable catalog revision. Activation selects the revision used for new pricing and policy decisions within one tenant.
 
-```mermaid
-flowchart LR
-    F[Configuration file] --> V[Validate]
-    V --> P[Publish immutable revision]
-    P --> A[Activate for tenant]
-    A --> R[Apply revision policy]
-    R --> N[New and existing accounts]
-```
+[![Configuration is validated, published, and activated for new requests while open leases retain their pinned revision](../../static/img/diagrams/catalog.png)](../../static/img/diagrams/catalog.png)
 
 Each revision has a SHA-256 digest of its canonical document. Publishing the same digest reuses the existing revision, while activation records history and leaves prior revisions available for audit and rollback.
 

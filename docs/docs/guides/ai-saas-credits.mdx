@@ -37,16 +37,7 @@ This architecture gives an AI SaaS application:
 Keep identity and product workflows in the application. Route every operation
 that changes financial state through one tenant-bound Bursar facade.
 
-```mermaid
-flowchart LR
-    A["Application request"] --> B["Bursar admission"]
-    C["Versioned pricing and plan configuration"] --> B
-    B --> D["Run AI work"]
-    D --> E["Measure actual usage"]
-    E --> F["Bursar settlement"]
-    G["Verified payment event"] --> F
-    F --> H[("Tenant-isolated PostgreSQL ledger")]
-```
+[![An AI product measures 2,000 tokens, priced at 0.001 credit per token, and records a 2-credit usage receipt](../../static/img/diagrams/usage.png)](../../static/img/diagrams/usage.png)
 
 | Your application owns                       | Bursar owns                                                    |
 | ------------------------------------------- | -------------------------------------------------------------- |

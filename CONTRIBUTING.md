@@ -191,13 +191,19 @@ authoritative gate.** Install them with `lefthook install`.
    in every SDK. Do not introduce a divergence.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
-6. Wait for `parity-gate` on the PR or merge queue entry. It requires all
-   workflow, documentation, SDK, container and package checks to
-   pass. The SDK matrix covers Python 3.12–3.15 and Node 22/24/26 against
-   PostgreSQL 16/17 with pg_partman and pg_jsonschema. The Go suites also run
-   with the race detector. Package smoke tests exercise the built wheel and npm
-   tarball and alternate calls across all three SDKs against shared PostgreSQL
-   receipts. A successful run on `main` deploys the checked site to GitHub Pages.
+6. Wait for `parity-gate` on the PR or merge queue entry. CI selects checks
+   from all changed paths. Ordinary documentation skips SDK tests, while shared
+   fixtures, SQL, dependencies, and workflow changes can select broader checks.
+   Unknown paths fall back to the full suite. Pushes and merge queues use the
+   complete event diff. Manual runs and release tags run the full suite. Every
+   selected check must pass. A successful `main` run deploys the site when the
+   docs job ran.
+
+   Run `python3 .github/ci/test_plan.py` to test the selection and gate logic.
+   SDK integration checks cover Python 3.12–3.15 and Node 22/24/26 against
+   PostgreSQL 16/17 with pg_partman and pg_jsonschema. Go checks use the race
+   detector and enforce coverage thresholds. Package smoke exercises built
+   artifacts across all three SDKs against shared PostgreSQL receipts.
 
 ## Adding Storage Backends (Python)
 

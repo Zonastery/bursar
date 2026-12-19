@@ -29,8 +29,8 @@ refund = bursar.credits.refund_credits(
 )
 ```
 
-`add_credits` and `deduct_credits` move a raw amount; `refund_credits` reverses
-a prior entry. Every successful monetary result identifies its canonical ledger
+`add_credits` grants or purchases an exact amount and `deduct_credits` debits a
+raw amount. `refund_credits` refunds an eligible debit entry, optionally in part. Every successful monetary result identifies its canonical ledger
 row (`entry_id` for adjustments, `refund_entry_id` for refunds). `get_balance`,
 `get_available`, and `get_bucket_balances` are advisory reads.
 
@@ -104,6 +104,22 @@ charge or reservation after an ambiguous outcome. It returns an
 `OperationReceipt` or `None` when no matching subject-owned record exists.
 The lookup reads the recorded outcome; it does not validate a new request.
 
+For a failed job that was already charged, recover the original receipt and
+reverse the complete usage charge. An allowance-covered charge can have no
+ledger entry. A partial ledger refund does not restore allowance consumption.
+
+```python
+receipt = bursar.credits.get_operation_receipt(user_id, "job:7:charge", "charge")
+if receipt is not None and receipt.usage_charge_id is not None:
+    reversal = bursar.credits.reverse_usage_charge(
+        user_id, receipt.usage_charge_id, "job:7:reverse", reason="job failed"
+    )
+```
+
+If no receipt is found, reconcile the original outcome before retrying the
+charge. Reuse the same reversal key and request on retries. See
+[financial safety](/docs/guides/financial-safety) for recovery guidance.
+
 | Method                         | Parameters                                                                                            | Returns               |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------- | --------------------- |
 | `deduct`                       | `user_id: str`, `metrics: UsageMetrics`, `*`, `idempotency_key: str`, `metadata=None`, `feature=None` | `DeductionResult`     |
@@ -174,11 +190,19 @@ bursar.credits.settle(
 | `renew`      | `user_id: str`, `lease_id: str`, `ttl: int \| None = None`                             | `LeaseResult`     |
 | `run_billed` | `user_id: str`, `options: RunBilledOptions`                                            | `RunBilledResult` |
 
-`ReserveOptions` carries `idempotency_key`, `operation_type`, `billing_mode`,
+`ReserveOptions` carries `estimated_amount`, `idempotency_key`, `operation_type`, `billing_mode`,
 `ttl`, `metadata`, `feature`, and `model`; `SettleOptions` carries
 `idempotency_key`, `metadata`, and `feature`. A caller-supplied settlement key
 is validated like every other replay key; if it is omitted, Bursar derives the
 stable key from the lease ID because a lease can settle only once.
+
+For receipt-priced inference, `estimated_amount` sets a non-negative minimum
+hold when the catalog estimate is zero. Admission uses the greater of that
+floor and the priced estimate. It does not set the final charge. Reconcile the
+provider cost and settle actual metrics after work succeeds. Persist the lease,
+settlement key and metrics so that an uncertain settlement can be retried
+without repeating work. Inspect the lease receipt status and expiry when
+reconciling an uncertain outcome.
 
 Use `bursar.credits.begin_billed_operation(user_id, options)` when work
 continues in another process. Save the lease ID, operation key and original

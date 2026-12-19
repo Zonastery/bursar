@@ -14,11 +14,25 @@ import TabItem from "@theme/TabItem";
 
 # Create your first metered charge
 
-This tutorial creates an isolated Bursar tenant, publishes one pricing rule, grants prepaid credits, and records a usage charge. The final ledger entry proves which account was charged, why it was charged, and which balance resulted.
+Choose the disposable Docker example to see the workflow, or follow the SDK steps below to provision a development database. Both start with 20 credits and charge 2 for an export, leaving 18. Replaying the same signup and charge leaves the balance unchanged.
 
-## Prerequisites
+## Run the Docker example
 
-Prepare these dependencies before continuing:
+From a repository checkout with Docker installed, run the following command.
+
+```bash
+./examples/docker/run.sh
+```
+
+The example builds an isolated PostgreSQL database, applies the schema, and runs the Python example twice. It prints 20 before the first export and 18 afterward. The second run leaves 18. The script removes the database and its volumes on exit. Each invocation starts with a fresh database.
+
+## Integrate an SDK
+
+The remaining steps use the Python CLI to install the shared schema and provision a tenant. Choose Python, TypeScript, or Go for the application code and keep the same choice through the examples.
+
+### Prerequisites
+
+Prepare these dependencies for the SDK integration.
 
 - Python 3.12 through 3.15 for the Bursar command-line interface (CLI)
 - PostgreSQL 16 or 17 with `pg_partman` 5.x and `pg_jsonschema` 0.3+ available to the migration role
@@ -33,7 +47,7 @@ Prepare these dependencies before continuing:
 
 :::
 
-## 1. Install the package and schema
+### 1. Install the package and schema
 
 Install the Python package with PostgreSQL support. The package supplies the CLI used by all three SDKs.
 
@@ -43,9 +57,7 @@ export BURSAR_MIGRATION_DATABASE_URL="postgresql://bursar_migrator:password@loca
 bursar migrate
 ```
 
-As the migration owner, create separate operator and application logins. Set
-real passwords through your database provider or secret tooling rather than
-placing them in shell history:
+As the migration owner, create separate operator and application logins. Set real passwords through your database provider or secret tooling. The SQL below grants membership without embedding passwords.
 
 ```sql title="PostgreSQL"
 CREATE ROLE bursar_app
@@ -57,9 +69,7 @@ CREATE ROLE bursar_ops
 GRANT bursar_operator TO bursar_ops WITH INHERIT FALSE, SET TRUE;
 ```
 
-Give each login only the role shown above, then supply its connection through
-your normal secret manager. These illustrative local URLs keep the two trust
-boundaries explicit:
+The migration owner installs the schema. The operator provisions tenants. The application login publishes configuration and performs tenant-bound runtime operations. Supply each connection through your secret manager. The following local URLs illustrate the environment variables used by the CLI and SDK.
 
 ```bash title="Terminal"
 export BURSAR_OPERATOR_DATABASE_URL="postgresql://bursar_ops:password@localhost:5432/bursar"
@@ -85,9 +95,9 @@ go get github.com/Zonastery/bursar/golang/v3
 
 `bursar migrate` applies the ordered SQL baseline and records each file checksum. Re-running the command is a no-op. The command fails if an applied migration file has changed.
 
-## 2. Create a tenant
+### 2. Create a tenant
 
-Create a tenant with an explicit universally unique identifier (UUID). Every store binds to one tenant before it reads or writes business data.
+Create a tenant with an explicit universally unique identifier (UUID). The CLI uses the operator connection and the test provider environment. Every store binds to this tenant before reading or writing business data. Use a fresh UUID and slug for a new run.
 
 ```bash title="Terminal"
 bursar tenant create acme \
@@ -96,9 +106,9 @@ bursar tenant create acme \
 export BURSAR_TENANT_ID="018f7f5f-7b4a-7000-8000-000000000001"
 ```
 
-## 3. Define and publish pricing
+### 3. Define and publish pricing
 
-Initialize the packaged starter, validate it, and publish the catalog:
+Initialize the packaged starter, validate it, and publish it using the application connection and tenant ID.
 
 ```bash title="Terminal"
 bursar config init bursar.yaml
@@ -111,11 +121,11 @@ JavaScript developers can instead author locally with `npx bursar-config init bu
 
 The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL; Go loads this compiled catalog via `Catalog.Load`.
 
-## 4. Construct the facade
+### 4. Construct the facade
 
-Read the connection and tenant identifiers from the environment, then bind one store to the tenant. Use the same SDK for the rest of this tutorial. For Go, insert the following steps inside `main` after loading the catalog.
+Create a script using the connection and tenant identifiers from the environment. Add the code from steps 5 through 7 to the same script, in order. For Go, place those steps inside `main` after `Catalog.Load` and before the closing brace. Run the completed script using your chosen language tooling.
 
-<Tabs groupId="language">
+<Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
@@ -135,7 +145,7 @@ bursar = Bursar(credit_store=store)
 ```
 
   </TabItem>
-  <TabItem value="typescript" label="TypeScript">
+  <TabItem value="ts" label="TypeScript">
 
 ```typescript
 import {
@@ -198,11 +208,11 @@ func main() {
 
 Keep the store tenant-bound for its full lifetime. Never set a session-scoped tenant value on a shared connection pool.
 
-## 5. Create and fund an account
+### 5. Create and fund an account
 
-Create a stable account identifier and notify Bursar of signup. Repeat the same event to see the replay-safe grant; the balance remains 20.
+Create a stable account identifier and notify Bursar of signup. Repeat the same event to see the replay-safe grant. The balance remains 20. The example UUID and event key must identify the same account and signup event on each retry. Use a fresh account ID and corresponding event key when starting a new example.
 
-<Tabs groupId="language">
+<Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
@@ -213,7 +223,7 @@ for _ in range(2):
 ```
 
   </TabItem>
-  <TabItem value="typescript" label="TypeScript">
+  <TabItem value="ts" label="TypeScript">
 
 ```typescript
 const accountId = "11111111-1111-4111-8111-111111111111";
@@ -243,11 +253,11 @@ for i := 0; i < 2; i++ {
   </TabItem>
 </Tabs>
 
-## 6. Meter and charge usage
+### 6. Meter and charge usage
 
 Record one export. The starter charges 2 credits, leaving 18.
 
-<Tabs groupId="language">
+<Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
@@ -263,7 +273,7 @@ print(charge.amount, charge.balance_after, charge.entry_id)
 ```
 
   </TabItem>
-  <TabItem value="typescript" label="TypeScript">
+  <TabItem value="ts" label="TypeScript">
 
 ```typescript
 const usage = { operation: "export_report" };
@@ -292,11 +302,11 @@ log.Println(charge.Amount, charge.EntryID)
 
 Repeat the charge with the same idempotency key and payload while pricing is unchanged. Bursar returns the original result without adding another ledger entry. Reusing the key with a different priced request returns a conflict. If pricing changes, the same metrics can produce a conflict; if the operation is removed, pricing can fail before the receipt lookup. Retain the original receipt when you need it after catalog changes.
 
-## 7. Verify the ledger
+### 7. Verify the ledger
 
 Read the canonical balance and the latest entries. The account should hold 18 credits after the 2-credit charge.
 
-<Tabs groupId="language">
+<Tabs groupId="lang">
   <TabItem value="python" label="Python">
 
 ```python
@@ -309,7 +319,7 @@ for entry in page.items:
 ```
 
   </TabItem>
-  <TabItem value="typescript" label="TypeScript">
+  <TabItem value="ts" label="TypeScript">
 
 ```typescript
 const balance = await bursar.credits.getBalance(accountId);
@@ -344,6 +354,13 @@ for _, entry := range page.Items {
 </Tabs>
 
 Close the store when the script finishes with `store.close()` in Python or `await store.close()` in TypeScript. The Go example already defers `store.Close()`. In a server, reuse the tenant-bound store until shutdown.
+
+## Troubleshooting
+
+- If migration fails, check that the migration owner can install the required extensions and that PostgreSQL has both extensions available. An applied migration checksum mismatch requires investigation before proceeding.
+- If tenant binding fails, check the tenant UUID, application connection, tenant status, and provider environment. The environment must match the value used when the tenant was created.
+- If the balance differs from 18, use a fresh account ID and signup key. Confirm the starter catalog is active with `bursar config list` and inspect the ledger in step 7. A replay does not create a new grant or charge.
+- If an idempotency conflict occurs, check whether the key was already used for a different request or pricing changed. Retain the original receipt and use a new key only for a distinct operation.
 
 ## Continue with a production workflow
 

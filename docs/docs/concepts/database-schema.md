@@ -2,28 +2,431 @@
 title: Database schema
 sidebar_label: Database schema
 description: Generated ERD for Bursar's PostgreSQL schema.
+toc_max_heading_level: 2
+mdx:
+  format: mdx
 ---
 
-<!-- Generated from PostgreSQL by docs/scripts/generate_erd.py; do not edit manually. -->
+{/* Generated from PostgreSQL by docs/scripts/generate_erd.py; do not edit manually. */}
+
+import SchemaErd from "@site/src/components/SchemaErd";
 
 # Database schema
 
-Each line represents one foreign key. Its label lists the child and parent
-columns in key order. The symbols show optionality and uniqueness. Partitioned
-tables appear once, under the parent name.
+This reference groups the migrated parent tables by function. Each entry uses the database table comment and links to its direct foreign-key targets. Partitioned tables appear once under the parent name. Use the complete diagram for columns, key order, optionality, and uniqueness.
 
-When joining tenant data, match `tenant_id` along with the record ID.
-For example, a lot belongs to a tenant through its required account. The
-foreign key from `credit_lots(tenant_id, account_id)` to
-`credit_accounts(tenant_id, id)` enforces that relationship.
+When joining tenant data, match `tenant_id` along with the record ID. For example, `credit_lots(tenant_id, account_id)` references `credit_accounts(tenant_id, id)`.
 
-The catalog revision's `source_document` holds the full pricing configuration.
-For credit audits, subtract lot allocations from the magnitude of a debit to
-find the unfunded amount. For a credit, subtract lot contributions and refund
-restorations to find the amount that repaid debt.
+The catalog revision's `source_document` holds the full pricing configuration. For credit audits, subtract lot allocations from the magnitude of a debit to find the unfunded amount. For a credit, subtract lot contributions and refund restorations to find the amount that repaid debt.
 
-Regenerate it with `BURSAR_ERD_DATABASE_URL` pointing to a disposable database
-migrated with `bursar migrate`, then run `bun run generate:erd` in `docs/`.
+Regenerate this page with `BURSAR_ERD_DATABASE_URL` pointing to a disposable database migrated with `bursar migrate`, then run `bun run generate:erd` in `docs/`.
+
+## Tenant and operations
+
+### `event_outbox` {/* #table-event-outbox */}
+
+Claimable versioned events for optional sinks; delivered payloads are retention-bounded while required undelivered events remain replayable.
+
+References [`tenants`](#table-tenants).
+
+### `schema_migrations` {/* #table-schema-migrations */}
+
+Schema metadata.
+
+### `storage_settings` {/* #table-storage-settings */}
+
+Singleton PostgreSQL hot-storage retention, lateness, and maintenance policy.
+
+### `subjects` {/* #table-subjects */}
+
+Stable application principals that own credit and billing state, with irreversible financial pseudonymization state.
+
+References [`tenants`](#table-tenants).
+
+### `tenants` {/* #table-tenants */}
+
+SaaS tenant boundary for all Bursar catalog, credit, billing, and usage data.
+
+## Catalog
+
+### `catalog_activation_history` {/* #table-catalog-activation-history */}
+
+Activation intervals closed on supersession.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_admission_policies` {/* #table-catalog-admission-policies */}
+
+Default concurrent-work admission policies projected from the catalog.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_auto_recharge_policies` {/* #table-catalog-auto-recharge-policies */}
+
+Auto-recharge policy projections from catalog configuration.
+
+References [`catalog_revisions`](#table-catalog-revisions), [`catalog_topups`](#table-catalog-topups).
+
+### `catalog_buckets` {/* #table-catalog-buckets */}
+
+Credit bucket projections for a catalog revision.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_credit_policies` {/* #table-catalog-credit-policies */}
+
+Credit consumption, debt, and enforcement policies projected from the catalog.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_entitlement_features` {/* #table-catalog-entitlement-features */}
+
+Typed entitlement feature definitions and defaults.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_grant_awards` {/* #table-catalog-grant-awards */}
+
+Per-recipient credit awards belonging to grant programs.
+
+References [`catalog_buckets`](#table-catalog-buckets), [`catalog_grant_programs`](#table-catalog-grant-programs).
+
+### `catalog_grant_programs` {/* #table-catalog-grant-programs */}
+
+Promotional, referral, manual, and account-creation grant programs.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_offers` {/* #table-catalog-offers */}
+
+Subscription offer projections for a catalog revision.
+
+References [`catalog_buckets`](#table-catalog-buckets), [`catalog_plans`](#table-catalog-plans), [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_plan_features` {/* #table-catalog-plan-features */}
+
+Typed feature values granted by a plan.
+
+References [`catalog_entitlement_features`](#table-catalog-entitlement-features), [`catalog_plans`](#table-catalog-plans).
+
+### `catalog_plan_quotas` {/* #table-catalog-plan-quotas */}
+
+Plan-level numeric usage quota policies.
+
+References [`catalog_plans`](#table-catalog-plans).
+
+### `catalog_plans` {/* #table-catalog-plans */}
+
+Plan projections and policy defaults for a catalog revision.
+
+References [`catalog_admission_policies`](#table-catalog-admission-policies), [`catalog_buckets`](#table-catalog-buckets), [`catalog_credit_policies`](#table-catalog-credit-policies), [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_provider_refs` {/* #table-catalog-provider-refs */}
+
+Provider lookup references projected from catalog configuration.
+
+References [`catalog_revisions`](#table-catalog-revisions).
+
+### `catalog_revisions` {/* #table-catalog-revisions */}
+
+Immutable published pricing/configuration revisions.
+
+References [`tenants`](#table-tenants).
+
+### `catalog_topups` {/* #table-catalog-topups */}
+
+Credit top-up projections for a catalog revision.
+
+References [`catalog_buckets`](#table-catalog-buckets), [`catalog_revisions`](#table-catalog-revisions).
+
+## Accounts and ledger
+
+### `credit_accounts` {/* #table-credit-accounts */}
+
+Canonical monetary balance per subject/account kind.
+
+References [`subjects`](#table-subjects).
+
+### `credit_ledger_entries` {/* #table-credit-ledger-entries */}
+
+Append-only monetary ledger and balance snapshots.
+
+References [`catalog_revisions`](#table-catalog-revisions), [`credit_accounts`](#table-credit-accounts).
+
+### `credit_lot_allocations` {/* #table-credit-lot-allocations */}
+
+Allocation of debit ledger entries to credit lots.
+
+References [`credit_ledger_entries`](#table-credit-ledger-entries), [`credit_lots`](#table-credit-lots).
+
+### `credit_lot_restorations` {/* #table-credit-lot-restorations */}
+
+Append-only audit of credits restored to their original lots.
+
+References [`credit_ledger_entries`](#table-credit-ledger-entries), [`credit_lot_allocations`](#table-credit-lot-allocations), [`credit_lots`](#table-credit-lots).
+
+### `credit_lot_source_allocations` {/* #table-credit-lot-source-allocations */}
+
+Allocation of lot consumption to individual grant sources inside merged lots.
+
+References [`credit_lot_allocations`](#table-credit-lot-allocations), [`credit_lot_sources`](#table-credit-lot-sources).
+
+### `credit_lot_source_restorations` {/* #table-credit-lot-source-restorations */}
+
+Source-level restoration audit preserving provenance when usage is refunded.
+
+References [`credit_lot_restorations`](#table-credit-lot-restorations), [`credit_lot_source_allocations`](#table-credit-lot-source-allocations).
+
+### `credit_lot_sources` {/* #table-credit-lot-sources */}
+
+Many-to-one provenance for grants merged into a spendable credit lot.
+
+References [`credit_ledger_entries`](#table-credit-ledger-entries), [`credit_lots`](#table-credit-lots).
+
+### `credit_lots` {/* #table-credit-lots */}
+
+Bucket-level credit grants with consumption and expiry state.
+
+References [`catalog_buckets`](#table-catalog-buckets), [`credit_accounts`](#table-credit-accounts), [`credit_ledger_entries`](#table-credit-ledger-entries).
+
+## Usage and leases
+
+### `credit_lease_quota_reservations` {/* #table-credit-lease-quota-reservations */}
+
+Per-quota capacity reserved by an active credit lease.
+
+References [`catalog_plan_quotas`](#table-catalog-plan-quotas), [`credit_leases`](#table-credit-leases), [`quota_windows`](#table-quota-windows).
+
+### `credit_leases` {/* #table-credit-leases */}
+
+Temporary credit and concurrent-operation admission reservations.
+
+References [`allowance_windows`](#table-allowance-windows), [`catalog_plans`](#table-catalog-plans), [`catalog_revisions`](#table-catalog-revisions), [`credit_accounts`](#table-credit-accounts), [`credit_usage_charges`](#table-credit-usage-charges).
+
+### `credit_usage_charges` {/* #table-credit-usage-charges */}
+
+Common idempotent usage journal for permanent billable receipts and retention-bound record-only workflow telemetry.
+
+References [`allowance_windows`](#table-allowance-windows), [`catalog_plans`](#table-catalog-plans), [`catalog_revisions`](#table-catalog-revisions), [`credit_accounts`](#table-credit-accounts), [`credit_ledger_entries`](#table-credit-ledger-entries).
+
+### `usage_backend_cutover_items` {/* #table-usage-backend-cutover-items */}
+
+Temporary verified usage identities for a tenant backend cutover.
+
+References [`credit_usage_charges`](#table-credit-usage-charges).
+
+### `usage_charge_payloads` {/* #table-usage-charge-payloads */}
+
+Retention-bounded usage details, dimensions and metadata. Pricing comes from the immutable charge.
+
+References [`credit_usage_charges`](#table-credit-usage-charges).
+
+### `usage_charge_reversals` {/* #table-usage-charge-reversals */}
+
+Immutable receipts for atomic failed-usage reversals, including restored allowance and remaining debit refund.
+
+References [`credit_ledger_entries`](#table-credit-ledger-entries), [`credit_usage_charges`](#table-credit-usage-charges).
+
+### `usage_daily_rollups` {/* #table-usage-daily-rollups */}
+
+Sharded daily spend and charge counts by account and model in UTC.
+
+References [`credit_accounts`](#table-credit-accounts).
+
+### `usage_rollup_contributions` {/* #table-usage-rollup-contributions */}
+
+Compact deduplication evidence for retained daily usage rollups.
+
+References [`credit_usage_charges`](#table-credit-usage-charges).
+
+## Plans, quotas, and grants
+
+### `account_plan_assignment_history` {/* #table-account-plan-assignment-history */}
+
+Append-only effective-dated plan assignment history.
+
+References [`billing_subscriptions`](#table-billing-subscriptions), [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts).
+
+### `account_plan_assignments` {/* #table-account-plan-assignments */}
+
+Current effective plan assignment for each account.
+
+References [`billing_subscriptions`](#table-billing-subscriptions), [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts).
+
+### `allowance_windows` {/* #table-allowance-windows */}
+
+Allowance consumption and reservation state per policy window.
+
+References [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts).
+
+### `credit_plan_migrations` {/* #table-credit-plan-migrations */}
+
+Batched account migration cursors between plans.
+
+References [`catalog_plans`](#table-catalog-plans).
+
+### `grant_award_executions` {/* #table-grant-award-executions */}
+
+Append-only recipient-level executions of catalog grant awards.
+
+References [`catalog_grant_awards`](#table-catalog-grant-awards), [`credit_ledger_entries`](#table-credit-ledger-entries), [`grant_program_events`](#table-grant-program-events), [`subjects`](#table-subjects).
+
+### `grant_program_events` {/* #table-grant-program-events */}
+
+Idempotent business events that can execute catalog grant programs.
+
+References [`catalog_grant_programs`](#table-catalog-grant-programs), [`subjects`](#table-subjects).
+
+### `plan_assignment_changes` {/* #table-plan-assignment-changes */}
+
+Scheduled or applied plan changes used for renewal-safe rollouts.
+
+References [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts).
+
+### `quota_events` {/* #table-quota-events */}
+
+Idempotent quota threshold and blocked-admission notifications.
+
+References [`credit_usage_charges`](#table-credit-usage-charges), [`quota_windows`](#table-quota-windows).
+
+### `quota_usage_events` {/* #table-quota-usage-events */}
+
+Immutable metered quota deltas supporting rolling windows, late events, and corrections.
+
+References [`catalog_plan_quotas`](#table-catalog-plan-quotas), [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts), [`credit_usage_charges`](#table-credit-usage-charges), [`quota_windows`](#table-quota-windows).
+
+### `quota_windows` {/* #table-quota-windows */}
+
+Current numeric usage and reservations for plan quota windows.
+
+References [`catalog_plans`](#table-catalog-plans), [`credit_accounts`](#table-credit-accounts).
+
+## Teams
+
+### `credit_team_members` {/* #table-credit-team-members */}
+
+Durable memberships; inactive rows retain historical usage and lifetime spend.
+
+References [`credit_teams`](#table-credit-teams), [`subjects`](#table-subjects).
+
+### `credit_team_usage_charges` {/* #table-credit-team-usage-charges */}
+
+Member-attributed team usage used for audit and atomic member spend-cap enforcement.
+
+References [`credit_ledger_entries`](#table-credit-ledger-entries), [`credit_team_members`](#table-credit-team-members).
+
+### `credit_teams` {/* #table-credit-teams */}
+
+Team principals backed by team credit accounts.
+
+References [`subjects`](#table-subjects).
+
+## Billing
+
+### `billing_auto_recharge_attempts` {/* #table-billing-auto-recharge-attempts */}
+
+Claimable auto-recharge attempts and provider outcomes.
+
+References [`catalog_topups`](#table-catalog-topups), [`subjects`](#table-subjects).
+
+### `billing_auto_recharge_profiles` {/* #table-billing-auto-recharge-profiles */}
+
+Canonical auto-recharge configuration per subject and provider environment.
+
+References [`catalog_topups`](#table-catalog-topups), [`subjects`](#table-subjects).
+
+### `billing_checkout_intents` {/* #table-billing-checkout-intents */}
+
+Idempotent checkout intents and provider references.
+
+References [`catalog_revisions`](#table-catalog-revisions), [`subjects`](#table-subjects).
+
+### `billing_credit_grants` {/* #table-billing-credit-grants */}
+
+Credit grants linked to billing payments, subscriptions, or top-ups.
+
+References [`billing_events`](#table-billing-events), [`billing_payments`](#table-billing-payments), [`billing_subscriptions`](#table-billing-subscriptions), [`catalog_offers`](#table-catalog-offers), [`catalog_topups`](#table-catalog-topups), [`credit_ledger_entries`](#table-credit-ledger-entries), [`subjects`](#table-subjects).
+
+### `billing_customers` {/* #table-billing-customers */}
+
+Provider customer identities linked to subjects.
+
+References [`subjects`](#table-subjects).
+
+### `billing_disputes` {/* #table-billing-disputes */}
+
+Provider dispute records and linked payment context.
+
+References [`billing_payments`](#table-billing-payments).
+
+### `billing_event_payloads` {/* #table-billing-event-payloads */}
+
+Retention-bounded raw provider webhook envelopes, partitioned by receipt time.
+
+References [`billing_events`](#table-billing-events).
+
+### `billing_events` {/* #table-billing-events */}
+
+Permanent claim, digest, archive-pointer, and processing state for provider webhooks.
+
+References [`catalog_topups`](#table-catalog-topups), [`subjects`](#table-subjects), [`tenants`](#table-tenants).
+
+### `billing_invoices` {/* #table-billing-invoices */}
+
+Provider invoice records associated with billing state.
+
+References [`billing_subscriptions`](#table-billing-subscriptions), [`subjects`](#table-subjects).
+
+### `billing_payments` {/* #table-billing-payments */}
+
+Provider payment records, invoice correlation, source metadata, and settlement state.
+
+References [`catalog_topups`](#table-catalog-topups), [`subjects`](#table-subjects).
+
+### `billing_preferences` {/* #table-billing-preferences */}
+
+Subject-level billing notification and payment preferences.
+
+References [`subjects`](#table-subjects).
+
+### `billing_refund_grants` {/* #table-billing-refund-grants */}
+
+Credit reversals allocated to billing refunds.
+
+References [`billing_credit_grants`](#table-billing-credit-grants), [`billing_refunds`](#table-billing-refunds), [`credit_ledger_entries`](#table-credit-ledger-entries).
+
+### `billing_refunds` {/* #table-billing-refunds */}
+
+Provider refund records, source metadata, payment-identity validation, and reconciliation state.
+
+References [`billing_payments`](#table-billing-payments).
+
+### `billing_subscription_changes` {/* #table-billing-subscription-changes */}
+
+Scheduled and payment-gated subscription transitions.
+
+References [`billing_subscriptions`](#table-billing-subscriptions), [`catalog_offers`](#table-catalog-offers).
+
+### `billing_subscription_conflicts` {/* #table-billing-subscription-conflicts */}
+
+Append-only audit of duplicate current-subscription admissions requiring reconciliation.
+
+References [`billing_events`](#table-billing-events), [`billing_subscriptions`](#table-billing-subscriptions), [`subjects`](#table-subjects), [`tenants`](#table-tenants).
+
+### `billing_subscriptions` {/* #table-billing-subscriptions */}
+
+Provider subscription state, latest entitlement selection interval and past-due grace state.
+
+References [`billing_events`](#table-billing-events), [`catalog_offers`](#table-catalog-offers), [`subjects`](#table-subjects).
+
+## Complete relationship diagram
+
+Each line represents a foreign key. Labels list child and parent columns in key order. Symbols show optionality and uniqueness.
+
+<details className="schema-erd">
+<summary>Show complete ERD</summary>
+
+<SchemaErd>
 
 ```mermaid
 erDiagram
@@ -1037,3 +1440,7 @@ erDiagram
     credit_accounts ||--o{ usage_daily_rollups : "tenant_id, account_id to tenant_id, id"
     credit_usage_charges ||--o| usage_rollup_contributions : "event_at, tenant_id, charge_id to event_at, tenant_id, id"
 ```
+
+</SchemaErd>
+
+</details>

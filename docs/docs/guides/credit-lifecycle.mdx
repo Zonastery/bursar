@@ -157,7 +157,7 @@ if receipt and receipt.usage_charge_id:
 ```
 
   </TabItem>
-  <TabItem value="javascript" label="TypeScript">
+  <TabItem value="ts" label="TypeScript">
 
 ```ts
 const receipt = await bursar.credits.getOperationReceipt(
@@ -195,6 +195,8 @@ if receipt != nil && receipt.UsageChargeID != "" {
 </Tabs>
 
 ## 4. Refunds
+
+A credit refund returns part or all of an eligible ledger debit. An allowance-only charge has no debit to refund. Usage charge reversal is a separate operation that reverses the charge and its allowance consumption. Check the receipt and select the operation appropriate to the original charge.
 
 Refund 1 credit of the 2-credit debit. Omit `amount` to refund the remaining
 eligible amount in full. Check for a debit entry before attempting a refund.

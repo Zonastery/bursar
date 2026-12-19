@@ -6,6 +6,7 @@ description: Create provider-backed checkouts and process signature-verified web
 
 import Tabs from "@theme/Tabs";
 import TabItem from "@theme/TabItem";
+import useBaseUrl from "@docusaurus/useBaseUrl";
 
 # Integrate subscriptions and payments
 
@@ -337,6 +338,21 @@ Python uses `BillingEventType.subscription_created` and
 `BillingEventType.SUBSCRIPTION_RENEWED`.
 
 ## Subscription lifecycle
+
+<a href={useBaseUrl("/img/diagrams/subscriptions.png")}>
+  <picture>
+    <source
+      media="(max-width: 650px)"
+      srcSet={useBaseUrl("/img/diagrams/subscriptions-mobile.png")}
+    />
+    <img
+      src={useBaseUrl("/img/diagrams/subscriptions.png")}
+      alt="The application routes a signed webhook to Bursar, where a provider adapter verifies it and Bursar deduplicates it before conditionally updating entitlements in PostgreSQL. The provider issues official invoices."
+    />
+  </picture>
+</a>
+
+Verified provider events update subscription state and can trigger credit grants under the configured policy.
 
 A subscription-created, activated, or plan-changed event in a positive state
 assigns the offer's plan. Cancellation, expiry, pause, and customer deletion

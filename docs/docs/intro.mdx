@@ -11,60 +11,25 @@ keywords:
 
 # What Bursar manages
 
-Bursar is an open-source usage metering, credit ledger, and billing library for AI products. It prices operations, enforces account policy, and records each monetary change in PostgreSQL through matching Python, TypeScript, and Go software development kits (SDKs).
+Bursar is an embedded library for usage pricing, credit accounting, and payment workflows. Python, TypeScript, and Go services use a tenant-bound facade backed by PostgreSQL. A service can grant credits, admit work under a plan, and record the resulting charge against an account.
 
-## The boundary Bursar owns
+## Responsibilities {/* #the-boundary-bursar-owns */}
 
-AI products need to decide whether work may start before they know its final cost. Bursar puts pricing, admission, and accounting behind one application boundary so those decisions use the same state.
+[![The application connects to the Bursar SDK, which uses PostgreSQL and can connect to a payment provider](../static/img/diagrams/overview.png)](../static/img/diagrams/overview.png)
 
-```mermaid
-flowchart LR
-    A[Application usage] --> B[Bursar facade]
-    C[Versioned configuration] --> B
-    D[Payment provider events] --> B
-    B --> E[(PostgreSQL)]
-    E --> F[Balance and ledger]
-    E --> G[Plans and allowances]
-    E --> H[Billing state]
-```
+- **Application** authenticates and authorizes users, runs work, measures usage, and owns the user interface.
+- **Bursar** applies local policy, plans, pricing, and entitlements. It records usage, credits, and account state in PostgreSQL.
+- **Payment provider**, when configured, collects payments, handles subscriptions, and issues official invoices.
 
-Your application calls one `Bursar` facade. The facade exposes these capabilities:
+## Accounting guarantees {/* #the-guarantees-bursar-enforces */}
 
-| Capability | Responsibility                                                                    |
-| ---------- | --------------------------------------------------------------------------------- |
-| `credits`  | Balances, ledger entries, metered charges, leases, refunds, quotas, and analytics |
-| `catalog`  | Validation, publication, activation, and rollback of configuration versions       |
-| `accounts` | Default plan assignment and account-created grant programs                        |
-| `billing`  | Normalized provider events, subscriptions, invoices, payments, and disputes       |
-| `commerce` | Checkout, plan changes, top-ups, and auto-recharge                                |
+Monetary mutations use exact decimal amounts and append ledger entries. Stable idempotency keys identify retries. Admission checks policy and available credits atomically, and leases hold capacity for work whose final cost is unknown. Tenant-bound stores use PostgreSQL row-level security and tenant-scoped relationships.
 
-`billing` and `commerce` are optional. Configure them only when Bursar should coordinate a payment provider.
+Read [financial safety](./guides/financial-safety.mdx) for the responsibilities of a caller, including handling an uncertain settlement and choosing a stable key.
 
-## The guarantees Bursar enforces
+## Provider integration {/* #what-remains-outside-bursar */}
 
-Bursar concentrates the rules that are difficult to maintain across application handlers and background workers:
-
-- **Exact money**: decimal values use fixed precision and half-up rounding. Configuration stores exact values as strings
-- **Append-only accounting**: grants, purchases, charges, refunds, expiry, and revocation create ledger entries instead of rewriting history
-- **Replay-safe writes**: stable idempotency keys prevent retries and webhook redelivery from posting a second mutation
-- **Atomic admission**: plans, entitlements, quotas, allowances, balance floors, and lease capacity are checked in the transaction that admits work
-- **Tenant isolation**: mandatory tenant identifiers, composite foreign keys, and forced row-level security keep tenant data separate
-- **Cross-SDK parity**: Python, TypeScript, and Go share configuration fixtures, SQL migrations, expression cases, error categories, and rounding behavior
-
-Read [Financial safety](./guides/financial-safety.mdx) before integrating any path that moves money or admits long-running work.
-
-## What remains outside Bursar
-
-Bursar does not replace your product database, identity provider, tax system, general ledger, or payment processor. Your application still owns account identity, product workflows, and the user interface. Bursar owns the metered-credit boundary and can project payment-provider events into that boundary.
-
-Use Bursar when your product needs one or more of these controls:
-
-- Prepaid balances or promotional credit grants
-- Per-operation pricing based on token, model, job, or compute measures
-- Plans with allowances, entitlements, quotas, and spend caps
-- Reservations for work whose final cost is unknown at admission
-- Replay-safe subscription, top-up, refund, and auto-recharge workflows
-- An auditable account ledger shared across Python, TypeScript, and Go services
+The optional `billing` and `commerce` capabilities process verified provider events and maintain corresponding credit and subscription state. Your application manages the provider product catalog and integration credentials. Bursar retains local credit and usage records during a provider transition. Moving provider-managed subscriptions requires the providers’ own processes. See [moving between payment providers](./guides/subscription-integration.mdx#moving-between-payment-providers).
 
 ## Supported platforms
 
@@ -77,9 +42,9 @@ Use Bursar when your product needs one or more of these controls:
 
 This site tracks `main`. For an installed release, use the matching [repository tag](https://github.com/Zonastery/bursar/tags).
 
-## Choose the next document
+## Next steps {/* #choose-the-next-document */}
 
-- Follow [Create your first metered charge](./quickstart.mdx) to install the schema and post one usage charge
-- Run the [executable tutorials](/docs/tutorials) to learn each workflow against an isolated PostgreSQL environment
-- Follow the [concept reading path](./concepts/index.mdx) to understand the architecture, credit accounting, pricing, access, and billing models
-- Open the [Python API](./python-api/index.mdx), [TypeScript API](./javascript-api/index.mdx), or [Go API](./go-api/index.mdx) for exact call signatures
+- Run the disposable Docker example or integrate an SDK with the [quickstart](./quickstart.mdx).
+- Learn how accounting, pricing, and plans fit together in [concepts](./concepts/index.mdx).
+- Find a production task in the [how-to guides](./guides/index.mdx).
+- Look up signatures in the [Python API](./python-api/index.mdx), [TypeScript API](./javascript-api/index.mdx), or [Go API](./go-api/index.mdx).

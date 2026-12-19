@@ -35,8 +35,8 @@ const structuredData = {
       runtimePlatform: [
         "Python 3.12–3.15",
         "Node.js 22+",
-        "Go 1.25+",
-        "PostgreSQL 16+",
+        "Go 1.27.4+",
+        "PostgreSQL 16–17",
       ],
       isAccessibleForFree: true,
       sameAs: [
@@ -252,18 +252,18 @@ const config: Config = {
       hideOnScroll: true,
       items: [
         {
-          type: "docSidebar",
-          sidebarId: "docs",
+          to: "/docs/intro",
+          activeBaseRegex: "^/bursar/docs/(intro|quickstart)/?$",
           position: "left",
-          label: "Documentation",
+          label: "Get started",
         },
         {
-          to: "/docs/notebooks/why_bursar_and_setup",
+          to: "/docs/tutorials",
           position: "left",
           label: "Tutorials",
         },
         {
-          label: "API reference",
+          label: "SDKs & reference",
           position: "left",
           items: [
             { label: "Python", to: "/docs/python-api" },
@@ -274,8 +274,14 @@ const config: Config = {
           ],
         },
         {
+          to: "/docs/agent-skills",
+          position: "left",
+          label: "Agent skill",
+        },
+        {
           href: `${repositoryUrl}/releases`,
           position: "right",
+          className: "header-release-link",
           label: docsVersion,
           "aria-label": `Bursar ${docsVersion} releases`,
         },
@@ -294,7 +300,7 @@ const config: Config = {
           title: "Documentation",
           items: [
             { label: "Quickstart", to: "/docs/quickstart" },
-            { label: "Tutorials", to: "/docs/notebooks/why_bursar_and_setup" },
+            { label: "Tutorials", to: "/docs/tutorials" },
             { label: "How-to guides", to: "/docs/guides" },
             { label: "Concepts", to: "/docs/concepts" },
           ],
@@ -341,7 +347,7 @@ const config: Config = {
           ],
         },
       ],
-      copyright: `Copyright © ${new Date().getFullYear()} Zonastery contributors. Bursar is licensed under AGPL-3.0.`,
+      copyright: `Copyright © ${new Date().getFullYear()} Zonastery contributors. Bursar is licensed under AGPL-3.0-only.`,
     },
     prism: {
       theme: prismThemes.github,

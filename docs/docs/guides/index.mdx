@@ -10,33 +10,25 @@ keywords:
   - Google ADK metering
 ---
 
-import DocCardList from "@theme/DocCardList";
-
 # Complete an embedded integration
 
-These guides assume you understand the Bursar boundary and have completed the quickstart. Each page addresses one production task and links to reference material for exact software development kit (SDK) signatures.
-
-If you are choosing the architecture, begin with
-[Build a prepaid credit system for AI SaaS](./ai-saas-credits.mdx) to separate
-application ownership from the transactional metering and ledger boundary.
+Complete the [quickstart](../quickstart.mdx) first to create a tenant and post a charge. The guides below extend that example into an application integration.
 
 ## Follow the integration sequence
 
-For a new integration, complete these tasks in order:
-
-1. [Provision and isolate tenants](./multitenancy.mdx) before constructing tenant-bound stores.
-2. [Configure storage backends](./storage-backends.mdx) and verify the migrated PostgreSQL connection.
-3. [Protect monetary operations](./financial-safety.mdx) with stable idempotency keys and atomic admission.
-4. [Manage credits](./credit-lifecycle.mdx) through grants, purchases, charges, refunds, expiry, and revocation.
-5. [Integrate subscriptions and payments](./subscription-integration.mdx) after the credit boundary is stable.
-6. [Instrument Bursar with OpenTelemetry](./opentelemetry.mdx) when the host has selected its telemetry providers and exporters.
-
-Add [Google ADK metering](./google-adk.mdx) or the [Bursar coding-agent skill](../agent-skills.mdx) only when the host application uses those surfaces.
+1. [Provision and isolate tenants](./multitenancy.mdx), including separate operator and runtime credentials.
+2. [Configure storage](./storage-backends.mdx) for tenant-bound credit and billing stores.
+3. [Protect monetary operations](./financial-safety.mdx) with stable keys and leases for work with an unknown final cost.
+4. [Manage the credit lifecycle](./credit-lifecycle.mdx), including grants, charges, refunds, and ledger reads.
 
 ## Browse by task area
 
-<DocCardList />
+For an AI workload, use the [prepaid credit architecture](./ai-saas-credits.mdx) to choose an admission path. The [Google ADK guide](./google-adk.mdx) covers model-call metering and attribution.
+
+For payments, [integrate subscriptions](./subscription-integration.mdx) to create checkout sessions and process verified webhooks. Consult [billing concepts](../concepts/billing.mdx) for provider and offer semantics.
+
+For operations, [configure OpenTelemetry](./opentelemetry.mdx) and use the [storage guide](./storage-backends.mdx) for maintenance and dead-letter recovery.
 
 ## Learn or look up exact behavior
 
-Use the [executable tutorials](/docs/tutorials) for guided learning. Use the [reference section](/docs/reference) for commands, configuration, expressions, database schema, and SDK signatures.
+The [executable tutorials](/docs/tutorials) demonstrate individual APIs against disposable PostgreSQL environments. The [reference section](/docs/reference) contains CLI commands, configuration, expressions, schema, and SDK signatures. The [coding-agent skill](../agent-skills.mdx) supplies integration guidance for supported agents.
