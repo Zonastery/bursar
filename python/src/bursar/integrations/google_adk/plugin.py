@@ -84,6 +84,7 @@ class BursarPlugin(BasePlugin):
         credits: CreditsCapability,
         *,
         estimate: UsageMetrics,
+        estimated_amount: Decimal | int | str | None = None,
         operation_type: str | None = None,
         feature: str | None = None,
         provider: str | None = None,
@@ -111,6 +112,7 @@ class BursarPlugin(BasePlugin):
             raise ValueError("reference_type must not be empty")
 
         self._credits = credits
+        self._estimated_amount = estimated_amount
         self._estimate = estimate.model_copy(deep=True)
         self._operation_type = operation_type or estimate.operation
         self._feature = feature
@@ -180,6 +182,7 @@ class BursarPlugin(BasePlugin):
                 user_id,
                 BeginBilledOperationOptions(
                     estimate=estimate,
+                    estimated_amount=self._estimated_amount,
                     operation_key=operation_key,
                     operation_type=self._operation_type,
                     ttl=self._ttl,
@@ -428,8 +431,11 @@ class BursarPlugin(BasePlugin):
         request_model: object | None,
     ) -> UsageMetrics:
         allowed_measures = set(self._estimate.measures)
-        values = dict(self._estimate.measures)
+        values = dict.fromkeys(self._estimate.measures, Decimal(0))
         usage = getattr(llm_response, "usage_metadata", None) if llm_response is not None else None
+
+        if llm_response is not None and "calls" in allowed_measures:
+            values["calls"] = Decimal(1)
 
         if usage is not None:
             input_tokens = _non_negative_decimal(getattr(usage, "prompt_token_count", 0))
@@ -449,7 +455,12 @@ class BursarPlugin(BasePlugin):
             }
             values.update({key: value for key, value in standard.items() if key in allowed_measures})
         elif receipt is None:
-            self._logger.warn("adk_billing_usage_missing", {"action": "settle_estimate"})
+            self._logger.warn("adk_billing_usage_missing", {"action": "settle_known_usage"})
+
+        if "provider_cost_usd_micros" in allowed_measures and (
+            receipt is None or "provider_cost_usd_micros" not in receipt.metrics.measures
+        ):
+            self._logger.warn("adk_billing_provider_cost_missing", {"action": "settle_known_usage"})
 
         if receipt is not None:
             values.update({key: value for key, value in receipt.metrics.measures.items() if key in allowed_measures})

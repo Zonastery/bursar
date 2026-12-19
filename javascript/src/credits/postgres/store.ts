@@ -60,6 +60,7 @@ import type {
   QuotaState,
   LedgerPage,
   UsageChargePage,
+  UsageChargeReversal,
   UsageRecordResult,
   CatalogRevisionSummary,
   CatalogRevision,
@@ -81,7 +82,11 @@ import type {
   LedgerEntry,
 } from "../types/index.js";
 import { requireStableKey } from "../../shared/idempotency.js";
-import type { AddCreditsOptions, RefundCreditsOptions } from "../service-types.js";
+import type {
+  AddCreditsOptions,
+  RefundCreditsOptions,
+  ReverseUsageChargeOptions,
+} from "../service-types.js";
 import { CreditStore } from "../store.js";
 import type {
   CreateLeaseOptions,
@@ -267,6 +272,40 @@ function mapStaleQuote(error: unknown): never {
 }
 
 export class PostgresStore extends CreditStore {
+  async reverseUsageCharge(
+    userId: string,
+    chargeId: string,
+    options: ReverseUsageChargeOptions,
+  ): Promise<UsageChargeReversal> {
+    const rows = await this.callproc("reverse_usage_charge", [
+      userId,
+      chargeId,
+      requireStableKey(options.idempotencyKey),
+      options.reason ?? null,
+      JSON.stringify(callerMetadata(options.metadata)),
+    ]);
+    const parsed = z
+      .object({
+        reversal_id: z.string().nullable(),
+        refund_entry_id: z.string().nullable(),
+        refunded_amount: z.string().nullable(),
+        allowance_restored: z.string().nullable(),
+        replayed: z.boolean(),
+        error_code: z.string().nullable(),
+      })
+      .safeParse(rows[0]);
+    if (rows.length !== 1 || !parsed.success)
+      throw new StoreError("reverse_usage_charge returned a malformed result");
+    const row = parsed.data;
+    return {
+      reversalId: row.reversal_id,
+      refundEntryId: row.refund_entry_id,
+      refundedAmount: row.refunded_amount === null ? null : dec(row.refunded_amount),
+      allowanceRestored: row.allowance_restored === null ? null : dec(row.allowance_restored),
+      replayed: row.replayed,
+      errorCode: row.error_code,
+    };
+  }
   async getOperationReceipt(userId: string, key: string, kind: "charge" | "lease") {
     if (kind !== "charge" && kind !== "lease") throw new TypeError("kind must be charge or lease");
     const rows = await this.callproc("get_operation_receipt", [

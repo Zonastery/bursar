@@ -57,6 +57,7 @@ from bursar.credits.types.ledger import (
     UsageCharge,
     UsageChargeCursor,
     UsageChargePage,
+    UsageChargeReversal,
     UsageRecordResult,
 )
 from bursar.credits.types.quotas import (
@@ -109,6 +110,7 @@ __all__ = [
     "LedgerCursor",
     "LedgerEntry",
     "OperationReceipt",
+    "UsageChargeReversal",
     "LedgerPage",
     "ListLedgerEntriesOptions",
     "ListQuotaEventsOptions",

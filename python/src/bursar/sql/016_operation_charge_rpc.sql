@@ -209,7 +209,8 @@ BEGIN
         p_catalog_revision_id => v_quote_revision,
         p_event_at => v_event_at,
         p_measures => p_measures,
-        p_dimensions => p_dimensions
+        p_dimensions => p_dimensions,
+        p_allowance_window_id => v_allowance_window_id
     );
 
     IF v_plan.id IS NOT NULL AND error_code IS NULL AND NOT replayed THEN
@@ -245,6 +246,106 @@ BEGIN
         INTO STRICT balance_after, bucket_breakdown
         FROM bursar.usage_receipt_details(v_account, charge_id) AS details;
     END IF;
+    RETURN NEXT;
+END
+$$;
+
+-- Reverse one failed billable operation. The immutable reversal receipt fences
+-- retries while the account lock serializes refunds, quota and allowance changes.
+CREATE FUNCTION bursar.reverse_usage_charge(
+    p_subject_id uuid,
+    p_charge_id uuid,
+    p_idempotency_key text,
+    p_reason text DEFAULT NULL,
+    p_metadata jsonb DEFAULT '{}'::jsonb
+)
+RETURNS TABLE (
+    reversal_id uuid,
+    refund_entry_id uuid,
+    refunded_amount numeric,
+    allowance_restored numeric,
+    replayed boolean,
+    error_code text
+)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+DECLARE
+    v_account uuid;
+    v_charge bursar.credit_usage_charges;
+    v_existing bursar.usage_charge_reversals;
+    v_digest bytea;
+    v_refund record;
+    v_correct_quota boolean := true;
+BEGIN
+    replayed := false;
+    IF p_subject_id IS NULL OR p_charge_id IS NULL
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
+       OR (p_reason IS NOT NULL AND NOT bursar.is_nonempty_bounded_text(p_reason, 255))
+       OR NOT bursar.is_bounded_json_object(COALESCE(p_metadata, '{}'::jsonb), 16384)
+    THEN
+        error_code := 'invalid_request'; RETURN NEXT; RETURN;
+    END IF;
+
+    v_account := bursar.account_for_subject(p_subject_id, false);
+    SELECT * INTO v_charge FROM bursar.credit_usage_charges
+    WHERE id = p_charge_id AND account_id = v_account;
+    IF NOT FOUND THEN
+        error_code := 'missing_charge'; RETURN NEXT; RETURN;
+    END IF;
+    IF v_charge.billing_disposition <> 'billable' THEN
+        error_code := 'not_billable'; RETURN NEXT; RETURN;
+    END IF;
+    v_digest := pg_catalog.sha256(convert_to(jsonb_build_object(
+        'charge_id', p_charge_id, 'reason', p_reason, 'metadata', COALESCE(p_metadata, '{}'::jsonb)
+    )::text, 'UTF8'));
+    SELECT * INTO v_existing FROM bursar.usage_charge_reversals
+    WHERE account_id = v_account AND (charge_id = p_charge_id OR idempotency_key = p_idempotency_key)
+    ORDER BY (charge_id = p_charge_id) DESC LIMIT 1;
+    IF FOUND THEN
+        IF v_existing.charge_id <> p_charge_id OR v_existing.idempotency_key <> p_idempotency_key
+           OR v_existing.request_digest <> v_digest THEN
+            error_code := 'idempotency_conflict'; RETURN NEXT; RETURN;
+        END IF;
+        reversal_id := v_existing.id; refund_entry_id := v_existing.refund_entry_id;
+        refunded_amount := v_existing.refunded_amount; allowance_restored := v_existing.allowance_restored;
+        replayed := true; RETURN NEXT; RETURN;
+    END IF;
+
+    refunded_amount := 0;
+    allowance_restored := v_charge.allowance_covered;
+    IF v_charge.ledger_entry_id IS NOT NULL THEN
+        SELECT * INTO STRICT v_refund FROM bursar.refund_credit_by_entry(
+            v_charge.ledger_entry_id, NULL, 'usage-reversal:' || v_charge.id::text, p_reason, p_metadata
+        );
+        IF v_refund.error_code IS NOT NULL AND v_refund.error_code <> 'nothing_to_refund' THEN
+            error_code := v_refund.error_code; RETURN NEXT; RETURN;
+        END IF;
+        IF v_refund.error_code IS NULL THEN
+            refund_entry_id := v_refund.entry_id;
+            refunded_amount := v_refund.amount;
+            v_correct_quota := false;
+        END IF;
+    END IF;
+
+    IF v_charge.allowance_window_id IS NOT NULL AND v_charge.allowance_covered > 0 THEN
+        UPDATE bursar.allowance_windows SET consumed = consumed - v_charge.allowance_covered
+        WHERE id = v_charge.allowance_window_id AND account_id = v_account
+          AND consumed >= v_charge.allowance_covered;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'original allowance window is inconsistent' USING ERRCODE = '23514';
+        END IF;
+    END IF;
+
+    -- Full ledger refunds may already have corrected quota; this also covers
+    -- allowance-only charges and prior administrative full refunds.
+    IF v_correct_quota THEN
+        PERFORM bursar.reverse_charge_quotas(p_charge_id);
+    END IF;
+
+    INSERT INTO bursar.usage_charge_reversals (
+        account_id, charge_id, idempotency_key, request_digest, refund_entry_id, reason, metadata, refunded_amount, allowance_restored
+    ) VALUES (
+        v_account, p_charge_id, p_idempotency_key, v_digest, refund_entry_id, p_reason, COALESCE(p_metadata, '{}'::jsonb), refunded_amount, allowance_restored
+    ) RETURNING id INTO reversal_id;
     RETURN NEXT;
 END
 $$;

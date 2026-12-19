@@ -72,6 +72,11 @@ type CreditStore interface {
 	DeductTeam(ctx context.Context, teamID, userID string, amount Amount, options TeamDeductionOptions) (TeamDeductionResult, error)
 }
 
+// UsageChargeReversalStore is the optional usage reversal capability.
+type UsageChargeReversalStore interface {
+	ReverseUsageCharge(ctx context.Context, userID, chargeID string, options ReverseUsageChargeOptions) (UsageChargeReversal, error)
+}
+
 // OperationReceiptStore is the optional durable receipt lookup capability.
 type OperationReceiptStore interface {
 	GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (*OperationReceipt, error)

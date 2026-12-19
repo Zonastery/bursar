@@ -222,3 +222,7 @@ core package root, while reservation, settlement, and replay live in
 framework's before/after/error hooks onto the same contracts. Installing
 `bursar[google-adk]` or the optional Go module is therefore an adapter choice,
 not a requirement for Bursar itself.
+
+For receipt-priced usage, set `estimated_amount` (Python) or `EstimatedAmount` (Go) to an explicit non-negative credit amount when creating the plugin. The token estimates still enforce quotas. The monetary estimate sets a minimum reservation alongside the catalog-priced estimate. Final charges use observed usage and receipt values, with unreported measures set to zero. Without an override, the configured pricing formula prices the estimated measures as before.
+
+When a successful call omits both usage metadata and a provider receipt, the plugin records one call if `calls` is declared and sets unobserved measures to zero. It never settles the estimate or minimum hold as actual usage. If `provider_cost_usd_micros` is declared but missing from the receipt, the plugin logs `adk_billing_provider_cost_missing`. Monitor this warning and reconcile missing provider charges in your application.

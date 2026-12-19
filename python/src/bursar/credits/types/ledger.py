@@ -9,6 +9,17 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, model_validator
 
 
+class UsageChargeReversal(BaseModel):
+    """Committed reversal of a usage charge."""
+
+    reversal_id: str | None
+    refund_entry_id: str | None
+    refunded_amount: Decimal | None
+    allowance_restored: Decimal | None
+    replayed: bool
+    error_code: str | None
+
+
 class OperationReceipt(BaseModel):
     """Durable charge or lease receipt for reconciling an ambiguous outcome."""
 

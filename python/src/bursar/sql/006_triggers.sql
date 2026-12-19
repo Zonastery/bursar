@@ -27,7 +27,7 @@ BEGIN
     FOREACH v_table IN ARRAY ARRAY[
         'credit_ledger_entries', 'credit_lots', 'credit_lot_sources',
         'credit_lot_allocations', 'credit_lot_source_allocations',
-        'credit_lot_restorations', 'credit_usage_charges', 'quota_usage_events'
+        'credit_lot_restorations', 'credit_usage_charges', 'usage_charge_reversals', 'quota_usage_events'
     ] LOOP
         EXECUTE format(
             'CREATE TRIGGER internal_mutation BEFORE %sUPDATE OR DELETE ON bursar.%I '

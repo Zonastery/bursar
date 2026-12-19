@@ -159,9 +159,10 @@ GRANT SELECT (
     id, account_id, amount, kind, operation, reference_entry_id, idempotency_key, metadata, created_at
 ) ON bursar.credit_ledger_entries TO bursar_client;
 GRANT SELECT (
-    id, account_id, operation, event_at, requested, charged, allowance_covered, catalog_revision_id,
+    tenant_id, id, account_id, operation, event_at, requested, charged, allowance_covered, catalog_revision_id,
     plan_id, ledger_entry_id, idempotency_key
 ) ON bursar.credit_usage_charges TO bursar_client;
+GRANT SELECT (tenant_id, charge_id) ON bursar.usage_charge_reversals TO bursar_client;
 GRANT SELECT (id, subject_id, name) ON bursar.credit_teams TO bursar_client;
 GRANT SELECT (team_id, subject_id, role, spend_cap, left_at, created_at)
 ON bursar.credit_team_members TO bursar_client;
@@ -430,6 +431,7 @@ bursar.provision_subject_account(uuid, text, text, jsonb),
 bursar.post_credit(uuid, bursar.ledger_entry_kind, numeric, text, text, jsonb, text, uuid, timestamptz, numeric),
 bursar.post_usage(uuid, text, numeric, text, text, text, text, text, jsonb, jsonb, jsonb, uuid, bigint),
 bursar.refund_credit_by_entry(uuid, numeric, text, text, jsonb),
+bursar.reverse_usage_charge(uuid, uuid, text, text, jsonb),
 bursar.revoke_subject_credits_by_operation(uuid, text),
 bursar.deduct_team(uuid, uuid, numeric, text, text, jsonb, uuid, bigint),
 bursar.create_team(uuid, text, text, numeric),

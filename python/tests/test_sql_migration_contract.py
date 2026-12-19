@@ -64,6 +64,21 @@ def test_migration_files_are_contiguous_documented_and_self_contained() -> None:
         assert metadata["Migration"] == path.name, path
 
 
+def test_released_baseline_migrations_are_immutable() -> None:
+    # Baseline v1 is the ordered, length-delimited names and bytes of 001–030.
+    # Later releases append files; they must not change this digest.
+    baseline = _get_sql_files()[:30]
+    assert len(baseline) == 30, "Released migration baseline is incomplete"
+    digest = hashlib.sha256()
+    for path in baseline:
+        for part in (path.name.encode("utf-8"), path.read_bytes()):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+    assert digest.hexdigest() == "1902f03f0d388bc79f7cd64a0cdcc6bbf27256a088367a0564975eb885515cf4", (
+        "Released migration baseline changed; append a new numbered migration instead"
+    )
+
+
 def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None:
     checkout_table_sql = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
     checkout_rpc_sql = (SQL_DIR / "023_billing_document_rpc.sql").read_text(encoding="utf-8")

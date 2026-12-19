@@ -28,6 +28,10 @@ AS $$
           AND charge.plan_id = p_plan_id
           AND charge.catalog_revision_id = p_catalog_revision_id
           AND charge.allowance_covered > 0
+          AND NOT EXISTS (
+              SELECT 1 FROM bursar.usage_charge_reversals AS reversal
+              WHERE reversal.charge_id = charge.id AND reversal.tenant_id = charge.tenant_id
+          )
           AND charge.event_at > p_window_start
           AND charge.event_at <= p_window_end
     ) AS consumed
@@ -100,12 +104,11 @@ BEGIN
         RETURN;
     END IF;
 
-    PERFORM bursar.expire_account_leases(p_account_id, p_at);
     error_code := bursar.check_operation_quotas(
         p_account_id, p_plan.id, p_plan.catalog_revision_id, p_plan.plan_key,
         p_starts_at, p_operation, p_measures, p_idempotency_key, p_at
     );
-    IF error_code IS NOT NULL OR p_plan.credit_allowance_amount IS NULL OR p_requested = 0 THEN
+    IF error_code IS NOT NULL OR p_plan.credit_allowance_amount IS NULL THEN
         RETURN NEXT;
         RETURN;
     END IF;

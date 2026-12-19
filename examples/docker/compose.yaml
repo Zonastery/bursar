@@ -1,0 +1,45 @@
+# Disposable local demonstration. Credentials are deliberately local-only.
+services:
+  db:
+    image: bursar-local-demo-postgres:17.12
+    build:
+      context: ../../tests/postgres
+    environment:
+      POSTGRES_USER: demo_admin
+      POSTGRES_PASSWORD: demo_admin
+      POSTGRES_DB: bursar
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo_admin -d bursar"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  setup:
+    image: bursar-local-demo-cli:latest
+    build:
+      context: ../../python
+    environment:
+      BURSAR_MIGRATION_DATABASE_URL: postgresql://demo_admin:demo_admin@db:5432/bursar
+      BURSAR_OPERATOR_DATABASE_URL: postgresql://demo_ops:demo_ops@db:5432/bursar
+      DATABASE_URL: postgresql://demo_app:demo_app@db:5432/bursar
+      BURSAR_TENANT_ID: 018f7f5f-7b4a-7000-8000-000000000001
+      BURSAR_PROVIDER_ENVIRONMENT: test
+    depends_on:
+      db:
+        condition: service_healthy
+
+  example:
+    image: bursar-local-demo-cli:latest
+    build:
+      context: ../../python
+    entrypoint: ["python", "/example.py"]
+    environment:
+      DATABASE_URL: postgresql://demo_app:demo_app@db:5432/bursar
+      BURSAR_TENANT_ID: 018f7f5f-7b4a-7000-8000-000000000001
+    volumes:
+      - ./example.py:/example.py:ro
+    depends_on:
+      db:
+        condition: service_healthy

@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: web/go.mod
+          go-version-file: golang/go.mod
           cache: false
       - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: shellcheck .github/release/*.sh
@@ -42,41 +42,6 @@ jobs:
 
   docs:
     uses: ./.github/workflows/docs.yml
-
-  web:
-    name: Web service
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:17.12-bookworm@sha256:40865bc877a289da75963d97d72b59633f639fc5af7a4e856bfa3714cae5b536
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
-          --health-interval 2s --health-timeout 3s --health-retries 30
-    env:
-      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: web/go.mod
-          cache-dependency-path: web/go.sum
-      - run: make -C web ci
-      - name: Exercise the production web image
-        run: |
-          docker build --build-arg COMMIT="$GITHUB_SHA" --tag bursar-web:ci web
-          docker run --detach --name bursar-web --network host \
-            --env BURSAR_WEB_ADDR=127.0.0.1:18080 --env DATABASE_URL="$TEST_DATABASE_URL" bursar-web:ci
-          curl --fail --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:18080/readyz
-          curl --fail --max-time 5 http://127.0.0.1:18080/version | jq -e --arg sha "$GITHUB_SHA" '.commit == $sha'
-      - if: failure()
-        run: docker logs bursar-web
 
   cli-image:
     name: CLI container
@@ -517,7 +482,6 @@ jobs:
       [
         workflows,
         docs,
-        web,
         cli-image,
         lint,
         typecheck,

@@ -405,6 +405,7 @@ BEGIN
             plan_id,
             catalog_revision_id,
             catalog_quota_id,
+            quota_window_id,
             quota_key,
             operation_key,
             measure_key,
@@ -420,6 +421,7 @@ BEGIN
             p_plan_id,
             p_catalog_revision_id,
             v_quota.id,
+            v_window_id,
             v_quota.quota_key,
             v_quota.operation_key,
             v_quota.measure_key,
@@ -827,7 +829,6 @@ BEGIN
                     )
                 );
             ELSIF v_lease.allowance_window_id IS NOT NULL THEN
-                PERFORM bursar.expire_account_leases(v_account, v_event_at);
                 SELECT *
                 INTO v_allowance_window
                 FROM bursar.allowance_windows
@@ -917,7 +918,8 @@ BEGIN
         v_lease.minimum_balance,
         v_event_at,
         COALESCE(p_measures, '{}'::jsonb),
-        COALESCE(p_dimensions, '{}'::jsonb)
+        COALESCE(p_dimensions, '{}'::jsonb),
+        p_allowance_window_id => v_lease.allowance_window_id
     );
 
     IF v_post.error_code IS NOT NULL THEN

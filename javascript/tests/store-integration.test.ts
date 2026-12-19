@@ -397,6 +397,39 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     }
   });
 
+  it("reverses a usage receipt and replays the same key", async () => {
+    const service = new CreditsService(receiptStore);
+    await service.catalog.publishAndActivate(CONFIG);
+    const user = "00000000-0000-0000-0000-000000000946";
+    await service.addCredits(user, new Decimal(20), {
+      type: "purchase",
+      idempotencyKey: "reverse:fund",
+    });
+    const charge = await service.deduct(
+      user,
+      {
+        operation: "completion",
+        measures: { input_tokens: 1, output_tokens: 1 },
+        dimensions: { model: "test" },
+      },
+      { idempotencyKey: "reverse:charge" },
+    );
+    const receipt = await service.getOperationReceipt(user, "reverse:charge", "charge");
+    expect(receipt?.usageChargeId).toBe(charge.usageChargeId);
+    const options = { idempotencyKey: "reverse:key", reason: "failed job" };
+    const result = await service.reverseUsageCharge(user, charge.usageChargeId!, options);
+    expect(result.replayed).toBe(false);
+    const replay = await service.reverseUsageCharge(user, charge.usageChargeId!, options);
+    expect(replay.replayed).toBe(true);
+    expect(replay.reversalId).toBe(result.reversalId);
+    await expect(
+      service.reverseUsageCharge(user, charge.usageChargeId!, {
+        ...options,
+        idempotencyKey: "other",
+      }),
+    ).rejects.toThrow("idempotency_conflict");
+  });
+
   it("finds charge and lease receipts by subject and key", async () => {
     const service = new CreditsService(receiptStore);
     await service.catalog.publishAndActivate(CONFIG);

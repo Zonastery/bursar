@@ -61,6 +61,7 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "migrate_plan_batch",
         "record_usage",
         "refund_credits",
+        "reverse_usage_charge",
         "release",
         "renew",
         "reserve",
@@ -284,3 +285,23 @@ def test_billing_options_cannot_override_owned_provisioning_or_use_infinite_grac
         BillingServiceOptions.model_validate({"provisioning": object()})
     with pytest.raises(ValueError, match="past_due_grace_period_ms"):
         BillingServiceOptions(past_due_grace_period_ms=float("inf"))
+
+
+def test_usage_reversal_validates_success_and_conflict() -> None:
+    from bursar import IdempotencyConflictError, StoreError, UsageChargeReversal
+
+    store = Mock(spec=CreditStore)
+    credits = CreditsService(store)
+    store.reverse_usage_charge.return_value = UsageChargeReversal(
+        reversal_id=None,
+        refund_entry_id=None,
+        refunded_amount=None,
+        allowance_restored=None,
+        replayed=False,
+        error_code=None,
+    )
+    with pytest.raises(StoreError, match="missing committed fields"):
+        credits.reverse_usage_charge("user", "charge", "key")
+    store.reverse_usage_charge.return_value.error_code = "idempotency_conflict"
+    with pytest.raises(IdempotencyConflictError):
+        credits.reverse_usage_charge("user", "charge", "key")

@@ -469,6 +469,23 @@ type ListLedgerEntriesOptions struct {
 	Cursor     *LedgerCursor
 }
 
+// ReverseUsageChargeOptions identifies a replay-safe usage reversal.
+type ReverseUsageChargeOptions struct {
+	IdempotencyKey string
+	Reason         string
+	Metadata       CreditMetadata
+}
+
+// UsageChargeReversal describes a committed usage charge reversal.
+type UsageChargeReversal struct {
+	ReversalID        string
+	RefundEntryID     string
+	RefundedAmount    *Amount
+	AllowanceRestored *Amount
+	Replayed          bool
+	ErrorCode         string
+}
+
 // OperationReceiptKind selects the durable journal to query by idempotency key.
 type OperationReceiptKind string
 
@@ -715,6 +732,8 @@ type PricedTeamDeductionOptions struct {
 
 // ReserveOptions controls the service-level reserve shortcut.
 type ReserveOptions struct {
+	// EstimatedAmount sets a minimum for the priced reservation without changing usage measures.
+	EstimatedAmount *Amount
 	OperationUsageOptions
 	IdempotencyKey string
 	OperationType  string
@@ -772,6 +791,7 @@ type RunBilledOptions struct {
 
 // RunBilledUsageOptions is the metric-priced counterpart to RunBilledOptions.
 type RunBilledUsageOptions struct {
+	EstimatedAmount    *Amount
 	Estimate           UsageMetrics
 	DoWork             BilledUsageWork
 	OperationKey       string
@@ -803,11 +823,12 @@ type BeginBilledOperationOptions struct {
 
 // BeginBilledUsageOperationOptions reserves a metric-priced durable lease.
 type BeginBilledUsageOperationOptions struct {
-	Estimate      UsageMetrics
-	OperationKey  string
-	OperationType string
-	BillingMode   BillingMode
-	TTL           time.Duration
-	Feature       string
-	Metadata      CreditMetadata
+	EstimatedAmount *Amount
+	Estimate        UsageMetrics
+	OperationKey    string
+	OperationType   string
+	BillingMode     BillingMode
+	TTL             time.Duration
+	Feature         string
+	Metadata        CreditMetadata
 }

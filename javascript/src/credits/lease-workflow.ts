@@ -5,7 +5,7 @@ import { retryBursarOperation } from "../retry.js";
 import type { NormalizedLogger } from "../shared/logger.js";
 import type { CreditEventType } from "./events.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
-import { isAmount, rejectNativeCreditAmount } from "./amount.js";
+import { isAmount, rejectNativeCreditAmount, toDecimal } from "./amount.js";
 import { raiseLeaseError } from "./service-errors.js";
 import { requireStableKey, scopedStableKey } from "../shared/idempotency.js";
 import type {
@@ -125,7 +125,9 @@ export class CreditLeaseWorkflow {
     const plan = await this.store.getUserPlan(userId);
     const expectedPolicy = this.expectedAdmissionPolicy(plan, operationType, options.billingMode);
     const priced = await this.catalogRuntime.costOf(metricsOrAmount, userId, null, plan);
-    const amount = priced.amount;
+    const minimum = options.estimatedAmount == null ? null : toDecimal(options.estimatedAmount);
+    if (minimum?.lessThan(0)) throw new RangeError("estimatedAmount must be non-negative");
+    const amount = minimum != null && minimum.greaterThan(priced.amount) ? minimum : priced.amount;
     const model = priced.model ?? options.model ?? null;
     const ttlSeconds = options.ttl != null ? options.ttl : this.policy.ttlSeconds;
     const feature = options.feature ?? null;
@@ -433,6 +435,7 @@ export class CreditLeaseWorkflow {
     const { feature, metadata } = options;
     const lease = await this.reserve(userId, options.estimate, {
       operationType: options.operationType,
+      estimatedAmount: options.estimatedAmount,
       billingMode: options.billingMode,
       ttl: options.ttl,
       feature,

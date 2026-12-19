@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CreditsService } from "../src/credits/service.js";
 import type { CreditStore } from "../src/credits/store.js";
 import { CreditEventEmitter } from "../src/credits/events.js";
-import { RefundError } from "../src/errors.js";
+import { IdempotencyConflictError, RefundError, StoreError } from "../src/errors.js";
 import { requireStableKey, scopedStableKey } from "../src/shared/idempotency.js";
 
 function service(store: Partial<CreditStore>): CreditsService {
@@ -300,5 +300,26 @@ describe("administrative credit mutations", () => {
 
     expect(events).toEqual(["credits.refund_failed"]);
     expect(refundCredits).toHaveBeenCalledOnce();
+  });
+});
+
+describe("usage charge reversal", () => {
+  it("rejects malformed success and identifies conflicting requests", async () => {
+    const reverseUsageCharge = vi.fn().mockResolvedValue({
+      reversalId: null,
+      refundEntryId: null,
+      refundedAmount: null,
+      allowanceRestored: null,
+      replayed: false,
+      errorCode: null,
+    });
+    const credits = service({ reverseUsageCharge });
+    await expect(
+      credits.reverseUsageCharge("user", "charge", { idempotencyKey: "key" }),
+    ).rejects.toBeInstanceOf(StoreError);
+    reverseUsageCharge.mockResolvedValueOnce({ errorCode: "idempotency_conflict" });
+    await expect(
+      credits.reverseUsageCharge("user", "charge", { idempotencyKey: "key" }),
+    ).rejects.toBeInstanceOf(IdempotencyConflictError);
   });
 });

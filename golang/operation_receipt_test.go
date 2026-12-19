@@ -2,6 +2,7 @@ package bursar
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -46,5 +47,42 @@ func TestOperationReceiptProjection(t *testing.T) {
 	row["requested"] = "invalid"
 	if _, err := operationReceiptFromRow(row, OperationReceiptLease); err == nil {
 		t.Fatal("accepted invalid amount")
+	}
+}
+
+type reversalStoreStub struct {
+	*creditsSurfaceStore
+	result UsageChargeReversal
+}
+
+func (s *reversalStoreStub) ReverseUsageCharge(_ context.Context, _, _ string, _ ReverseUsageChargeOptions) (UsageChargeReversal, error) {
+	return s.result, nil
+}
+
+func TestUsageChargeReversalCapability(t *testing.T) {
+	zero := MustAmount("0")
+	store := &reversalStoreStub{creditsSurfaceStore: &creditsSurfaceStore{}, result: UsageChargeReversal{ReversalID: "rev", RefundedAmount: &zero, AllowanceRestored: &zero}}
+	service := &CreditsService{store: store}
+	options := ReverseUsageChargeOptions{IdempotencyKey: "key", Reason: "failed"}
+	result, err := service.ReverseUsageCharge(context.Background(), "user", "charge", options)
+	if err != nil || result.ReversalID != "rev" {
+		t.Fatalf("reversal = %+v, %v", result, err)
+	}
+	store.result.ErrorCode = "idempotency_conflict"
+	if _, err := service.ReverseUsageCharge(context.Background(), "user", "charge", options); err == nil {
+		t.Fatal("accepted conflicting reversal")
+	} else {
+		var bursarErr *BursarError
+		if !errors.As(err, &bursarErr) || bursarErr.Code != ErrorCodeIdempotencyConflict {
+			t.Fatalf("unexpected conflict error: %v", err)
+		}
+	}
+	store.result = UsageChargeReversal{}
+	if _, err := service.ReverseUsageCharge(context.Background(), "user", "charge", options); err == nil {
+		t.Fatal("accepted malformed success")
+	}
+	service.store = &creditsSurfaceStore{}
+	if _, err := service.ReverseUsageCharge(context.Background(), "user", "charge", options); err == nil {
+		t.Fatal("accepted unsupported store")
 	}
 }

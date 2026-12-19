@@ -488,6 +488,41 @@ func revokeCreditsResultFromRow(userID, entryType string, row map[string]any) (R
 	return RevokeCreditsResult{UserID: userID, EntryType: entryType, Revoked: revoked, BalanceAfter: balanceAfter}, nil
 }
 
+// ReverseUsageCharge reverses a subject-owned charge through the database.
+func (s *PostgresStore) ReverseUsageCharge(ctx context.Context, userID, chargeID string, options ReverseUsageChargeOptions) (UsageChargeReversal, error) {
+	userID, err := requireText(userID, "user ID")
+	if err != nil {
+		return UsageChargeReversal{}, err
+	}
+	chargeID, err = requireText(chargeID, "usage charge ID")
+	if err != nil {
+		return UsageChargeReversal{}, err
+	}
+	key, err := requireStableKey(options.IdempotencyKey, "idempotency key")
+	if err != nil {
+		return UsageChargeReversal{}, err
+	}
+	data, err := marshalCreditMetadata(options.Metadata)
+	if err != nil {
+		return UsageChargeReversal{}, err
+	}
+	return rpcRow(ctx, s, "reverse_usage_charge", func(row map[string]any) (UsageChargeReversal, error) {
+		refunded, err := optionalRowAmount(row, "refunded_amount", "reverse_usage_charge")
+		if err != nil {
+			return UsageChargeReversal{}, err
+		}
+		allowance, err := optionalRowAmount(row, "allowance_restored", "reverse_usage_charge")
+		if err != nil {
+			return UsageChargeReversal{}, err
+		}
+		replayed, err := rowBool(row, "replayed", "reverse_usage_charge")
+		if err != nil {
+			return UsageChargeReversal{}, err
+		}
+		return UsageChargeReversal{ReversalID: optionalRowText(row, "reversal_id"), RefundEntryID: optionalRowText(row, "refund_entry_id"), RefundedAmount: refunded, AllowanceRestored: allowance, Replayed: replayed, ErrorCode: optionalRowText(row, "error_code")}, nil
+	}, userID, chargeID, key, nullableText(options.Reason), data)
+}
+
 // RefundCredits posts an idempotent entry-scoped refund through the database.
 func (s *PostgresStore) RefundCredits(ctx context.Context, entryID string, amount *Amount, reason string, metadata CreditMetadata, idempotencyKey string) (result RefundResult, err error) {
 	entryID, err = requireText(entryID, "ledger entry ID")

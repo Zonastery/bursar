@@ -1,6 +1,16 @@
 import type { Decimal } from "decimal.js";
 import type { JsonObject } from "../../shared/json.js";
 
+/** Result of reversing one usage charge. */
+export interface UsageChargeReversal {
+  reversalId: string | null;
+  refundEntryId: string | null;
+  refundedAmount: Decimal | null;
+  allowanceRestored: Decimal | null;
+  replayed: boolean;
+  errorCode: string | null;
+}
+
 /** Durable core receipt for reconciling an ambiguous charge or reservation. */
 export interface OperationReceipt {
   kind: "charge" | "lease";

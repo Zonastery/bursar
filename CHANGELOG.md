@@ -10,20 +10,21 @@ See the [comparison with 3.1.3](https://github.com/Zonastery/bursar/compare/v3.1
 
 ### Changed
 
-- Validate checkout offers against the selected provider product from the
-  checkout intent's pinned catalog revision.
+- Validate checkout offers against the selected provider product from the checkout intent's pinned catalog revision.
+- Remove the obsolete standalone web service from this package.
+- Establish a consolidated greenfield database baseline with append-only migrations after release.
+- Preserve active plan windows across payment-provider handoffs and prevent old subscription events from reclaiming access.
+- Support an optional minimum monetary hold alongside usage estimates in all SDKs and Google ADK integrations. Actual settlement uses observed usage and provider receipts.
+- Report settled lease receipt amounts consistently and expose usage reversals. Invoice totals retain the provider-supplied or recorded gross amount.
 
 ### Fixed
 
-- Defer Dodo subscription receipts until their lifecycle event is recorded,
-  preserving subscription conflict checks, billing dates, and activation hooks.
-- Include tax in paid and due subscription invoice totals across all SDKs, and
-  project historical Dodo receipts consistently.
+- Defer Dodo subscription receipts until their lifecycle event is recorded, preserving subscription conflict checks, billing dates, and activation hooks.
+- Include tax in synthetic paid and due subscription invoice totals across all SDKs.
 
 ### Database rollout
 
-- Migration 031 normalizes historical Dodo receipt totals in invoice queries.
-  Run the standard Bursar migration command before deploying this release.
+- New installations require a fresh schema for this consolidated baseline. Existing databases from prior versions cannot apply these files in place and need a separate migration plan.
 
 ## [3.1.3] - 2026-12-13
 

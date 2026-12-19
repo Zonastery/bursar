@@ -16,6 +16,8 @@ behaviorally in sync:
 The SQL migrations bundled in `python/src/bursar/sql/*.sql` are the single source
 of truth for the database schema; the JS integration tests apply the same files.
 
+After the greenfield baseline is released, migrations are immutable. Append the next numbered SQL file for every schema or function change. The baseline checksum test protects the ordered names and contents of the released files. Do not update it for subsequent migrations.
+
 ## Development Setup
 
 ### Python (`python/`)
@@ -190,7 +192,7 @@ authoritative gate.** Install them with `lefthook install`.
 4. Ensure all tests pass and there are no new type errors.
 5. Open a PR against `main`.
 6. Wait for `parity-gate` on the PR or merge queue entry. It requires all
-   workflow, documentation, SDK, web service, container and package checks to
+   workflow, documentation, SDK, container and package checks to
    pass. The SDK matrix covers Python 3.12–3.15 and Node 22/24/26 against
    PostgreSQL 16/17 with pg_partman and pg_jsonschema. The Go suites also run
    with the race detector. Package smoke tests exercise the built wheel and npm
