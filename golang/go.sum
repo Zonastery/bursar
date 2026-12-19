@@ -48,8 +48,8 @@ github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ3
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dlclark/regexp2 v1.12.0 h1:0j4c5qQmnC6XOWNjP3PIXURXN2gWx76rd3KvgdPkCz8=
 github.com/dlclark/regexp2 v1.12.0/go.mod h1:DHkYz0B9wPfa6wondMfaivmHpzrQ3v9q8cnmRbL6yW8=
-github.com/dodopayments/dodopayments-go v1.129.0 h1:4+lcc95O7Fkmmy+IKq3MExTzTmZmgqdpEnHyBKi7P1U=
-github.com/dodopayments/dodopayments-go v1.129.0/go.mod h1:HxjPGB0RX6cmYDFD6mgPesIvtg6rQpJAlHXaT+/S9wo=
+github.com/dodopayments/dodopayments-go v1.130.0 h1:7S5tkggrIQ2hhjwTcbwTfN1rAYCu88/20G4LRFIsLYM=
+github.com/dodopayments/dodopayments-go v1.130.0/go.mod h1:HxjPGB0RX6cmYDFD6mgPesIvtg6rQpJAlHXaT+/S9wo=
 github.com/go-faster/city v1.0.1 h1:4WAxSZ3V2Ws4QRDrscLEDcibJY8uf41H6AhXDrNDcGw=
 github.com/go-faster/city v1.0.1/go.mod h1:jKcUJId49qdW3L1qKHH/3wPeUstCVpVSXTM6vO3VcTw=
 github.com/go-faster/errors v0.8.0 h1:9T9eJrM+72dFk7n4DfhuaDDe6cyuFCSW2oNUkN77Yqc=
