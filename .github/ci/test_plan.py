@@ -27,7 +27,7 @@ class SelectionTests(unittest.TestCase):
         docs = plan.select_jobs(["docs/guide.md"])
         code = plan.select_jobs(["python/src/bursar/example.py"])
         mixed = plan.select_jobs(["docs/guide.md", "python/src/bursar/example.py"])
-        self.assertTrue(docs | code <= mixed)
+        self.assertLessEqual(docs | code, mixed)
         self.assertIn("test", mixed)
 
     def test_shared_fixture_and_sql(self):
@@ -48,7 +48,7 @@ class SelectionTests(unittest.TestCase):
             ("golang/example.go", ("go-test", "go-quality")),
         ]:
             with self.subTest(path=path):
-                self.assertTrue(set(jobs) <= plan.select_jobs([path]))
+                self.assertLessEqual(set(jobs), plan.select_jobs([path]))
 
     def test_pruning(self):
         self.assertEqual(
@@ -122,7 +122,7 @@ class SelectionTests(unittest.TestCase):
         )
         combined = plan.select_jobs([schema, sql])
         self.assertNotIn("schema", combined)
-        self.assertTrue({"docs", "test", "package-smoke", "sql-lint"} <= combined)
+        self.assertLessEqual({"docs", "test", "package-smoke", "sql-lint"}, combined)
         combined = plan.select_jobs([schema, "javascript/src/index.ts"])
         self.assertIn("schema", combined)
 
