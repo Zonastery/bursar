@@ -90,6 +90,7 @@ from bursar.credits.types import (
     UsageCharge,
     UsageChargeCursor,
     UsageChargePage,
+    UsageChargeReversal,
     UsageRecordResult,
 )
 from bursar.errors import BursarError, IdempotencyConflictError, InsufficientCreditsError
@@ -232,6 +233,32 @@ class PostgresStore(CreditStore):
         database_url: Postgres connection string
             (e.g. ``postgresql://user:pass@host:5432/db``).
     """
+
+    def reverse_usage_charge(
+        self,
+        user_id: str,
+        charge_id: str,
+        idempotency_key: str,
+        reason: str | None = None,
+        metadata: CreditMetadata | None = None,
+    ) -> UsageChargeReversal:
+        rows = self._callproc(
+            "reverse_usage_charge",
+            [
+                user_id,
+                charge_id,
+                idempotency_key,
+                reason,
+                json.dumps(_credit_metadata_dict(metadata), cls=DecimalEncoder),
+            ],
+        )
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            raise StoreError("reverse_usage_charge returned a malformed result")
+        row = dict(rows[0])
+        for field in ("reversal_id", "refund_entry_id"):
+            if row.get(field) is not None:
+                row[field] = str(row[field])
+        return UsageChargeReversal.model_validate(row)
 
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         if kind not in ("charge", "lease"):

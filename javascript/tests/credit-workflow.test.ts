@@ -358,6 +358,33 @@ describe("credit lease workflow", () => {
     expect(createLease).toHaveBeenCalledOnce();
   });
 
+  it("uses an explicit monetary minimum while retaining estimated quota measures", async () => {
+    const createLease = vi.fn().mockResolvedValue(leaseResult());
+    const engine = testPricingEngine({
+      calculate: vi.fn().mockReturnValue({ total: new Decimal(2) }),
+    });
+    const service = new CreditsService(
+      testCreditStore({
+        getUserPlan: vi.fn().mockResolvedValue({ planId: null }),
+        createLease,
+        listQuotaEvents: vi.fn().mockResolvedValue([]),
+      }),
+      { engine },
+    );
+    const metrics = {
+      operation: "completion",
+      measures: { input_tokens: 100, provider_cost_usd_micros: 0 },
+    };
+    await service.reserve("user-1", metrics, { idempotencyKey: "minimum", estimatedAmount: "5" });
+    expect(createLease.mock.calls[0]![1].toString()).toBe("5");
+    expect(createLease.mock.calls[0]![3].measures.input_tokens).toBe("100");
+    await service.reserve("user-1", metrics, { idempotencyKey: "below", estimatedAmount: "1" });
+    expect(createLease.mock.calls[1]![1].toString()).toBe("2");
+    await expect(
+      service.reserve("user-1", metrics, { idempotencyKey: "bad", estimatedAmount: "-1" }),
+    ).rejects.toThrow(/non-negative/);
+  });
+
   it("rejects a reservation whose metrics name a different operation", async () => {
     const createLease = vi.fn();
     const service = makeService({ createLease });

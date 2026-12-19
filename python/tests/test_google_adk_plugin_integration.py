@@ -208,7 +208,7 @@ async def test_plugin_replays_durable_settlement_from_real_postgres_lease_state(
 
 
 @pytest.mark.asyncio
-async def test_plugin_settles_estimate_when_provider_omits_usage_metadata(pg_store: PostgresStore) -> None:
+async def test_plugin_settles_only_observed_usage_when_provider_omits_metadata(pg_store: PostgresStore) -> None:
     service = _service(pg_store)
     plugin = _plugin(service)
     state: dict[str, object] = {}
@@ -218,7 +218,7 @@ async def test_plugin_settles_estimate_when_provider_omits_usage_metadata(pg_sto
     await plugin.after_model_callback(callback_context=context, llm_response=_response(with_usage=False))
 
     assert PLUGIN_STATE_KEY not in state
-    assert service.get_available(PLUGIN_USER_ID).available == Decimal("86")
+    assert service.get_available(PLUGIN_USER_ID).available == Decimal("100")
 
 
 @pytest.mark.asyncio

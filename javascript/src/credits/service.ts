@@ -53,6 +53,7 @@ import type {
   UsageChargeStore,
   UsageRecordSuccess,
   OperationReceipt,
+  UsageChargeReversal,
 } from "./types/index.js";
 import type { CreditStore } from "./store.js";
 import type { CreditEventEmitter, CreditEventType } from "./events.js";
@@ -83,6 +84,7 @@ import type {
   PostDeductionContext,
   RecordUsageOptions,
   RefundCreditsOptions,
+  ReverseUsageChargeOptions,
   ReserveOptions,
   ResumeBilledOperationOptions,
   RunBilledOptions,
@@ -211,6 +213,26 @@ export class CreditsService {
         });
       }
     }
+  }
+
+  /** Reverse a failed operation's charge, allowance and quota usage. */
+  async reverseUsageCharge(
+    userId: string,
+    chargeId: string,
+    options: ReverseUsageChargeOptions,
+  ): Promise<UsageChargeReversal> {
+    const result = await this.store.reverseUsageCharge(userId, chargeId, {
+      ...options,
+      idempotencyKey: requireStableKey(options.idempotencyKey),
+    });
+    if (result.errorCode === "idempotency_conflict")
+      throw new IdempotencyConflictError("Usage charge reversal idempotency_conflict");
+    if (result.errorCode)
+      throw new RefundError(`Usage charge reversal rejected: ${result.errorCode}`);
+    if (!result.reversalId || result.refundedAmount == null || result.allowanceRestored == null) {
+      throw new StoreError("successful usage reversal is missing committed fields");
+    }
+    return result;
   }
 
   /** Look up a durable charge or lease after an ambiguous outcome. */

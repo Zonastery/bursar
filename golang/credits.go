@@ -465,6 +465,14 @@ func (s *CreditsService) reserve(ctx context.Context, userID string, amount Amou
 	if _, err := requireNonNegativeAmount(amount, "reserve"); err != nil {
 		return LeaseResult{}, err
 	}
+	if options.EstimatedAmount != nil {
+		if _, err := requireNonNegativeAmount(*options.EstimatedAmount, "estimated"); err != nil {
+			return LeaseResult{}, err
+		}
+		if options.EstimatedAmount.GreaterThan(amount) {
+			amount = *options.EstimatedAmount
+		}
+	}
 	storeOptions, operationType, err := s.resolvedLeaseOptions(ctx, userID, options, plan)
 	if err != nil {
 		return LeaseResult{}, err
@@ -1073,6 +1081,33 @@ func (s *CreditsService) ListUsageCharges(ctx context.Context, userID string, op
 	return s.usageStore.ListUsageCharges(ctx, userID, options)
 }
 
+// ReverseUsageCharge reverses a failed operation's charge and policy usage.
+func (s *CreditsService) ReverseUsageCharge(ctx context.Context, userID, chargeID string, options ReverseUsageChargeOptions) (UsageChargeReversal, error) {
+	if s == nil || s.store == nil {
+		return UsageChargeReversal{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	key, err := requireStableKey(options.IdempotencyKey, "idempotency key")
+	if err != nil {
+		return UsageChargeReversal{}, err
+	}
+	options.IdempotencyKey = key
+	store, ok := s.store.(UsageChargeReversalStore)
+	if !ok {
+		return UsageChargeReversal{}, NewError("usage reversal is not supported by this store", ErrorOptions{Code: ErrorCodeCapabilityNotSupported, Category: ErrorCategoryInvalidRequest})
+	}
+	result, err := store.ReverseUsageCharge(ctx, userID, chargeID, options)
+	if err != nil {
+		return result, err
+	}
+	if result.ErrorCode != "" {
+		return result, creditBusinessError("usage reversal", userID, result.ErrorCode)
+	}
+	if result.ReversalID == "" || result.RefundedAmount == nil || result.AllowanceRestored == nil {
+		return result, NewStoreError("successful usage reversal is missing committed fields", ErrorOptions{})
+	}
+	return result, nil
+}
+
 // GetOperationReceipt looks up a subject-owned charge or lease after an ambiguous outcome.
 func (s *CreditsService) GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (*OperationReceipt, error) {
 	if s == nil || s.store == nil {
@@ -1400,6 +1435,7 @@ func (s *CreditsService) BeginBilledUsageOperation(ctx context.Context, userID s
 	lease, err := s.ReserveUsage(ctx, userID, options.Estimate, ReserveOptions{
 		OperationUsageOptions: OperationUsageOptions{Feature: options.Feature},
 		IdempotencyKey:        reserveKey,
+		EstimatedAmount:       options.EstimatedAmount,
 		OperationType:         options.OperationType,
 		BillingMode:           options.BillingMode,
 		TTL:                   options.TTL,
@@ -1571,7 +1607,7 @@ func (s *CreditsService) RunBilledUsage(ctx context.Context, userID string, opti
 		return RunBilledResult{}, err
 	}
 	operation, err := s.BeginBilledUsageOperation(ctx, userID, BeginBilledUsageOperationOptions{
-		Estimate: options.Estimate, OperationKey: options.OperationKey,
+		Estimate: options.Estimate, EstimatedAmount: options.EstimatedAmount, OperationKey: options.OperationKey,
 		OperationType: options.OperationType, BillingMode: options.BillingMode,
 		TTL: options.TTL, Feature: options.Feature, Metadata: options.Metadata,
 	})

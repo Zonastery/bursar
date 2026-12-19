@@ -106,7 +106,7 @@ the sweep in step 5. TypeScript amounts are `decimal.js` `Decimal` values.
 
 Call `deduct` when the final usage measurement is known. The SDK prices the usage against the account's rate card. PostgreSQL checks the quoted price against the current pricing context and posts the charge under the applicable plan policy.
 
-If a priced `deduct` or `reserve` call times out, first look up its receipt using the account ID, original idempotency key, and operation kind (`charge` or `lease`). Use `credits.getOperationReceipt` in JavaScript, `credits.get_operation_receipt` in Python, or `Credits.GetOperationReceipt` in Go. A retry prices the request again and can return a conflict if the plan or catalog has changed. The receipt gives you the recorded amount and status. Its allowance amount is the amount consumed by a charge or held by a lease. For an active lease, check the expiry time before using it.
+If a priced `deduct` or `reserve` call times out, first look up its receipt using the account ID, original idempotency key, and operation kind (`charge` or `lease`). Use `credits.getOperationReceipt` in JavaScript, `credits.get_operation_receipt` in Python, or `Credits.GetOperationReceipt` in Go. A retry prices the request again and can return a conflict if the plan or catalog has changed. The receipt gives you the recorded amount and status. Its allowance amount is consumed by a charge or settled lease, and reserved by a lease before settlement. For an active lease, check the expiry time before using it.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -142,6 +142,57 @@ the debit can be smaller than the quoted price. Free and fully covered usage
 still produce receipts, but have no ledger debit to refund. An exact replay
 returns the balance recorded at the time of the charge. Use a balance read for
 the current value.
+
+In a separate failure scenario, when a job fails after a charge was committed, look up the charge receipt with the original operation key. Reverse its `usageChargeId` / `usage_charge_id` using a deterministic reversal key. A charge covered entirely by allowance may have no ledger entry, so use the charge ID. Retrying the same reversal with the same reason and metadata returns the original result. Changing them or using another key conflicts. The original receipt continues to show the gross charge and allowance consumed, with status `reversed`.
+
+<Tabs groupId="lang">
+  <TabItem value="python" label="Python">
+
+```python
+receipt = bursar.credits.get_operation_receipt(user_id, "export:42", "charge")
+if receipt and receipt.usage_charge_id:
+    reversal = bursar.credits.reverse_usage_charge(
+        user_id, receipt.usage_charge_id, "export:42:reverse", reason="job failed"
+    )
+```
+
+  </TabItem>
+  <TabItem value="javascript" label="TypeScript">
+
+```ts
+const receipt = await bursar.credits.getOperationReceipt(
+  userId,
+  "export:42",
+  "charge",
+);
+if (receipt?.usageChargeId) {
+  const reversal = await bursar.credits.reverseUsageCharge(
+    userId,
+    receipt.usageChargeId,
+    {
+      idempotencyKey: "export:42:reverse",
+      reason: "job failed",
+    },
+  );
+}
+```
+
+  </TabItem>
+  <TabItem value="go" label="Go">
+
+```go
+receipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, "export:42", bursar.OperationReceiptCharge)
+if err != nil { return err }
+if receipt != nil && receipt.UsageChargeID != "" {
+    _, err = sdk.Credits.ReverseUsageCharge(ctx, userID, receipt.UsageChargeID, bursar.ReverseUsageChargeOptions{
+        IdempotencyKey: "export:42:reverse", Reason: "job failed",
+    })
+    if err != nil { return err }
+}
+```
+
+  </TabItem>
+</Tabs>
 
 ## 4. Refunds
 

@@ -59,6 +59,7 @@ CREATE TABLE bursar.credit_ledger_entries (
     ),
     CHECK (reference_entry_id IS NULL OR reference_entry_id <> id),
     PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
@@ -279,6 +280,7 @@ CREATE TABLE bursar.credit_usage_charges (
     CHECK (charged >= 0),
     allowance_requested bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (allowance_requested BETWEEN 0 AND requested),
+    allowance_window_id uuid,
     allowance_covered bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (allowance_covered BETWEEN 0 AND allowance_requested),
     billing_disposition text NOT NULL DEFAULT 'billable'
@@ -322,8 +324,8 @@ CREATE TABLE bursar.credit_usage_charges (
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
     REFERENCES bursar.catalog_revisions (tenant_id, id),
-    FOREIGN KEY (tenant_id, ledger_entry_id)
-    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
+    FOREIGN KEY (tenant_id, ledger_entry_id, account_id)
+    REFERENCES bursar.credit_ledger_entries (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, catalog_revision_id, plan_id)
     REFERENCES bursar.catalog_plans (tenant_id, catalog_revision_id, id)
 );
@@ -540,10 +542,37 @@ CREATE TABLE bursar.allowance_windows (
         window_end
     ),
     PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
     REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id)
+);
+
+ALTER TABLE bursar.credit_usage_charges
+ADD FOREIGN KEY (tenant_id, allowance_window_id, account_id)
+REFERENCES bursar.allowance_windows (tenant_id, id, account_id);
+
+-- A reversal is a separate immutable fact; the original usage receipt remains intact.
+CREATE TABLE bursar.usage_charge_reversals (
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
+    account_id uuid NOT NULL,
+    charge_id uuid NOT NULL,
+    idempotency_key text NOT NULL CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
+    request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
+    refund_entry_id uuid,
+    reason text CHECK (reason IS NULL OR bursar.is_nonempty_bounded_text(reason, 255)),
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (bursar.is_bounded_json_object(metadata, 16384)),
+    refunded_amount bursar.credit_numeric NOT NULL CHECK (refunded_amount >= 0),
+    allowance_restored bursar.credit_numeric NOT NULL CHECK (allowance_restored >= 0),
+    created_at timestamptz NOT NULL DEFAULT now() CHECK (pg_catalog.isfinite(created_at)),
+    UNIQUE (tenant_id, charge_id),
+    UNIQUE (tenant_id, account_id, idempotency_key),
+    FOREIGN KEY (tenant_id, charge_id, account_id)
+    REFERENCES bursar.credit_usage_charges (tenant_id, id, account_id),
+    FOREIGN KEY (tenant_id, refund_entry_id, account_id)
+    REFERENCES bursar.credit_ledger_entries (tenant_id, id, account_id)
 );
 
 -- Cache windowed quota state for admission while retaining exact limit,
@@ -607,6 +636,7 @@ CREATE TABLE bursar.quota_usage_events (
     event_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(event_at)),
     usage_charge_id uuid,
+    quota_window_id uuid,
     correction_of_event_id uuid,
     idempotency_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
@@ -633,6 +663,8 @@ CREATE TABLE bursar.quota_usage_events (
     REFERENCES bursar.quota_usage_events (tenant_id, id),
     FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
     REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id),
+    FOREIGN KEY (tenant_id, account_id, quota_window_id)
+    REFERENCES bursar.quota_windows (tenant_id, account_id, id),
     FOREIGN KEY (tenant_id, usage_charge_id, account_id)
     REFERENCES bursar.credit_usage_charges (tenant_id, id, account_id)
 );
@@ -729,8 +761,8 @@ CREATE TABLE bursar.credit_leases (
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
-    FOREIGN KEY (tenant_id, allowance_window_id)
-    REFERENCES bursar.allowance_windows (tenant_id, id),
+    FOREIGN KEY (tenant_id, allowance_window_id, account_id)
+    REFERENCES bursar.allowance_windows (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, catalog_revision_id)
     REFERENCES bursar.catalog_revisions (tenant_id, id),
     FOREIGN KEY (tenant_id, catalog_revision_id, plan_id)

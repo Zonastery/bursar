@@ -60,6 +60,7 @@ from bursar.credits.types import (
     UnsetUserPlanResult,
     UsageChargeCursor,
     UsageChargePage,
+    UsageChargeReversal,
     UsageRecordResult,
 )
 from bursar.errors import (
@@ -121,6 +122,16 @@ class CreditStore(ABC):
     ``PostgresStore`` is the production adapter. Custom stores implement this
     interface to back Bursar with their own storage.
     """
+
+    def reverse_usage_charge(
+        self,
+        user_id: str,
+        charge_id: str,
+        idempotency_key: str,
+        reason: str | None = None,
+        metadata: CreditMetadata | None = None,
+    ) -> UsageChargeReversal:
+        raise CapabilityNotSupportedError("reverse_usage_charge not supported by this store")
 
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         raise CapabilityNotSupportedError("get_operation_receipt not supported by this store")

@@ -77,6 +77,7 @@ from bursar.credits.types import (
     UnsetUserPlanResult,
     UsageChargeCursor,
     UsageChargePage,
+    UsageChargeReversal,
     UsageRecordResult,
 )
 from bursar.engine import PricingEngine
@@ -200,6 +201,27 @@ class BilledOperation:
 
 class CreditsService:
     """Price usage and coordinate atomic credit operations for one tenant."""
+
+    def reverse_usage_charge(
+        self,
+        user_id: str,
+        charge_id: str,
+        idempotency_key: str,
+        *,
+        reason: str | None = None,
+        metadata: CreditMetadata | None = None,
+    ) -> UsageChargeReversal:
+        """Reverse a charge and its associated allowance and quota usage."""
+        result = self._store.reverse_usage_charge(
+            user_id, charge_id, require_stable_key(idempotency_key, "idempotency_key"), reason, metadata
+        )
+        if result.error_code == "idempotency_conflict":
+            raise IdempotencyConflictError("Usage charge reversal idempotency_conflict")
+        if result.error_code:
+            raise RefundError(f"Usage charge reversal rejected: {result.error_code}")
+        if not result.reversal_id or result.refunded_amount is None or result.allowance_restored is None:
+            raise StoreError("successful usage reversal is missing committed fields")
+        return result
 
     def get_operation_receipt(
         self, user_id: str, key: str, kind: Literal["charge", "lease"]
@@ -876,6 +898,8 @@ class CreditsService:
             derived_model = dimension_model if isinstance(dimension_model, str) else None
         else:
             amount, derived_model = self._non_negative_amount(metrics_or_amount), None
+        if options.estimated_amount is not None:
+            amount = max(amount, self._non_negative_amount(options.estimated_amount))
         policy = self._resolve_policy(
             user_id,
             effective_operation,
@@ -1250,6 +1274,7 @@ class CreditsService:
             options.estimate,
             ReserveOptions(
                 operation_type=options.operation_type,
+                estimated_amount=options.estimated_amount,
                 billing_mode=options.billing_mode,
                 ttl=options.ttl,
                 feature=options.feature,

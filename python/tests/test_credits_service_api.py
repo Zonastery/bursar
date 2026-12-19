@@ -779,3 +779,25 @@ def test_settlement_conflict_does_not_retry_with_different_metadata() -> None:
         _service(store).settle("user", "lease", 1)
     store.settle_lease.assert_called_once()
     assert store.settle_lease.call_args.args[3].metadata.idempotency_key == "lease:lease:settle"
+
+
+def test_reserve_monetary_minimum_preserves_metrics_and_pricing() -> None:
+    from bursar.credits.types import CatalogRevision
+
+    plan = SimpleNamespace(plan_id=None, catalog_version=2, rate_card="standard")
+    store = SimpleNamespace(
+        get_active_catalog=MagicMock(return_value=CatalogRevision(id="two", version=2, config=CONFIG)),
+        get_user_plan=MagicMock(return_value=plan),
+        create_lease=MagicMock(return_value=SimpleNamespace(error="insufficient_credits")),
+    )
+    service = _service(store)
+    service.catalog.load()
+    metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
+    for minimum, expected in (("5", Decimal(5)), ("0", Decimal(1))):
+        with pytest.raises(InsufficientCreditsError):
+            service.reserve("user", metrics, ReserveOptions(idempotency_key="key", estimated_amount=minimum))
+        args = store.create_lease.call_args.args
+        assert args[1] == expected
+        assert args[3].measures["tokens"] == "1"
+    with pytest.raises(ValueError, match="non-negative"):
+        ReserveOptions(idempotency_key="key", estimated_amount="-1")

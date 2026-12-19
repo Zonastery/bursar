@@ -843,7 +843,11 @@ RETURNS TABLE (
 )
 LANGUAGE sql STABLE SET search_path TO '' AS $$
     SELECT 'charge'::text, charge.id, charge.operation, charge.requested::numeric,
-           charge.charged::numeric, charge.allowance_covered::numeric, 'recorded'::text,
+           charge.charged::numeric, charge.allowance_covered::numeric,
+           CASE WHEN EXISTS (
+               SELECT 1 FROM bursar.usage_charge_reversals AS reversal
+               WHERE reversal.tenant_id = charge.tenant_id AND reversal.charge_id = charge.id
+           ) THEN 'reversed' ELSE 'recorded' END::text,
            NULL::timestamptz, charge.ledger_entry_id, charge.id
     FROM bursar.credit_usage_charges AS charge
     JOIN bursar.credit_accounts AS account ON account.id = charge.account_id
@@ -851,9 +855,14 @@ LANGUAGE sql STABLE SET search_path TO '' AS $$
       AND account.account_kind = 'personal' AND charge.idempotency_key = p_key
       AND bursar.is_nonempty_bounded_text(p_key, 255)
     UNION ALL
-    SELECT 'lease'::text, lease.id, lease.operation, lease.reserved_amount::numeric,
-           charge.requested::numeric, lease.reserved_allowance::numeric,
-           lease.status::text, lease.expires_at, charge.ledger_entry_id, lease.usage_charge_id
+    SELECT 'lease'::text, lease.id, lease.operation,
+           COALESCE(charge.requested, lease.reserved_amount)::numeric,
+           charge.charged::numeric, COALESCE(charge.allowance_covered, lease.reserved_allowance)::numeric,
+           CASE WHEN EXISTS (
+               SELECT 1 FROM bursar.usage_charge_reversals AS reversal
+               WHERE reversal.tenant_id = charge.tenant_id AND reversal.charge_id = charge.id
+           ) THEN 'reversed' ELSE lease.status::text END,
+           lease.expires_at, charge.ledger_entry_id, lease.usage_charge_id
     FROM bursar.credit_leases AS lease
     JOIN bursar.credit_accounts AS account ON account.id = lease.account_id
     LEFT JOIN bursar.credit_usage_charges AS charge ON charge.id = lease.usage_charge_id

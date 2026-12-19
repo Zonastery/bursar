@@ -1557,7 +1557,32 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
   });
 
   it("switches cross-provider entitlement without falsifying provider status", async () => {
-    const { bm, bs } = await makePgComponents(pool);
+    const { bm, bs, cm } = await makePgComponents(pool);
+    const config = structuredClone(PRICING_DICT);
+    Object.assign(config.plans.pro, {
+      allowed_operations: ["inference"],
+      credit_allowance: {
+        amount: "100000",
+        priority: 5,
+        window: { type: "plan_assignment", interval: { unit: "month", count: 1 }, timezone: "UTC" },
+      },
+      quotas: {
+        tokens: {
+          operation: "inference",
+          measure: "tokens",
+          limit: "5",
+          window: {
+            type: "plan_assignment",
+            interval: { unit: "month", count: 1 },
+            timezone: "UTC",
+          },
+          enforcement: "block",
+        },
+      },
+    });
+    await cm.catalog.publishAndActivate(config);
+    const oldStart = new Date(Date.now() - 5 * 86400000).toISOString();
+    const newStart = new Date(Date.now() - 2 * 86400000).toISOString();
     await bm.ingestBillingEvent({
       provider: "stripe",
       eventId: "evt_provider_migration_stripe",
@@ -1567,9 +1592,19 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       subscription: {
         providerSubscriptionId: "sub_provider_migration_stripe",
         status: "active",
+        periodStart: oldStart,
         refs: { productId: PRODUCT_ID, priceId: PRICE_ID },
       },
     });
+    await cm.deduct(
+      USER_ID2,
+      { operation: "inference", measures: { tokens: 3 } },
+      { idempotencyKey: "migration-before" },
+    );
+    const before = await pool.query(
+      `SELECT starts_at FROM bursar.account_plan_assignments WHERE account_id = (SELECT id FROM bursar.credit_accounts WHERE subject_id = $1 AND account_kind = 'personal')`,
+      [USER_ID2],
+    );
     await bm.ingestBillingEvent({
       provider: "dodo",
       eventId: "evt_provider_migration_dodo",
@@ -1579,13 +1614,74 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
       subscription: {
         providerSubscriptionId: "sub_provider_migration_dodo",
         status: "active",
+        periodStart: newStart,
         refs: { productId: "prod_dodo_monthly" },
       },
     });
 
+    await bm.ingestBillingEvent({
+      provider: "dodo",
+      eventId: "evt_provider_migration_new_update",
+      eventType: "subscription.updated",
+      occurredAt: "2025-06-03T00:00:00Z",
+      accountId: USER_ID2,
+      subscription: {
+        providerSubscriptionId: "sub_provider_migration_dodo",
+        status: "active",
+        periodStart: newStart,
+        refs: { productId: "prod_dodo_monthly" },
+      },
+    });
+    const after = await pool.query(
+      `SELECT starts_at FROM bursar.account_plan_assignments WHERE account_id = (SELECT id FROM bursar.credit_accounts WHERE subject_id = $1 AND account_kind = 'personal')`,
+      [USER_ID2],
+    );
+    expect(after.rows[0].starts_at).toEqual(before.rows[0].starts_at);
+    await expect(
+      cm.deduct(
+        USER_ID2,
+        { operation: "inference", measures: { tokens: 3 } },
+        { idempotencyKey: "migration-after" },
+      ),
+    ).rejects.toThrow();
+    const windows = await pool.query(
+      `SELECT consumed FROM bursar.allowance_windows WHERE account_id = (SELECT id FROM bursar.credit_accounts WHERE subject_id = $1 AND account_kind = 'personal')`,
+      [USER_ID2],
+    );
+    expect(windows.rows).toHaveLength(1);
+    expect(Number(windows.rows[0].consumed)).toBe(3);
+    await bm.ingestBillingEvent({
+      provider: "stripe",
+      eventId: "evt_provider_migration_late",
+      eventType: "subscription.updated",
+      occurredAt: "2025-06-03T00:00:00Z",
+      accountId: USER_ID2,
+      subscription: {
+        providerSubscriptionId: "sub_provider_migration_stripe",
+        status: "active",
+        periodStart: oldStart,
+        refs: { productId: PRODUCT_ID, priceId: PRICE_ID },
+      },
+    });
+    const superseded = await pool.query(
+      `SELECT provider, status, entitlement_deselected_at IS NOT NULL AS superseded FROM bursar.billing_subscriptions WHERE subject_id = $1 ORDER BY provider`,
+      [USER_ID2],
+    );
+    expect(superseded.rows).toEqual([
+      { provider: "dodo", status: "active", superseded: false },
+      { provider: "stripe", status: "active", superseded: true },
+    ]);
+    await bm.ingestBillingEvent({
+      provider: "stripe",
+      eventId: "evt_provider_migration_cancel",
+      eventType: "subscription.canceled",
+      occurredAt: "2025-06-04T00:00:00Z",
+      accountId: USER_ID2,
+      subscription: { providerSubscriptionId: "sub_provider_migration_stripe", status: "canceled" },
+    });
     expect(
       (await bs.getBillingSubscription("stripe", "sub_provider_migration_stripe"))?.status,
-    ).toBe("active");
+    ).toBe("canceled");
     const selected = await pool.query(
       `SELECT provider, entitlement_selected_at IS NOT NULL AS selected,
               entitlement_deselected_at IS NOT NULL AS superseded
@@ -3232,8 +3328,8 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
 
   // ── Invoice + Dispute ───────────────────────────────────────────────────
 
-  it("projects historical Dodo tax in both invoice totals without double counting", async () => {
-    const { bs } = await makePgComponents(pool);
+  it("mirrors stored Dodo invoice totals without adding tax again", async () => {
+    const { bs, bm } = await makePgComponents(pool);
     await bs.upsertBillingSubscription({
       userId: USER_ID,
       provider: "dodo",
@@ -3272,13 +3368,38 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
         providerUpdatedAt: TEST_INSTANT,
       });
     }
+    await bm.ingestBillingEvent({
+      provider: "dodo",
+      eventId: "evt_tax_actual",
+      eventType: "payment.succeeded",
+      occurredAt: "2025-06-01T00:00:00Z",
+      accountId: USER_ID,
+      payment: {
+        providerPaymentId: "pay_tax_actual",
+        amountMinor: 399,
+        taxMinor: 72,
+        currency: "USD",
+        purpose: "subscription",
+        status: "succeeded",
+      },
+      subscription: {
+        providerSubscriptionId: "sub_tax",
+        status: "active",
+        refs: { productId: "prod_dodo_monthly" },
+      },
+    });
     const page = await bs.listBillingInvoices(USER_ID);
     expect(page.items.filter((item) => item.provider === "dodo")).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          providerInvoiceId: "pay_tax_old",
+          providerInvoiceId: "pay_tax_actual",
           amountPaidMinor: 471,
           amountDueMinor: 471,
+        }),
+        expect.objectContaining({
+          providerInvoiceId: "pay_tax_old",
+          amountPaidMinor: 399,
+          amountDueMinor: 399,
         }),
         expect.objectContaining({
           providerInvoiceId: "pay_tax_new",

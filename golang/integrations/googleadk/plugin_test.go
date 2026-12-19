@@ -473,3 +473,24 @@ func TestPluginFailsClosedWhenLeaseStateCannotBeRead(t *testing.T) {
 		t.Fatalf("reserved lease was not released after state read failure: %+v", credits.operation)
 	}
 }
+
+type captureWarnings struct{ warnings []string }
+
+func (*captureWarnings) Debug(string, map[string]any) {}
+func (*captureWarnings) Info(string, map[string]any)  {}
+func (l *captureWarnings) Warn(message string, _ map[string]any) {
+	l.warnings = append(l.warnings, message)
+}
+func (*captureWarnings) Error(string, map[string]any) {}
+
+func TestActualMetricsNeverUsesUnobservedEstimate(t *testing.T) {
+	logger := &captureWarnings{}
+	a := adapter{options: Options{Logger: logger, Estimate: bursar.UsageMetrics{Operation: "completion", Measures: map[string]bursar.Amount{"calls": bursar.MustAmount("10"), "input_tokens": bursar.MustAmount("100"), "provider_cost_usd_micros": bursar.MustAmount("50")}}}}
+	actual := a.actualMetrics(nil, &model.LLMResponse{}, "")
+	if !actual.Measures["calls"].Equal(bursar.MustAmount("1")) || !actual.Measures["input_tokens"].IsZero() || !actual.Measures["provider_cost_usd_micros"].IsZero() {
+		t.Fatalf("actual = %+v", actual.Measures)
+	}
+	if len(logger.warnings) != 1 || logger.warnings[0] != "adk_billing_provider_cost_missing" {
+		t.Fatalf("warnings = %v", logger.warnings)
+	}
+}

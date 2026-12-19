@@ -87,6 +87,7 @@ func (c rootCreditsClient) Release(ctx context.Context, userID, leaseID string) 
 // Options configures the ADK integration. Credits may be a CreditClient or a
 // *bursar.CreditsService; the latter is wrapped automatically.
 type Options struct {
+	EstimatedAmount    *bursar.Amount
 	Credits            any
 	Estimate           bursar.UsageMetrics
 	OperationType      string
@@ -276,7 +277,7 @@ func (a *adapter) beforeModel(ctx agent.Context, request *model.LLMRequest) (*mo
 	if metadataErr != nil {
 		return a.admissionDenied(metadataErr)
 	}
-	operation, err := retryBegin(ctx, a.client, userID, bursar.BeginBilledUsageOperationOptions{Estimate: estimate, OperationKey: operationKey, OperationType: operationType(a.options, estimate), BillingMode: a.options.BillingMode, TTL: a.options.TTL, Feature: a.options.Feature, Metadata: metadata}, a.options.Retry)
+	operation, err := retryBegin(ctx, a.client, userID, bursar.BeginBilledUsageOperationOptions{Estimate: estimate, EstimatedAmount: a.options.EstimatedAmount, OperationKey: operationKey, OperationType: operationType(a.options, estimate), BillingMode: a.options.BillingMode, TTL: a.options.TTL, Feature: a.options.Feature, Metadata: metadata}, a.options.Retry)
 	if err != nil {
 		a.options.Logger.Warn("adk_billing_reserve_failed", map[string]any{"retryable": bursar.IsRetryableError(err)})
 		return a.admissionDenied(err)
@@ -499,7 +500,13 @@ func (a *adapter) releaseLease(ctx context.Context, userID, leaseID string) bool
 
 func (a *adapter) actualMetrics(receipt *bursar.ProviderReceipt, response *model.LLMResponse, requestModel string) bursar.UsageMetrics {
 	metrics := cloneMetrics(a.options.Estimate)
+	for key := range metrics.Measures {
+		metrics.Measures[key] = bursar.DecimalZero
+	}
 	allowedMeasure := func(key string) bool { _, ok := a.options.Estimate.Measures[key]; return ok }
+	if response != nil && allowedMeasure("calls") {
+		metrics.Measures["calls"] = bursar.MustAmount("1")
+	}
 	if response != nil && response.UsageMetadata != nil {
 		usage := response.UsageMetadata
 		inputTokens := nonNegative(usage.PromptTokenCount)
@@ -513,6 +520,16 @@ func (a *adapter) actualMetrics(receipt *bursar.ProviderReceipt, response *model
 			if allowedMeasure(key) {
 				metrics.Measures[key] = value
 			}
+		}
+	}
+	if allowedMeasure("provider_cost_usd_micros") {
+		missing := receipt == nil || receipt.Validate() != nil
+		if !missing {
+			_, present := receipt.Metrics.Measures["provider_cost_usd_micros"]
+			missing = !present
+		}
+		if missing && a.options.Logger != nil {
+			a.options.Logger.Warn("adk_billing_provider_cost_missing", map[string]any{"action": "settle_known_usage"})
 		}
 	}
 	if receipt != nil && receipt.Validate() == nil {

@@ -392,3 +392,13 @@ async def test_plugin_runs_through_the_real_adk_app_lifecycle() -> None:
     )
     assert session is not None
     assert session.state.get(STATE_KEY) in (None, [])
+
+
+def test_missing_receipt_does_not_charge_estimated_usage() -> None:
+    logger = MagicMock()
+    plugin = _plugin(MagicMock(), ReceiptSource(), logger=logger)
+    actual = plugin._actual_metrics(None, SimpleNamespace(usage_metadata=None), None)
+    assert actual.measures["calls"] == 1
+    assert actual.measures["input_tokens"] == 0
+    assert actual.measures["provider_cost_usd_micros"] == 0
+    logger.warn.assert_any_call("adk_billing_provider_cost_missing", {"action": "settle_known_usage"})

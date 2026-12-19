@@ -98,6 +98,13 @@ export interface RecordUsageOptions {
   metadata?: CreditMetadata | null;
 }
 
+/** Replay-safe reversal of a previously recorded usage charge. */
+export interface ReverseUsageChargeOptions {
+  idempotencyKey: string;
+  reason?: string;
+  metadata?: CreditMetadata | null;
+}
+
 export interface RefundCreditsOptions {
   amount?: ExactAmount;
   reason?: string;
@@ -108,6 +115,8 @@ export interface RefundCreditsOptions {
 export type DeductTeamOptions = RecordUsageOptions;
 
 export interface ReserveOptions {
+  /** Optional non-negative minimum reservation, independent of usage measures. */
+  estimatedAmount?: ExactAmount | null;
   /** Caller-stable replay-safe acquisition key. */
   idempotencyKey: string;
   operationType?: string;
@@ -148,6 +157,7 @@ export interface ResumeBilledOperationOptions {
 
 export interface BeginBilledOperationOptions extends ResumeBilledOperationOptions {
   estimate: MetricsOrAmount;
+  estimatedAmount?: ExactAmount | null;
   operationType?: string;
   billingMode?: BillingMode | null;
   ttl?: number | null;

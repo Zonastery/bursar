@@ -403,3 +403,11 @@ const confirmed = await commerce.confirmPlanChange({
 
   </TabItem>
 </Tabs>
+
+## Moving between payment providers
+
+Run both provider integrations during a transition. Map each provider's product and price references to the same Bursar offer, and keep the old adapter and webhook endpoint available for existing subscriptions and late events. Create or migrate subscriptions with the new provider using that provider's process. Switching API credentials alone does not move subscriptions. Bursar retains the account's usage and credit records and preserves the current same-plan allowance and quota window during the handoff. Verify the new subscription is active before retiring the old integration, and reconcile outstanding provider events and billing obligations.
+
+Avoid overlapping billed cycles during the handoff. Genuine paid renewals at both providers can result in two customer charges and two sets of eligible grants. Coordinate cancellation and the new start date with both providers.
+
+A first-seen active subscription can become the selected entitlement, including when it arrives from an older historical event. Reconcile the historical subscriptions and events for both providers before enabling live webhook ingestion. Provider event timestamps are not compared across providers.

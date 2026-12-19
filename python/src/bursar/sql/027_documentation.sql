@@ -446,3 +446,10 @@ COMMENT ON TABLE bursar.usage_backend_cutover_items IS
 
 COMMENT ON TABLE bursar.usage_rollup_contributions IS
 'Compact deduplication evidence for retained daily usage rollups.';
+
+COMMENT ON FUNCTION bursar.reverse_usage_charge(uuid, uuid, text, text, jsonb) IS
+'Reverse one failed billable usage charge atomically. Retry with the same subject, charge, key, reason, and metadata. '
+'Restores remaining debit, original allowance, and quota without changing the charge receipt.';
+
+COMMENT ON TABLE bursar.usage_charge_reversals IS
+'Immutable receipts for atomic failed-usage reversals, including restored allowance and remaining debit refund.';
