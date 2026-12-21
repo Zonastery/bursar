@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/Zonastery/bursar/golang/v3 v3.1.5
 	google.golang.org/adk/v2 v2.10.0
-	google.golang.org/genai v1.83.0
+	google.golang.org/genai v1.84.0
 )
 
 require (
