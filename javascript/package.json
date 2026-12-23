@@ -145,7 +145,7 @@
     "@dodopayments/nextjs": "^0.3.10",
     "@dodopayments/react-native-checkout": "^1.2.3",
     "@opentelemetry/api": "^1.10.0",
-    "@oxlint/plugins": "1.96.0",
+    "@oxlint/plugins": "1.98.0",
     "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
