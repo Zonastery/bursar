@@ -4,8 +4,8 @@ github.com/ClickHouse/clickhouse-go/v2 v2.52.0 h1:9KWqAOLCEchM0NYS+zO65nJglrR8Dd
 github.com/ClickHouse/clickhouse-go/v2 v2.52.0/go.mod h1:OtxyO7m9lEoPc25aUPCFJ8REeke4iNymUBp8dKuTKjo=
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
-github.com/aws/aws-sdk-go-v2 v1.51.0 h1:YgeTMmAOHJmbxHhosw6etjGEKjceZZ82MsSBeSFJSMg=
-github.com/aws/aws-sdk-go-v2 v1.51.0/go.mod h1:mqpP5DVsc4MthqzeVMC+f2KBfAnF0wJxjw5FND0SMes=
+github.com/aws/aws-sdk-go-v2 v1.51.1 h1:o3MZY/n+xd3EEGbe2gWho624rrtmNHIVAvWd6Mw0tvU=
+github.com/aws/aws-sdk-go-v2 v1.51.1/go.mod h1:ILWYzcI7WQOf7NlSivEDCPFAwKC/hQe0p/OxP0rNDvM=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0 h1:T7qt9iAqlOoYVaZMT4AN1f8Yp2o6aHpIQmEDJVMctwQ=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.0/go.mod h1:z4XjcMSbYmUliI8c3ggtYupv2ovwGvNniZDwHWP0TUo=
 github.com/aws/aws-sdk-go-v2/config v1.34.1 h1:fz7xRxlhraSxWfHmjHpVtACOqayL5sOgVUKedt4cWo4=
@@ -38,8 +38,8 @@ github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1 h1:ABAfq3ZM+rYpEeH5esb51WCu
 github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.1/go.mod h1:svLNDn4vJmDb4RgHMNQt6OqF8b4bZCHEiy9XEl0dDR8=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.1 h1:izfHOEOecFsV+0HkLATGP7ulI2r/j1vEqsLq/6eZ7gQ=
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.1/go.mod h1:llGMAyca+59rgRYZymX1/AS0u0J+QvESJCNzdj8fRnA=
-github.com/aws/smithy-go v1.31.0 h1:3UFIb1khhlIxojO6NfH6E8OpPISTXNKYv2aYAGxOW6A=
-github.com/aws/smithy-go v1.31.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
+github.com/aws/smithy-go v1.31.2 h1:jJrhCt04FIToGIgaGlXMXSyT1i0UZ5jYTrQ561hCm9Y=
+github.com/aws/smithy-go v1.31.2/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
 github.com/cenkalti/backoff/v5 v5.0.3 h1:ZN+IMa753KfX5hd8vVaMixjnqRZ3y8CuJKRKj1xcsSM=
 github.com/cenkalti/backoff/v5 v5.0.3/go.mod h1:rkhZdG3JZukswDf7f0cwqPNk4K0sa+F97BxZthm/crw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
