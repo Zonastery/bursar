@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 from paddle_billing import Client, Environment, Options
 from paddle_billing.Exceptions.ApiError import ApiError
-from requests import Response, Session
+from requests import PreparedRequest, Response, Session
 
 from bursar.errors import ProviderCapabilityNotSupportedError, ProviderResponseError
 from bursar.providers import (
@@ -72,11 +72,15 @@ class Transport(Session):
         self.responses = []
         self.calls = []
 
-    def request(self, method, url, *, data, timeout):
-        parsed = urlsplit(url)
+    def send(self, request: PreparedRequest, **kwargs) -> Response:
+        assert request.url
+        parsed = urlsplit(request.url)
         assert parsed.hostname == "sandbox-api.paddle.com"
-        self.calls.append((method, parsed.path, json.loads(data) if data else None))
+        assert request.body is None or isinstance(request.body, str | bytes)
+        self.calls.append((request.method, parsed.path, json.loads(request.body) if request.body else None))
         response = Response()
+        response.request = request
+        response.url = request.url
         response.status_code, body = self.responses.pop(0)
         response._content = json.dumps(body).encode()
         return response
@@ -87,7 +91,8 @@ class Transport(Session):
 
 @pytest.fixture
 def transport():
-    return Transport()
+    with Transport() as session:
+        yield session
 
 
 @pytest.fixture
@@ -320,12 +325,10 @@ async def test_plan_change_preview_and_update(provider, transport):
     updated["items"][0]["price"]["id"] = "pri_new"
     active["custom_data"] = {"retained": "value", "plan_slug": "starter"}
     transport.enqueue(active, preview, active, updated)
-    base = {
-        "provider_subscription_id": "sub_one",
-        "product_id": "pri_new",
-        "proration_billing_mode": "prorated_immediately",
-    }
-    quote = await provider.preview_change_plan(PreviewChangePlanParams(**base))
+    preview_params = PreviewChangePlanParams(
+        provider_subscription_id="sub_one", product_id="pri_new", proration_billing_mode="prorated_immediately"
+    )
+    quote = await provider.preview_change_plan(preview_params)
     assert (quote.total_amount, quote.settlement_amount, quote.tax_amount, quote.customer_credits) == (
         1200,
         1080,
@@ -335,7 +338,7 @@ async def test_plan_change_preview_and_update(provider, transport):
     assert quote.recurring_amount == 1200 and quote.line_items[0].unit_price == 500
     body = {"items": [{"price_id": "pri_new", "quantity": 1}], "proration_billing_mode": "prorated_immediately"}
     assert transport.calls[-1] == ("PATCH", "/subscriptions/sub_one/preview", body)
-    await provider.change_plan(ChangePlanParams(**base, idempotency_key="upgrade", metadata={"plan_slug": "pro"}))
+    await provider.change_plan(_plan("upgrade", metadata={"plan_slug": "pro"}))
     assert transport.calls[-1] == (
         "PATCH",
         "/subscriptions/sub_one",
@@ -344,12 +347,12 @@ async def test_plan_change_preview_and_update(provider, transport):
     updated["items"][0]["quantity"] = 2
     transport.enqueue(active, updated)
     with pytest.raises(ProviderResponseError):
-        await provider.change_plan(ChangePlanParams(**base, idempotency_key="unexpected-quantity"))
+        await provider.change_plan(_plan("unexpected-quantity"))
     with pytest.raises(ProviderCapabilityNotSupportedError):
-        await provider.preview_change_plan(PreviewChangePlanParams(**base, effective_at="next_billing_date"))
+        await provider.preview_change_plan(preview_params.model_copy(update={"effective_at": "next_billing_date"}))
     transport.enqueue({**active, "items": active["items"] * 2})
     with pytest.raises(ProviderCapabilityNotSupportedError):
-        await provider.change_plan(ChangePlanParams(**base, idempotency_key="multi"))
+        await provider.change_plan(_plan("multi"))
     assert transport.calls[-1][0] == "GET"
 
 
@@ -370,12 +373,13 @@ async def test_reject_paid_trial_and_unexpected_price(provider, transport):
     assert [method for method, _, _ in transport.calls] == ["GET", "GET"]
 
 
-def _plan():
+def _plan(idempotency_key: str = "change", *, metadata: dict[str, str] | None = None) -> ChangePlanParams:
     return ChangePlanParams(
         provider_subscription_id="sub_one",
         product_id="pri_new",
         proration_billing_mode="prorated_immediately",
-        idempotency_key="change",
+        idempotency_key=idempotency_key,
+        metadata=metadata,
     )
 
 
