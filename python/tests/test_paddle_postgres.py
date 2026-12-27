@@ -68,11 +68,8 @@ CATALOG: dict[str, Any] = {
 
 @pytest.fixture
 def billing(pg_database_url: str) -> Iterator[PostgresBillingStore]:
-    store = PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test")
-    try:
+    with PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as store:
         yield store
-    finally:
-        store.close()
 
 
 @pytest.fixture

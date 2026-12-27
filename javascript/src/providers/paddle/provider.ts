@@ -390,7 +390,8 @@ export class PaddleProvider implements PaymentProvider {
     if (
       result.id !== params.providerSubscriptionId ||
       result.items.length !== 1 ||
-      result.items[0]?.price.id !== params.productId
+      result.items[0]?.price.id !== params.productId ||
+      result.items[0].quantity !== 1
     )
       throw new ProviderResponseError("paddle", "changePlan");
   }

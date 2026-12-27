@@ -341,6 +341,10 @@ async def test_plan_change_preview_and_update(provider, transport):
         "/subscriptions/sub_one",
         {**body, "custom_data": {"plan_slug": "pro", "retained": "value"}, "on_payment_failure": "prevent_change"},
     )
+    updated["items"][0]["quantity"] = 2
+    transport.enqueue(active, updated)
+    with pytest.raises(ProviderResponseError):
+        await provider.change_plan(ChangePlanParams(**base, idempotency_key="unexpected-quantity"))
     with pytest.raises(ProviderCapabilityNotSupportedError):
         await provider.preview_change_plan(PreviewChangePlanParams(**base, effective_at="next_billing_date"))
     transport.enqueue({**active, "items": active["items"] * 2})

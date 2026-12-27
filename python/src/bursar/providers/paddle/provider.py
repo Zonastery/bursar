@@ -90,7 +90,12 @@ def _verify(req: WebhookRequest, secret: Secret) -> bool:
     headers = [v for k, v in req.headers.items() if k.lower() == "paddle-signature"]
     if len(headers) != 1:
         return False
-    signature = headers[0]
+    # The SDK ignores fields without an equals sign. Reject malformed fields
+    # even when a second, valid digest is present during secret rotation.
+    fields = [part.strip() for part in headers[0].split(";")]
+    if not all(re.fullmatch(r"ts=[1-9][0-9]*|h1=[a-f0-9]{64}", part) for part in fields):
+        return False
+    signature = ";".join(fields)
     try:
         # Keep the five-second replay window mandatory even in processes that
         # set TEST_MODE, which can disable drift protection in SDK Verifier.

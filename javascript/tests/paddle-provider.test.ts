@@ -351,6 +351,23 @@ describe("Paddle Billing via the official Node SDK", () => {
     });
   });
 
+  it("rejects a plan change response with an unexpected seat count", async ({ onTestFinished }) => {
+    const { request, respond } = paddleApi();
+    onTestFinished(() => request.mockRestore());
+    respond(paddleSubscription);
+    respond({
+      ...paddleSubscription,
+      items: paddleSubscription.items.map((item) => ({
+        ...item,
+        quantity: 2,
+        price: { ...item.price, id: plan.productId },
+      })),
+    });
+    await expect(provider.changePlan({ ...plan, idempotencyKey: "update" })).rejects.toBeInstanceOf(
+      ProviderResponseError,
+    );
+  });
+
   it("never drops add-ons or treats deferred payment as a scheduled plan change", async ({
     onTestFinished,
   }) => {

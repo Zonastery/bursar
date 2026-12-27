@@ -183,7 +183,8 @@ func (p *Provider) ChangePlan(ctx context.Context, r bursar.ProviderPlanChangeRe
 	if err != nil {
 		return result, requestError("update subscription", err, true)
 	}
-	if sub == nil || sub.ID != r.ProviderSubscriptionID || len(sub.Items) != 1 || sub.Items[0].Price.ID != r.ProductID {
+	if sub == nil || sub.ID != r.ProviderSubscriptionID || len(sub.Items) != 1 ||
+		sub.Items[0].Price.ID != r.ProductID || sub.Items[0].Quantity != update.item.Quantity {
 		return result, responseError("update subscription", true)
 	}
 	return result, nil

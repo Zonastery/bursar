@@ -215,7 +215,7 @@ func TestSubscriptionChanges(t *testing.T) {
 		step{"GET", get, "", subscription}, step{"POST", get + "/cancel", `{"effective_from":"next_billing_period"}`, canceling},
 		step{"GET", get, "", canceling}, step{"GET", get, "", canceling}, step{"PATCH", get, `{"scheduled_change":null}`, subscription},
 		step{"GET", get, "", subscription}, step{"GET", get, "", subscription}, step{"PATCH", get + "/preview", previewBody, quote},
-		step{"GET", get, "", subscription}, step{"PATCH", get, updateBody, `{"id":"sub_1","items":[{"price":{"id":"pri_new"}}]}`})
+		step{"GET", get, "", subscription}, step{"PATCH", get, updateBody, `{"id":"sub_1","items":[{"price":{"id":"pri_new"},"quantity":1}]}`})
 	for _, action := range []func() error{
 		func() error { return p.CancelSubscription(ctx, "sub_1", "k") },
 		func() error { return p.CancelSubscription(ctx, "sub_1", "k") },
@@ -329,6 +329,16 @@ func TestManagementFailureBoundaries(t *testing.T) {
 func TestSubscriptionFailureBoundaries(t *testing.T) {
 	ctx := t.Context()
 	const path = "/subscriptions/sub_1"
+	t.Run("unexpected seat count", func(t *testing.T) {
+		p := provider(t, Options{}, step{"GET", path, "", subscription},
+			step{"PATCH", path, "", `{"id":"sub_1","items":[{"price":{"id":"pri_new"},"quantity":2}]}`})
+		_, err := p.ChangePlan(t.Context(), bursar.ProviderPlanChangeRequest{
+			IdempotencyKey: "key", ProviderSubscriptionID: "sub_1", ProductID: "pri_new", Quantity: 1,
+		})
+		if e, ok := bursar.AsBursarError(err); !ok || !e.Indeterminate || e.Retryable {
+			t.Fatalf("expected an indeterminate update, got %v", err)
+		}
+	})
 	for _, failure := range []string{"rejected", "timeout"} {
 		p := provider(t, Options{}, step{"GET", path, "", subscription}, step{"PATCH", path, "", failure})
 		_, err := p.ChangePlan(ctx, bursar.ProviderPlanChangeRequest{IdempotencyKey: "key", ProviderSubscriptionID: "sub_1", ProductID: "pri_new", Quantity: 1})

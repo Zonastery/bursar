@@ -60,7 +60,7 @@ async def test_original_body_rotation_and_stable_event_id(sink, event):
     custom = event["data"]["custom_data"]
     custom.update(note="你好", paddle_transaction_id="txn_forged", auto_recharge_attempt_id="fake")
     request = _signed(event)
-    request.headers["pAdDlE-sIgNaTuRe"] = request.headers["pAdDlE-sIgNaTuRe"].replace(";h1=", f";h1={'0' * 64};h1=")
+    request.headers["pAdDlE-sIgNaTuRe"] = request.headers["pAdDlE-sIgNaTuRe"].replace(";h1=", f";h1={'0' * 64}; h1=")
     result = await _provider(sink).handle_webhook(request)
     assert result.received and result.event_id == event["event_id"]
     mapped = sink.ingest_billing_event.call_args.args[0]
@@ -74,6 +74,14 @@ async def test_original_body_rotation_and_stable_event_id(sink, event):
     assert mapped.event_type == "payment.succeeded" and mapped.payment.purpose == "credit_topup"
     assert (mapped.payment.amount_minor, mapped.payment.tax_minor, mapped.payment.currency) == (1000, 200, "USD")
     assert mapped.payment.refs.price_id == event["data"]["items"][0]["price"]["id"]
+
+
+@pytest.mark.parametrize("extra", [";ts=1", ";h1=bad", ";unexpected", ";"])
+async def test_rejects_malformed_fields_alongside_a_valid_signature(sink, event, extra):
+    request = _signed(event)
+    request.headers["pAdDlE-sIgNaTuRe"] += extra
+    assert not (await _provider(sink).handle_webhook(request)).received
+    sink.ingest_billing_event.assert_not_called()
 
 
 async def test_verification_fails_closed_before_parsing(sink, event, monkeypatch):
