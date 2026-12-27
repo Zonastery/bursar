@@ -358,6 +358,10 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 			return BillingEventResult{}, err
 		}
 	}
+	// Paddle sends a general subscription.updated when its item changes.
+	if event.Provider == "paddle" && action == "subscription_updated" && existing != nil && existing.OfferID != offer.ID {
+		action = "subscription_plan_changed"
+	}
 	if action == "subscription_created" {
 		all, listErr := p.store.ListBillingSubscriptions(ctx, accountID)
 		if listErr != nil {
@@ -461,7 +465,13 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 	if reconcileErr != nil {
 		return BillingEventResult{}, reconcileErr
 	}
-	financialGrant := (event.Provider == "stripe" && event.Type == BillingEventInvoicePaid) || (event.Provider == "dodo" && event.Type == BillingEventPaymentSucceeded) || (event.Provider != "stripe" && event.Provider != "dodo")
+	financialGrant := true
+	switch event.Provider {
+	case "stripe":
+		financialGrant = event.Type == BillingEventInvoicePaid
+	case "dodo", "paddle":
+		financialGrant = event.Type == BillingEventPaymentSucceeded
+	}
 	stale := outcome == subscriptionEntitlementStale
 	if stale && !(action == "subscription_renewed" && financialGrant && (event.Payment != nil || event.Invoice != nil)) {
 		return ignoredSubscriptionBilling(event.Type, accountID, providerSubscriptionID, action), nil
@@ -553,8 +563,8 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 		}
 	}
 	metadata := cloneAnyMap(event.Metadata)
-	if event.Provider == "dodo" {
-		// Dodo payment metadata is a catalog projection, not provider metadata.
+	if event.Provider == "dodo" || event.Provider == "paddle" {
+		// Only project catalog values into payment metadata for these providers.
 		metadata = nil
 	}
 	var topup *BillingTopupResult
@@ -608,6 +618,15 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 	if payment.Purpose == "credit_topup" {
 		if topup == nil {
 			return BillingEventResult{}, NewStoreError("billing top-up reference could not be resolved", ErrorOptions{Retryable: true})
+		}
+		// Paddle can create the customer during checkout. Persist it with
+		// the verified payment so a top-up-only account can open the portal.
+		if event.Provider == "paddle" && customerProviderID(event.Customer) != "" {
+			if err := p.store.UpsertBillingCustomer(ctx, BillingCustomerRecord{
+				Provider: event.Provider, ProviderCustomerID: event.Customer.ProviderCustomerID, AccountID: accountID,
+			}); err != nil {
+				return BillingEventResult{}, err
+			}
 		}
 		if payment.Currency != topup.Currency {
 			return BillingEventResult{}, NewStoreError("billing top-up currency does not match catalog", ErrorOptions{})

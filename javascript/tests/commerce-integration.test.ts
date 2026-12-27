@@ -12,7 +12,16 @@ import {
   CheckoutConflictError,
   CommerceResourceNotFoundError,
 } from "../src/commerce/index.js";
-import { ProviderResponseError } from "../src/errors.js";
+import { ProviderResponseError, StoreUnavailableError } from "../src/errors.js";
+import {
+  makePaddleProvider,
+  paddlePrice,
+  paddleTopup,
+  paddleCheckoutUrl,
+  paddlePeriod,
+  paddleSubscription,
+  signedPaddleWebhook,
+} from "./helpers/paddle-fixtures.js";
 import type { CreateCheckoutInput } from "../src/commerce/index.js";
 import type { BursarConfigData } from "../src/config.js";
 import { PostgresStore } from "../src/credits/postgres/store.js";
@@ -403,6 +412,41 @@ async function makeBursar(
   return { bursar, billingStore, provider };
 }
 
+async function makePaddleBursar(pool: pg.Pool) {
+  const options = {
+    postgres: pool,
+    tenantId: TEST_TENANT_ID,
+    providerEnvironment: "test" as const,
+  };
+  const billingStore = new PostgresBillingStore(options);
+  const bursar = new Bursar({
+    creditStore: new PostgresStore(options),
+    billingStore,
+    commerceOptions: {
+      providerEnvironment: "test",
+      providers: { paddle: ({ eventSink }) => makePaddleProvider(eventSink) },
+    },
+  });
+  const config = structuredClone(CONFIG);
+  Object.assign(config.commerce.providers, { paddle: { type: "paddle" } });
+  Object.assign(config.commerce.offers.standard_topup.providers, {
+    paddle: { price_id: { test: paddlePrice.id } },
+  });
+  Object.assign(config.commerce.offers.pro_month.providers, {
+    paddle: { type: "paddle_price", price_id: "pri_monthly" },
+  });
+  Object.assign(config.commerce.offers.pro_month, {
+    cycle_grant: {
+      amount: "50",
+      bucket: "general",
+      renewal: "accumulate",
+      expiry: { type: "never" },
+    },
+  });
+  await bursar.catalog.publishAndActivate(config);
+  return { bursar, billingStore };
+}
+
 async function seedSubscription(
   bursar: Bursar,
   options: {
@@ -559,6 +603,185 @@ describe.runIf(DATABASE_URL)("Commerce integration", () => {
     expect((await bursar.credits.getUserPlan(USER_ID)).planKey).toBe("starter");
     await bursar.ingestBillingEvent(event);
     expect((await bursar.credits.getUserPlan(USER_ID)).planKey).toBe("starter");
+  });
+
+  it("settles only the original Paddle transaction, deduplicates delivery and processes refunds", async () => {
+    const { bursar, billingStore } = await makePaddleBursar(pool);
+    const input = {
+      subjectId: USER_ID2,
+      accountId: USER_ID,
+      provider: "paddle",
+      offerKey: "standard_topup",
+      quantity: 2,
+      operationKey: "paddle-topup",
+      returnUrl: "https://return.test",
+      cancelUrl: "https://cancel.test",
+    };
+    const { data } = paddleTopup;
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected Paddle request"))
+      .mockResolvedValueOnce(Response.json({ data: paddlePrice }))
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            ...data,
+            customer_id: null,
+            status: "draft",
+            checkout: { url: paddleCheckoutUrl },
+          },
+        }),
+      );
+    try {
+      const checkout = await bursar.requireCommerce().createCheckout(input);
+      expect(checkout.url).toBe(paddleCheckoutUrl);
+      expect(await billingStore.claimCheckoutDispatch(checkout.intentId)).toBe(false);
+      const custom = { bursar_account_id: USER_ID, checkout_intent_id: checkout.intentId };
+      const payment = { ...paddleTopup, data: { ...data, custom_data: custom } };
+      const deliver = (payload: typeof payment) =>
+        bursar.requireCommerce().handleWebhook(signedPaddleWebhook(payload));
+      await expect(
+        deliver({ ...payment, data: { ...payment.data, id: "txn_copied" } }),
+      ).rejects.toBeInstanceOf(StoreUnavailableError);
+      await expect(
+        deliver({
+          ...payment,
+          data: { ...payment.data, custom_data: { ...custom, bursar_account_id: USER_ID2 } },
+        }),
+      ).rejects.toBeInstanceOf(StoreUnavailableError);
+      expect((await bursar.credits.getBalance(USER_ID)).balance.toString()).toBe("0");
+      await deliver(payment);
+      await deliver({ ...payment, notification_id: "ntf_replay" });
+      expect((await bursar.credits.getBalance(USER_ID)).balance.toString()).toBe("200");
+      expect(await billingStore.getBillingCustomer("paddle", data.customer_id)).toBe(USER_ID);
+      expect(await billingStore.getCheckoutIntent(checkout.intentId, USER_ID2)).toMatchObject({
+        status: "completed",
+      });
+      expect(await billingStore.getBillingPayment("paddle", data.id)).toMatchObject({
+        status: "succeeded",
+        amountMinor: 1000,
+        taxMinor: 200,
+      });
+      await bursar.requireCommerce().handleWebhook(
+        signedPaddleWebhook({
+          event_id: "evt_refunded",
+          event_type: "adjustment.updated",
+          occurred_at: "2026-02-14T00:00:00Z",
+          data: {
+            id: "adj_refund",
+            transaction_id: data.id,
+            action: "refund",
+            status: "approved",
+            totals: { total: "1200" },
+            currency_code: "USD",
+          },
+        }),
+      );
+      expect((await bursar.credits.getBalance(USER_ID)).balance.toString()).toBe("0");
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("prevents duplicate Paddle checkout dispatch after an ambiguous network failure", async () => {
+    const { bursar } = await makePaddleBursar(pool);
+    const checkout = () =>
+      bursar.requireCommerce().createCheckout({
+        subjectId: USER_ID,
+        accountId: USER_ID,
+        provider: "paddle",
+        offerKey: "standard_topup",
+        operationKey: "paddle-timeout",
+        returnUrl: "https://return.test",
+        cancelUrl: "https://cancel.test",
+      });
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected Paddle request"))
+      .mockResolvedValueOnce(Response.json({ data: paddlePrice }))
+      .mockRejectedValueOnce(new Error("response lost"));
+    try {
+      await expect(checkout()).rejects.toThrow("response lost");
+      await expect(checkout()).rejects.toBeInstanceOf(CheckoutConflictError);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("defers Paddle subscription receipts until creation, then links the invoice and grants one cycle", async () => {
+    const { bursar, billingStore } = await makePaddleBursar(pool);
+    const { data } = paddleTopup;
+    const price = paddleSubscription.items[0]!.price;
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected Paddle request"))
+      .mockResolvedValueOnce(Response.json({ data: price }))
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            ...data,
+            customer_id: null,
+            status: "draft",
+            checkout: { url: paddleCheckoutUrl },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: { url: "https://invoice.test/paddle.pdf" } }));
+    try {
+      const checkout = await bursar.requireCommerce().createCheckout({
+        subjectId: USER_ID2,
+        accountId: USER_ID,
+        provider: "paddle",
+        offerKey: "pro_month",
+        operationKey: "paddle-subscription",
+        returnUrl: "https://return.test",
+        cancelUrl: "https://cancel.test",
+      });
+      const custom = { bursar_account_id: USER_ID, checkout_intent_id: checkout.intentId };
+      const receipt = {
+        ...paddleTopup,
+        data: {
+          ...data,
+          custom_data: custom,
+          subscription_id: paddleSubscription.id,
+          billing_period: paddlePeriod,
+          items: [{ price, quantity: 1 }],
+        },
+      };
+      const deliver = () => bursar.requireCommerce().handleWebhook(signedPaddleWebhook(receipt));
+      await expect(deliver()).rejects.toBeInstanceOf(StoreUnavailableError);
+      await bursar.requireCommerce().handleWebhook(
+        signedPaddleWebhook({
+          event_id: "evt_subscription",
+          event_type: "subscription.created",
+          occurred_at: "2026-02-13T10:18:48Z",
+          data: { ...paddleSubscription, custom_data: custom },
+        }),
+      );
+      await deliver();
+      await deliver();
+      expect((await bursar.credits.getUserPlan(USER_ID)).planKey).toBe("pro");
+      expect((await bursar.credits.getBalance(USER_ID)).balance.toString()).toBe("50");
+      expect(await billingStore.getBillingPayment("paddle", data.id)).toMatchObject({
+        providerInvoiceId: data.id,
+      });
+      const document = {
+        kind: "provider_invoice" as const,
+        provider: "paddle",
+        providerDocumentId: data.id,
+      };
+      await expect(
+        bursar.requireCommerce().getInvoiceLink({ accountId: USER_ID2, document }),
+      ).rejects.toThrow("Invoice not found");
+      await expect(
+        bursar.requireCommerce().getInvoiceLink({ accountId: USER_ID, document }),
+      ).resolves.toEqual({ url: "https://invoice.test/paddle.pdf" });
+      expect(request).toHaveBeenCalledTimes(3);
+    } finally {
+      request.mockRestore();
+    }
   });
 
   it("persists checkout intent and grants top-up credits from a paid provider event", async () => {

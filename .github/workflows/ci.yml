@@ -193,7 +193,7 @@ jobs:
             docs/pricing-config.schema.json \
             javascript/src/generated/pricing-config.schema.json \
             golang/internal/config/pricing-config.schema.json \
-            python/src/bursar/sql/001_schema_and_types.sql
+            python/src/bursar/sql/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.15' && matrix.postgres.major == '17'
         with:

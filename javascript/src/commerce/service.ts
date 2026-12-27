@@ -12,7 +12,7 @@ import type {
 import { Decimal } from "decimal.js";
 import { loadConfigFromDict } from "../config.js";
 import { offerIsAvailable } from "../config/availability.js";
-import { resolveProviderId } from "../config/parse-commerce.js";
+import { providerExternalId, resolveProviderId } from "../config/parse-commerce.js";
 import type {
   CommerceOffer,
   ParsedBursarConfig,
@@ -139,14 +139,7 @@ function externalId(
   reference: ProviderReference,
   environment: CommerceOptions["providerEnvironment"],
 ): string {
-  switch (reference.type) {
-    case "stripe_price":
-      return resolveProviderId(reference.priceId, environment);
-    case "dodo_product":
-      return resolveProviderId(reference.productId, environment);
-    case "custom_object":
-      return resolveProviderId(reference.externalId, environment);
-  }
+  return resolveProviderId(providerExternalId(reference), environment);
 }
 
 function checkoutRedirectUrl(template: string, intentId: string): string {
@@ -673,10 +666,15 @@ export class CommerceService {
       productId,
       offer: resolved.offer,
     });
+    // Paddle has no idempotent create. Persist the dispatch before calling it
+    // so a race or a lost response cannot create a second chargeable checkout.
+    if (provider.provider === "paddle" && !(await this.billing.claimCheckoutDispatch(intent.id))) {
+      throw new CheckoutConflictError(
+        "Paddle checkout was already dispatched and awaits reconciliation",
+      );
+    }
     const session = await provider.createCheckoutSession(checkoutParams);
-    // Complete every fallible local write before publishing the session on the
-    // intent. If either write fails, an exact replay reaches the provider with
-    // the same idempotency key and can repair the open intent.
+    // Publish the session only after all local customer writes have succeeded.
     if (session.customerId && session.customerId !== customer?.providerCustomerId) {
       await this.billing.upsertCustomer(
         provider.provider,
@@ -958,7 +956,7 @@ export class CommerceService {
     const reference = resolved.offer.providers[provider.provider];
     if (!reference) throw new UnknownOfferError("Target offer is unavailable from the provider");
     const persistedOffer =
-      reference.type === "stripe_price"
+      "priceId" in reference
         ? await this.billing.resolveOffer(
             provider.provider,
             null,

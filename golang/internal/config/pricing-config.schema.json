@@ -409,6 +409,9 @@
                 "$ref": "#/$defs/DodoProvider"
               },
               {
+                "$ref": "#/$defs/PaddleProvider"
+              },
+              {
                 "$ref": "#/$defs/CustomProvider"
               }
             ]
@@ -1675,6 +1678,62 @@
       "title": "PackageCharge",
       "type": "object"
     },
+    "PaddlePriceReference": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "paddle_price",
+          "default": "paddle_price",
+          "title": "Type",
+          "type": "string"
+        },
+        "price_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "test",
+                  "live",
+                  "sandbox"
+                ]
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.",
+          "title": "Price Id"
+        }
+      },
+      "required": [
+        "price_id"
+      ],
+      "title": "PaddlePriceReference",
+      "type": "object"
+    },
+    "PaddleProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "paddle",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "PaddleProvider",
+      "type": "object"
+    },
     "PerUnitCharge": {
       "additionalProperties": false,
       "properties": {
@@ -2499,6 +2558,9 @@
                 "$ref": "#/$defs/DodoProductReference"
               },
               {
+                "$ref": "#/$defs/PaddlePriceReference"
+              },
+              {
                 "$ref": "#/$defs/CustomObjectReference"
               }
             ]
@@ -2648,6 +2710,9 @@
               },
               {
                 "$ref": "#/$defs/DodoProductReference"
+              },
+              {
+                "$ref": "#/$defs/PaddlePriceReference"
               },
               {
                 "$ref": "#/$defs/CustomObjectReference"

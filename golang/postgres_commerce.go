@@ -20,6 +20,29 @@ import (
 // functions, including catalog/provider-reference eligibility checks.
 var _ CommerceStore = (*PostgresStore)(nil)
 
+// ClaimCheckoutDispatch reserves the sole dispatch of a non-idempotent checkout.
+func (s *PostgresStore) ClaimCheckoutDispatch(ctx context.Context, intentID string) (bool, error) {
+	intent, err := postgresUUID(intentID, "checkout intent ID")
+	if err != nil {
+		return false, err
+	}
+	return rpcScalar(ctx, s, "claim_checkout_dispatch", scalarBool, intent)
+}
+
+// CheckoutSessionMatches verifies the checkout binding under the tenant and
+// environment scope before accepting a provider-supplied account reference.
+func (s *PostgresStore) CheckoutSessionMatches(ctx context.Context, intentID, accountID, provider, sessionID string) (bool, error) {
+	intent, err := postgresUUID(intentID, "checkout intent ID")
+	if err != nil {
+		return false, err
+	}
+	account, err := postgresUUID(accountID, "checkout account ID")
+	if err != nil {
+		return false, err
+	}
+	return rpcScalar(ctx, s, "checkout_session_matches", scalarBool, intent, account, provider, sessionID)
+}
+
 // CreateOrGetCheckoutIntent creates or replays one catalog-bound checkout
 // intent. The request digest follows the shared Python/JavaScript contract so
 // a stable operation key can safely resume across SDKs.

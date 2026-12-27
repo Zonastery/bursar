@@ -502,6 +502,7 @@ def test_sdk_read_projections_are_narrow_and_read_only(pg_database_url: str) -> 
             """
         )
         assert cursor.fetchall() == [
+            ("checkout_session_matches",),
             ("get_checkout_intent",),
             ("resolve_catalog_offer",),
             ("resolve_catalog_topup",),

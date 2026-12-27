@@ -11,6 +11,7 @@ from typing import cast
 from unittest.mock import MagicMock
 
 import stripe
+from paddle_billing import Client, Environment, Options
 from bursar import (
     BillingEventType,
     BillingStore,
@@ -19,7 +20,7 @@ from bursar import (
     CreateCheckoutInput,
     CreditStore,
 )
-from bursar.providers import StripeProvider
+from bursar.providers import PaddleProvider, StripeProvider
 
 
 async def main() -> None:
@@ -33,6 +34,11 @@ async def main() -> None:
             provider_environment="test",
             default_provider="stripe",
             providers={
+                "paddle": lambda context: PaddleProvider(
+                    get_client=lambda: Client("test", options=Options(environment=Environment.SANDBOX)),
+                    webhook_secret=webhook_secret,
+                    event_sink=context.event_sink,
+                ),
                 "stripe": lambda context: StripeProvider(
                     get_client=lambda: stripe_client,
                     webhook_secret=webhook_secret,
@@ -81,6 +87,26 @@ async def main() -> None:
     assert result.retryable is False
     assert result.event_id == "evt_docs_smoke"
     assert result.event_type == "payment_intent.succeeded"
+    # Verify an unrelated event without writing to the ledger.
+    paddle_body = json.dumps(
+        {
+            "event_id": "evt_01hv8x2acma2gz7he8kg2s0hna",
+            "event_type": "product.updated",
+            "occurred_at": "2026-01-01T00:00:00Z",
+            "data": {},
+        }
+    )
+    timestamp = int(time.time())
+    digest = hmac.digest(
+        webhook_secret.encode(), f"{timestamp}:{paddle_body}".encode(), "sha256"
+    ).hex()
+    verified = await bursar.require_commerce().handle_webhook(
+        provider="paddle",
+        raw_body=paddle_body,
+        headers={"Paddle-Signature": f"ts={timestamp};h1={digest}"},
+    )
+    assert verified.provider == "paddle" and verified.received
+    assert verified.event_type == "product.updated"
     assert BillingEventType.subscription_created.value == "subscription.created"
     assert BillingEventType.subscription_renewed.value == "subscription.renewed"
 

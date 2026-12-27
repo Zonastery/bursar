@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python
-      - run: uv sync --project python --locked --no-dev --group docs --extra postgres --extra stripe
+      - run: uv sync --project python --locked --no-dev --group docs --extra postgres --extra stripe --extra paddle
       - uses: ./.github/actions/setup-javascript
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

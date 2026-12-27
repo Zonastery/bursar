@@ -60,6 +60,17 @@ export abstract class BillingStore {
 
   abstract createOrGetCheckoutIntent(input: CheckoutIntentCreate): Promise<CheckoutIntent>;
 
+  /** Atomically reserve the one permitted dispatch to a provider without idempotent creates. */
+  claimCheckoutDispatch?(id: string): Promise<boolean>;
+
+  /** Check server-recorded checkout ownership before trusting provider custom data. */
+  checkoutSessionMatches?(
+    id: string,
+    accountId: string,
+    provider: string,
+    providerSessionId: string,
+  ): Promise<boolean>;
+
   abstract updateCheckoutIntent(id: string, update: CheckoutIntentUpdate): Promise<void>;
 
   abstract getCheckoutIntent(id: string, subjectId: string): Promise<CheckoutIntent | null>;

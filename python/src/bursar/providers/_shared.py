@@ -102,6 +102,11 @@ def call_billing_event_sink(sink: BillingEventSink, event: BillingEvent) -> Bill
             details={"reason": "claim_busy"},
         ) from error
 
+    if result.error == "subscription_lifecycle_pending":
+        raise StoreUnavailableError(
+            "Billing event is waiting for its originating checkout, subscription or payment",
+            details={"reason": result.error},
+        )
     if result.error == "claim_failed_retry":
         raise StoreUnavailableError(
             "Billing event claim could not be acquired",

@@ -1,6 +1,191 @@
 {
   "cases": [
     {
+      "name": "paddle_subscription_and_topup",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "pro" },
+        "plans": {
+          "pro": {
+            "display_name": "Pro"
+          }
+        },
+        "commerce": {
+          "providers": {
+            "paddle": {
+              "type": "paddle"
+            }
+          },
+          "offers": {
+            "monthly": {
+              "type": "subscription",
+              "display_name": "Monthly",
+              "plan": "pro",
+              "billing_interval": {
+                "unit": "month"
+              },
+              "price": {
+                "amount_minor": 1000,
+                "currency": "USD"
+              },
+              "providers": {
+                "paddle": {
+                  "price_id": {
+                    "sandbox": "pri_sandbox",
+                    "live": "pri_live"
+                  }
+                }
+              }
+            },
+            "pack": {
+              "type": "topup",
+              "display_name": "Pack",
+              "credits_per_unit": "10",
+              "bucket": "paid",
+              "price": {
+                "amount_minor": 500,
+                "currency": "USD"
+              },
+              "providers": {
+                "paddle": {
+                  "type": "paddle_price",
+                  "price_id": "pri_01gsz8x8sawmvhz1pv30nge1ke"
+                }
+              }
+            }
+          }
+        },
+        "credits": {
+          "buckets": {
+            "paid": {
+              "priority": 10
+            }
+          },
+          "default_bucket": "paid"
+        }
+      }
+    },
+    {
+      "name": "paddle_rejects_stripe_discriminator",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "pro" },
+        "plans": {
+          "pro": {
+            "display_name": "Pro"
+          }
+        },
+        "commerce": {
+          "providers": {
+            "paddle": {
+              "type": "paddle"
+            }
+          },
+          "offers": {
+            "monthly": {
+              "type": "subscription",
+              "display_name": "Monthly",
+              "plan": "pro",
+              "billing_interval": {
+                "unit": "month"
+              },
+              "price": {
+                "amount_minor": 1000,
+                "currency": "USD"
+              },
+              "providers": {
+                "paddle": {
+                  "type": "stripe_price",
+                  "price_id": "price_1"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "stripe_rejects_paddle_discriminator",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "pro" },
+        "plans": {
+          "pro": {
+            "display_name": "Pro"
+          }
+        },
+        "commerce": {
+          "providers": {
+            "stripe": {
+              "type": "stripe"
+            }
+          },
+          "offers": {
+            "monthly": {
+              "type": "subscription",
+              "display_name": "Monthly",
+              "plan": "pro",
+              "billing_interval": {
+                "unit": "month"
+              },
+              "price": {
+                "amount_minor": 1000,
+                "currency": "USD"
+              },
+              "providers": {
+                "stripe": {
+                  "type": "paddle_price",
+                  "price_id": "pri_1"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "paddle_rejects_product_instead_of_price",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "pro" },
+        "plans": {
+          "pro": {
+            "display_name": "Pro"
+          }
+        },
+        "commerce": {
+          "providers": {
+            "paddle": {
+              "type": "paddle"
+            }
+          },
+          "offers": {
+            "monthly": {
+              "type": "subscription",
+              "display_name": "Monthly",
+              "plan": "pro",
+              "billing_interval": {
+                "unit": "month"
+              },
+              "price": {
+                "amount_minor": 1000,
+                "currency": "USD"
+              },
+              "providers": {
+                "paddle": {
+                  "product_id": "pro_1"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "fixed_expiry_with_offset",
       "expect": "accept",
       "config": {

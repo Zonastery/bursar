@@ -195,6 +195,7 @@ export interface PlanDefinition {
 
 export type ProviderDefinition =
   | { type: "stripe" }
+  | { type: "paddle" }
   | { type: "dodo" }
   | { type: "custom"; adapter: string };
 
@@ -204,6 +205,7 @@ export type ProviderId =
 
 export type ProviderReference =
   | { type: "stripe_price"; priceId: ProviderId }
+  | { type: "paddle_price"; priceId: ProviderId }
   | { type: "dodo_product"; productId: ProviderId }
   | {
       type: "custom_object";

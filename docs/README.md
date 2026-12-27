@@ -44,7 +44,7 @@ Install dependencies from the repository root and package directories:
 
 ```bash
 cd python
-uv sync --locked --no-dev --group docs --extra postgres --extra stripe
+uv sync --locked --no-dev --group docs --extra postgres --extra stripe --extra paddle
 cd ../javascript
 bun ci
 cd ../docs
@@ -84,8 +84,7 @@ npm run generate:notebooks
 npm run build
 ```
 
-`npm run smoke` executes one Python provider/webhook path and compiles one
-TypeScript provider/webhook path. These two checks cover the public facade,
+`npm run smoke` exercises Stripe and Paddle provider factories and webhook handlers in Python and compiles their TypeScript counterparts. These two checks cover the public facade,
 provider factory, exact amount, nullable commerce, event-constant, and raw
 webhook contracts without duplicating the SDK integration suites.
 

@@ -54,17 +54,19 @@ from bursar.providers.types import (
 if TYPE_CHECKING:
     from bursar.providers.dodo.provider import DodoProvider
     from bursar.providers.mock.provider import MockPaymentProvider
+    from bursar.providers.paddle.provider import PaddleProvider
     from bursar.providers.stripe.provider import StripeProvider
 
 _LAZY_EXPORTS = {
     "DodoProvider": ("bursar.providers.dodo.provider", "DodoProvider"),
     "MockPaymentProvider": ("bursar.providers.mock.provider", "MockPaymentProvider"),
+    "PaddleProvider": ("bursar.providers.paddle.provider", "PaddleProvider"),
     "StripeProvider": ("bursar.providers.stripe.provider", "StripeProvider"),
 }
 
 
 def __getattr__(name: str) -> object:
-    """Lazy-import providers — each requires its own optional dependency (stripe, dodopayments)."""
+    """Lazy-import providers — each requires its own optional dependency."""
     target = _LAZY_EXPORTS.get(name)
     if target is not None:
         module_name, attribute_name = target
@@ -93,6 +95,7 @@ __all__ = [
     "deduplicate_payment_methods",
     "DodoProvider",
     "MockPaymentProvider",
+    "PaddleProvider",
     "InvoiceUrlProvider",
     "InvoiceDocumentReference",
     "PaymentMethodInfo",

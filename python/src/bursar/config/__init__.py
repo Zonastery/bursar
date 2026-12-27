@@ -34,6 +34,7 @@ from bursar.config.types import (
     NotInMatcher,
     OperationPricing,
     PackageCharge,
+    PaddlePriceReference,
     PerUnitCharge,
     PlanDefinition,
     PlanEvolution,
@@ -209,10 +210,10 @@ def _validate_commerce_offers(config: BursarConfig) -> None:
         if isinstance(offer, SubscriptionOffer):
             if offer.trial is not None:
                 provider_types = {config.commerce.providers[key].type for key in offer.providers}
-                if provider_types & {"stripe", "dodo"}:
+                if provider_types & {"stripe", "dodo", "paddle"}:
                     if offer.trial.unit not in {"day", "week"}:
                         raise ValueError(
-                            f"commerce.offers.{offer_key}.trial requires day or week units for Stripe and Dodo"
+                            f"commerce.offers.{offer_key}.trial requires day or week units for Stripe, Dodo and Paddle"
                         )
                     days = offer.trial.count * (7 if offer.trial.unit == "week" else 1)
                     if (
@@ -357,6 +358,7 @@ __all__ = [
     "PriceRule",
     "PricingConfig",
     "RangeMatcher",
+    "PaddlePriceReference",
     "StripePriceReference",
     "SubscriptionEndExpiry",
     "SubscriptionChangePolicy",

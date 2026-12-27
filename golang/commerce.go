@@ -88,6 +88,13 @@ type CommerceStore interface {
 	FindCheckoutIntent(context.Context, string, string, string) (*CheckoutIntent, map[string]any, error)
 }
 
+// CheckoutDispatchStore atomically reserves a single provider call for an
+// open checkout intent. Paddle has no API idempotency keys, so an ambiguous
+// dispatch must be reconciled before another checkout can be attempted.
+type CheckoutDispatchStore interface {
+	ClaimCheckoutDispatch(ctx context.Context, intentID string) (bool, error)
+}
+
 // CommerceOptions configures provider-backed hosted checkout. It is optional
 // on Bursar; passing it requires a billing store and a durable CommerceStore.
 type CommerceOptions struct {
@@ -627,6 +634,22 @@ func (s *CommerceService) createCheckoutAttempt(ctx context.Context, input Creat
 	if input.CustomerEmail != nil {
 		email = *input.CustomerEmail
 	}
+	if provider.Name() == "paddle" {
+		dispatch, ok := s.store.(CheckoutDispatchStore)
+		if !ok {
+			return CreateCheckoutResult{Intent: intent}, newConfigError("Paddle requires durable checkout dispatch claims", nil)
+		}
+		claimed, err := dispatch.ClaimCheckoutDispatch(ctx, intent.ID)
+		if err != nil {
+			return CreateCheckoutResult{Intent: intent}, err
+		}
+		if !claimed {
+			return CreateCheckoutResult{Intent: intent}, NewError("Paddle checkout dispatch is pending reconciliation", ErrorOptions{
+				Code: ErrorCodeCheckoutConflict, Category: ErrorCategoryConflict, Indeterminate: true,
+				Details: map[string]any{"checkout_intent_id": intent.ID},
+			})
+		}
+	}
 	session, err := provider.CreateCheckoutSession(ctx, CheckoutSessionRequest{
 		AccountID:      accountID,
 		ProductID:      productID,
@@ -737,6 +760,10 @@ func (s *CommerceService) HandleWebhook(ctx context.Context, providerName string
 		return WebhookHandlingResult{}, err
 	}
 	if webhook.Event == nil {
+		// A verified but unrelated event does not require a billing claim.
+		if webhook.Received && !webhook.Retryable && webhook.Provider == providerName && validBillingID(webhook.EventID) && validBillingID(webhook.EventType) {
+			return WebhookHandlingResult{Webhook: webhook, Billing: BillingEventResult{Handled: true, Ignored: true}}, nil
+		}
 		return WebhookHandlingResult{}, NewError("provider accepted webhook without a normalized event", ErrorOptions{Code: ErrorCodeProviderResponseInvalid, Category: ErrorCategoryInvalidRequest})
 	}
 	billingResult, err := s.billing.Ingest(ctx, *webhook.Event)

@@ -1,3 +1,4 @@
+import { StoreError } from "../errors.js";
 import type { BillingStore } from "./billing-store.js";
 import type {
   BillingAutoRechargeAttempt,
@@ -59,6 +60,15 @@ export class BillingService {
 
   createOrGetCheckoutIntent(input: CheckoutIntentCreate): Promise<CheckoutIntent> {
     return this.store.createOrGetCheckoutIntent(input);
+  }
+
+  claimCheckoutDispatch(id: string): Promise<boolean> {
+    if (!this.store.claimCheckoutDispatch || !this.store.checkoutSessionMatches) {
+      throw new StoreError(
+        "Paddle requires a billing store with checkout dispatch and session verification",
+      );
+    }
+    return this.store.claimCheckoutDispatch(id);
   }
 
   updateCheckoutIntent(id: string, update: CheckoutIntentUpdate): Promise<void> {

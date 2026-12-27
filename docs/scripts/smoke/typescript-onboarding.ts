@@ -7,7 +7,17 @@ import {
 } from "../../../javascript/src/index.js";
 import { StripeProvider } from "../../../javascript/src/providers/stripe/index.js";
 import Stripe from "stripe";
+import { Environment, Paddle } from "@paddle/paddle-node-sdk";
+import { PaddleProvider } from "../../../javascript/src/providers/paddle/index.js";
 import { loadConfigFile } from "../../../javascript/src/node.js";
+
+const paddle = new Paddle("test", { environment: Environment.sandbox });
+const paddleFactory: CommerceProviderFactory = (context) =>
+  new PaddleProvider({
+    getClient: () => paddle,
+    webhookSecret: "pdl_ntfset_docs_smoke",
+    eventSink: context.eventSink,
+  });
 
 const stripe = new Stripe("sk_test_docs_smoke");
 const stripeFactory: CommerceProviderFactory = (context) =>
@@ -24,7 +34,7 @@ const bursar = new Bursar({
     tenantId: "018f7f5f-7b4a-7000-8000-000000000001",
     providerEnvironment: "test",
     defaultProvider: "stripe",
-    providers: { stripe: stripeFactory },
+    providers: { stripe: stripeFactory, paddle: paddleFactory },
   },
 });
 const commerce = bursar.requireCommerce();
@@ -60,9 +70,10 @@ void bursar.credits.deduct(
 
 export async function verifiedWebhookHandler(
   request: Request,
+  provider: "stripe" | "paddle",
 ): Promise<Response> {
   const result = await commerce.handleWebhook({
-    provider: "stripe",
+    provider,
     rawBody: await request.text(),
     headers: Object.fromEntries(request.headers.entries()),
   });

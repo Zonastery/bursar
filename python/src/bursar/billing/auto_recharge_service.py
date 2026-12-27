@@ -26,6 +26,7 @@ from bursar.billing.types import (
 from bursar.config import (
     CustomObjectReference,
     DodoProductReference,
+    PaddlePriceReference,
     StripePriceReference,
     TopupOffer,
     load_config_from_dict,
@@ -180,7 +181,7 @@ class AutoRechargeService:
             return None
 
         resolved_topup: BillingTopupResult | None
-        if isinstance(reference, StripePriceReference):
+        if isinstance(reference, StripePriceReference | PaddlePriceReference):
             product_id = resolve_provider_id(reference.price_id, getattr(self._billing, "provider_environment", None))
             resolved_topup = self._billing.resolve_topup(provider.provider, None, product_id)
         elif isinstance(reference, DodoProductReference):

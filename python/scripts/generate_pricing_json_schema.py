@@ -58,7 +58,7 @@ def render_sql_shape_schema(schema: dict[str, object]) -> str:
 {SQL_SCHEMA_BEGIN}
 -- Embed the generated catalog shape contract in PostgreSQL so write-boundary
 -- and projection validators share structural definitions with the SDKs.
-CREATE FUNCTION bursar.catalog_document_shape_schema()
+CREATE OR REPLACE FUNCTION bursar.catalog_document_shape_schema()
 RETURNS jsonb
 LANGUAGE sql
 IMMUTABLE
@@ -80,7 +80,8 @@ def main() -> None:
     GO_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     GO_OUTPUT.write_text(rendered, encoding="utf-8")
 
-    migration = _SQL_DIR / "001_schema_and_types.sql"
+    # Released migrations are immutable. Target only the current catalog revision.
+    migration = _SQL_DIR / "031_paddle_billing.sql"
     sql = migration.read_text(encoding="utf-8")
     start = sql.index(SQL_SCHEMA_BEGIN)
     end = sql.index(SQL_SCHEMA_END, start) + len(SQL_SCHEMA_END)

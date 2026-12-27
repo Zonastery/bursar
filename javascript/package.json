@@ -13,6 +13,7 @@
     "finops",
     "llm",
     "llmops",
+    "paddle",
     "postgresql",
     "prepaid-credits",
     "pricing",
@@ -88,6 +89,11 @@
       "import": "./dist/providers/dodo/react-native.js",
       "default": "./dist/providers/dodo/react-native.js"
     },
+    "./providers/paddle": {
+      "types": "./dist/providers/paddle/index.d.ts",
+      "import": "./dist/providers/paddle/index.js",
+      "default": "./dist/providers/paddle/index.js"
+    },
     "./providers/stripe": {
       "types": "./dist/providers/stripe/index.d.ts",
       "import": "./dist/providers/stripe/index.js",
@@ -146,6 +152,7 @@
     "@dodopayments/react-native-checkout": "^1.2.3",
     "@opentelemetry/api": "^1.10.0",
     "@oxlint/plugins": "1.98.0",
+    "@paddle/paddle-node-sdk": "^3.13.0",
     "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
@@ -170,6 +177,7 @@
     "@dodopayments/nextjs": "^0.3.7",
     "@dodopayments/react-native-checkout": "^1.1.2",
     "@opentelemetry/api": "^1.9.0",
+    "@paddle/paddle-node-sdk": "^3.13.0",
     "better-auth": "^1.6.25",
     "dodopayments": "^2.40.1",
     "next": "^16.3.0",
@@ -177,6 +185,9 @@
     "stripe": "^23.1.0"
   },
   "peerDependenciesMeta": {
+    "@paddle/paddle-node-sdk": {
+      "optional": true
+    },
     "@opentelemetry/api": {
       "optional": true
     },

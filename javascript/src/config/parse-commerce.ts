@@ -68,8 +68,8 @@ const changePaymentFailureSchema = z.enum(["prevent_change", "apply_change"]);
 
 function parseProviderReference(value: JsonValue): ProviderReference {
   const raw = asObject(value);
-  if (raw.type === "stripe_price") {
-    return { type: "stripe_price", priceId: parseProviderId(raw.price_id) };
+  if (raw.type === "stripe_price" || raw.type === "paddle_price") {
+    return { type: raw.type, priceId: parseProviderId(raw.price_id) };
   }
   if (raw.type === "dodo_product") {
     return { type: "dodo_product", productId: parseProviderId(raw.product_id) };
@@ -81,9 +81,10 @@ function parseProviderReference(value: JsonValue): ProviderReference {
   };
 }
 
-function providerExternalId(reference: ProviderReference): ProviderId {
+export function providerExternalId(reference: ProviderReference): ProviderId {
   switch (reference.type) {
     case "stripe_price":
+    case "paddle_price":
       return reference.priceId;
     case "dodo_product":
       return reference.productId;
@@ -98,6 +99,7 @@ function providerReferenceIsCompatible(
 ): boolean {
   return (
     (provider.type === "stripe" && reference.type === "stripe_price") ||
+    (provider.type === "paddle" && reference.type === "paddle_price") ||
     (provider.type === "dodo" && reference.type === "dodo_product") ||
     (provider.type === "custom" && reference.type === "custom_object")
   );
@@ -139,7 +141,7 @@ export function parseCommerce(
       const parsedProvider: ProviderDefinition =
         provider.type === "custom"
           ? { type: "custom", adapter: asString(provider.adapter) }
-          : { type: provider.type === "stripe" ? "stripe" : "dodo" };
+          : { type: z.enum(["stripe", "paddle", "dodo"]).parse(provider.type) };
       return [key, parsedProvider];
     }),
   );
@@ -226,10 +228,12 @@ export function parseCommerce(
       if (offer.trial != null) {
         const trial = parseBillingInterval(offer.trial);
         const providerTypes = Object.keys(references).map((key) => providers[key]?.type);
-        if (providerTypes.some((type) => type === "stripe" || type === "dodo")) {
+        if (
+          providerTypes.some((type) => type === "stripe" || type === "dodo" || type === "paddle")
+        ) {
           if (trial.unit !== "day" && trial.unit !== "week")
             semanticError(
-              `commerce.offers.${offerKey}.trial requires day or week units for Stripe and Dodo`,
+              `commerce.offers.${offerKey}.trial requires day or week units for Stripe, Dodo and Paddle`,
             );
           const days = trial.count * (trial.unit === "week" ? 7 : 1);
           if (

@@ -241,7 +241,8 @@ export type AdmissionPolicy1 = string | null;
 export type DefaultRollout = "immediate" | "next_renewal" | "new_assignments_only";
 export type Type22 = "stripe";
 export type Type23 = "dodo";
-export type Type24 = "custom";
+export type Type24 = "paddle";
+export type Type25 = "custom";
 export type Adapter = string;
 export type DisplayName1 = string;
 export type Description1 = string | null;
@@ -249,7 +250,7 @@ export type SortOrder = number;
 export type AmountMinor = number;
 export type Currency1 = string;
 export type TaxBehavior = "inclusive" | "exclusive" | "unspecified";
-export type Type25 = "stripe_price";
+export type Type26 = "stripe_price";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
  */
@@ -258,7 +259,7 @@ export type PriceId =
   | {
       [k: string]: string;
     };
-export type Type26 = "dodo_product";
+export type Type27 = "dodo_product";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
  */
@@ -267,7 +268,16 @@ export type ProductId =
   | {
       [k: string]: string;
     };
-export type Type27 = "custom_object";
+export type Type28 = "paddle_price";
+/**
+ * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
+ */
+export type PriceId1 =
+  | string
+  | {
+      [k: string]: string;
+    };
+export type Type29 = "custom_object";
 export type ObjectKind = "subscription" | "one_time";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
@@ -277,7 +287,7 @@ export type ExternalId =
   | {
       [k: string]: string;
     };
-export type Type28 = "subscription";
+export type Type30 = "subscription";
 export type Plan = string;
 export type Amount4 = string;
 export type Bucket1 = string;
@@ -291,7 +301,7 @@ export type Expiry2 =
 export type DisplayName2 = string;
 export type Description2 = string | null;
 export type SortOrder1 = number;
-export type Type29 = "topup";
+export type Type31 = "topup";
 export type CreditsPerUnit = string;
 export type Minimum1 = number;
 export type Maximum1 = number;
@@ -663,7 +673,7 @@ export interface CommerceConfig {
   auto_recharge?: AutoRechargeGuardrails | null;
 }
 export interface Providers {
-  [k: string]: StripeProvider | DodoProvider | CustomProvider;
+  [k: string]: StripeProvider | DodoProvider | PaddleProvider | CustomProvider;
 }
 export interface StripeProvider {
   type: Type22;
@@ -671,8 +681,11 @@ export interface StripeProvider {
 export interface DodoProvider {
   type: Type23;
 }
-export interface CustomProvider {
+export interface PaddleProvider {
   type: Type24;
+}
+export interface CustomProvider {
+  type: Type25;
   adapter: Adapter;
 }
 export interface Offers {
@@ -685,7 +698,7 @@ export interface SubscriptionOffer {
   availability?: Availability | null;
   price: OfferPrice;
   providers: Providers1;
-  type: Type28;
+  type: Type30;
   plan: Plan;
   billing_interval: BillingInterval;
   trial?: BillingInterval | null;
@@ -697,18 +710,26 @@ export interface OfferPrice {
   tax_behavior?: TaxBehavior;
 }
 export interface Providers1 {
-  [k: string]: StripePriceReference | DodoProductReference | CustomObjectReference;
+  [k: string]:
+    | StripePriceReference
+    | DodoProductReference
+    | PaddlePriceReference
+    | CustomObjectReference;
 }
 export interface StripePriceReference {
-  type?: Type25;
+  type?: Type26;
   price_id: PriceId;
 }
 export interface DodoProductReference {
-  type?: Type26;
+  type?: Type27;
   product_id: ProductId;
 }
+export interface PaddlePriceReference {
+  type?: Type28;
+  price_id: PriceId1;
+}
 export interface CustomObjectReference {
-  type: Type27;
+  type: Type29;
   object_kind: ObjectKind;
   external_id: ExternalId;
 }
@@ -725,7 +746,7 @@ export interface TopupOffer {
   availability?: Availability | null;
   price: OfferPrice;
   providers: Providers2;
-  type: Type29;
+  type: Type31;
   credits_per_unit: CreditsPerUnit;
   quantity?: QuantityBounds;
   bucket: Bucket2;
@@ -733,7 +754,11 @@ export interface TopupOffer {
   lot_behavior?: LotBehavior;
 }
 export interface Providers2 {
-  [k: string]: StripePriceReference | DodoProductReference | CustomObjectReference;
+  [k: string]:
+    | StripePriceReference
+    | DodoProductReference
+    | PaddlePriceReference
+    | CustomObjectReference;
 }
 export interface QuantityBounds {
   minimum?: Minimum1;

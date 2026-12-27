@@ -90,7 +90,7 @@ budgets, and cancellation. The default classifier retries only errors marked
 | `@zonastery/bursar/node`          | Node-only: `loadConfigFile`, runtime, maintenance, diagnostics, outbox recovery, ClickHouse, and S3 adapters |
 | `@zonastery/bursar/browser`       | Browser-safe: auto-recharge status types only (`AUTO_RECHARGE_STATES`, `BillingAutoRechargeStatus`)          |
 | `@zonastery/bursar/opentelemetry` | Optional API-only OpenTelemetry adapter; the embedding application owns providers and exporters              |
-| `@zonastery/bursar/providers/*`   | Payment-provider adapters (Stripe, Dodo, mock)                                                               |
+| `@zonastery/bursar/providers/*`   | Payment-provider adapters (Stripe, Dodo, Paddle, mock)                                                       |
 
 The root and `node` entry points are server-only and depend on Node built-ins;
 `browser` contains no database stores or Node-only dependencies and is safe

@@ -531,6 +531,7 @@ erDiagram
         timestamp_with_time_zone expires_at
         timestamp_with_time_zone created_at
         timestamp_with_time_zone updated_at
+        timestamp_with_time_zone dispatch_started_at
     }
     billing_credit_grants {
         uuid tenant_id PK,FK

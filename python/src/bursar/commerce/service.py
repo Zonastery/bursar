@@ -74,6 +74,7 @@ from bursar.commerce.types import (
 from bursar.config import (
     CustomObjectReference,
     DodoProductReference,
+    PaddlePriceReference,
     StripePriceReference,
     SubscriptionOffer,
     TopupOffer,
@@ -160,7 +161,7 @@ def _require_capability[Capability](value: Capability | None, message: str) -> C
 
 
 def _external_id(reference: ProviderReference, environment: str | None) -> str:
-    if isinstance(reference, StripePriceReference):
+    if isinstance(reference, StripePriceReference | PaddlePriceReference):
         return resolve_provider_id(reference.price_id, environment)
     if isinstance(reference, DodoProductReference):
         return resolve_provider_id(reference.product_id, environment)
@@ -479,6 +480,12 @@ class CommerceService:
     async def create_checkout(self, input: CreateCheckoutInput) -> CreateCheckoutResult:
         return await self._create_checkout_attempt(input, 0)
 
+    def _claim_checkout_dispatch(self, intent: CheckoutIntent) -> None:
+        # Paddle has no provider-side idempotency key. An interrupted create
+        # needs reconciliation before another transaction can be dispatched.
+        if intent.provider == "paddle" and not self.billing.claim_checkout_dispatch(intent.id):
+            raise CheckoutConflictError("Paddle checkout has already been dispatched")
+
     async def _create_checkout_attempt(self, input: CreateCheckoutInput, attempt: int) -> CreateCheckoutResult:
         try:
             replay, offer_key, offer, quantity, snapshot = self._checkout_offer(input)
@@ -565,6 +572,7 @@ class CommerceService:
         if existing is not None:
             return existing
 
+        self._claim_checkout_dispatch(intent)
         session = await provider.create_checkout_session(
             CheckoutParams(
                 account_id=input.account_id,
@@ -585,8 +593,8 @@ class CommerceService:
             )
         )
         # Complete every fallible local write before publishing the session on
-        # the intent. If either write fails, an exact replay reaches the
-        # provider with the same idempotency key and repairs the open intent.
+        # the intent. Only providers with idempotent creates can replay a
+        # partially published session.
         customer_id = session.customer_id
         if (
             input.account_id
@@ -901,7 +909,7 @@ class CommerceService:
         reference = offer.providers.get(provider.provider)
         if reference is None:
             raise UnknownOfferError("Target offer is unavailable from the provider")
-        if isinstance(reference, StripePriceReference):
+        if isinstance(reference, StripePriceReference | PaddlePriceReference):
             persisted = self.billing.resolve_offer(
                 provider.provider,
                 None,

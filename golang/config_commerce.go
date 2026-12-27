@@ -83,7 +83,7 @@ func parseProviderReference(value any, path string) (ProviderReference, error) {
 	ref := ProviderReference{Type: kind}
 	var field string
 	switch kind {
-	case "stripe_price":
+	case "stripe_price", "paddle_price":
 		field = "price_id"
 	case "dodo_product":
 		field = "product_id"
@@ -116,7 +116,7 @@ func parseProviderReference(value any, path string) (ProviderReference, error) {
 		id = ScalarProviderID(text)
 	}
 	switch kind {
-	case "stripe_price":
+	case "stripe_price", "paddle_price":
 		ref.PriceID = id
 	case "dodo_product":
 		ref.ProductID = id
@@ -148,6 +148,7 @@ func providerReferenceExternalID(ref ProviderReference) string {
 
 func providerReferenceCompatible(provider ProviderDefinition, reference ProviderReference) bool {
 	return (provider.Type == "stripe" && reference.Type == "stripe_price") ||
+		(provider.Type == "paddle" && reference.Type == "paddle_price") ||
 		(provider.Type == "dodo" && reference.Type == "dodo_product") ||
 		(provider.Type == "custom" && reference.Type == "custom_object")
 }
@@ -252,6 +253,14 @@ func parseCommerceOffer(
 		offer.Trial, err = configOptional(raw, path, "trial", parseBillingInterval)
 		if err != nil {
 			return CommerceOffer{}, err
+		}
+		if trial := offer.Trial; trial != nil {
+			for key := range references {
+				if providers[key].Type == "paddle" && (trial.Count < 1 || !oneOf(trial.Unit, "day", "week") ||
+					trial.Unit == "week" && int64(trial.Count) > safeIntegerMax/7) {
+					return CommerceOffer{}, newConfigError(path+".trial requires a positive day or week interval for Paddle", nil)
+				}
+			}
 		}
 		if input, exists := raw["cycle_grant"]; exists && input != nil {
 			grant, err := parseCycleGrant(input, path+".cycle_grant", credits)

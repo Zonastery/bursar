@@ -98,6 +98,7 @@ export function normalizeValidatedConfig(
         const provider = definitions[key];
         if (!object(reference) || !object(provider) || "type" in reference) continue;
         if (provider.type === "stripe") reference.type = "stripe_price";
+        if (provider.type === "paddle") reference.type = "paddle_price";
         if (provider.type === "dodo") reference.type = "dodo_product";
       }
     }

@@ -67,6 +67,52 @@ function event(eventId: string, eventType: BillingEventType): BillingEvent {
 }
 
 describe("BillingEventProcessor lifecycle acknowledgements", () => {
+  it.each([null, { status: "failed" }, { status: "pending" }])(
+    "defers a Paddle adjustment before claiming until its payment succeeds (%o)",
+    async (payment) => {
+      const store = testStore({
+        ...claimedStore(),
+        getBillingPayment: vi.fn().mockResolvedValue(payment),
+      });
+      const processor = new BillingEventProcessor(store);
+      const result = await processor.ingestBillingEvent({
+        ...event("evt_refund", BillingEventType.REFUND_CREATED),
+        provider: "paddle",
+        refund: {
+          providerPaymentId: "txn_pending",
+          providerRefundId: "adj_refund",
+          amountMinor: 100,
+          currency: "USD",
+          status: "succeeded",
+        },
+      });
+      expect(result).toEqual({ handled: false, error: "subscription_lifecycle_pending" });
+      expect(store.getBillingPayment).toHaveBeenCalledWith("paddle", "txn_pending");
+      expect(store.claimBillingEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects Paddle checkout events without a verifiable transaction binding", async () => {
+    const store = testStore(claimedStore());
+    const processor = new BillingEventProcessor(store);
+    const checkout = {
+      ...event("evt_expired", BillingEventType.CHECKOUT_EXPIRED),
+      provider: "paddle",
+      accountId: CLAIM_TOKEN,
+    };
+    expect(await processor.ingestBillingEvent(checkout)).toEqual({
+      handled: false,
+      error: "invalid_request",
+    });
+    await expect(
+      processor.ingestBillingEvent({
+        ...checkout,
+        metadata: { paddle_transaction_id: "txn_checkout", checkout_intent_id: BILLING_EVENT_ID },
+      }),
+    ).rejects.toThrow("Paddle requires checkout session verification");
+    expect(store.claimBillingEvent).not.toHaveBeenCalled();
+  });
+
   it("defers a Dodo cycle payment without consuming a claim until the lifecycle arrives", async () => {
     let persisted: BillingSubscriptionState | null = null;
     const store = testStore({

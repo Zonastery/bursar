@@ -30,7 +30,7 @@ See the [quickstart](../quickstart.mdx).
 | Catalog and pricing      | `CatalogService`, `PricingEngine`, `UsageMetrics`                                                                                          |
 | Credits and accounting   | `CreditsService`, exact `Amount`, priced usage, leases, plans, quotas, teams, ledger, and analytics                                        |
 | Billing and commerce     | `BillingService`, normalized lifecycle events, customer/subscription/invoice/payment state, checkout, auto-recharge, and `CommerceService` |
-| Payment providers        | `providers/stripe`, `providers/dodo`, `providers/mock`, and `ProviderRegistry`                                                             |
+| Payment providers        | `providers/stripe`, `providers/dodo`, `providers/paddle`, `providers/mock`, and `ProviderRegistry`                                         |
 | Google ADK (optional)    | Separate `golang/integrations/googleadk/v3` module with replay-safe model-call admission, settlement, and durable session recovery         |
 | Storage and outbox       | `PostgresStorageRepository`, `OutboxWorker`, projection handlers, maintenance, `storage/clickhouse`, and `storage/s3`                      |
 | Telemetry and resilience | `Instrumentation`, `telemetry/opentelemetry`, and `RetryBursarOperation`                                                                   |
@@ -264,6 +264,8 @@ The maintained adapters are:
   backed by the official `stripe-go` client.
 - [`providers/dodo.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/dodo#New),
   backed by Dodo's official Go client and Standard Webhooks verification.
+- [`providers/paddle.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/paddle#New),
+  backed by the official Paddle Billing Go SDK. See [Paddle registration and capabilities](../guides/subscription-integration.mdx#use-paddle-billing).
 - [`providers/mock.New`](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3/providers/mock#New),
   a deterministic in-memory implementation for tests and local examples only.
 

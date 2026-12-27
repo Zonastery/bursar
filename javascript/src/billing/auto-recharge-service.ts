@@ -1,5 +1,9 @@
 import { offerIsAvailable } from "../config/availability.js";
-import { hasProviderBinding, resolveProviderId } from "../config/parse-commerce.js";
+import {
+  hasProviderBinding,
+  providerExternalId,
+  resolveProviderId,
+} from "../config/parse-commerce.js";
 import { Decimal } from "decimal.js";
 import { loadConfigFromDict } from "../config.js";
 import {
@@ -94,12 +98,7 @@ export class AutoRechargeService {
     if (topup.price.amountMinor > auto.limits.maxChargeMinor / quantity) return null;
     const reference = topup.providers[provider.provider];
     if (!reference) return null;
-    const referenceId =
-      reference.type === "stripe_price"
-        ? reference.priceId
-        : reference.type === "dodo_product"
-          ? reference.productId
-          : reference.externalId;
+    const referenceId = providerExternalId(reference);
     if (
       typeof referenceId !== "string" &&
       (!this.store.providerEnvironment ||
@@ -109,7 +108,7 @@ export class AutoRechargeService {
 
     const productId = resolveProviderId(referenceId, this.store.providerEnvironment);
     const resolvedTopup =
-      reference.type === "stripe_price"
+      "priceId" in reference
         ? await this.store.resolveCreditTopup(provider.provider, null, productId)
         : reference.type === "dodo_product"
           ? await this.store.resolveCreditTopup(provider.provider, productId, null)

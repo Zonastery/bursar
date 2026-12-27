@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { StoreError } from "../errors.js";
 import { boundedDiagnosticMessage, persistedDiagnosticSummary } from "../shared/diagnostics.js";
 import type { LogContext, NormalizedLogger } from "../shared/logger.js";
 import { normalizeLogger } from "../shared/logger.js";
@@ -36,8 +37,62 @@ export class BillingEventProcessor {
     this.handlers.invalidateOfferCache();
   }
 
+  // Paddle.js custom_data can be supplied by the client and copied to later
+  // transactions. Bind initial events to the server-created checkout and all
+  // later events to persisted ownership before taking a finite event claim.
+  private async bindPaddleEvent(event: BillingEvent): Promise<string | null> {
+    const paymentId = event.refund?.providerPaymentId ?? event.dispute?.providerPaymentId;
+    if (paymentId) {
+      const payment = await this.store.getBillingPayment(event.provider, paymentId);
+      if (payment?.status !== "succeeded") return "subscription_lifecycle_pending";
+      event.accountId = payment.userId;
+      return null;
+    }
+
+    const created = event.eventType === BillingEventType.SUBSCRIPTION_CREATED;
+    const transactionId = z.string().min(1).safeParse(event.metadata?.paddle_transaction_id).data;
+    if (created || !event.subscription || transactionId) {
+      const intentId = z.guid().safeParse(event.metadata?.checkout_intent_id).data;
+      const accountId = z.guid().safeParse(event.accountId).data;
+      if (
+        !transactionId ||
+        !intentId ||
+        !accountId ||
+        (event.payment && event.payment.providerPaymentId !== transactionId)
+      )
+        return "invalid_request";
+      if (!this.store.checkoutSessionMatches) {
+        throw new StoreError("Paddle requires checkout session verification");
+      }
+      if (
+        !(await this.store.checkoutSessionMatches(
+          intentId,
+          accountId,
+          event.provider,
+          transactionId,
+        ))
+      )
+        return "subscription_lifecycle_pending";
+    }
+    if (event.subscription && !created) {
+      const subscription = await this.store.getBillingSubscription(
+        event.provider,
+        event.subscription.providerSubscriptionId,
+      );
+      if (!subscription) return "subscription_lifecycle_pending";
+      if (event.accountId && subscription.userId !== event.accountId) return "invalid_request";
+      event.accountId = subscription.userId;
+    }
+    return null;
+  }
+
   async ingestBillingEvent(event: BillingEvent): Promise<BillingEventResult> {
     assertBillingEvent(event);
+    if (event.provider === "paddle") {
+      event = { ...event };
+      const error = await this.bindPaddleEvent(event);
+      if (error) return { handled: false, error };
+    }
     // Dodo can deliver the receipt before the lifecycle event. Never create a
     // subscription from that receipt: lifecycle handling owns duplicate checks,
     // period dates and activation callbacks. Defer before claiming so provider
