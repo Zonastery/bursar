@@ -17,7 +17,7 @@
       "devDependencies": {
         "@aws-sdk/client-s3": "^3.1184.0",
         "@dodopayments/better-auth": "^1.6.7",
-        "@dodopayments/nextjs": "^0.3.10",
+        "@dodopayments/nextjs": "^0.4.1",
         "@dodopayments/react-native-checkout": "^1.2.3",
         "@opentelemetry/api": "^1.10.0",
         "@oxlint/plugins": "1.98.0",
@@ -167,7 +167,7 @@
 
     "@dodopayments/core": ["@dodopayments/core@0.3.16", "", { "dependencies": { "dodopayments": "^2.46.0", "standardwebhooks": "^1.0.0" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-b7FTQxmOLfCUKFrXOfheA3nNF0RdFkD0eZ5d4CMG0i5itvHcAVQldZOmH5i3jGDdPMHe7jy6oS/M2rDertuF/Q=="],
 
-    "@dodopayments/nextjs": ["@dodopayments/nextjs@0.3.10", "", { "dependencies": { "@dodopayments/core": "^0.3.16" }, "peerDependencies": { "next": "^16.3.5", "zod": "^3.25.0 || ^4.0.0" } }, "sha512-6Kxmfs4CFEWMt2WCkGR3+h1FGYJ2uMOb/aFmkkOSd+NGEpIths/vLXyBM+NRM1vpnsv88bycIBKmmCQSMpb++w=="],
+    "@dodopayments/nextjs": ["@dodopayments/nextjs@0.4.1", "", { "dependencies": { "@dodopayments/core": "^1.0.0" }, "peerDependencies": { "next": "^14.0.0 || ^15.0.0 || ^16.0.0", "zod": "^3.25.0 || ^4.0.0" } }, "sha512-RnsLGagymPTtS1IFTf+pz+Xejg7N/n0zR+T4HM5uA2t7hjWWzWDdTdEmtGQY6TWokXjJ6K4yRQlMDlkjoTFKQw=="],
 
     "@dodopayments/react-native-checkout": ["@dodopayments/react-native-checkout@1.2.3", "", { "peerDependencies": { "react": "*", "react-native": ">=0.77.0" } }, "sha512-18k7Iar54nlLVqG5PLOYz495HZ9ZMLZG5ZknSWYRZOBPwkICH7AiZwNOtTZZzCMLVBnsCZxuYv15mcfRRmX2Ng=="],
 
@@ -1301,6 +1301,8 @@
 
     "@babel/helper-compilation-targets/semver": ["semver@6.3.2", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ=="],
 
+    "@dodopayments/nextjs/@dodopayments/core": ["@dodopayments/core@1.1.0", "", { "dependencies": { "dodopayments": "^2.67.0", "standardwebhooks": "^1.0.0" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-wUw+wB7rCzVKu52ovOzkLceBIgPYqqugD0onbwGzncP8AtM/2CaPvnp49dxoA54RUpk3GKBvFITf9RhS9qxYPg=="],
+
     "@grpc/grpc-js/@grpc/proto-loader": ["@grpc/proto-loader@0.8.1", "", { "dependencies": { "lodash.camelcase": "^4.3.0", "long": "^5.0.0", "protobufjs": "^7.5.5", "yargs": "^17.7.2" }, "bin": { "proto-loader-gen-types": "build/bin/proto-loader-gen-types.js" } }, "sha512-wtF6h+DY6M3YaDBPAmvuuA6jV8Sif9MjtOI5euKFWRgCDl5PeDpPsHR9u2l6St5ceY8AZgoNDww5+HvEsXFsGg=="],
 
     "@img/sharp-wasm32/@emnapi/runtime": ["@emnapi/runtime@1.11.3", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA=="],
@@ -1362,6 +1364,8 @@
     "wrap-ansi/ansi-styles": ["ansi-styles@4.3.0", "", { "dependencies": { "color-convert": "^2.0.1" } }, "sha512-zbB9rCJAT1rbjiVDb2hqKFHNYLxgtk8NURxZ3IZwD3F6NtxbXZQCnnSi1Lkx+IDohdPlFp222wVALIheZJQSEg=="],
 
     "@apidevtools/json-schema-ref-parser/js-yaml/argparse": ["argparse@2.0.1", "", {}, "sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q=="],
+
+    "@dodopayments/nextjs/@dodopayments/core/dodopayments": ["dodopayments@2.68.0", "", { "dependencies": { "standardwebhooks": "^1.0.0" }, "bin": { "dodopayments": "bin/cli" } }, "sha512-tuGO+cKV/UOrg6wWgbXPyPHZN2QZdyeMsLoVTbh6wJeKXbiJURzuNvXFd646GMvja424UFvoY43Csmj7riFmhQ=="],
 
     "@types/ssh2/@types/node/undici-types": ["undici-types@5.26.5", "", {}, "sha512-JlCMO+ehdEIKqlFxk6IfVoAUVmgz7cU7zD/h9XZ0qzeosSHmUJVOzSQvvYSYWXkFXC+IfLKSIffhv0sVZup6pA=="],
 
