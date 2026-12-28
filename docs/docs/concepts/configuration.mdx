@@ -72,12 +72,13 @@ Run `bursar config init bursar.yaml` to create this starter, and `bursar config 
 
 ## Provider references and rate cards
 
-A Stripe or Dodo offer references an ID beneath the declared provider; the reference kind is inferred from that provider. Custom providers still require `type: custom_object` and `object_kind`.
+Bursar infers the reference kind from the declared provider. Stripe and Paddle use `price_id`. Dodo uses `product_id`. Custom providers still require `type: custom_object` and `object_kind`.
 
 ```yaml
 commerce:
   providers:
     stripe: { type: stripe }
+    paddle: { type: paddle }
   offers:
     monthly:
       type: subscription
@@ -88,6 +89,8 @@ commerce:
       providers:
         stripe:
           price_id: { test: price_test, live: price_live }
+        paddle:
+          price_id: { sandbox: pri_sandbox, live: pri_live }
 ```
 
 A single rate card is selected automatically regardless of its name. When multiple cards exist, plans that allow operations must choose a `rate_card`. An operation's inline `charge` supplies the base price for each root card. Do not also define that operation on a root card: the two prices conflict and validation rejects the configuration. Inherited cards may override the base price. Null `on_signup` or `charge` has the same effect as omission.

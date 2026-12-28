@@ -223,7 +223,7 @@ class ConfirmPlanChangeResult(_CommerceModel):
 
 class PortalSessionInput(_CommerceModel):
     account_id: NonEmptyString
-    purpose: Literal["billing", "payment-method"] = "billing"
+    purpose: Literal["billing", "payment-method", "subscription"] = "billing"
     return_url: NonEmptyString
     cancel_url: NonEmptyString | None = None
 

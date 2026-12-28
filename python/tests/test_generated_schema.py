@@ -62,9 +62,8 @@ def test_generated_json_schema_is_current() -> None:
             re.DOTALL,
         ):
             definitions.append((migration, function.group(1)))
-    assert len(definitions) == 1
-    migration, function_body = definitions[0]
-    assert migration.name == "001_schema_and_types.sql"
+    assert [path.name for path, _ in definitions] == ["001_schema_and_types.sql", "031_paddle_billing.sql"]
+    _, function_body = definitions[-1]
     generated = re.search(r"SELECT\s+\$catalog_json\$(.*?)\$catalog_json\$::jsonb", function_body, re.DOTALL)
     assert generated is not None
     assert json.loads(generated.group(1)) == _compact_shape_schema(expected)

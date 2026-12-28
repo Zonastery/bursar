@@ -41,7 +41,7 @@ npm install @zonastery/bursar pg stripe
 
 :::important Provider catalog ownership
 
-Bursar does not create or synchronize products and prices in Stripe, Dodo, or
+Bursar does not create or synchronize products and prices in Stripe, Dodo, Paddle, or
 another provider. Your embedding application owns that catalog. Every provider
 identifier in the active Bursar config must already exist in the same provider
 environment as the API key.
@@ -222,6 +222,159 @@ Register that factory under `dodo`, set `default_provider="dodo"` or
 chooses for mandate-only payment-method setup when an account has no active
 subscription. Product creation and synchronization remain application-owned.
 
+### Use Paddle Billing
+
+Apply the bundled migrations through `031_paddle_billing.sql` before publishing a Paddle catalog. In each Paddle environment, set an [approved default payment link](https://developer.paddle.com/build/transactions/default-payment-link/) to a page that initializes Paddle.js. The browser uses a client-side token. Keep the API key and notification destination secret on the server.
+
+Register the provider as `paddle`. Both subscription and one-time offers use Paddle **price** IDs (`pri_…`). Define the plan and credit bucket elsewhere in the same catalog. Replace the example IDs with prices from your own accounts.
+
+```yaml
+commerce:
+  providers:
+    paddle: { type: paddle }
+  offers:
+    pro_monthly:
+      type: subscription
+      display_name: Pro monthly
+      plan: pro
+      billing_interval: { unit: month, count: 1 }
+      price: { amount_minor: 1200, currency: USD }
+      providers:
+        paddle:
+          price_id: { sandbox: pri_sandbox_monthly, live: pri_live_monthly }
+    credits:
+      type: topup
+      display_name: 100 credits
+      credits_per_unit: "100"
+      bucket: paid
+      price: { amount_minor: 500, currency: USD, tax_behavior: exclusive }
+      providers:
+        paddle:
+          price_id: { sandbox: pri_sandbox_pack, live: pri_live_pack }
+```
+
+Start with sandbox credentials and set the environment to `sandbox` on both Bursar stores and the provider factory. Use `paddle` as the default provider in the facade above.
+
+<Tabs groupId="lang">
+  <TabItem value="python" label="Python">
+
+Install `python -m pip install "bursar[postgres,paddle]"` and register `providers={"paddle": paddle_factory}`.
+
+```python
+import os
+
+from paddle_billing import Client, Environment, Options
+from bursar.providers import PaddleProvider
+
+def paddle_factory(context):
+    return PaddleProvider(
+        get_client=lambda: Client(
+            os.environ["PADDLE_API_KEY"],
+            options=Options(environment=Environment.SANDBOX),
+        ),
+        webhook_secret=os.environ["PADDLE_WEBHOOK_SECRET"],
+        event_sink=context.event_sink,
+    )
+```
+
+  </TabItem>
+  <TabItem value="ts" label="TypeScript">
+
+Install `npm install @zonastery/bursar pg @paddle/paddle-node-sdk` and register `providers: { paddle: paddleFactory }`.
+
+```ts
+import { Environment, Paddle } from "@paddle/paddle-node-sdk";
+import type { CommerceProviderFactory } from "@zonastery/bursar";
+import { PaddleProvider } from "@zonastery/bursar/providers/paddle";
+
+const paddle = new Paddle(process.env.PADDLE_API_KEY!, {
+  environment: Environment.sandbox,
+});
+const paddleFactory: CommerceProviderFactory = (context) =>
+  new PaddleProvider({
+    getClient: () => paddle,
+    webhookSecret: process.env.PADDLE_WEBHOOK_SECRET!,
+    eventSink: context.eventSink,
+  });
+```
+
+  </TabItem>
+  <TabItem value="go" label="Go">
+
+Import `github.com/Zonastery/bursar/golang/v3/providers/paddle`. Supply the registry to `CommerceOptions.Providers` and set `DefaultProvider` to `"paddle"`.
+
+```go
+registry, err := bursar.NewProviderRegistry(
+    bursar.ProviderFactoryContext{
+        TenantID: tenantID,
+        ProviderEnvironment: bursar.ProviderEnvironmentSandbox,
+    },
+    map[string]bursar.ProviderFactory{
+        "paddle": func(_ context.Context, scope bursar.ProviderFactoryContext) (bursar.PaymentProvider, error) {
+            return paddle.New(paddle.Options{
+                APIKey: os.Getenv("PADDLE_API_KEY"),
+                WebhookSecret: os.Getenv("PADDLE_WEBHOOK_SECRET"),
+                Environment: scope.ProviderEnvironment,
+            })
+        },
+    },
+)
+if err != nil {
+    return err
+}
+```
+
+  </TabItem>
+</Tabs>
+
+Use the commerce checkout flow below. It creates one automatically collected transaction and returns Paddle's checkout URL with the `_ptxn` query parameter. Configure success and close behavior on the Paddle.js page. A redirect alone cannot grant credits. Use a single recurring price for a subscription. Any free trial in the catalog must match the day or week interval and count configured on that price.
+
+[Paddle's API](https://developer.paddle.com/sdks/libraries/) has no general idempotency key. Bursar reserves a single transaction creation per checkout intent in PostgreSQL. A replay with a saved session returns the existing URL while that session is open. If creation times out before Bursar records the transaction ID, reconcile the intent against Paddle's transactions using `custom_data.checkout_intent_id` and the account ID. Confirm that any orphaned transaction is canceled or settled before starting another checkout. A custom store must implement atomic dispatch claims and session matching.
+
+#### Paddle notification destination
+
+Use a separate destination secret for each environment. Send the unchanged raw body and `Paddle-Signature` header through the commerce webhook handler with provider `paddle`. [Verify immediately](https://developer.paddle.com/webhooks/about/signature-verification/) and return HTTP 200 after successful handling. Return a retryable HTTP error for transient failures, including a receipt waiting for its subscription. The adapter deduplicates by `event_id` through Bursar.
+
+| Subscribe to                                                                                                                                                                                       | Bursar behavior                                                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transaction.completed`, `transaction.payment_failed`, `transaction.canceled`                                                                                                                      | Record payments, failures and canceled checkouts. A [completed transaction](https://developer.paddle.com/webhooks/transactions/transaction-completed/) supplies the payment and invoice lookup ID. |
+| `subscription.created`, `subscription.activated`, `subscription.trialing`, `subscription.updated`, `subscription.past_due`, `subscription.paused`, `subscription.resumed`, `subscription.canceled` | Bind the [originating transaction](https://developer.paddle.com/webhooks/subscriptions/subscription-created/), then reconcile the plan, periods, access and scheduled cancellation.                |
+| `adjustment.created`, `adjustment.updated`                                                                                                                                                         | Track [refund approvals and chargebacks](https://developer.paddle.com/webhooks/adjustments/adjustment-created/) against the recorded payment. A pending refund retains the original credits.       |
+
+Initial payments and subscriptions must match a server-created checkout, its account and its saved transaction. Later events use the persisted subscription or payment. A client-created Paddle.js transaction cannot supply trusted account metadata.
+
+The adapter supports customer creation, the customer portal, subscription payment-method updates, saved-card listing, invoice PDFs, cancellation at renewal, undoing a pending cancellation, and immediate single-item plan previews and changes. Use a hosted checkout for additional credit packs.
+
+#### Let customers change plans in Paddle
+
+Paddle's [portal upgrades and downgrades](https://developer.paddle.com/build/subscriptions/customer-portal-upgrades-downgrades/) are in early access and require configured product collections. Generate a fresh authenticated link for the signed-in account on each interaction:
+
+```python
+portal = await commerce.create_portal_session(account_id, return_url, purpose="subscription")
+```
+
+```typescript
+const portal = await commerce.createPortalSession({
+  accountId,
+  returnUrl,
+  purpose: "subscription",
+});
+```
+
+```go
+portal, err := commerce.CreatePortalSession(ctx, bursar.PortalSessionInput{
+    AccountID: accountID, ReturnURL: returnURL, Purpose: bursar.PortalPurposeSubscription,
+})
+```
+
+Authorize the signed-in user for the account before creating the link. Redirect the account holder to the returned URL; do not store or log this temporary authenticated link. Publish matching Bursar offers for every price selectable in the portal.
+
+Paddle schedules decreases in recurring total for the end of the billing period. Bursar retains the current plan until a subsequent subscription webhook reports the changed price. Configure the portal for a single recurring price per subscription; Bursar does not support subscriptions with add-ons or multiple recurring items. A programmatic deferred plan switch remains unsupported. Paddle's `prorated_next_billing_period` and `full_next_billing_period` proration modes defer collection while changing subscription items immediately. [Paddle subscription update reference](https://developer.paddle.com/api-reference/subscriptions/update-subscription/).
+
+Standalone card setup is unsupported. Paddle saves payment methods with customer consent during checkout, and supports updating the payment method for an existing subscription through the payment-method portal flow. [Paddle saved payment methods](https://developer.paddle.com/api-reference/payment-methods/).
+
+Off-session auto-recharge is unsupported. Paddle's one-time subscription charge API charges a subscription's payment method and returns the subscription rather than the resulting transaction; it does not fulfill Bursar's selected-card and safely correlated charge contract. Paddle also does not support arbitrary client-supplied idempotency keys. Its native usage-based billing does not currently support threshold-triggered automatic top-ups. [Paddle subscription charges](https://developer.paddle.com/api-reference/subscriptions/create-subscription-charge/), [SDK idempotency](https://developer.paddle.com/sdks/libraries/), [usage billing limitations](https://developer.paddle.com/build/usage-based-billing/#early-access-beta-limitations).
+
 ## 2. Create checkout from authenticated server code
 
 `subject_id`/`subjectId` is the authenticated member or actor authorizing the
@@ -348,7 +501,9 @@ assigns the offer's plan. Cancellation, expiry, pause, and customer deletion
 remove that assignment or move the account to the configured terminal plan.
 
 For an eligible subscription cycle, Dodo's `payment.succeeded` supplies the
-payment ID and Stripe's `invoice.paid` supplies the invoice ID. Bursar records
+payment ID, Stripe's `invoice.paid` supplies the invoice ID, and Paddle's
+`transaction.completed` supplies the transaction ID for a positive initial or
+recurring subscription payment. Bursar records
 that ID with the grant so a second notification for the same payment or invoice
 returns the original grant. A lifecycle event such as `subscription.renewed`
 updates the subscription. The financial event posts the credits.

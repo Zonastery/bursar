@@ -511,7 +511,15 @@ export class BillingEventHandlers {
       options.resolveOffers === false
         ? { offer: null, offerId: null, offerKey: null, plan: null }
         : await this.resolveOfferAndKeys(event, !existing, uid);
-    const isPlanChange = options.action === "subscription_plan_changed";
+    // Paddle sends subscription.updated for item changes and status-only
+    // updates. Only a price transition can confirm a pending plan change.
+    const isPlanChange =
+      options.action === "subscription_plan_changed" ||
+      (event.provider === "paddle" &&
+        options.action === "subscription_updated" &&
+        existing != null &&
+        resolved.offerId != null &&
+        existing.offerId !== resolved.offerId);
     const preservedAllowanceAnchor =
       isPlanChange && this.provisioning !== null
         ? ((await this.provisioning.getUserPlan(uid))?.planAssignedAt ?? null)
@@ -550,12 +558,12 @@ export class BillingEventHandlers {
       preservedAllowanceAnchor,
     });
     if (outcome === "stale") return { handled: true, action: "stale_subscription_event" };
-    if (pending) {
+    if (pending && (event.provider !== "paddle" || pending.toOfferId === resolved.offerId)) {
       await this.store.updateBillingSubscriptionChange(pending.id, {
         state: "applied",
       });
     }
-    return { handled: true, action: options.action };
+    return { handled: true, action: isPlanChange ? "subscription_plan_changed" : options.action };
   }
 
   private async handleSubscriptionCreated(event: BillingEvent): Promise<BillingEventResult> {
@@ -695,8 +703,9 @@ export class BillingEventHandlers {
     });
     const financialGrant =
       (event.provider === "stripe" && event.eventType === BillingEventType.INVOICE_PAID) ||
-      (event.provider === "dodo" && event.eventType === BillingEventType.PAYMENT_SUCCEEDED) ||
-      (event.provider !== "stripe" && event.provider !== "dodo");
+      ((event.provider === "dodo" || event.provider === "paddle") &&
+        event.eventType === BillingEventType.PAYMENT_SUCCEEDED) ||
+      !["stripe", "dodo", "paddle"].includes(event.provider);
     if (
       result.handled &&
       financialGrant &&

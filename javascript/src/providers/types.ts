@@ -49,6 +49,8 @@ export interface UpdatePaymentMethodParams {
   returnUrl: string;
 }
 
+export type SubscriptionPortalParams = UpdatePaymentMethodParams;
+
 export interface PaymentMethodSetupParams {
   customerId: string;
   returnUrl: string;
@@ -233,6 +235,8 @@ export interface PaymentProvider {
   createCheckoutSession(params: CheckoutParams): Promise<CheckoutSessionResult>;
 
   createCustomerPortalSession?(params: PortalParams): Promise<ProviderUrlResult>;
+
+  createSubscriptionPortalSession?(params: SubscriptionPortalParams): Promise<ProviderUrlResult>;
 
   createUpdatePaymentMethodSession?(params: UpdatePaymentMethodParams): Promise<ProviderUrlResult>;
 

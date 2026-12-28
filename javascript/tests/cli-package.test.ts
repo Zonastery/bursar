@@ -71,6 +71,27 @@ describe("npm package config executable", () => {
     expect(run("--help").stdout).toContain("bursar-config");
   });
 
+  it("loads the packaged Paddle subpath with the optional official SDK", () => {
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import { PaddleProvider } from "@zonastery/bursar/providers/paddle";
+      import { Paddle, Environment } from "@paddle/paddle-node-sdk";
+      const client = new Paddle("test", { environment: Environment.sandbox });
+      const provider = new PaddleProvider({
+        getClient: () => client, webhookSecret: "test", eventSink: { ingestBillingEvent: async () => ({handled: true}) },
+      });
+      const result = await provider.handleWebhook({ rawBody: "{}", headers: {} });
+      if (result.received || result.provider !== "paddle") throw new Error("unexpected unsigned webhook");
+    `,
+      ],
+      { cwd: join(temporary, "package"), stdio: "pipe" },
+    );
+  });
+
   it("loads the shipped Dodo Next.js bridge with the official adapter", () => {
     const entry = pathToFileURL(
       join(temporary, "package", "dist", "providers", "dodo", "nextjs.js"),

@@ -38,6 +38,7 @@ from bursar.billing.types import (
     CheckoutIntent,
     SubscriptionEntitlementOutcome,
 )
+from bursar.errors import CapabilityNotSupportedError
 
 type BillingRefundAction = Literal["refund_recorded", "refund_clawback", "refund_grant_not_found"]
 
@@ -62,6 +63,14 @@ class BillingStore(ABC):
         self,
         input: CheckoutIntentCreate,
     ) -> CheckoutIntent: ...
+
+    def claim_checkout_dispatch(self, _intent_id: str, /) -> bool:
+        """Atomically reserve the one provider call for a non-idempotent checkout."""
+        raise CapabilityNotSupportedError("This store cannot claim a checkout dispatch")
+
+    def checkout_session_matches(self, _intent_id: str, _account_id: str, _provider: str, _session_id: str, /) -> bool:
+        """Verify the server-created checkout before trusting provider metadata."""
+        raise CapabilityNotSupportedError("This store cannot verify a checkout session")
 
     @abstractmethod
     def update_checkout_intent(

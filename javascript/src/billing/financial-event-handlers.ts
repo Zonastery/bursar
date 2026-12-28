@@ -136,8 +136,8 @@ export class BillingFinancialEventHandlers {
         return { handled: true, action: "stale_payment_event" };
       }
 
-      // Dodo represents subscription receipts as payment.succeeded events,
-      // while Stripe emits invoice.paid. Materialize the Dodo payment as a
+      // Dodo and Paddle represent subscription receipts as payment.succeeded events,
+      // while Stripe emits invoice.paid. Materialize the payment as a
       // paid invoice so invoice history is provider-agnostic.
       if (subscriptionInvoiceId && event.subscription) {
         if (event.subscription.cyclePayment !== false) {
@@ -200,6 +200,21 @@ export class BillingFinancialEventHandlers {
         billingEventId: event.billingEventId,
       });
       if (posting.errorCode) return { handled: false, error: posting.errorCode };
+      // Paddle assigns a customer during checkout. Persist it only after the
+      // originating checkout and payment have been verified, in this transaction.
+      if (event.provider === "paddle" && intentId && event.customer?.providerCustomerId) {
+        const customer = await this.store.getBillingCustomerByUserId(uid, event.provider);
+        if (customer && customer.providerCustomerId !== event.customer.providerCustomerId)
+          return { handled: false, error: "invalid_request" };
+        if (!customer) {
+          await this.store.upsertBillingCustomer(
+            event.provider,
+            event.customer.providerCustomerId,
+            uid,
+            event.customer.email ?? null,
+          );
+        }
+      }
       const matchedAttempt = await this.store.updateAutoRechargeAttemptByProviderPayment({
         provider: event.provider,
         providerPaymentId: event.payment.providerPaymentId,

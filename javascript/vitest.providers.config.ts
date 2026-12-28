@@ -2,7 +2,7 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["tests/provider-adapters.test.ts"],
+    include: ["tests/provider-adapters.test.ts", "tests/paddle-*.test.ts"],
     coverage: {
       provider: "v8",
       reportsDirectory: "./coverage/providers",

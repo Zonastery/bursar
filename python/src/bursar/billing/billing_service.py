@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
+from uuid import UUID
 
 from bursar.billing.auto_recharge_service import AutoRechargeService
 from bursar.billing.billing_store import BillingStore
@@ -306,6 +307,9 @@ class BillingService:
     ) -> CheckoutIntent:
         return self._store.create_or_get_checkout_intent(input)
 
+    def claim_checkout_dispatch(self, intent_id: str) -> bool:
+        return self._store.claim_checkout_dispatch(intent_id)
+
     def update_checkout_intent(
         self,
         id: str,
@@ -473,7 +477,55 @@ class BillingService:
     ) -> None:
         self._store.record_subscription_conflict(input)
 
+    def _bind_paddle_event(self, event: BillingEvent) -> BillingEventResult | None:
+        """Bind to durable server state before consuming a claim attempt."""
+        pending = BillingEventResult(handled=False, error="subscription_lifecycle_pending")
+        rejected = BillingEventResult(handled=False, error="invalid_request")
+        adjustment = event.refund or event.dispute
+        if adjustment:
+            payment = self._store.get_billing_payment(event.provider, adjustment.provider_payment_id)
+            if not payment or payment.status != "succeeded":
+                return pending
+            event.account_id = payment.user_id
+            return None
+
+        metadata = event.metadata or {}
+        initial = event.event_type in {BillingEventType.subscription_created, BillingEventType.checkout_expired}
+        if initial or "paddle_transaction_id" in metadata or not event.subscription:
+            intent_id = metadata.get("checkout_intent_id")
+            transaction_id = metadata.get("paddle_transaction_id")
+            if not (
+                event.account_id
+                and isinstance(intent_id, str)
+                and intent_id
+                and isinstance(transaction_id, str)
+                and transaction_id
+            ):
+                return rejected
+            try:
+                if str(UUID(intent_id)) != intent_id.lower() or str(UUID(event.account_id)) != event.account_id.lower():
+                    return rejected
+            except ValueError:
+                return rejected
+            if event.payment and event.payment.provider_payment_id != transaction_id:
+                return rejected
+            if not self._store.checkout_session_matches(intent_id, event.account_id, event.provider, transaction_id):
+                return pending
+        if event.subscription and event.event_type != BillingEventType.subscription_created:
+            existing = self._store.get_billing_subscription(event.provider, event.subscription.provider_subscription_id)
+            if not existing:
+                return pending
+            if event.account_id and event.account_id != existing.user_id:
+                return rejected
+            event.account_id = existing.user_id
+        return None
+
     def ingest_billing_event(self, event: BillingEvent) -> BillingEventResult:
+        if event.provider == "paddle":
+            event = event.model_copy()
+            rejection = self._bind_paddle_event(event)
+            if rejection is not None:
+                return rejection
         claim_envelope = _billing_event_claim_envelope(event)
         claim = self._store.claim_billing_event(
             event.provider,
@@ -916,6 +968,16 @@ class BillingService:
         if resolve_offers:
             offer, offer_key, plan_key, offer_id = self._offer_for_event(event, existing is None, uid)
 
+        # Paddle sends subscription.updated for item changes as well as
+        # status-only changes. Only a new price can settle a plan change.
+        if (
+            event.provider == "paddle"
+            and action == "subscription_updated"
+            and existing
+            and offer_id
+            and offer_id != existing.offer_id
+        ):
+            action = "plan_changed"
         preserved_allowance_anchor = None
         if action == "plan_changed" and self._provisioning is not None:
             preserved_allowance_anchor = self._provisioning.get_user_plan(uid).plan_assigned_at
@@ -958,7 +1020,7 @@ class BillingService:
         )
         if outcome == "stale":
             return BillingEventResult(handled=True, action="stale_subscription_event")
-        if pending is not None:
+        if pending is not None and (event.provider != "paddle" or pending.to_offer_id == offer_id):
             self._store.update_billing_subscription_change(
                 pending.id,
                 BillingSubscriptionChangeUpdate(state="applied"),
@@ -1132,8 +1194,8 @@ class BillingService:
         )
         financial_grant = (
             (event.provider == "stripe" and event.event_type == BillingEventType.invoice_paid)
-            or (event.provider == "dodo" and event.event_type == BillingEventType.payment_succeeded)
-            or event.provider not in {"stripe", "dodo"}
+            or (event.provider in {"dodo", "paddle"} and event.event_type == BillingEventType.payment_succeeded)
+            or event.provider not in {"stripe", "dodo", "paddle"}
         )
         if (
             result.handled
@@ -1309,7 +1371,7 @@ class BillingService:
 
     @staticmethod
     def _payment_credits_per_unit(provider: str, amount: Decimal) -> str:
-        if provider != "dodo":
+        if provider not in {"dodo", "paddle"}:
             return str(amount)
         result = format(amount, "f")
         return result.rstrip("0").rstrip(".") if "." in result else result
@@ -1359,6 +1421,12 @@ class BillingService:
                 return BillingEventResult(handled=True, action="stale_payment_event")
 
         if topup_config and event.payment.purpose == "credit_topup":
+            # A Paddle checkout may create the customer only at payment time.
+            # Binding here shares the verified receipt and credit transaction.
+            if event.provider == "paddle" and event.customer and event.customer.provider_customer_id:
+                self._store.upsert_billing_customer(
+                    event.provider, event.customer.provider_customer_id, uid, event.customer.email
+                )
             result = self._post_topup_payment(event, payment_id, charge_amount, topup_config)
             if result is not None:
                 return result

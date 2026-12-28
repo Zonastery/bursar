@@ -226,6 +226,9 @@ google-adk = [
 opentelemetry = [
     { name = "opentelemetry-api" },
 ]
+paddle = [
+    { name = "paddle-python-sdk" },
+]
 postgres = [
     { name = "psycopg2-binary" },
 ]
@@ -242,6 +245,7 @@ test = [
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "opentelemetry-api" },
+    { name = "paddle-python-sdk" },
     { name = "psycopg2-binary" },
     { name = "pyright" },
     { name = "pytest" },
@@ -267,6 +271,7 @@ dev = [
     { name = "nbconvert" },
     { name = "nbformat" },
     { name = "opentelemetry-api" },
+    { name = "paddle-python-sdk" },
     { name = "pglite" },
     { name = "psycopg2-binary" },
     { name = "pyright" },
@@ -298,6 +303,7 @@ test-deps = [
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "opentelemetry-api" },
+    { name = "paddle-python-sdk" },
     { name = "psycopg2-binary" },
     { name = "pyright" },
     { name = "pytest" },
@@ -324,6 +330,8 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'test'", specifier = ">=6.165.9" },
     { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = ">=1.43.0,<2" },
     { name = "opentelemetry-api", marker = "extra == 'test'", specifier = ">=1.43.0,<2" },
+    { name = "paddle-python-sdk", marker = "extra == 'paddle'", specifier = ">=1.20.1,<2" },
+    { name = "paddle-python-sdk", marker = "extra == 'test'", specifier = ">=1.20.1,<2" },
     { name = "psycopg2-binary", marker = "extra == 'postgres'", specifier = ">=2.9.12" },
     { name = "psycopg2-binary", marker = "extra == 'test'", specifier = ">=2.9.12" },
     { name = "pydantic", specifier = ">=2.13.4,<3" },
@@ -341,7 +349,7 @@ requires-dist = [
     { name = "tenacity", specifier = ">=9.1.4,<10" },
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'test'", specifier = ">=4.15.0" },
 ]
-provides-extras = ["stripe", "dodo", "postgres", "clickhouse", "s3", "google-adk", "opentelemetry", "test"]
+provides-extras = ["stripe", "dodo", "paddle", "postgres", "clickhouse", "s3", "google-adk", "opentelemetry", "test"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -355,6 +363,7 @@ dev = [
     { name = "nbconvert", specifier = ">=7.17.1" },
     { name = "nbformat", specifier = ">=5.11.0" },
     { name = "opentelemetry-api", specifier = ">=1.43.0,<2" },
+    { name = "paddle-python-sdk", specifier = ">=1.20.1,<2" },
     { name = "pglite", specifier = ">=1.0.14" },
     { name = "psycopg2-binary", specifier = ">=2.9.12" },
     { name = "pyright", specifier = ">=1.1.411" },
@@ -385,6 +394,7 @@ test-deps = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "hypothesis", specifier = ">=6.165.9" },
     { name = "opentelemetry-api", specifier = ">=1.43.0,<2" },
+    { name = "paddle-python-sdk", specifier = ">=1.20.1,<2" },
     { name = "psycopg2-binary", specifier = ">=2.9.12" },
     { name = "pyright", specifier = ">=1.1.411" },
     { name = "pytest", specifier = ">=9.1.1" },
@@ -1750,6 +1760,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a", size = 355877, upload-time = "2026-11-23T21:44:11.152Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2", size = 140049, upload-time = "2026-11-23T21:44:09.531Z" },
+]
+
+[[package]]
+name = "paddle-python-sdk"
+version = "1.20.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "requests" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ae/17/31d0a8f98660067ec3c88c2e6fe7daefcb4502f761f044cf1259704cedb1/paddle_python_sdk-1.20.1.tar.gz", hash = "sha256:e4106077122cf03135bd88ccd649a0fc4f2d277c5cb0bcf7b2875c8f19592943", size = 240950, upload-time = "2026-12-08T13:33:14.438Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/05/9c/68c8b6c4c66d4b15b716e4f445a765e1fbc3b08fd77673ffc75994b40a7b/paddle_python_sdk-1.20.1-py3-none-any.whl", hash = "sha256:1b2103b7ecf14d39e5989c610dded98bde668720efdb1ee994959583079c0c01", size = 627053, upload-time = "2026-12-08T13:33:12.852Z" },
 ]
 
 [[package]]

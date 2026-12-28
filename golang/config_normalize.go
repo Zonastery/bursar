@@ -130,6 +130,8 @@ func inferProviderTypes(raw map[string]any) {
 			switch provider["type"] {
 			case "stripe":
 				ref["type"] = "stripe_price"
+			case "paddle":
+				ref["type"] = "paddle_price"
 			case "dodo":
 				ref["type"] = "dodo_product"
 			}

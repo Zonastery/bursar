@@ -74,6 +74,7 @@ from bursar.commerce.types import (
 from bursar.config import (
     CustomObjectReference,
     DodoProductReference,
+    PaddlePriceReference,
     StripePriceReference,
     SubscriptionOffer,
     TopupOffer,
@@ -109,6 +110,7 @@ from bursar.providers.types import (
     ProviderUrlResult,
     ScheduledPlanChangeCancellationProvider,
     SubscriptionCancellationProvider,
+    SubscriptionPortalProvider,
     SubscriptionReactivationProvider,
     UpdatePaymentMethodParams,
     UpdatePaymentMethodProvider,
@@ -160,7 +162,7 @@ def _require_capability[Capability](value: Capability | None, message: str) -> C
 
 
 def _external_id(reference: ProviderReference, environment: str | None) -> str:
-    if isinstance(reference, StripePriceReference):
+    if isinstance(reference, StripePriceReference | PaddlePriceReference):
         return resolve_provider_id(reference.price_id, environment)
     if isinstance(reference, DodoProductReference):
         return resolve_provider_id(reference.product_id, environment)
@@ -479,6 +481,12 @@ class CommerceService:
     async def create_checkout(self, input: CreateCheckoutInput) -> CreateCheckoutResult:
         return await self._create_checkout_attempt(input, 0)
 
+    def _claim_checkout_dispatch(self, intent: CheckoutIntent) -> None:
+        # Paddle has no provider-side idempotency key. An interrupted create
+        # needs reconciliation before another transaction can be dispatched.
+        if intent.provider == "paddle" and not self.billing.claim_checkout_dispatch(intent.id):
+            raise CheckoutConflictError("Paddle checkout has already been dispatched")
+
     async def _create_checkout_attempt(self, input: CreateCheckoutInput, attempt: int) -> CreateCheckoutResult:
         try:
             replay, offer_key, offer, quantity, snapshot = self._checkout_offer(input)
@@ -565,6 +573,7 @@ class CommerceService:
         if existing is not None:
             return existing
 
+        self._claim_checkout_dispatch(intent)
         session = await provider.create_checkout_session(
             CheckoutParams(
                 account_id=input.account_id,
@@ -585,8 +594,8 @@ class CommerceService:
             )
         )
         # Complete every fallible local write before publishing the session on
-        # the intent. If either write fails, an exact replay reaches the
-        # provider with the same idempotency key and repairs the open intent.
+        # the intent. Only providers with idempotent creates can replay a
+        # partially published session.
         customer_id = session.customer_id
         if (
             input.account_id
@@ -901,7 +910,7 @@ class CommerceService:
         reference = offer.providers.get(provider.provider)
         if reference is None:
             raise UnknownOfferError("Target offer is unavailable from the provider")
-        if isinstance(reference, StripePriceReference):
+        if isinstance(reference, StripePriceReference | PaddlePriceReference):
             persisted = self.billing.resolve_offer(
                 provider.provider,
                 None,
@@ -1279,7 +1288,7 @@ class CommerceService:
         account_id: str,
         return_url: str,
         *,
-        purpose: Literal["billing", "payment-method"] = "billing",
+        purpose: Literal["billing", "payment-method", "subscription"] = "billing",
         cancel_url: str | None = None,
     ) -> ProviderUrlResult:
         subscription = self.billing.get_user_subscription(account_id)
@@ -1287,9 +1296,25 @@ class CommerceService:
             account_id,
             subscription.provider if subscription else None,
         )
-        if customer is None or not customer.provider_customer_id:
+        if (
+            customer is None
+            or not customer.provider_customer_id
+            or (purpose == "subscription" and subscription is not None and customer.provider != subscription.provider)
+        ):
             raise CommerceResourceNotFoundError("No billing customer found")
         provider = await self._providers.get(customer.provider)
+        if purpose == "subscription":
+            if not isinstance(provider, SubscriptionPortalProvider):
+                raise ProviderCapabilityNotSupportedError(provider.provider, "create_subscription_portal_session")
+            if subscription is None or not subscription.provider_subscription_id:
+                raise CommerceResourceNotFoundError("No billing subscription found")
+            return await provider.create_subscription_portal_session(
+                UpdatePaymentMethodParams(
+                    customer_id=customer.provider_customer_id,
+                    subscription_id=subscription.provider_subscription_id,
+                    return_url=return_url,
+                )
+            )
         if purpose == "payment-method":
             if subscription is not None and subscription.provider_subscription_id:
                 if not isinstance(provider, UpdatePaymentMethodProvider):

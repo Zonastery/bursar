@@ -206,6 +206,8 @@ outbox delivery or managed storage connections.
 | `billing`  | Process verified provider events and manage financial records      |
 | `commerce` | Handle checkout, subscription changes and auto-recharge            |
 
+Bursar includes Stripe, Dodo Payments and [Paddle Billing](https://zonastery.github.io/bursar/docs/guides/subscription-integration#use-paddle-billing) adapters for all three SDKs.
+
 Billing requires a billing store. Commerce also requires provider configuration.
 Use `require_billing()` and `require_commerce()` in Python, `requireBilling()`
 and `requireCommerce()` in TypeScript, or `RequireBilling()` and

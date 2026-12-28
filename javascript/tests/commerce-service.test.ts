@@ -1511,6 +1511,49 @@ describe("CommerceService", () => {
     ).rejects.toBeInstanceOf(ProviderCapabilityNotSupportedError);
   });
 
+  it("scopes subscription portal links to the account's subscription and customer", async () => {
+    const alpha = provider("alpha");
+    alpha.createSubscriptionPortalSession = vi.fn(async () => ({
+      url: "https://portal.example/subscription",
+    }));
+    const { service, billing } = harness({ alpha });
+    billing.getUserSubscription.mockResolvedValue(activeSubscription());
+    billing.getCustomerByUserId.mockResolvedValue({
+      provider: "alpha",
+      providerCustomerId: "customer-1",
+    });
+    const input = {
+      accountId: "user-1",
+      purpose: "subscription" as const,
+      returnUrl: "https://app.example/billing",
+    };
+    await expect(service.createPortalSession(input)).resolves.toEqual({
+      url: "https://portal.example/subscription",
+    });
+    expect(billing.getUserSubscription).toHaveBeenCalledWith("user-1");
+    expect(billing.getCustomerByUserId).toHaveBeenCalledWith("user-1", "alpha");
+    expect(alpha.createSubscriptionPortalSession).toHaveBeenCalledWith({
+      customerId: "customer-1",
+      subscriptionId: activeSubscription().providerSubscriptionId,
+      returnUrl: input.returnUrl,
+    });
+    delete alpha.createSubscriptionPortalSession;
+    await expect(service.createPortalSession(input)).rejects.toBeInstanceOf(
+      ProviderCapabilityNotSupportedError,
+    );
+    billing.getCustomerByUserId.mockResolvedValue({
+      provider: "beta",
+      providerCustomerId: "customer-2",
+    });
+    await expect(service.createPortalSession(input)).rejects.toMatchObject({
+      name: "CommerceResourceNotFoundError",
+    });
+    billing.getUserSubscription.mockResolvedValue(null);
+    await expect(service.createPortalSession(input)).rejects.toMatchObject({
+      name: "CommerceResourceNotFoundError",
+    });
+  });
+
   it("merges application defaults, persisted preferences, and patches", async () => {
     const { service, billing } = harness({
       options: { preferenceDefaults: { invoiceReminders: true } },

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+from abc import abstractmethod
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
@@ -389,6 +390,15 @@ class CustomerPortalProvider(Protocol):
 @runtime_checkable
 class UpdatePaymentMethodProvider(Protocol):
     async def create_update_payment_method_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult: ...
+
+
+@runtime_checkable
+class SubscriptionPortalProvider(Protocol):
+    """Provider capability for opening a hosted subscription management page."""
+
+    @abstractmethod
+    async def create_subscription_portal_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult:
+        raise NotImplementedError
 
 
 @runtime_checkable

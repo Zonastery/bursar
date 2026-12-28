@@ -639,12 +639,18 @@ class DodoProvider(StrictModel):
     type: Literal["dodo"]
 
 
+class PaddleProvider(StrictModel):
+    type: Literal["paddle"]
+
+
 class CustomProvider(StrictModel):
     type: Literal["custom"]
     adapter: str = Field(min_length=1)
 
 
-ProviderDefinition = Annotated[StripeProvider | DodoProvider | CustomProvider, Field(discriminator="type")]
+ProviderDefinition = Annotated[
+    StripeProvider | DodoProvider | PaddleProvider | CustomProvider, Field(discriminator="type")
+]
 
 
 # IDs retain their complete financial-environment bindings in the catalog.
@@ -656,6 +662,13 @@ ProviderId = (
 
 class StripePriceReference(StrictModel):
     type: Literal["stripe_price"] = "stripe_price"
+    price_id: ProviderId = Field(
+        description="Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment."
+    )
+
+
+class PaddlePriceReference(StrictModel):
+    type: Literal["paddle_price"] = "paddle_price"
     price_id: ProviderId = Field(
         description="Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment."
     )
@@ -676,7 +689,7 @@ class CustomObjectReference(StrictModel):
     )
 
 
-ProviderReference = StripePriceReference | DodoProductReference | CustomObjectReference
+ProviderReference = StripePriceReference | DodoProductReference | PaddlePriceReference | CustomObjectReference
 
 
 class OfferPrice(StrictModel):

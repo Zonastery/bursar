@@ -338,6 +338,17 @@ class PostgresBillingStore(BillingStore):
         )
         return self._checkout_intent(require_mapping_row(rows, "PostgresBillingStore.create_or_get_checkout_intent"))
 
+    def claim_checkout_dispatch(self, intent_id: str) -> bool:
+        rows = self._execute("SELECT bursar.claim_checkout_dispatch(%s::uuid) AS claimed", [intent_id])
+        return require_boolean_result(rows, "claimed", "PostgresBillingStore.claim_checkout_dispatch")
+
+    def checkout_session_matches(self, intent_id: str, account_id: str, provider: str, session_id: str) -> bool:
+        rows = self._execute(
+            "SELECT bursar.checkout_session_matches(%s::uuid, %s::uuid, %s, %s) AS matched",
+            [intent_id, account_id, provider, session_id],
+        )
+        return require_boolean_result(rows, "matched", "PostgresBillingStore.checkout_session_matches")
+
     def update_checkout_intent(
         self,
         id: str,

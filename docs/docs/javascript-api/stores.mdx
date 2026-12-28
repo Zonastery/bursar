@@ -155,7 +155,7 @@ Ledger-entry document metadata is only a lookup hint. Invoice links require an
 invoice or payment record owned by the same account and provider in the active
 environment. Custom billing stores must implement `getBillingPayment` with the
 same provider and environment scoping. Stripe links use the recorded invoice ID;
-Dodo links use the recorded payment ID.
+Dodo links use the recorded payment ID. Paddle uses the recorded transaction ID to request a fresh invoice PDF link.
 
 Custom JavaScript providers implement `getInvoiceUrl(document)` with a
 `ProviderInvoiceReference` from `@zonastery/bursar/providers`. Its

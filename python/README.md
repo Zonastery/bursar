@@ -23,8 +23,8 @@ JavaScript and Go SDKs. Python 3.12 through 3.15 are supported.
 python -m pip install "bursar[postgres]"
 ```
 
-Extras: `postgres` (default recommended), `stripe` or `dodo` for that payment
-provider, `s3` (billing archive), `clickhouse` (usage analytics), `opentelemetry`
+Use `postgres` for the database and `stripe`, `dodo`, or `paddle` for your payment
+provider. Other extras include `s3` (billing archive), `clickhouse` (usage analytics), `opentelemetry`
 (telemetry adapter), `google-adk` (model-call admission and settlement),
 and `test` (dev/test tooling).
 

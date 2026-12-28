@@ -8,6 +8,8 @@ from bursar.config.types import (
     CustomProvider,
     DodoProductReference,
     DodoProvider,
+    PaddlePriceReference,
+    PaddleProvider,
     ProviderId,
     ProviderReference,
     StripePriceReference,
@@ -17,7 +19,7 @@ from bursar.config.types import (
 
 
 def _provider_external_id(reference: ProviderReference) -> ProviderId:
-    if isinstance(reference, StripePriceReference):
+    if isinstance(reference, StripePriceReference | PaddlePriceReference):
         return reference.price_id
     if isinstance(reference, DodoProductReference):
         return reference.product_id
@@ -41,6 +43,7 @@ def _validate_commerce(commerce: CommerceConfig) -> CommerceConfig:
                 raise ValueError(f"commerce.offers.{offer_key} references unknown provider '{provider_key}'")
             compatible = (
                 (isinstance(provider, StripeProvider) and isinstance(reference, StripePriceReference))
+                or (isinstance(provider, PaddleProvider) and isinstance(reference, PaddlePriceReference))
                 or (isinstance(provider, DodoProvider) and isinstance(reference, DodoProductReference))
                 or (isinstance(provider, CustomProvider) and isinstance(reference, CustomObjectReference))
             )

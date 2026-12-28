@@ -24,7 +24,8 @@ is ESM-only and requires Node.js 22 or newer.
 npm install @zonastery/bursar pg
 ```
 
-Install `stripe` or `dodopayments` when using that payment provider. Other
+Install the optional peer for your payment provider, `stripe`, `dodopayments`,
+or `@paddle/paddle-node-sdk`. Other
 optional peer dependencies are framework adapters
 such as `@dodopayments/nextjs`, `@dodopayments/better-auth`, `next`, and
 `better-auth`, and `@dodopayments/react-native-checkout`. No peer is required
@@ -120,6 +121,59 @@ mechanism.
 Successful usage deductions and lease settlements report `amount` as the net
 credit balance debit after allowance; `allowanceConsumed` reports the portion
 covered by allowance separately. An allowance-only charge has an `amount` of zero.
+
+## Paddle Billing
+
+Register the provider on the server. Use matching sandbox credentials, webhook
+secret and catalog price IDs. Set the provider type to `paddle` and bind each
+offer with `type: paddle_price` and `price_id`. A free trial configured in
+days or weeks must match the trial on the Paddle price.
+
+```ts
+import { Environment, Paddle } from "@paddle/paddle-node-sdk";
+import { Bursar, PostgresBillingStore, PostgresStore } from "@zonastery/bursar";
+import { PaddleProvider } from "@zonastery/bursar/providers/paddle";
+import { Pool } from "pg";
+
+const client = new Paddle(process.env.PADDLE_API_KEY!, { environment: Environment.sandbox });
+const storage = {
+  postgres: new Pool({ connectionString: process.env.DATABASE_URL! }),
+  tenantId: process.env.BURSAR_TENANT_ID!,
+  providerEnvironment: "sandbox" as const,
+};
+const bursar = new Bursar({
+  creditStore: new PostgresStore(storage),
+  billingStore: new PostgresBillingStore(storage),
+  commerceOptions: {
+    providerEnvironment: storage.providerEnvironment,
+    providers: {
+      paddle: ({ eventSink }) =>
+        new PaddleProvider({
+          getClient: () => client,
+          webhookSecret: process.env.PADDLE_WEBHOOK_SECRET!,
+          eventSink,
+        }),
+    },
+  },
+});
+const commerce = bursar.requireCommerce();
+
+export async function paddleWebhook(request: Request) {
+  const result = await commerce.handleWebhook({
+    provider: "paddle",
+    rawBody: await request.text(),
+    headers: { "paddle-signature": request.headers.get("paddle-signature") ?? "" },
+  });
+  return new Response(null, { status: result.received ? 200 : 400 });
+}
+```
+
+Use `commerce.createCheckout` with a stable `operationKey`. Bursar records the
+transaction ID and checks it against signed checkout events before granting
+credits. Configure Paddle.js and redirects on your default payment link page,
+or pass an approved payment page as `checkoutUrl`. Forward the unmodified raw
+request to your webhook handler and return a 5xx on processing exceptions so
+Paddle can retry.
 
 ## Framework integrations
 

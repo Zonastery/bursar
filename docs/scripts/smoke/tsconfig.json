@@ -9,6 +9,9 @@
     "verbatimModuleSyntax": true,
     "resolveJsonModule": true,
     "paths": {
+      "@paddle/paddle-node-sdk": [
+        "../../../javascript/node_modules/@paddle/paddle-node-sdk"
+      ],
       "stripe": ["../../../javascript/node_modules/stripe"]
     },
     "typeRoots": ["../../../javascript/node_modules/@types"],

@@ -13,7 +13,7 @@ providers, offers, and auto-recharge guardrails.
 
 The optional `catalog.subscription_end_plan` selects the plan after a subscription ends; `catalog.default_plan` selects the signup plan. A signup grant is a one-time ledger credit, a plan allowance is a windowed entitlement, and a cycle grant is issued for a paid subscription cycle. Subscription intervals include both unit and count, so a quarterly offer differs from a monthly offer.
 
-Stripe and Dodo checkout trials accept day or week durations in the catalog; the adapters send a day count. Stripe permits up to 730 days and Dodo up to 10,000. Region-restricted offers require a trusted region at checkout. Provider IDs can vary by deployment, while secrets remain in runtime adapters.
+Stripe and Dodo checkout trials accept day or week durations in the catalog; the adapters send a day count. Stripe permits up to 730 days and Dodo up to 10,000. Paddle free trials must match the day or week terms on the Paddle price. Region-restricted offers require a trusted region at checkout. Provider IDs can vary by deployment, while secrets remain in runtime adapters.
 
 For example, a paid offer can retain provider IDs for multiple financial environments in one catalog:
 
@@ -38,7 +38,7 @@ Define the referenced `pro` plan separately and configure the Stripe adapter cre
 ## Providers
 
 `commerce.providers` names the payment providers an environment supports.
-Each provider is one of `stripe`, `dodo`, or `custom` (with an `adapter`):
+Each provider is one of `stripe`, `dodo`, `paddle`, or `custom` (with an `adapter`):
 
 ```yaml
 commerce:
@@ -46,7 +46,7 @@ commerce:
     stripe: { type: stripe }
 ```
 
-At runtime, each provider is a `PaymentProvider` adapter (Stripe, Dodo, or
+At runtime, each provider is a `PaymentProvider` adapter (Stripe, Dodo, Paddle, or
 custom) registered in `CommerceOptions.providers`. Adapters do two jobs: they
 create checkout sessions, and they map provider webhooks to **normalized
 `BillingEvent`s**. Send the provider's unmodified body and headers through
@@ -61,7 +61,7 @@ trusted custom adapters.
 
 `commerce.offers` defines what customers can buy. Prices are integer minor
 units with a currency and a `tax_behavior`; provider references map the offer
-to provider objects (`price_id` for Stripe, `product_id` for Dodo). Bursar infers the built-in reference type from the provider definition.
+to provider objects (`price_id` for Stripe and Paddle, `product_id` for Dodo). Bursar infers the built-in reference type from the provider definition.
 
 For credit top-ups, provider payment amounts are recorded before tax with tax
 recorded separately. An `inclusive` catalog price is compared with the total
@@ -129,6 +129,10 @@ different offer, quantity, account, region, or explicitly selected provider
 conflicts. Retries use the intent's original catalog terms and provider. Bursar
 derives the provider's idempotency key from the intent, so different subjects
 can safely use the same local operation key.
+
+### Paddle checkout and reconciliation
+
+See [Use Paddle Billing](../guides/subscription-integration.mdx#use-paddle-billing) for the price bindings, checkout page, supported notification types and recovery after a timeout. Paddle payment and invoice lookups both use the transaction ID.
 
 ### Replaying Dodo webhooks
 

@@ -281,6 +281,26 @@ export class PostgresBillingStore extends BillingStore {
     );
   }
 
+  override async claimCheckoutDispatch(id: string): Promise<boolean> {
+    const rows = await this.queryFn("SELECT bursar.claim_checkout_dispatch($1::uuid) AS claimed", [
+      id,
+    ]);
+    return requireResultField(rows, "claimed", pgBoolean, "claimCheckoutDispatch");
+  }
+
+  override async checkoutSessionMatches(
+    id: string,
+    accountId: string,
+    provider: string,
+    providerSessionId: string,
+  ): Promise<boolean> {
+    const rows = await this.queryFn(
+      "SELECT bursar.checkout_session_matches($1::uuid, $2::uuid, $3, $4) AS matched",
+      [id, accountId, provider, providerSessionId],
+    );
+    return requireResultField(rows, "matched", pgBoolean, "checkoutSessionMatches");
+  }
+
   async updateCheckoutIntent(id: string, update: CheckoutIntentUpdate): Promise<void> {
     const rows = await this.queryFn(
       `SELECT bursar.advance_checkout_intent($1::uuid, $2, $3, $4, $5, $6::uuid) AS advanced`,

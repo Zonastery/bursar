@@ -112,7 +112,7 @@ def _infer_provider_types(result: dict[str, Any]) -> None:
                 continue
             provider_type = provider.get("type")
             kind = (
-                {"stripe": "stripe_price", "dodo": "dodo_product"}.get(provider_type)
+                {"stripe": "stripe_price", "dodo": "dodo_product", "paddle": "paddle_price"}.get(provider_type)
                 if isinstance(provider_type, str)
                 else None
             )
