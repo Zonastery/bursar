@@ -178,6 +178,7 @@ func TestStatusAndManagement(t *testing.T) {
 		step{"POST", "/customers", `{"email":"a@example.test","name":"B","custom_data":{"a":"b"}}`, `{"id":"ctm_1"}`},
 		step{"POST", "/customers/ctm_1/portal-sessions", "", `{"customer_id":"ctm_1","urls":{"general":{"overview":"https://portal.test/home"}}}`},
 		step{"POST", "/customers/ctm_1/portal-sessions", `{"subscription_ids":["sub_1"]}`, `{"customer_id":"ctm_1","urls":{"subscriptions":[{"id":"sub_2","update_subscription_payment_method":"https://portal.test/other"},{"id":"sub_1","update_subscription_payment_method":"https://portal.test/change"}]}}`},
+		step{"POST", "/customers/ctm_1/portal-sessions", `{"subscription_ids":["sub_1"]}`, `{"customer_id":"ctm_1","urls":{"subscriptions":[{"id":"sub_2","view_subscription":"https://portal.test/other"},{"id":"sub_1","view_subscription":"https://portal.test/subscription"}]}}`},
 		step{"GET", "/customers/ctm_1/payment-methods", "", `{"data":[{"id":"paymtd_1","customer_id":"ctm_1","type":"paypal"}],"meta":{"pagination":{"has_more":true,"next":"https://sandbox-api.paddle.com/customers/ctm_1/payment-methods?after=paymtd_1"}}}`},
 		step{"GET", "/customers/ctm_1/payment-methods?after=paymtd_1", "", `{"data":[
 			{"id":"paymtd_2","customer_id":"ctm_1","type":"card","card":{"last4":"0012","type":"visa","expiry_month":8,"expiry_year":2030}},
@@ -192,6 +193,9 @@ func TestStatusAndManagement(t *testing.T) {
 	}
 	if got, err := p.CreateUpdatePaymentMethodSession(ctx, "ctm_1", "sub_1", "/"); err != nil || got != "https://portal.test/change" {
 		t.Fatalf("update %s, %v", got, err)
+	}
+	if got, err := p.CreateSubscriptionPortalSession(ctx, "ctm_1", "sub_1", "/"); err != nil || got != "https://portal.test/subscription" {
+		t.Fatalf("subscription portal %s, %v", got, err)
 	}
 	if got, err := p.ListPaymentMethods(ctx, "ctm_1"); err != nil || len(got) != 1 || got[0].Last4 != "0012" || got[0].IsDefault {
 		t.Fatalf("cards %+v, %v", got, err)
@@ -374,5 +378,18 @@ func TestSubscriptionFailureBoundaries(t *testing.T) {
 	}
 	if err := p.ReactivateSubscription(ctx, "sub_1", ""); err == nil {
 		t.Fatal("missing reactivation operation key accepted")
+	}
+}
+
+func TestSubscriptionPortalRejectsUnmatchedOrUnsafeLink(t *testing.T) {
+	for _, response := range []string{
+		`{"customer_id":"ctm_1","urls":{"subscriptions":[{"id":"sub_2","view_subscription":"https://portal.test/other"}]}}`,
+		`{"customer_id":"ctm_1","urls":{"subscriptions":[{"id":"sub_1","view_subscription":"http://portal.test/insecure"}]}}`,
+		`{"customer_id":"ctm_2","urls":{"subscriptions":[{"id":"sub_1","view_subscription":"https://portal.test/subscription"}]}}`,
+	} {
+		p := provider(t, Options{}, step{"POST", "/customers/ctm_1/portal-sessions", `{"subscription_ids":["sub_1"]}`, response})
+		if _, err := p.CreateSubscriptionPortalSession(t.Context(), "ctm_1", "sub_1", "/"); err == nil {
+			t.Fatalf("accepted invalid portal response: %s", response)
+		}
 	}
 }

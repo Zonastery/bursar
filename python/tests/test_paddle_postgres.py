@@ -246,6 +246,54 @@ async def test_receipt_before_lifecycle_then_renewal(sdk: Bursar, http: Mock, bi
 
 
 @pytest.mark.asyncio
+async def test_portal_effective_price_reconciliation(sdk: Bursar, http: Mock) -> None:
+    catalog = deepcopy(CATALOG)
+    catalog["plans"]["starter"] = {"display_name": "Starter", "tier": 0}
+    catalog["commerce"]["offers"]["starter"] = {
+        **deepcopy(catalog["commerce"]["offers"]["monthly"]),
+        "display_name": "Starter",
+        "plan": "starter",
+        "providers": {"paddle": {"price_id": "pri_starter"}},
+    }
+    sdk.catalog.publish_and_activate(catalog)
+    commerce = sdk.require_commerce()
+    event = await _open(commerce, http, "monthly")
+    data = event["data"]
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(days=30)
+    lifecycle = {
+        "event_id": "evt_created",
+        "event_type": "subscription.created",
+        "occurred_at": now.isoformat(),
+        "data": {
+            "id": "sub_01hv8x2acma2gz7he8kg2s0hna",
+            "transaction_id": TRANSACTION,
+            "customer_id": data["customer_id"],
+            "items": deepcopy(data["items"]),
+            "billing_cycle": data["items"][0]["price"]["billing_cycle"],
+            "current_billing_period": {"starts_at": now.isoformat(), "ends_at": (now + timedelta(days=30)).isoformat()},
+            "custom_data": data["custom_data"],
+            "status": "active",
+        },
+    }
+    await _deliver(commerce, lifecycle)
+    lifecycle.update(
+        event_id="evt_scheduled",
+        event_type="subscription.updated",
+        occurred_at=(now + timedelta(seconds=1)).isoformat(),
+    )
+    await _deliver(commerce, lifecycle)
+    assert sdk.credits.get_user_plan(ACCOUNT).plan_key == "pro"
+    lifecycle.update(event_id="evt_applied", occurred_at=(now + timedelta(days=30)).isoformat())
+    lifecycle["data"]["current_billing_period"] = {
+        "starts_at": (now + timedelta(days=30)).isoformat(),
+        "ends_at": (now + timedelta(days=60)).isoformat(),
+    }
+    lifecycle["data"]["items"][0]["price"]["id"] = "pri_starter"
+    await _deliver(commerce, lifecycle)
+    assert sdk.credits.get_user_plan(ACCOUNT).plan_key == "starter"
+
+
+@pytest.mark.asyncio
 async def test_timeout_cannot_resend_a_transaction(sdk: Bursar, http: Mock) -> None:
     commerce = sdk.require_commerce()
     http.request.side_effect = [_response(EVENT["data"]["items"][0]["price"]), TimeoutError()]

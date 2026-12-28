@@ -9,6 +9,7 @@ export type {
   CheckoutSessionStatus,
   CheckoutParams,
   PortalParams,
+  SubscriptionPortalParams,
   UpdatePaymentMethodParams,
   PaymentMethodSetupParams,
   CreateCustomerParams,

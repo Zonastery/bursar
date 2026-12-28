@@ -48,6 +48,7 @@ var (
 	_ bursar.CheckoutStatusProvider           = (*Provider)(nil)
 	_ bursar.CustomerProvider                 = (*Provider)(nil)
 	_ bursar.CustomerPortalProvider           = (*Provider)(nil)
+	_ bursar.SubscriptionPortalProvider       = (*Provider)(nil)
 	_ bursar.UpdatePaymentMethodProvider      = (*Provider)(nil)
 	_ bursar.PaymentMethodsProvider           = (*Provider)(nil)
 	_ bursar.InvoiceProvider                  = (*Provider)(nil)
@@ -200,7 +201,7 @@ func (p *Provider) CreateCustomer(ctx context.Context, r bursar.CreateCustomerRe
 // CreateCustomerPortalSession returns a temporary customer portal link.
 // Paddle manages navigation from the portal.
 func (p *Provider) CreateCustomerPortalSession(ctx context.Context, customerID, returnURL string) (string, error) {
-	return p.portal(ctx, customerID, "", returnURL)
+	return p.portal(ctx, customerID, "", returnURL, false)
 }
 
 // CreateUpdatePaymentMethodSession returns the matching subscription's
@@ -209,10 +210,18 @@ func (p *Provider) CreateUpdatePaymentMethodSession(ctx context.Context, custome
 	if !validID(subscriptionID, "sub_") {
 		return "", invalid("invalid subscription ID")
 	}
-	return p.portal(ctx, customerID, subscriptionID, returnURL)
+	return p.portal(ctx, customerID, subscriptionID, returnURL, false)
 }
 
-func (p *Provider) portal(ctx context.Context, customerID, subscriptionID, returnURL string) (string, error) {
+// CreateSubscriptionPortalSession returns the exact subscription's management page.
+func (p *Provider) CreateSubscriptionPortalSession(ctx context.Context, customerID, subscriptionID, returnURL string) (string, error) {
+	if !validID(subscriptionID, "sub_") {
+		return "", invalid("invalid subscription ID")
+	}
+	return p.portal(ctx, customerID, subscriptionID, returnURL, true)
+}
+
+func (p *Provider) portal(ctx context.Context, customerID, subscriptionID, returnURL string, viewSubscription bool) (string, error) {
 	if p == nil || p.client == nil || !validID(customerID, "ctm_") || !text(returnURL) {
 		return "", invalid("customer ID and return URL are required")
 	}
@@ -231,8 +240,13 @@ func (p *Provider) portal(ctx context.Context, customerID, subscriptionID, retur
 		return session.URLs.General.Overview, nil
 	}
 	for _, sub := range session.URLs.Subscriptions {
-		if subscriptionID != "" && sub.ID == subscriptionID && validURL(sub.UpdateSubscriptionPaymentMethod) {
-			return sub.UpdateSubscriptionPaymentMethod, nil
+		if subscriptionID != "" && sub.ID == subscriptionID {
+			if viewSubscription && validURL(sub.ViewSubscription) {
+				return sub.ViewSubscription, nil
+			}
+			if !viewSubscription && validURL(sub.UpdateSubscriptionPaymentMethod) {
+				return sub.UpdateSubscriptionPaymentMethod, nil
+			}
 		}
 	}
 	return "", responseError("create portal session", false)

@@ -392,6 +392,11 @@ class UpdatePaymentMethodProvider(Protocol):
 
 
 @runtime_checkable
+class SubscriptionPortalProvider(Protocol):
+    async def create_subscription_portal_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult: ...
+
+
+@runtime_checkable
 class PaymentMethodSetupProvider(Protocol):
     async def create_payment_method_setup_session(self, params: PaymentMethodSetupParams) -> ProviderUrlResult: ...
 

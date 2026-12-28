@@ -141,6 +141,11 @@ type CustomerPortalProvider interface {
 	CreateCustomerPortalSession(context.Context, string, string) (string, error)
 }
 
+// SubscriptionPortalProvider exposes a hosted management page for one subscription.
+type SubscriptionPortalProvider interface {
+	CreateSubscriptionPortalSession(context.Context, string, string, string) (string, error)
+}
+
 // UpdatePaymentMethodProvider exposes the hosted update flow for an existing
 // subscription. It is independent from PaymentMethodSetupProvider so a
 // provider may support either payment-method flow without implementing both.

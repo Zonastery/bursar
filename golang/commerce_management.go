@@ -600,6 +600,19 @@ func (s *CommerceService) CreatePortalSession(ctx context.Context, input PortalS
 	if purpose == "" {
 		purpose = PortalPurposeBilling
 	}
+	if purpose == PortalPurposeSubscription {
+		if subscription == nil || strings.TrimSpace(subscription.ProviderSubscriptionID) == "" {
+			return "", NewError("no billing subscription was found", ErrorOptions{Code: ErrorCodeCommerceResourceNotFound, Category: ErrorCategoryNotFound})
+		}
+		if subscription.Provider != customer.Provider {
+			return "", NewError("billing customer does not match subscription provider", ErrorOptions{Code: ErrorCodeCoreBillingDataUnavailable, Category: ErrorCategoryUnavailable})
+		}
+		portal, ok := provider.(SubscriptionPortalProvider)
+		if !ok {
+			return "", providerCapabilityError(provider.Name(), "create_subscription_portal_session")
+		}
+		return portal.CreateSubscriptionPortalSession(ctx, customer.ProviderCustomerID, subscription.ProviderSubscriptionID, input.ReturnURL)
+	}
 	if purpose == PortalPurposePaymentMethod {
 		if subscription != nil && strings.TrimSpace(subscription.ProviderSubscriptionID) != "" {
 			portals, ok := provider.(UpdatePaymentMethodProvider)

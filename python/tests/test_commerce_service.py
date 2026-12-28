@@ -150,6 +150,7 @@ class RecordingProvider:
         self.preview_params: list[PreviewChangePlanParams] = []
         self.portal_params: list[PortalParams] = []
         self.update_payment_params: list[UpdatePaymentMethodParams] = []
+        self.subscription_portal_params: list[UpdatePaymentMethodParams] = []
         self.setup_payment_params: list[PaymentMethodSetupParams] = []
         self.invoice_ids: list[str] = []
         self.webhooks: list[WebhookRequest] = []
@@ -224,6 +225,10 @@ class RecordingProvider:
     async def create_update_payment_method_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult:
         self.update_payment_params.append(params)
         return ProviderUrlResult(url="https://portal.example/update-payment")
+
+    async def create_subscription_portal_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult:
+        self.subscription_portal_params.append(params)
+        return ProviderUrlResult(url="https://portal.example/subscription")
 
     async def create_payment_method_setup_session(self, params: PaymentMethodSetupParams) -> ProviderUrlResult:
         self.setup_payment_params.append(params)
@@ -1466,6 +1471,15 @@ async def test_portal_session_variants_and_optional_capability_errors() -> None:
     billing.subscription = active_subscription()
 
     assert (await commerce.create_portal_session("user-1", "https://return")).url.endswith("/session")
+    assert (await commerce.create_portal_session("user-1", "https://return", purpose="subscription")).url.endswith(
+        "/subscription"
+    )
+    assert provider.subscription_portal_params[0].customer_id == "customer-1"
+    assert provider.subscription_portal_params[0].subscription_id == billing.subscription.provider_subscription_id
+    billing.customers[("user-1", None)] = BillingCustomerRecord(provider="other", provider_customer_id="customer-2")
+    with pytest.raises(CommerceResourceNotFoundError):
+        await commerce.create_portal_session("user-1", "https://return", purpose="subscription")
+    billing.customers[("user-1", None)] = BillingCustomerRecord(provider="alpha", provider_customer_id="customer-1")
     assert (
         await commerce.create_portal_session(
             "user-1",
@@ -1474,6 +1488,8 @@ async def test_portal_session_variants_and_optional_capability_errors() -> None:
         )
     ).url.endswith("/update-payment")
     billing.subscription = None
+    with pytest.raises(CommerceResourceNotFoundError):
+        await commerce.create_portal_session("user-1", "https://return", purpose="subscription")
     assert (
         await commerce.create_portal_session(
             "user-1",
@@ -1490,6 +1506,9 @@ async def test_portal_session_variants_and_optional_capability_errors() -> None:
     )
     with pytest.raises(ProviderCapabilityNotSupportedError):
         await unsupported.create_portal_session("user-1", "https://return")
+    unsupported_billing.subscription = active_subscription(provider="minimal")
+    with pytest.raises(ProviderCapabilityNotSupportedError):
+        await unsupported.create_portal_session("user-1", "https://return", purpose="subscription")
 
 
 @pytest.mark.asyncio

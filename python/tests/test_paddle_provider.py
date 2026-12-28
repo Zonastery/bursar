@@ -218,11 +218,23 @@ async def test_customer_and_portal_links(provider, transport):
         "urls": {
             "general": {"overview": URL},
             "subscriptions": [
-                {"id": "sub_one", "cancel_subscription": URL, "update_subscription_payment_method": URL + "/method"}
+                {
+                    "id": "sub_one",
+                    "cancel_subscription": URL,
+                    "update_subscription_payment_method": URL + "/method",
+                    "view_subscription": URL + "/view",
+                }
             ],
         },
     }
-    transport.enqueue(customer, portal, portal, portal, {"url": URL + "/pdf"})
+    missing_view = {
+        **portal,
+        "urls": {
+            **portal["urls"],
+            "subscriptions": [{"id": "sub_one", "cancel_subscription": URL, "update_subscription_payment_method": URL}],
+        },
+    }
+    transport.enqueue(customer, portal, portal, portal, portal, missing_view, portal, {"url": URL + "/pdf"})
     result = await provider.create_customer(
         CreateCustomerParams(
             email=customer["email"], name=customer["name"], metadata={"key": "value"}, idempotency_key="new"
@@ -240,6 +252,12 @@ async def test_customer_and_portal_links(provider, transport):
     params = UpdatePaymentMethodParams(subscription_id="sub_one", customer_id="ctm_one", return_url=URL)
     assert (await provider.create_update_payment_method_session(params)).url == URL + "/method"
     assert transport.calls[-1][2] == {"subscription_ids": ["sub_one"]}
+    assert (await provider.create_subscription_portal_session(params)).url == URL + "/view"
+    assert transport.calls[-1][2] == {"subscription_ids": ["sub_one"]}
+    with pytest.raises(ProviderResponseError):
+        await provider.create_subscription_portal_session(params.model_copy(update={"subscription_id": "sub_other"}))
+    with pytest.raises(ProviderResponseError):
+        await provider.create_subscription_portal_session(params)
     with pytest.raises(ProviderResponseError):
         await provider.create_update_payment_method_session(params.model_copy(update={"subscription_id": "sub_other"}))
     assert (await provider.get_invoice_url(InvoiceDocumentReference(provider_payment_id="txn_one"))).url == URL + "/pdf"

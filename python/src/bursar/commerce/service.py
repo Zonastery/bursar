@@ -110,6 +110,7 @@ from bursar.providers.types import (
     ProviderUrlResult,
     ScheduledPlanChangeCancellationProvider,
     SubscriptionCancellationProvider,
+    SubscriptionPortalProvider,
     SubscriptionReactivationProvider,
     UpdatePaymentMethodParams,
     UpdatePaymentMethodProvider,
@@ -1287,7 +1288,7 @@ class CommerceService:
         account_id: str,
         return_url: str,
         *,
-        purpose: Literal["billing", "payment-method"] = "billing",
+        purpose: Literal["billing", "payment-method", "subscription"] = "billing",
         cancel_url: str | None = None,
     ) -> ProviderUrlResult:
         subscription = self.billing.get_user_subscription(account_id)
@@ -1295,9 +1296,25 @@ class CommerceService:
             account_id,
             subscription.provider if subscription else None,
         )
-        if customer is None or not customer.provider_customer_id:
+        if (
+            customer is None
+            or not customer.provider_customer_id
+            or (purpose == "subscription" and subscription is not None and customer.provider != subscription.provider)
+        ):
             raise CommerceResourceNotFoundError("No billing customer found")
         provider = await self._providers.get(customer.provider)
+        if purpose == "subscription":
+            if not isinstance(provider, SubscriptionPortalProvider):
+                raise ProviderCapabilityNotSupportedError(provider.provider, "create_subscription_portal_session")
+            if subscription is None or not subscription.provider_subscription_id:
+                raise CommerceResourceNotFoundError("No billing subscription found")
+            return await provider.create_subscription_portal_session(
+                UpdatePaymentMethodParams(
+                    customer_id=customer.provider_customer_id,
+                    subscription_id=subscription.provider_subscription_id,
+                    return_url=return_url,
+                )
+            )
         if purpose == "payment-method":
             if subscription is not None and subscription.provider_subscription_id:
                 if not isinstance(provider, UpdatePaymentMethodProvider):

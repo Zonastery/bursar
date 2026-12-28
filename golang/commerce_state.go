@@ -347,6 +347,7 @@ type PortalPurpose string
 
 const (
 	PortalPurposeBilling       PortalPurpose = "billing"
+	PortalPurposeSubscription  PortalPurpose = "subscription"
 	PortalPurposePaymentMethod PortalPurpose = "payment_method"
 )
 

@@ -21,6 +21,7 @@ import {
   type PaymentMethodInfo,
   type PaymentProvider,
   type PortalParams,
+  type SubscriptionPortalParams,
   type PreviewChangePlanParams,
   type ProviderInvoiceReference,
   type ProviderLogger,
@@ -313,6 +314,30 @@ export class PaddleProvider implements PaymentProvider {
         "update_subscription_payment_method",
         url,
         subscription?.updateSubscriptionPaymentMethod,
+      ),
+    };
+  }
+
+  async createSubscriptionPortalSession(params: SubscriptionPortalParams) {
+    const session = await this.getClient().customerPortalSessions.create(
+      paddleCustomer.parse(params.customerId),
+      [paddleSubscription.parse(params.subscriptionId)],
+    );
+    checked(
+      "createSubscriptionPortalSession",
+      "customer_id",
+      z.literal(params.customerId),
+      session.customerId,
+    );
+    const subscription = session.urls.subscriptions.find(
+      (item) => item.id === params.subscriptionId,
+    );
+    return {
+      url: checked(
+        "createSubscriptionPortalSession",
+        "view_subscription",
+        url,
+        subscription?.viewSubscription,
       ),
     };
   }

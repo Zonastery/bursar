@@ -343,7 +343,37 @@ Use a separate destination secret for each environment. Send the unchanged raw b
 
 Initial payments and subscriptions must match a server-created checkout, its account and its saved transaction. Later events use the persisted subscription or payment. A client-created Paddle.js transaction cannot supply trusted account metadata.
 
-The adapter supports customer creation, the customer portal, subscription payment-method updates, saved-card listing, invoice PDFs, cancellation at renewal, undoing a pending cancellation, and immediate single-item plan previews and changes. Use a hosted checkout for additional credit packs. Off-session auto-recharge, standalone card setup, deferred plan switches and difference-only proration are unsupported. [Paddle's proration options](https://developer.paddle.com/api-reference/subscriptions/update-subscription/) can defer collection while changing access immediately.
+The adapter supports customer creation, the customer portal, subscription payment-method updates, saved-card listing, invoice PDFs, cancellation at renewal, undoing a pending cancellation, and immediate single-item plan previews and changes. Use a hosted checkout for additional credit packs.
+
+#### Let customers change plans in Paddle
+
+Paddle's [portal upgrades and downgrades](https://developer.paddle.com/build/subscriptions/customer-portal-upgrades-downgrades/) are in early access and require configured product collections. Generate a fresh authenticated link for the signed-in account on each interaction:
+
+```python
+portal = await commerce.create_portal_session(account_id, return_url, purpose="subscription")
+```
+
+```typescript
+const portal = await commerce.createPortalSession({
+  accountId,
+  returnUrl,
+  purpose: "subscription",
+});
+```
+
+```go
+portal, err := commerce.CreatePortalSession(ctx, bursar.PortalSessionInput{
+    AccountID: accountID, ReturnURL: returnURL, Purpose: bursar.PortalPurposeSubscription,
+})
+```
+
+Authorize the signed-in user for the account before creating the link. Redirect the account holder to the returned URL; do not store or log this temporary authenticated link. Publish matching Bursar offers for every price selectable in the portal.
+
+Paddle schedules decreases in recurring total for the end of the billing period. Bursar retains the current plan until a subsequent subscription webhook reports the changed price. Configure the portal for a single recurring price per subscription; Bursar does not support subscriptions with add-ons or multiple recurring items. A programmatic deferred plan switch remains unsupported. Paddle's `prorated_next_billing_period` and `full_next_billing_period` proration modes defer collection while changing subscription items immediately. [Paddle subscription update reference](https://developer.paddle.com/api-reference/subscriptions/update-subscription/).
+
+Standalone card setup is unsupported. Paddle saves payment methods with customer consent during checkout, and supports updating the payment method for an existing subscription through the payment-method portal flow. [Paddle saved payment methods](https://developer.paddle.com/api-reference/payment-methods/).
+
+Off-session auto-recharge is unsupported. Paddle's one-time subscription charge API charges a subscription's payment method and returns the subscription rather than the resulting transaction; it does not fulfill Bursar's selected-card and safely correlated charge contract. Paddle also does not support arbitrary client-supplied idempotency keys. Its native usage-based billing does not currently support threshold-triggered automatic top-ups. [Paddle subscription charges](https://developer.paddle.com/api-reference/subscriptions/create-subscription-charge/), [SDK idempotency](https://developer.paddle.com/sdks/libraries/), [usage billing limitations](https://developer.paddle.com/build/usage-based-billing/#early-access-beta-limitations).
 
 ## 2. Create checkout from authenticated server code
 

@@ -188,22 +188,23 @@ func (s *commerceWaveState) HasBillingInvoice(_ context.Context, account, provid
 
 type commerceWaveProvider struct {
 	checkoutProviderStub
-	preview        PlanChangePreview
-	previewErr     error
-	changeErr      error
-	onChange       func()
-	changeRequests []ProviderPlanChangeRequest
-	cancelErr      error
-	cancelKeys     []string
-	reactivateErr  error
-	reactivateKeys []string
-	scheduledErr   error
-	scheduledCalls []string
-	portalURL      string
-	updateURL      string
-	setupURL       string
-	invoiceURL     string
-	invoiceErr     error
+	preview                PlanChangePreview
+	previewErr             error
+	changeErr              error
+	onChange               func()
+	changeRequests         []ProviderPlanChangeRequest
+	cancelErr              error
+	cancelKeys             []string
+	reactivateErr          error
+	reactivateKeys         []string
+	scheduledErr           error
+	scheduledCalls         []string
+	portalURL              string
+	subscriptionPortalArgs []string
+	updateURL              string
+	setupURL               string
+	invoiceURL             string
+	invoiceErr             error
 }
 
 func (p *commerceWaveProvider) PreviewPlanChange(context.Context, ProviderPlanChangeRequest) (PlanChangePreview, error) {
@@ -235,6 +236,11 @@ func (p *commerceWaveProvider) CancelScheduledPlanChange(_ context.Context, _, _
 
 func (p *commerceWaveProvider) CreateCustomerPortalSession(context.Context, string, string) (string, error) {
 	return p.portalURL, nil
+}
+
+func (p *commerceWaveProvider) CreateSubscriptionPortalSession(_ context.Context, customer, subscription, returnURL string) (string, error) {
+	p.subscriptionPortalArgs = []string{customer, subscription, returnURL}
+	return "https://subscription.example", nil
 }
 
 func (p *commerceWaveProvider) CreateUpdatePaymentMethodSession(context.Context, string, string, string) (string, error) {
@@ -609,7 +615,18 @@ func TestCommerceBulkCancellationScheduledCancellationPortalsAndInvoiceLinks(t *
 	if url, err := service.CreatePortalSession(ctx, PortalSessionInput{AccountID: accountID, Purpose: PortalPurposePaymentMethod, ReturnURL: "https://app.example/return"}); err != nil || url != provider.updateURL {
 		t.Fatalf("payment-method portal = %q, error = %v", url, err)
 	}
+	if url, err := service.CreatePortalSession(ctx, PortalSessionInput{AccountID: accountID, Purpose: PortalPurposeSubscription, ReturnURL: "https://app.example/return"}); err != nil || url != "https://subscription.example" || len(provider.subscriptionPortalArgs) != 3 || provider.subscriptionPortalArgs[0] != "cus-1" || provider.subscriptionPortalArgs[1] != "sub-1" || provider.subscriptionPortalArgs[2] != "https://app.example/return" {
+		t.Fatalf("subscription portal = %q, error = %v, args = %v", url, err, provider.subscriptionPortalArgs)
+	}
+	state.subscription.Provider = "other"
+	state.customers["other"] = &BillingCustomerRecord{Provider: "stripe", ProviderCustomerID: "cus-1", AccountID: accountID}
+	if _, err := service.CreatePortalSession(ctx, PortalSessionInput{AccountID: accountID, Purpose: PortalPurposeSubscription, ReturnURL: "https://app.example/return"}); err == nil {
+		t.Fatal("subscription portal with mismatched customer provider accepted")
+	}
 	state.subscription = nil
+	if _, err := service.CreatePortalSession(ctx, PortalSessionInput{AccountID: accountID, Purpose: PortalPurposeSubscription, ReturnURL: "https://app.example/return"}); err == nil {
+		t.Fatal("subscription portal without subscription accepted")
+	}
 	if url, err := service.CreatePortalSession(ctx, PortalSessionInput{AccountID: accountID, Purpose: PortalPurposePaymentMethod, ReturnURL: "https://app.example/return", CancelURL: "https://app.example/cancel"}); err != nil || url != provider.setupURL {
 		t.Fatalf("payment setup portal = %q, error = %v", url, err)
 	}

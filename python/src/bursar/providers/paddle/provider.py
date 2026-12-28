@@ -284,7 +284,9 @@ class PaddleProvider:
         )
         return CreateCustomerResult(customer_id=_identifier(customer.id, "ctm"))
 
-    async def _portal(self, customer_id: str, subscription_id: str | None = None) -> ProviderUrlResult:
+    async def _portal(
+        self, customer_id: str, subscription_id: str | None = None, *, view_subscription: bool = False
+    ) -> ProviderUrlResult:
         operation = CreateCustomerPortalSession(
             subscription_ids=[_identifier(subscription_id, "sub")] if subscription_id else Undefined()
         )
@@ -295,18 +297,27 @@ class PaddleProvider:
             raise ProviderResponseError("paddle", "create_customer_portal_session")
         if subscription_id is None:
             return ProviderUrlResult(url=_url(session.urls.general.overview, "create_customer_portal_session"))
+        operation_name = (
+            "create_subscription_portal_session" if view_subscription else "create_update_payment_method_session"
+        )
         for link in session.urls.subscriptions:
             if link.id == subscription_id:
                 return ProviderUrlResult(
-                    url=_url(link.update_subscription_payment_method, "create_update_payment_method_session")
+                    url=_url(
+                        link.view_subscription if view_subscription else link.update_subscription_payment_method,
+                        operation_name,
+                    )
                 )
-        raise ProviderResponseError("paddle", "create_update_payment_method_session")
+        raise ProviderResponseError("paddle", operation_name)
 
     async def create_customer_portal_session(self, params: PortalParams) -> ProviderUrlResult:
         return await self._portal(params.customer_id)
 
     async def create_update_payment_method_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult:
         return await self._portal(params.customer_id, params.subscription_id)
+
+    async def create_subscription_portal_session(self, params: UpdatePaymentMethodParams) -> ProviderUrlResult:
+        return await self._portal(params.customer_id, params.subscription_id, view_subscription=True)
 
     async def list_payment_methods(self, customer_id: str) -> list[PaymentMethodInfo]:
         client = self._get_client()

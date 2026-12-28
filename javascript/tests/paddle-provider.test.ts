@@ -41,6 +41,7 @@ const portal = {
       {
         id: paddleSubscription.id,
         update_subscription_payment_method: "https://customer.test/update",
+        view_subscription: "https://customer.test/subscription",
       },
     ],
   },
@@ -97,7 +98,12 @@ describe("Paddle Billing via the official Node SDK", () => {
     const { request, respond } = paddleApi();
     onTestFinished(() => request.mockRestore());
     const trial = { unit: "day" as const, count: 7 };
-    const subscription = { ...checkout, type: "subscription" as const, quantity: 1, trial };
+    const subscription = {
+      ...checkout,
+      type: "subscription" as const,
+      quantity: 1,
+      trial,
+    };
     const price = {
       ...paddlePrice,
       billing_cycle: paddleCycle,
@@ -210,7 +216,32 @@ describe("Paddle Billing via the official Node SDK", () => {
     expect(body(2)).toEqual({ subscription_ids: [paddleSubscription.id] });
     respond(portal);
     await expect(
-      provider.createUpdatePaymentMethodSession({ ...params, subscriptionId: "sub_other" }),
+      provider.createSubscriptionPortalSession({
+        ...params,
+        subscriptionId: paddleSubscription.id,
+      }),
+    ).resolves.toEqual({ url: "https://customer.test/subscription" });
+    expect(body(3)).toEqual({ subscription_ids: [paddleSubscription.id] });
+    respond(portal);
+    await expect(
+      provider.createSubscriptionPortalSession({
+        ...params,
+        subscriptionId: "sub_other",
+      }),
+    ).rejects.toBeInstanceOf(ProviderResponseError);
+    respond({ ...portal, customer_id: "ctm_other" });
+    await expect(
+      provider.createSubscriptionPortalSession({
+        ...params,
+        subscriptionId: paddleSubscription.id,
+      }),
+    ).rejects.toBeInstanceOf(ProviderResponseError);
+    respond(portal);
+    await expect(
+      provider.createUpdatePaymentMethodSession({
+        ...params,
+        subscriptionId: "sub_other",
+      }),
     ).rejects.toBeInstanceOf(ProviderResponseError);
     respond({ ...portal, customer_id: "ctm_other" });
     await expect(provider.createCustomerPortalSession(params)).rejects.toBeInstanceOf(

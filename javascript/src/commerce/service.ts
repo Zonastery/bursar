@@ -1319,6 +1319,23 @@ export class CommerceService {
     if (!customer?.providerCustomerId) {
       throw new CommerceResourceNotFoundError("No billing customer found");
     }
+    if (input.purpose === "subscription") {
+      if (!subscription?.providerSubscriptionId || subscription.provider !== customer.provider) {
+        throw new CommerceResourceNotFoundError("No billing subscription found");
+      }
+      const provider = await this.providers.get(customer.provider);
+      if (!provider.createSubscriptionPortalSession) {
+        throw new ProviderCapabilityNotSupportedError(
+          provider.provider,
+          "createSubscriptionPortalSession",
+        );
+      }
+      return provider.createSubscriptionPortalSession({
+        customerId: customer.providerCustomerId,
+        subscriptionId: subscription.providerSubscriptionId,
+        returnUrl: input.returnUrl,
+      });
+    }
     const provider = await this.providers.get(customer.provider);
     if (input.purpose === "payment-method") {
       if (subscription?.providerSubscriptionId) {

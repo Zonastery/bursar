@@ -206,7 +206,7 @@ export interface ConfirmPlanChangeResult {
 
 export interface PortalSessionInput {
   accountId: string;
-  purpose?: "billing" | "payment-method";
+  purpose?: "billing" | "payment-method" | "subscription";
   returnUrl: string;
   cancelUrl?: string;
 }
