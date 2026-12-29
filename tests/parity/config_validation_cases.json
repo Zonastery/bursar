@@ -1,6 +1,63 @@
 {
   "cases": [
     {
+      "name": "plan_authorizes_operation_priced_by_grandparent",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "trial" },
+        "pricing": {
+          "operations": { "report": {} },
+          "rate_cards": {
+            "base": {
+              "operations": {
+                "report": {
+                  "unmatched": { "action": "charge", "charge": { "type": "flat", "amount": "2" } }
+                }
+              }
+            },
+            "team": { "extends": "base", "operations": {} },
+            "trial": { "extends": "team", "operations": {} }
+          }
+        },
+        "plans": {
+          "trial": { "display_name": "Trial", "rate_card": "trial", "allowed_operations": ["report"] }
+        }
+      }
+    },
+    {
+      "name": "plan_cannot_authorize_operation_missing_from_parent",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "trial" },
+        "pricing": {
+          "operations": { "report": {} },
+          "rate_cards": {
+            "base": { "operations": {} },
+            "trial": { "extends": "base", "operations": {} }
+          }
+        },
+        "plans": {
+          "trial": { "display_name": "Trial", "rate_card": "trial", "allowed_operations": ["report"] }
+        }
+      }
+    },
+    {
+      "name": "rate_card_parent_cycle",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "pricing": {
+          "operations": { "report": {} },
+          "rate_cards": {
+            "first": { "extends": "second", "operations": {} },
+            "second": { "extends": "first", "operations": {} }
+          }
+        }
+      }
+    },
+    {
       "name": "paddle_subscription_and_topup",
       "expect": "accept",
       "config": {

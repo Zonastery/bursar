@@ -64,7 +64,7 @@ function subscriptionInfo(subscription: Stripe.Subscription): BillingSubscriptio
   };
 }
 
-function expandableId(value: string | { id: string } | null | undefined): string | null {
+export function expandableId(value: string | { id: string } | null | undefined): string | null {
   const stringValue = identifier.safeParse(value);
   if (stringValue.success) return stringValue.data;
   const objectValue = expandable.safeParse(value);
@@ -94,7 +94,6 @@ function checkoutPaymentInfo(
   }
   const lineItem = expandedSession.line_items?.data[0];
   const price = lineItem?.price;
-  const productId = price?.product;
   const paymentIntentId = expandableId(session.payment_intent);
   const taxMinor = requireMinorUnits(
     session.total_details?.amount_tax ?? 0,
@@ -120,7 +119,7 @@ function checkoutPaymentInfo(
     status,
     refs: price
       ? {
-          productId: productId ? (expandableId(productId) ?? undefined) : undefined,
+          productId: expandableId(price.product) ?? undefined,
           priceId: price.id,
         }
       : undefined,

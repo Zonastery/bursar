@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -544,24 +545,24 @@ func TestStorageExportRowMappersFailClosed(t *testing.T) {
 	now := time.Now().UTC()
 	usage := validUsageExportPayload(now)
 	for _, key := range []string{"tenant_id", "charge_id", "account_id", "subject_id", "operation", "requested", "charged", "allowance_requested", "allowance_covered", "billing_disposition", "measures", "dimensions", "metadata", "pricing_snapshot", "idempotency_key", "request_digest", "event_at", "created_at"} {
-		row := cloneAnyMap(usage)
+		row := maps.Clone(usage)
 		delete(row, key)
 		if _, err := usageChargeExportFromPayload(row); err == nil {
 			t.Errorf("usage export missing %s accepted", key)
 		}
 	}
 	for _, key := range []string{"tenant_id", "event_id", "provider", "provider_environment", "provider_event_id", "event_type", "status", "received_at"} {
-		row := cloneAnyMap(validBillingExportPayload(now))
+		row := maps.Clone(validBillingExportPayload(now))
 		delete(row, key)
 		if _, err := billingPayloadExportFromPayload(row); err == nil {
 			t.Errorf("billing export missing %s accepted", key)
 		}
 	}
 	for _, row := range []map[string]any{
-		func() map[string]any { row := cloneAnyMap(usage); row["billing_disposition"] = "unknown"; return row }(),
-		func() map[string]any { row := cloneAnyMap(usage); row["charge_id"] = "bad"; return row }(),
-		func() map[string]any { row := cloneAnyMap(usage); row["requested"] = "not-money"; return row }(),
-		func() map[string]any { row := cloneAnyMap(usage); row["measures"] = "not-json"; return row }(),
+		func() map[string]any { row := maps.Clone(usage); row["billing_disposition"] = "unknown"; return row }(),
+		func() map[string]any { row := maps.Clone(usage); row["charge_id"] = "bad"; return row }(),
+		func() map[string]any { row := maps.Clone(usage); row["requested"] = "not-money"; return row }(),
+		func() map[string]any { row := maps.Clone(usage); row["measures"] = "not-json"; return row }(),
 	} {
 		if _, err := usageChargeExportFromPayload(row); err == nil {
 			t.Errorf("malformed usage export accepted: %#v", row)
@@ -569,12 +570,12 @@ func TestStorageExportRowMappersFailClosed(t *testing.T) {
 	}
 	for _, row := range []map[string]any{
 		func() map[string]any {
-			row := cloneAnyMap(validBillingExportPayload(now))
+			row := maps.Clone(validBillingExportPayload(now))
 			row["envelope"] = "not-json"
 			return row
 		}(),
 		func() map[string]any {
-			row := cloneAnyMap(validBillingExportPayload(now))
+			row := maps.Clone(validBillingExportPayload(now))
 			row["received_at"] = "bad"
 			return row
 		}(),
@@ -611,7 +612,7 @@ func TestPostgresStorageRepositoryPersistenceShapeBoundaries(t *testing.T) {
 		}
 	}
 	for _, key := range []string{"pending_count", "processing_count", "delivered_count", "dead_letter_count", "oldest_pending_at"} {
-		row := cloneAnyMap(validStats)
+		row := maps.Clone(validStats)
 		if key == "oldest_pending_at" {
 			row[key] = "bad"
 		} else {
@@ -646,7 +647,7 @@ func TestPostgresStorageRepositoryPersistenceShapeBoundaries(t *testing.T) {
 
 	validEvent := map[string]any{"event_id": "1", "tenant_id": storageTestTenant, "topic": "usage", "aggregate_type": "charge", "aggregate_id": storageTestCharge, "payload_version": 1, "payload": map[string]any{}, "claim_token": storageTestClaim, "attempt_count": 0, "created_at": time.Now().UTC()}
 	for _, key := range []string{"event_id", "tenant_id", "topic", "aggregate_type", "aggregate_id", "payload_version", "payload", "claim_token", "attempt_count", "created_at"} {
-		row := cloneAnyMap(validEvent)
+		row := maps.Clone(validEvent)
 		delete(row, key)
 		if _, err := outboxEventFromRow(row); err == nil {
 			t.Errorf("outbox event missing %s accepted", key)
@@ -654,7 +655,7 @@ func TestPostgresStorageRepositoryPersistenceShapeBoundaries(t *testing.T) {
 	}
 	validLetter := deadLetterRow("1", time.Now().UTC())
 	for _, key := range []string{"event_id", "tenant_id", "topic", "aggregate_type", "aggregate_id", "payload_version", "attempt_count", "created_at", "updated_at"} {
-		row := cloneAnyMap(validLetter)
+		row := maps.Clone(validLetter)
 		delete(row, key)
 		if _, err := outboxDeadLetterFromRow(row); err == nil {
 			t.Errorf("dead letter missing %s accepted", key)

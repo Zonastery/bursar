@@ -129,10 +129,12 @@ class PostgresClient:
 
     def __init__(
         self,
-        dsn: str,
+        dsn: str | None = None,
         min_connections: int = 1,
         max_connections: int = 10,
         *,
+        pool: PostgresPool | None = None,
+        exact_json_numbers: bool = False,
         tenant_id: str | UUID | None = None,
         access_role: PostgresAccessRole | None = None,
         usage_backend: Literal["postgres", "clickhouse"] = "postgres",
@@ -146,16 +148,8 @@ class PostgresClient:
         instrumentation: Instrumentation | None = None,
         postgres_options: PostgresConnectionOptions | None = None,
     ) -> None:
-        if not isinstance(dsn, str) or not dsn.strip():
-            raise ValueError("postgres connection string must not be empty")
-        if not isinstance(min_connections, int) or isinstance(min_connections, bool) or min_connections < 1:
-            raise ValueError("min_connections must be a positive integer")
-        if (
-            not isinstance(max_connections, int)
-            or isinstance(max_connections, bool)
-            or max_connections < min_connections
-        ):
-            raise ValueError("max_connections must be at least min_connections")
+        if pool is not None and dsn is not None:
+            raise ValueError("provide either database_url or pool, not both")
         self._options = postgres_options or PostgresConnectionOptions(
             connection_timeout_seconds=connection_timeout_seconds,
             statement_timeout_ms=statement_timeout_ms,
@@ -166,7 +160,7 @@ class PostgresClient:
         )
         self._instrumentation = self._options.instrumentation or get_default_instrumentation()
         self._transaction_local = local()
-        self._exact_json_numbers = False
+        self._exact_json_numbers = exact_json_numbers
         self._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         self._access_role = _normalize_access_role(access_role, self._tenant_id)
         self._usage_backend = _normalize_backend(usage_backend, ("postgres", "clickhouse"), "usage_backend")
@@ -176,16 +170,22 @@ class PostgresClient:
             "billing_payload_backend",
         )
         self._provider_environment = _normalize_provider_environment(provider_environment)
-        effective_max_connections = self._options.max_connections if postgres_options is not None else max_connections
-        if effective_max_connections < min_connections:
-            raise ValueError("max_connections must be at least min_connections")
-        self._pool: PostgresPool | None = create_pool(
-            dsn,
-            min_connections=min_connections,
-            max_connections=effective_max_connections,
-            postgres_options=self._options,
-        )
-        self._owns_pool = True
+        self._pool: PostgresPool | None
+        self._owns_pool = pool is None
+        if pool is None:
+            if not isinstance(dsn, str) or not dsn.strip():
+                raise ValueError("database_url is required when pool is not provided")
+            # Explicit options override the store's pool limit, but both inputs must be valid.
+            if postgres_options is not None:
+                _validate_pool_size(min_connections, max_connections)
+            self._pool = create_pool(
+                dsn,
+                min_connections=min_connections,
+                max_connections=max_connections if postgres_options is None else None,
+                postgres_options=self._options,
+            )
+        else:
+            self._pool = _validate_pool(pool)
         self._closed = False
 
     @classmethod
@@ -208,31 +208,21 @@ class PostgresClient:
     ) -> PostgresClient:
         """Create a client around a borrowed pool; ``close`` never ends it."""
 
-        instance = cls.__new__(cls)
-        instance._pool = _validate_pool(pool)
-        instance._owns_pool = False
-        instance._closed = False
-        instance._options = postgres_options or PostgresConnectionOptions(
+        return cls(
+            pool=pool,
+            tenant_id=tenant_id,
+            access_role=access_role,
+            usage_backend=usage_backend,
+            billing_payload_backend=billing_payload_backend,
+            provider_environment=provider_environment,
             connection_timeout_seconds=connection_timeout_seconds,
             statement_timeout_ms=statement_timeout_ms,
             idle_transaction_timeout_ms=idle_transaction_timeout_ms,
             application_name=application_name,
             on_pool_error=on_pool_error,
             instrumentation=instrumentation,
+            postgres_options=postgres_options,
         )
-        instance._instrumentation = instance._options.instrumentation or get_default_instrumentation()
-        instance._transaction_local = local()
-        instance._exact_json_numbers = False
-        instance._tenant_id = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
-        instance._access_role = _normalize_access_role(access_role, instance._tenant_id)
-        instance._usage_backend = _normalize_backend(usage_backend, ("postgres", "clickhouse"), "usage_backend")
-        instance._billing_payload_backend = _normalize_backend(
-            billing_payload_backend,
-            ("postgres", "s3"),
-            "billing_payload_backend",
-        )
-        instance._provider_environment = _normalize_provider_environment(provider_environment)
-        return instance
 
     def query(self, text: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:
         """Execute parameterized SQL in a bounded, tenant-scoped transaction."""
@@ -303,7 +293,7 @@ class PostgresClient:
     def connection_kwargs(self) -> dict[str, Any]:
         """Connection kwargs for one-off psycopg2 connections."""
 
-        return self._connection_kwargs()
+        return _connection_kwargs(self._options)
 
     def _run(self, callback: Callable[[Any], Any], *, operation_name: str) -> Any:
         if self._closed or self._pool is None:
@@ -399,13 +389,6 @@ class PostgresClient:
             return []
         return [dict(row) for row in cursor.fetchall()]
 
-    def _connection_kwargs(self) -> dict[str, Any]:
-        timeout = self._options.connection_timeout_seconds
-        return {
-            "connect_timeout": 0 if timeout == 0 else max(1, ceil(timeout)),
-            "application_name": self._options.application_name.strip(),
-        }
-
     def _notify_pool_error(self, error: BursarError) -> None:
         callback = self._options.on_pool_error
         if callback is None:
@@ -447,6 +430,21 @@ def _normalize_provider_environment(value: str) -> ProviderEnvironment:
     return cast(ProviderEnvironment, value)
 
 
+def _connection_kwargs(options: PostgresConnectionOptions) -> dict[str, Any]:
+    timeout = options.connection_timeout_seconds
+    return {
+        "connect_timeout": 0 if timeout == 0 else max(1, ceil(timeout)),
+        "application_name": options.application_name.strip(),
+    }
+
+
+def _validate_pool_size(min_connections: int, max_connections: int) -> None:
+    if not isinstance(min_connections, int) or isinstance(min_connections, bool) or min_connections < 1:
+        raise ValueError("min_connections must be a positive integer")
+    if not isinstance(max_connections, int) or isinstance(max_connections, bool) or max_connections < min_connections:
+        raise ValueError("max_connections must be at least min_connections")
+
+
 def create_pool(
     dsn: str,
     min_connections: int = 1,
@@ -459,15 +457,8 @@ def create_pool(
     options = postgres_options or PostgresConnectionOptions()
     if not isinstance(dsn, str) or not dsn.strip():
         raise ValueError("postgres connection string must not be empty")
-    if not isinstance(min_connections, int) or isinstance(min_connections, bool) or min_connections < 1:
-        raise ValueError("min_connections must be a positive integer")
     effective_max_connections = options.max_connections if max_connections is None else max_connections
-    if (
-        not isinstance(effective_max_connections, int)
-        or isinstance(effective_max_connections, bool)
-        or effective_max_connections < min_connections
-    ):
-        raise ValueError("max_connections must be at least min_connections")
+    _validate_pool_size(min_connections, effective_max_connections)
     return _LazyPostgresPool(
         lambda: cast(
             PostgresPool,
@@ -475,10 +466,7 @@ def create_pool(
                 min_connections,
                 effective_max_connections,
                 dsn,
-                connect_timeout=0
-                if options.connection_timeout_seconds == 0
-                else max(1, ceil(options.connection_timeout_seconds)),
-                application_name=options.application_name.strip(),
+                **_connection_kwargs(options),
             ),
         )
     )

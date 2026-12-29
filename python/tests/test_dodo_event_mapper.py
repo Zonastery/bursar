@@ -80,14 +80,9 @@ class TestNormalizeDate:
         assert _normalize_date("2026-07-18T05:15:24.000Z") == "2026-07-18T05:15:24+00:00"
         assert _normalize_date("2026-07-18T00:00:00Z") == "2026-07-18T00:00:00+00:00"
 
-    def test_returns_none_for_none(self):
-        assert _normalize_date(None) is None
-
-    def test_returns_none_for_empty_string(self):
-        assert _normalize_date("") is None
-
-    def test_returns_none_for_unparseable_string(self):
-        assert _normalize_date("not-a-date") is None
+    @pytest.mark.parametrize("value", [None, "", "not-a-date"])
+    def test_returns_none_for_missing_or_invalid_date(self, value):
+        assert _normalize_date(value) is None
 
 
 # ── Canonical event IDs ─────────────────────────────────────────────
@@ -99,22 +94,6 @@ async def test_uses_canonical_payment_event_id(sink):
     call = sink.ingest_billing_event.call_args
     assert call is not None
     assert call[0][0].event_id == dodo_event_id("payment.succeeded", "pay_dodo_success_001")
-
-
-@pytest.mark.asyncio
-async def test_uses_subscription_id_for_subscription_active(sink):
-    await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    assert call[0][0].event_id == dodo_event_id("subscription.active", "sub_dodo_active_001")
-
-
-@pytest.mark.asyncio
-async def test_uses_subscription_id_for_subscription_renewed(sink):
-    await map_dodo_event("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    assert call[0][0].event_id == dodo_event_id("subscription.renewed", "sub_dodo_renewed_001")
 
 
 @pytest.mark.asyncio
@@ -152,29 +131,6 @@ async def test_rejects_missing_subscription_identifier(sink):
     sink.ingest_billing_event.assert_not_called()
 
 
-# ── Date normalization (Bug 2 regression tests) ──────────────────────
-
-
-@pytest.mark.asyncio
-async def test_subscription_active_converts_js_dates_to_iso(sink):
-    await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    event = call[0][0]
-    assert event.subscription.period_start.endswith("+00:00")
-    assert event.subscription.period_end.endswith("+00:00")
-
-
-@pytest.mark.asyncio
-async def test_subscription_renewed_converts_js_dates_to_iso(sink):
-    await map_dodo_event("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    event = call[0][0]
-    assert event.subscription.period_start is not None
-    assert event.subscription.period_end is not None
-
-
 @pytest.mark.asyncio
 async def test_omits_period_start_end_when_dates_absent(sink):
     await map_dodo_event(
@@ -197,9 +153,12 @@ async def test_omits_period_start_end_when_dates_absent(sink):
 @pytest.mark.asyncio
 async def test_subscription_active_to_subscription_created(sink):
     await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    assert call[0][0].event_type == BillingEventType.subscription_created
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_id == dodo_event_id("subscription.active", "sub_dodo_active_001")
+    assert event.event_type == BillingEventType.subscription_created
+    assert event.subscription.refs.product_id == "prod_monk"
+    assert event.subscription.period_start == DODO_ISO_DATE
+    assert event.subscription.period_end == "2026-08-18T05:15:24+00:00"
 
 
 @pytest.mark.asyncio
@@ -214,9 +173,11 @@ async def test_subscription_active_preserves_trialing_status(sink):
 @pytest.mark.asyncio
 async def test_subscription_renewed_to_subscription_renewed(sink):
     await map_dodo_event("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    assert call[0][0].event_type == BillingEventType.subscription_renewed
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_id == dodo_event_id("subscription.renewed", "sub_dodo_renewed_001")
+    assert event.event_type == BillingEventType.subscription_renewed
+    assert event.subscription.period_start == DODO_ISO_DATE
+    assert event.subscription.period_end == DODO_ISO_DATE
 
 
 @pytest.mark.asyncio
@@ -365,14 +326,6 @@ async def test_passes_metadata_through(sink):
 
 
 # ── Ref resolution ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_uses_data_product_id_when_present(sink):
-    await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink)
-    call = sink.ingest_billing_event.call_args
-    assert call is not None
-    assert call[0][0].subscription.refs.product_id == "prod_monk"
 
 
 @pytest.mark.asyncio

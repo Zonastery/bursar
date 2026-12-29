@@ -1,17 +1,6 @@
 import type { BillingOfferInterval, ProviderRef } from "./common.js";
 import type { JsonObject } from "../../shared/json.js";
 
-export type BillingSubscriptionStatus =
-  | "incomplete"
-  | "incomplete_expired"
-  | "trialing"
-  | "active"
-  | "past_due"
-  | "canceled"
-  | "unpaid"
-  | "paused"
-  | "expired";
-
 /** Durable result returned by the atomic subscription entitlement fence. */
 export type SubscriptionEntitlementOutcome = "applied" | "revoked" | "preserved" | "stale";
 
@@ -25,7 +14,18 @@ export const SUBSCRIPTION_STATUS = {
   UNPAID: "unpaid",
   PAUSED: "paused",
   EXPIRED: "expired",
-} as const satisfies Record<string, BillingSubscriptionStatus>;
+} as const;
+
+export type BillingSubscriptionStatus =
+  (typeof SUBSCRIPTION_STATUS)[keyof typeof SUBSCRIPTION_STATUS];
+
+/** A second subscription for the same provider would conflict with these states. */
+export const BLOCKING_SUBSCRIPTION_STATUSES: ReadonlySet<BillingSubscriptionStatus> = new Set([
+  SUBSCRIPTION_STATUS.ACTIVE,
+  SUBSCRIPTION_STATUS.TRIALING,
+  SUBSCRIPTION_STATUS.PAST_DUE,
+  SUBSCRIPTION_STATUS.INCOMPLETE,
+]);
 
 export interface BillingSubscriptionInfo {
   providerSubscriptionId: string;

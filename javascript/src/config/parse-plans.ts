@@ -1,4 +1,4 @@
-import { resolvesOperation } from "./parse-pricing.js";
+import { resolveOperationPricing } from "./parse-pricing.js";
 import {
   asArray,
   asInteger,
@@ -132,7 +132,7 @@ export function parsePlans(
       if (!pricing || !Object.hasOwn(pricing.operations, operation)) {
         semanticError(`plans.${planKey} references unknown operation '${operation}'`);
       }
-      if (rateCard == null || !resolvesOperation(pricing, rateCard, operation)) {
+      if (rateCard == null || !resolveOperationPricing(pricing, rateCard, operation)) {
         semanticError(`plans.${planKey} enables '${operation}' without pricing`);
       }
     }

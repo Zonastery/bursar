@@ -2,6 +2,7 @@ package bursar
 
 import (
 	"encoding/json"
+	"maps"
 	"reflect"
 
 	"github.com/shopspring/decimal"
@@ -352,7 +353,7 @@ func canonicalPricing(value PricingConfig) map[string]any {
 func canonicalPlans(value map[string]PlanDefinition) map[string]any {
 	plans := make(map[string]any, len(value))
 	for key, plan := range value {
-		features := cloneAnyMap(plan.Features)
+		features := maps.Clone(plan.Features)
 		quotas := make(map[string]any, len(plan.Quotas))
 		for quotaKey, quota := range plan.Quotas {
 			quotas[quotaKey] = map[string]any{

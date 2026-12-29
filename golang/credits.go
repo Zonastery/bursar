@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -80,7 +81,7 @@ func NewCreditsService(store CreditStore, options CreditsServiceOptions) (*Credi
 			return nil, errorf(ErrorCodeConfig, ErrorCategoryInvalidRequest, "low balance thresholds must not be negative")
 		}
 	}
-	sort.Slice(lowBalance, func(left, right int) bool { return lowBalance[left].GreaterThan(lowBalance[right]) })
+	slices.SortFunc(lowBalance, func(left, right Amount) int { return right.Cmp(left) })
 	postDeductionHooks := make(map[uint64]PostDeductionHook)
 	var nextPostDeductionID uint64
 	if options.PostDeduction != nil {
@@ -157,6 +158,10 @@ func (s *CreditsService) Store() CreditStore {
 	return s.store
 }
 
+func creditsServiceUnavailable() *BursarError {
+	return NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+}
+
 // AddPostDeductionHook registers a best-effort post-commit hook and returns
 // an unsubscribe function. Nil hooks and a nil service return a no-op
 // unsubscribe function. Hooks run only for non-idempotent successful raw,
@@ -184,7 +189,7 @@ func (s *CreditsService) AddPostDeductionHook(hook PostDeductionHook) func() {
 
 // Close closes store-owned resources.
 func (s *CreditsService) Close() error {
-	if s == nil || s.store == nil {
+	if s.Store() == nil {
 		return nil
 	}
 	return s.store.Close()
@@ -192,8 +197,8 @@ func (s *CreditsService) Close() error {
 
 // GetBalance returns the current durable balance.
 func (s *CreditsService) GetBalance(ctx context.Context, userID string) (BalanceResult, error) {
-	if s == nil || s.store == nil {
-		return BalanceResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return BalanceResult{}, creditsServiceUnavailable()
 	}
 	if err := s.maybeLazyExpire(ctx, userID); err != nil {
 		return BalanceResult{}, err
@@ -211,8 +216,8 @@ func (s *CreditsService) maybeLazyExpire(ctx context.Context, userID string) err
 
 // GetAvailable returns an advisory snapshot; it is not an admission gate.
 func (s *CreditsService) GetAvailable(ctx context.Context, userID string) (AvailableResult, error) {
-	if s == nil || s.store == nil {
-		return AvailableResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return AvailableResult{}, creditsServiceUnavailable()
 	}
 	return s.store.GetAvailable(ctx, userID)
 }
@@ -221,8 +226,8 @@ func (s *CreditsService) GetAvailable(ctx context.Context, userID string) (Avail
 // the store reports a committed result.
 func (s *CreditsService) AddCredits(ctx context.Context, userID string, amount Amount, options AddCreditsOptions) (AddCreditsResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsGrant, nil, func(ctx context.Context) (AddCreditsResult, error) {
-		if s == nil || s.store == nil {
-			return AddCreditsResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return AddCreditsResult{}, creditsServiceUnavailable()
 		}
 		if _, err := requirePositiveAmount(amount, "add credits"); err != nil {
 			return AddCreditsResult{}, err
@@ -245,8 +250,8 @@ func (s *CreditsService) AddCredits(ctx context.Context, userID string, amount A
 // DeductCredits creates a raw administrative debit. Usage-based charging
 // should use Deduct or Settle so plan allowance and quota policy are applied.
 func (s *CreditsService) DeductCredits(ctx context.Context, userID string, amount Amount, options AddCreditsOptions) (AddCreditsResult, error) {
-	if s == nil || s.store == nil {
-		return AddCreditsResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return AddCreditsResult{}, creditsServiceUnavailable()
 	}
 	if _, err := requirePositiveAmount(amount, "deduct credits"); err != nil {
 		return AddCreditsResult{}, err
@@ -272,8 +277,8 @@ func (s *CreditsService) DeductCredits(ctx context.Context, userID string, amoun
 // and quota RPC. It returns typed credit-domain errors for business denials.
 func (s *CreditsService) Deduct(ctx context.Context, userID string, amount Amount, options DeductWithAllowanceOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeduct, nil, func(ctx context.Context) (DeductionResult, error) {
-		if s == nil || s.store == nil {
-			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return DeductionResult{}, creditsServiceUnavailable()
 		}
 		if _, err := requireNonNegativeAmount(amount, "deduct"); err != nil {
 			return DeductionResult{}, err
@@ -318,8 +323,8 @@ func (s *CreditsService) Deduct(ctx context.Context, userID string, amount Amoun
 // cannot bypass authorization, quotas, or usage history.
 func (s *CreditsService) DeductUsage(ctx context.Context, userID string, metrics UsageMetrics, options PricedUsageOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeduct, nil, func(ctx context.Context) (DeductionResult, error) {
-		if s == nil || s.catalog == nil {
-			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return DeductionResult{}, creditsServiceUnavailable()
 		}
 		idempotencyKey, err := requireStableKey(options.IdempotencyKey, "deduct idempotency key")
 		if err != nil {
@@ -347,23 +352,17 @@ func (s *CreditsService) deductQuotedUsage(ctx context.Context, userID string, m
 		Operation:             metrics.Operation,
 		Metadata:              pricedMetadata(metrics, breakdown, idempotencyKey, options.Metadata),
 	})
-	if err != nil {
-		if result.ErrorCode == "quota_exceeded" {
-			s.emitQuotaEvents(ctx, userID, idempotencyKey)
-		}
-		return result, err
-	}
-	if !result.Idempotent {
+	if shouldEmitQuotaEvents(result, err) {
 		s.emitQuotaEvents(ctx, userID, idempotencyKey)
 	}
-	return result, nil
+	return result, err
 }
 
 // DeductFlatJob charges one configured named job, supplying jobs=1 when declared.
 func (s *CreditsService) DeductFlatJob(ctx context.Context, userID, jobName string, options PricedUsageOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeduct, nil, func(ctx context.Context) (DeductionResult, error) {
-		if s == nil || s.catalog == nil {
-			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return DeductionResult{}, creditsServiceUnavailable()
 		}
 		idempotencyKey, err := requireStableKey(options.IdempotencyKey, "deduct idempotency key")
 		if err != nil {
@@ -459,8 +458,8 @@ func (s *CreditsService) Reserve(ctx context.Context, userID string, amount Amou
 }
 
 func (s *CreditsService) reserve(ctx context.Context, userID string, amount Amount, options ReserveOptions, plan *GetUserPlanResult) (LeaseResult, error) {
-	if s == nil || s.store == nil {
-		return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return LeaseResult{}, creditsServiceUnavailable()
 	}
 	if _, err := requireNonNegativeAmount(amount, "reserve"); err != nil {
 		return LeaseResult{}, err
@@ -512,8 +511,8 @@ func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metric
 		if err := validateMetadataAliases(options.Metadata); err != nil {
 			return LeaseResult{}, err
 		}
-		if s == nil || s.catalog == nil {
-			return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return LeaseResult{}, creditsServiceUnavailable()
 		}
 		return withFreshQuote(ctx, s.catalog, func() (LeaseResult, error) {
 			breakdown, expected, plan, err := s.catalog.quoteForAdmission(ctx, userID, metrics)
@@ -529,14 +528,10 @@ func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metric
 			options.ExpectedPricing = expected
 			options.Metadata = callerMetadata(options.Metadata, true)
 			result, err := s.reserve(ctx, userID, breakdown.Total, options, plan)
-			if err != nil {
-				if result.ErrorCode == "quota_exceeded" {
-					s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
-				}
-				return result, err
+			if err == nil || result.ErrorCode == "quota_exceeded" {
+				s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
 			}
-			s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
-			return result, nil
+			return result, err
 		})
 	})
 }
@@ -546,8 +541,8 @@ func (s *CreditsService) ReserveUsage(ctx context.Context, userID string, metric
 // commit outcomes.
 func (s *CreditsService) Settle(ctx context.Context, userID, leaseID string, amount Amount, options SettleOptions) (DeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsSettle, nil, func(ctx context.Context) (DeductionResult, error) {
-		if s == nil || s.store == nil {
-			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return DeductionResult{}, creditsServiceUnavailable()
 		}
 		if _, err := requireNonNegativeAmount(amount, "settle"); err != nil {
 			return DeductionResult{}, err
@@ -606,8 +601,8 @@ func (s *CreditsService) SettleUsage(ctx context.Context, userID, leaseID string
 		if err := validateMetadataAliases(options.Metadata); err != nil {
 			return DeductionResult{}, err
 		}
-		if s == nil || s.catalog == nil {
-			return DeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return DeductionResult{}, creditsServiceUnavailable()
 		}
 		breakdown, err := s.catalog.CalculateForLease(ctx, userID, leaseID, metrics)
 		if err != nil {
@@ -619,24 +614,18 @@ func (s *CreditsService) SettleUsage(ctx context.Context, userID, leaseID string
 		options.OperationUsageOptions = pricedOperationOptions(metrics, options.Feature)
 		options.Metadata = pricedMetadata(metrics, breakdown, options.IdempotencyKey, options.Metadata)
 		result, err := s.Settle(ctx, userID, leaseID, breakdown.Total, options)
-		if err != nil {
-			if result.ErrorCode == "quota_exceeded" {
-				s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
-			}
-			return result, err
-		}
-		if !result.Idempotent {
+		if shouldEmitQuotaEvents(result, err) {
 			s.emitQuotaEvents(ctx, userID, options.IdempotencyKey)
 		}
-		return result, nil
+		return result, err
 	})
 }
 
 // Release releases a failed/aborted operation's lease without a charge.
 func (s *CreditsService) Release(ctx context.Context, userID, leaseID string) (ReleaseResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsRelease, nil, func(ctx context.Context) (ReleaseResult, error) {
-		if s == nil || s.store == nil {
-			return ReleaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return ReleaseResult{}, creditsServiceUnavailable()
 		}
 		result, err := s.store.ReleaseLease(ctx, userID, leaseID)
 		if err != nil {
@@ -652,8 +641,8 @@ func (s *CreditsService) Release(ctx context.Context, userID, leaseID string) (R
 // Renew extends an active operation lease with the configured default TTL when
 // ttl is zero.
 func (s *CreditsService) Renew(ctx context.Context, userID, leaseID string, ttl time.Duration) (LeaseResult, error) {
-	if s == nil || s.store == nil {
-		return LeaseResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return LeaseResult{}, creditsServiceUnavailable()
 	}
 	if ttl == 0 {
 		ttl = s.defaultLeaseTTL
@@ -680,8 +669,8 @@ func (s *CreditsService) CanAfford(ctx context.Context, userID string, worstCase
 }
 
 func (s *CreditsService) canAfford(ctx context.Context, userID string, worstCase Amount, options CanAffordOptions, plan *GetUserPlanResult) (CanAffordResult, error) {
-	if s == nil || s.store == nil {
-		return CanAffordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return CanAffordResult{}, creditsServiceUnavailable()
 	}
 	if _, err := requireNonNegativeAmount(worstCase, "can afford"); err != nil {
 		return CanAffordResult{}, err
@@ -725,8 +714,8 @@ func (s *CreditsService) canAfford(ctx context.Context, userID string, worstCase
 // durable reservation for admission.
 func (s *CreditsService) CanAffordUsage(ctx context.Context, userID string, metrics UsageMetrics, options CanAffordOptions) (CanAffordResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsCanAfford, nil, func(ctx context.Context) (CanAffordResult, error) {
-		if s == nil || s.catalog == nil {
-			return CanAffordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return CanAffordResult{}, creditsServiceUnavailable()
 		}
 		breakdown, _, plan, err := s.catalog.quoteForAdmission(ctx, userID, metrics)
 		if err != nil {
@@ -746,8 +735,8 @@ func (s *CreditsService) CanAffordUsage(ctx context.Context, userID string, metr
 // assignment when it is missing/different and never double-grants credits.
 func (s *CreditsService) GrantSubscriptionCycle(ctx context.Context, userID string, amount Amount, options GrantSubscriptionCycleOptions) (AddCreditsResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsGrantSubscriptionCycle, nil, func(ctx context.Context) (AddCreditsResult, error) {
-		if s == nil || s.store == nil {
-			return AddCreditsResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return AddCreditsResult{}, creditsServiceUnavailable()
 		}
 		if _, err := requirePositiveAmount(amount, "subscription cycle grant"); err != nil {
 			return AddCreditsResult{}, err
@@ -808,8 +797,8 @@ func (s *CreditsService) GrantSubscriptionCycle(ctx context.Context, userID stri
 // SetUserPlan delegates a plan assignment and emits the committed lifecycle
 // event. The post-commit event never replaces the store result.
 func (s *CreditsService) SetUserPlan(ctx context.Context, userID, planKey string, options SetUserPlanOptions) (SetUserPlanResult, error) {
-	if s == nil || s.store == nil {
-		return SetUserPlanResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return SetUserPlanResult{}, creditsServiceUnavailable()
 	}
 	result, err := s.store.SetUserPlan(ctx, userID, planKey, options)
 	if err != nil {
@@ -825,40 +814,40 @@ func (s *CreditsService) SetUserPlan(ctx context.Context, userID, planKey string
 
 // UnsetUserPlan clears a subject plan assignment.
 func (s *CreditsService) UnsetUserPlan(ctx context.Context, userID string) (UnsetUserPlanResult, error) {
-	if s == nil || s.store == nil {
-		return UnsetUserPlanResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return UnsetUserPlanResult{}, creditsServiceUnavailable()
 	}
 	return s.store.UnsetUserPlan(ctx, userID)
 }
 
 // GetUserPlan returns the database projection of the effective plan.
 func (s *CreditsService) GetUserPlan(ctx context.Context, userID string) (GetUserPlanResult, error) {
-	if s == nil || s.store == nil {
-		return GetUserPlanResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return GetUserPlanResult{}, creditsServiceUnavailable()
 	}
 	return s.store.GetUserPlan(ctx, userID)
 }
 
 // CheckFeature returns the durable entitlement result.
 func (s *CreditsService) CheckFeature(ctx context.Context, userID, feature string) (CheckFeatureResult, error) {
-	if s == nil || s.store == nil {
-		return CheckFeatureResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return CheckFeatureResult{}, creditsServiceUnavailable()
 	}
 	return s.store.CheckFeature(ctx, userID, feature)
 }
 
 // GetBucketBalances returns the tenant-scoped bucket projection.
 func (s *CreditsService) GetBucketBalances(ctx context.Context, userID string) (BucketBalancesResult, error) {
-	if s == nil || s.store == nil {
-		return BucketBalancesResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return BucketBalancesResult{}, creditsServiceUnavailable()
 	}
 	return s.store.GetBucketBalances(ctx, userID)
 }
 
 // CheckAllowance returns the current database-owned allowance window.
 func (s *CreditsService) CheckAllowance(ctx context.Context, userID string) (*AllowanceResult, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.CheckAllowance(ctx, userID)
 }
@@ -867,8 +856,8 @@ func (s *CreditsService) CheckAllowance(ctx context.Context, userID string) (*Al
 // committed outcome. Rejected refunds receive a typed credit-domain error.
 func (s *CreditsService) RefundCredits(ctx context.Context, entryID string, amount *Amount, reason string, metadata CreditMetadata, idempotencyKey string) (RefundResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsRefund, nil, func(ctx context.Context) (RefundResult, error) {
-		if s == nil || s.store == nil {
-			return RefundResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return RefundResult{}, creditsServiceUnavailable()
 		}
 		result, err := s.store.RefundCredits(ctx, entryID, amount, reason, metadata, idempotencyKey)
 		if err != nil {
@@ -897,8 +886,8 @@ func (s *CreditsService) RefundCredits(ctx context.Context, entryID string, amou
 // RevokeCreditsByEntryType removes remaining lots for a subscription or grant
 // operation and emits credits.revoked after commit.
 func (s *CreditsService) RevokeCreditsByEntryType(ctx context.Context, userID, entryType string) (RevokeCreditsResult, error) {
-	if s == nil || s.store == nil {
-		return RevokeCreditsResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return RevokeCreditsResult{}, creditsServiceUnavailable()
 	}
 	result, err := s.store.RevokeCreditsByEntryType(ctx, userID, entryType)
 	if err != nil {
@@ -914,8 +903,8 @@ func (s *CreditsService) RevokeCreditsByEntryType(ctx context.Context, userID, e
 // SweepExpiredCredits executes a bounded expiry pass and emits its committed
 // aggregate outcome when it expires at least one lot.
 func (s *CreditsService) SweepExpiredCredits(ctx context.Context, dryRun bool, userID string, limit int) (SweepResult, error) {
-	if s == nil || s.store == nil {
-		return SweepResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return SweepResult{}, creditsServiceUnavailable()
 	}
 	result, err := s.store.SweepExpiredCredits(ctx, dryRun, userID, limit)
 	if err != nil {
@@ -929,32 +918,32 @@ func (s *CreditsService) SweepExpiredCredits(ctx context.Context, dryRun bool, u
 
 // StartPlanMigration creates a resumable plan migration.
 func (s *CreditsService) StartPlanMigration(ctx context.Context, fromPlanID, toPlanID string) (PlanMigrationStartResult, error) {
-	if s == nil || s.store == nil {
-		return PlanMigrationStartResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return PlanMigrationStartResult{}, creditsServiceUnavailable()
 	}
 	return s.store.StartPlanMigration(ctx, fromPlanID, toPlanID)
 }
 
 // MigratePlanBatch advances one bounded migration batch.
 func (s *CreditsService) MigratePlanBatch(ctx context.Context, migrationID string, batchSize int) (PlanMigrationBatchResult, error) {
-	if s == nil || s.store == nil {
-		return PlanMigrationBatchResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return PlanMigrationBatchResult{}, creditsServiceUnavailable()
 	}
 	return s.store.MigratePlanBatch(ctx, migrationID, batchSize)
 }
 
 // GetQuotaState retrieves current quota windows.
 func (s *CreditsService) GetQuotaState(ctx context.Context, userID, quotaKey string) ([]QuotaState, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.GetQuotaState(ctx, userID, quotaKey)
 }
 
 // ListQuotaEvents reads persisted quota threshold/block events.
 func (s *CreditsService) ListQuotaEvents(ctx context.Context, userID string, options ListQuotaEventsOptions) ([]QuotaEvent, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.ListQuotaEvents(ctx, userID, options)
 }
@@ -962,8 +951,8 @@ func (s *CreditsService) ListQuotaEvents(ctx context.Context, userID string, opt
 // ExecuteGrantProgram runs a configured server-side grant event.
 func (s *CreditsService) ExecuteGrantProgram(ctx context.Context, request ExecuteGrantProgramRequest) ([]GrantProgramAwardResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsGrantProgram, nil, func(ctx context.Context) ([]GrantProgramAwardResult, error) {
-		if s == nil || s.store == nil {
-			return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return nil, creditsServiceUnavailable()
 		}
 		return s.store.ExecuteGrantProgram(ctx, request)
 	})
@@ -972,8 +961,8 @@ func (s *CreditsService) ExecuteGrantProgram(ctx context.Context, request Execut
 // RecordUsage records a priced receipt without another account debit.
 func (s *CreditsService) RecordUsage(ctx context.Context, userID, operation string, requested Amount, options RecordUsageOptions) (UsageRecordResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsRecordUsage, nil, func(ctx context.Context) (UsageRecordResult, error) {
-		if s == nil || s.store == nil {
-			return UsageRecordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return UsageRecordResult{}, creditsServiceUnavailable()
 		}
 		result, err := s.store.RecordUsage(ctx, userID, operation, requested, options)
 		if err != nil {
@@ -994,8 +983,8 @@ func (s *CreditsService) RecordUsageMetrics(ctx context.Context, userID string, 
 		if err := validateMetadataAliases(options.Metadata); err != nil {
 			return UsageRecordResult{}, err
 		}
-		if s == nil || s.catalog == nil {
-			return UsageRecordResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return UsageRecordResult{}, creditsServiceUnavailable()
 		}
 		idempotencyKey, err := requireStableKey(options.IdempotencyKey, "record usage idempotency key")
 		if err != nil {
@@ -1020,7 +1009,7 @@ func (s *CreditsService) RecordUsageMetrics(ctx context.Context, userID string, 
 // SpendByUser returns tenant-scoped usage aggregates.
 func (s *CreditsService) SpendByUser(ctx context.Context, start, end time.Time) ([]SpendByUserRow, error) {
 	if s == nil || s.analytics == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return nil, creditsServiceUnavailable()
 	}
 	return s.analytics.SpendByUser(ctx, start, end)
 }
@@ -1028,7 +1017,7 @@ func (s *CreditsService) SpendByUser(ctx context.Context, start, end time.Time) 
 // SpendByModel returns tenant-scoped model aggregates.
 func (s *CreditsService) SpendByModel(ctx context.Context, start, end time.Time) ([]SpendByModelRow, error) {
 	if s == nil || s.analytics == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return nil, creditsServiceUnavailable()
 	}
 	return s.analytics.SpendByModel(ctx, start, end)
 }
@@ -1036,7 +1025,7 @@ func (s *CreditsService) SpendByModel(ctx context.Context, start, end time.Time)
 // TopUsers returns the highest-spend users in a tenant range.
 func (s *CreditsService) TopUsers(ctx context.Context, limit int, start, end time.Time) ([]TopUserRow, error) {
 	if s == nil || s.analytics == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return nil, creditsServiceUnavailable()
 	}
 	return s.analytics.TopUsers(ctx, limit, start, end)
 }
@@ -1044,7 +1033,7 @@ func (s *CreditsService) TopUsers(ctx context.Context, limit int, start, end tim
 // DailySpend returns daily tenant-spend aggregates.
 func (s *CreditsService) DailySpend(ctx context.Context, start, end time.Time) ([]DailySpendRow, error) {
 	if s == nil || s.analytics == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return nil, creditsServiceUnavailable()
 	}
 	return s.analytics.DailySpend(ctx, start, end)
 }
@@ -1052,23 +1041,23 @@ func (s *CreditsService) DailySpend(ctx context.Context, start, end time.Time) (
 // AggregateStats returns aggregate tenant usage statistics.
 func (s *CreditsService) AggregateStats(ctx context.Context, start, end time.Time) (AggregateStats, error) {
 	if s == nil || s.analytics == nil {
-		return AggregateStats{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return AggregateStats{}, creditsServiceUnavailable()
 	}
 	return s.analytics.AggregateStats(ctx, start, end)
 }
 
 // ListLedgerEntries returns a stable page of subject ledger entries.
 func (s *CreditsService) ListLedgerEntries(ctx context.Context, userID string, options ListLedgerEntriesOptions) (LedgerPage, error) {
-	if s == nil || s.store == nil {
-		return LedgerPage{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return LedgerPage{}, creditsServiceUnavailable()
 	}
 	return s.store.ListLedgerEntries(ctx, userID, options)
 }
 
 // ListUsageEntries returns usage-only ledger rows.
 func (s *CreditsService) ListUsageEntries(ctx context.Context, userID string, options ListLedgerEntriesOptions) (LedgerPage, error) {
-	if s == nil || s.store == nil {
-		return LedgerPage{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return LedgerPage{}, creditsServiceUnavailable()
 	}
 	return s.store.ListUsageEntries(ctx, userID, options)
 }
@@ -1076,15 +1065,15 @@ func (s *CreditsService) ListUsageEntries(ctx context.Context, userID string, op
 // ListUsageCharges returns canonical usage receipts.
 func (s *CreditsService) ListUsageCharges(ctx context.Context, userID string, options ListUsageChargesOptions) (UsageChargePage, error) {
 	if s == nil || s.usageStore == nil {
-		return UsageChargePage{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		return UsageChargePage{}, creditsServiceUnavailable()
 	}
 	return s.usageStore.ListUsageCharges(ctx, userID, options)
 }
 
 // ReverseUsageCharge reverses a failed operation's charge and policy usage.
 func (s *CreditsService) ReverseUsageCharge(ctx context.Context, userID, chargeID string, options ReverseUsageChargeOptions) (UsageChargeReversal, error) {
-	if s == nil || s.store == nil {
-		return UsageChargeReversal{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return UsageChargeReversal{}, creditsServiceUnavailable()
 	}
 	key, err := requireStableKey(options.IdempotencyKey, "idempotency key")
 	if err != nil {
@@ -1110,8 +1099,8 @@ func (s *CreditsService) ReverseUsageCharge(ctx context.Context, userID, chargeI
 
 // GetOperationReceipt looks up a subject-owned charge or lease after an ambiguous outcome.
 func (s *CreditsService) GetOperationReceipt(ctx context.Context, userID, key string, kind OperationReceiptKind) (*OperationReceipt, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	key, err := requireStableKey(key, "idempotency key")
 	if err != nil {
@@ -1129,48 +1118,48 @@ func (s *CreditsService) GetOperationReceipt(ctx context.Context, userID, key st
 
 // GetLedgerEntry returns one subject-owned ledger row.
 func (s *CreditsService) GetLedgerEntry(ctx context.Context, userID, entryID string) (*LedgerEntry, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.GetLedgerEntry(ctx, userID, entryID)
 }
 
 // CreateTeam creates a durable shared credit balance.
 func (s *CreditsService) CreateTeam(ctx context.Context, ownerUserID, name string, options CreateTeamOptions) (CreateTeamResult, error) {
-	if s == nil || s.store == nil {
-		return CreateTeamResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return CreateTeamResult{}, creditsServiceUnavailable()
 	}
 	return s.store.CreateTeam(ctx, ownerUserID, name, options)
 }
 
 // GetTeamBalance reads a shared balance projection.
 func (s *CreditsService) GetTeamBalance(ctx context.Context, teamID string) (*TeamBalanceResult, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.GetTeamBalance(ctx, teamID)
 }
 
 // AddTeamMember configures a shared-balance membership.
 func (s *CreditsService) AddTeamMember(ctx context.Context, teamID, userID string, options AddTeamMemberOptions) (AddTeamMemberResult, error) {
-	if s == nil || s.store == nil {
-		return AddTeamMemberResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return AddTeamMemberResult{}, creditsServiceUnavailable()
 	}
 	return s.store.AddTeamMember(ctx, teamID, userID, options)
 }
 
 // GetTeamMembers lists shared-balance members.
 func (s *CreditsService) GetTeamMembers(ctx context.Context, teamID string) ([]TeamMember, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	return s.store.GetTeamMembers(ctx, teamID)
 }
 
 // RemoveTeamMember removes one shared-balance member.
 func (s *CreditsService) RemoveTeamMember(ctx context.Context, teamID, userID string) (bool, error) {
-	if s == nil || s.store == nil {
-		return false, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return false, creditsServiceUnavailable()
 	}
 	return s.store.RemoveTeamMember(ctx, teamID, userID)
 }
@@ -1178,8 +1167,8 @@ func (s *CreditsService) RemoveTeamMember(ctx context.Context, teamID, userID st
 // DeductTeam atomically charges a shared balance on behalf of a member.
 func (s *CreditsService) DeductTeam(ctx context.Context, teamID, userID string, amount Amount, options TeamDeductionOptions) (TeamDeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeductTeam, nil, func(ctx context.Context) (TeamDeductionResult, error) {
-		if s == nil || s.store == nil {
-			return TeamDeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Store() == nil {
+			return TeamDeductionResult{}, creditsServiceUnavailable()
 		}
 		if _, err := requireNonNegativeAmount(amount, "team deduct"); err != nil {
 			return TeamDeductionResult{}, err
@@ -1211,8 +1200,8 @@ func (s *CreditsService) DeductTeam(ctx context.Context, teamID, userID string, 
 // no-op for the team ledger but still returns the current durable balance.
 func (s *CreditsService) DeductTeamUsage(ctx context.Context, teamID, userID string, metrics UsageMetrics, options PricedTeamDeductionOptions) (TeamDeductionResult, error) {
 	return runInstrumentedValue(ctx, s.telemetry(), telemetryOperationCreditsDeductTeam, nil, func(ctx context.Context) (TeamDeductionResult, error) {
-		if s == nil || s.catalog == nil {
-			return TeamDeductionResult{}, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+		if s.Catalog() == nil {
+			return TeamDeductionResult{}, creditsServiceUnavailable()
 		}
 		idempotencyKey, err := requireStableKey(options.IdempotencyKey, "team deduction idempotency key")
 		if err != nil {
@@ -1382,70 +1371,49 @@ func boundedDecimalString(value Amount) (string, error) {
 // BeginBilledOperation reserves a replay-safe lease for a complete application
 // operation. Persist LeaseID and OperationKey to resume after a process crash.
 func (s *CreditsService) BeginBilledOperation(ctx context.Context, userID string, options BeginBilledOperationOptions) (*BilledOperation, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	operationKey, err := requireStableKey(options.OperationKey, "operation key")
-	if err != nil {
-		return nil, err
-	}
-	reserveKey, err := scopedOperationKey(operationKey, "reserve")
-	if err != nil {
-		return nil, err
-	}
-	lease, err := s.Reserve(ctx, userID, options.Estimate, ReserveOptions{
+	return s.beginBilledOperation(userID, options.OperationKey, ReserveOptions{
 		OperationUsageOptions: OperationUsageOptions{Feature: options.Feature},
-		IdempotencyKey:        reserveKey,
 		OperationType:         options.OperationType,
 		BillingMode:           options.BillingMode,
 		TTL:                   options.TTL,
 		Metadata:              options.Metadata,
+	}, func(reservation ReserveOptions) (LeaseResult, error) {
+		return s.Reserve(ctx, userID, options.Estimate, reservation)
 	})
-	if err != nil {
-		return nil, err
-	}
-	if lease.LeaseID == "" {
-		return nil, NewStoreError("reserve succeeded without a lease ID", ErrorOptions{})
-	}
-	return &BilledOperation{
-		service:      s,
-		userID:       userID,
-		leaseID:      lease.LeaseID,
-		operationKey: operationKey,
-		feature:      options.Feature,
-		metadata:     options.Metadata.Clone(),
-	}, nil
 }
 
 // BeginBilledUsageOperation is the metric-priced counterpart to
 // BeginBilledOperation. The estimate is priced against the subject's current
 // catalog, while final usage is priced against the lease's captured revision.
 func (s *CreditsService) BeginBilledUsageOperation(ctx context.Context, userID string, options BeginBilledUsageOperationOptions) (*BilledOperation, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	operationKey, err := requireStableKey(options.OperationKey, "operation key")
-	if err != nil {
-		return nil, err
-	}
-	reserveKey, err := scopedOperationKey(operationKey, "reserve")
-	if err != nil {
-		return nil, err
-	}
-	lease, err := s.ReserveUsage(ctx, userID, options.Estimate, ReserveOptions{
+	return s.beginBilledOperation(userID, options.OperationKey, ReserveOptions{
 		OperationUsageOptions: OperationUsageOptions{Feature: options.Feature},
-		IdempotencyKey:        reserveKey,
 		EstimatedAmount:       options.EstimatedAmount,
 		OperationType:         options.OperationType,
 		BillingMode:           options.BillingMode,
 		TTL:                   options.TTL,
 		Metadata:              options.Metadata,
+	}, func(reservation ReserveOptions) (LeaseResult, error) {
+		return s.ReserveUsage(ctx, userID, options.Estimate, reservation)
 	})
+}
+
+func (s *CreditsService) beginBilledOperation(
+	userID, operationKey string, options ReserveOptions,
+	reserve func(ReserveOptions) (LeaseResult, error),
+) (*BilledOperation, error) {
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
+	}
+	operationKey = strings.TrimSpace(operationKey)
+	reserveKey, err := scopedOperationKey(operationKey, "reserve")
 	if err != nil {
 		return nil, err
 	}
-	if lease.LeaseID == "" {
-		return nil, NewStoreError("reserve succeeded without a lease ID", ErrorOptions{})
+	options.IdempotencyKey = reserveKey
+	lease, err := reserve(options)
+	if err != nil {
+		return nil, err
 	}
 	return &BilledOperation{
 		service: s, userID: userID, leaseID: lease.LeaseID,
@@ -1456,8 +1424,8 @@ func (s *CreditsService) BeginBilledUsageOperation(ctx context.Context, userID s
 // ResumeBilledOperation recreates a durable operation handle from application
 // job/callback state without acquiring another lease.
 func (s *CreditsService) ResumeBilledOperation(userID, leaseID, operationKey string, feature string, metadata CreditMetadata) (*BilledOperation, error) {
-	if s == nil || s.store == nil {
-		return nil, NewError("credits service is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	if s.Store() == nil {
+		return nil, creditsServiceUnavailable()
 	}
 	userID, err := requireText(userID, "user ID")
 	if err != nil {
@@ -1518,35 +1486,36 @@ func (o *BilledOperation) Release(ctx context.Context) (ReleaseResult, error) {
 
 // Settle finalizes the operation using an operation-key-scoped replay key.
 func (o *BilledOperation) Settle(ctx context.Context, actual Amount) (DeductionResult, error) {
-	if o == nil || o.service == nil {
-		return DeductionResult{}, NewError("billed operation is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	settleKey, err := scopedOperationKey(o.operationKey, "settle")
+	options, err := o.settlementOptions()
 	if err != nil {
 		return DeductionResult{}, err
 	}
-	return o.service.Settle(ctx, o.userID, o.leaseID, actual, SettleOptions{
-		OperationUsageOptions: OperationUsageOptions{Feature: o.feature},
-		IdempotencyKey:        settleKey,
-		Metadata:              o.metadata.Clone(),
-	})
+	return o.service.Settle(ctx, o.userID, o.leaseID, actual, options)
 }
 
 // SettleUsage prices final metrics against the immutable catalog and plan
 // context captured by this operation's lease.
 func (o *BilledOperation) SettleUsage(ctx context.Context, actual UsageMetrics) (DeductionResult, error) {
-	if o == nil || o.service == nil {
-		return DeductionResult{}, NewError("billed operation is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
-	}
-	settleKey, err := scopedOperationKey(o.operationKey, "settle")
+	options, err := o.settlementOptions()
 	if err != nil {
 		return DeductionResult{}, err
 	}
-	return o.service.SettleUsage(ctx, o.userID, o.leaseID, actual, SettleOptions{
+	return o.service.SettleUsage(ctx, o.userID, o.leaseID, actual, options)
+}
+
+func (o *BilledOperation) settlementOptions() (SettleOptions, error) {
+	if o == nil || o.service == nil {
+		return SettleOptions{}, NewError("billed operation is not initialized", ErrorOptions{Code: ErrorCodeStoreClosed, Category: ErrorCategoryUnavailable})
+	}
+	key, err := scopedOperationKey(o.operationKey, "settle")
+	if err != nil {
+		return SettleOptions{}, err
+	}
+	return SettleOptions{
 		OperationUsageOptions: OperationUsageOptions{Feature: o.feature},
-		IdempotencyKey:        settleKey,
+		IdempotencyKey:        key,
 		Metadata:              o.metadata.Clone(),
-	})
+	}, nil
 }
 
 // RunBilled reserves, executes application work, then settles the durable
@@ -1572,27 +1541,7 @@ func (s *CreditsService) RunBilled(ctx context.Context, userID string, options R
 	if err != nil {
 		return RunBilledResult{}, err
 	}
-	workResult, actual, workErr := options.DoWork(ctx)
-	if workErr != nil {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, releaseErr := operation.Release(releaseCtx)
-		cancel()
-		if releaseErr != nil {
-			return RunBilledResult{}, errors.Join(workErr, fmt.Errorf("release lease: %w", releaseErr))
-		}
-		return RunBilledResult{}, workErr
-	}
-	var deduction DeductionResult
-	for attempt := 0; attempt < attempts; attempt++ {
-		deduction, err = operation.Settle(ctx, actual)
-		if err == nil {
-			return RunBilledResult{Result: workResult, Deduction: deduction}, nil
-		}
-		if !IsRetryableError(err) || ctx.Err() != nil {
-			return RunBilledResult{}, err
-		}
-	}
-	return RunBilledResult{}, err
+	return runBilledWork(ctx, operation, attempts, options.DoWork, operation.Settle)
 }
 
 // RunBilledUsage reserves estimated metrics, executes application work, and
@@ -1614,24 +1563,33 @@ func (s *CreditsService) RunBilledUsage(ctx context.Context, userID string, opti
 	if err != nil {
 		return RunBilledResult{}, err
 	}
-	workResult, actual, workErr := options.DoWork(ctx)
-	if workErr != nil {
+	return runBilledWork(ctx, operation, attempts, options.DoWork, operation.SettleUsage)
+}
+
+// The work callback runs exactly once. After it succeeds, only settlement
+// may be retried, with the original usage and the same operation key.
+func runBilledWork[T any](
+	ctx context.Context, operation *BilledOperation, attempts int,
+	work func(context.Context) (any, T, error),
+	settle func(context.Context, T) (DeductionResult, error),
+) (RunBilledResult, error) {
+	result, actual, err := work(ctx)
+	if err != nil {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, releaseErr := operation.Release(releaseCtx)
-		cancel()
-		if releaseErr != nil {
-			return RunBilledResult{}, errors.Join(workErr, fmt.Errorf("release lease: %w", releaseErr))
+		defer cancel()
+		if _, releaseErr := operation.Release(releaseCtx); releaseErr != nil {
+			return RunBilledResult{}, errors.Join(err, fmt.Errorf("release lease: %w", releaseErr))
 		}
-		return RunBilledResult{}, workErr
+		return RunBilledResult{}, err
 	}
 	var deduction DeductionResult
-	for attempt := 0; attempt < attempts; attempt++ {
-		deduction, err = operation.SettleUsage(ctx, actual)
+	for range attempts {
+		deduction, err = settle(ctx, actual)
 		if err == nil {
-			return RunBilledResult{Result: workResult, Deduction: deduction}, nil
+			return RunBilledResult{Result: result, Deduction: deduction}, nil
 		}
 		if !IsRetryableError(err) || ctx.Err() != nil {
-			return RunBilledResult{}, err
+			break
 		}
 	}
 	return RunBilledResult{}, err
@@ -1649,9 +1607,7 @@ func normalizeSettlementAttempts(attempts int) (int, error) {
 
 func pricedOperationOptions(metrics UsageMetrics, feature string) OperationUsageOptions {
 	measures := make(map[string]Amount, len(metrics.Measures))
-	for key, value := range metrics.Measures {
-		measures[key] = value
-	}
+	maps.Copy(measures, metrics.Measures)
 	dimensions := pricedWireDimensions(metrics.Dimensions)
 	return OperationUsageOptions{
 		Feature:    feature,
@@ -1700,6 +1656,13 @@ func metricDimensionString(dimensions map[string]any, key string) string {
 		return ""
 	}
 	return value
+}
+
+func shouldEmitQuotaEvents(result DeductionResult, err error) bool {
+	if err != nil {
+		return result.ErrorCode == "quota_exceeded"
+	}
+	return !result.Idempotent
 }
 
 func (s *CreditsService) emitQuotaEvents(ctx context.Context, userID, idempotencyKey string) {
@@ -1791,18 +1754,11 @@ func (s *CreditsService) emitPostDeduction(ctx context.Context, userID string, s
 }
 
 func cloneDeductionResult(result DeductionResult) DeductionResult {
-	clone := result
 	if result.BalanceAfter != nil {
-		balanceAfter := *result.BalanceAfter
-		clone.BalanceAfter = &balanceAfter
+		result.BalanceAfter = new(*result.BalanceAfter)
 	}
-	if result.BucketBreakdown != nil {
-		clone.BucketBreakdown = make(map[string]Amount, len(result.BucketBreakdown))
-		for bucket, amount := range result.BucketBreakdown {
-			clone.BucketBreakdown[bucket] = amount
-		}
-	}
-	return clone
+	result.BucketBreakdown = maps.Clone(result.BucketBreakdown)
+	return result
 }
 
 func (s *CreditsService) runPostDeductionHooks(ctx context.Context, deductionContext PostDeductionContext) {
@@ -1810,11 +1766,7 @@ func (s *CreditsService) runPostDeductionHooks(ctx context.Context, deductionCon
 		return
 	}
 	s.postDeductionMu.RLock()
-	ids := make([]uint64, 0, len(s.postDeductionHooks))
-	for id := range s.postDeductionHooks {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(left, right int) bool { return ids[left] < ids[right] })
+	ids := slices.Sorted(maps.Keys(s.postDeductionHooks))
 	hooks := make([]PostDeductionHook, 0, len(ids))
 	for _, id := range ids {
 		hooks = append(hooks, s.postDeductionHooks[id])
@@ -1887,8 +1839,7 @@ func firstNonEmpty(values ...string) string {
 // withFreshQuote retries a rejected stale catalog snapshot once, before any write commits.
 func withFreshQuote[T any](ctx context.Context, catalog *CatalogService, operation func() (T, error)) (T, error) {
 	result, err := operation()
-	var pgErr *pgconn.PgError
-	if err == nil || !errors.As(err, &pgErr) || pgErr.Code != "PZ003" {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.Code != "PZ003" {
 		return result, err
 	}
 	if err := catalog.Load(ctx); err != nil {

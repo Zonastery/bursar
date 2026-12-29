@@ -514,6 +514,26 @@ describe("typed pricing engine", () => {
     expect(result.total.eq(new Decimal("2.000000"))).toBe(true);
   });
 
+  it("uses the nearest inherited charge and records the requested rate card", () => {
+    const config = mutableConfig();
+    const cards = config.pricing!.rate_cards!;
+    cards.team = {
+      extends: "standard",
+      operations: {
+        completion: {
+          unmatched: { action: "charge", charge: { type: "flat", amount: "7" } },
+        },
+      },
+    };
+    cards.trial = { extends: "team", operations: {} };
+    const result = PricingEngine.fromDict(config).calculate(
+      { operation: "completion", dimensions: { model: "gpt-fast" }, measures: { input_tokens: 1 } },
+      { rateCard: "trial" },
+    );
+    expect(result.total.toFixed(6)).toBe("7.000000");
+    expect(result.breakdown.rateCard).toBe("trial");
+  });
+
   it("fails when a rate card lacks the operation and cannot extend", () => {
     const config = mutableConfig();
     config.pricing!.rate_cards!.isolated = { operations: {} };

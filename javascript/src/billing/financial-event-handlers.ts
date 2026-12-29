@@ -1,6 +1,5 @@
 import type { NormalizedLogger } from "../shared/logger.js";
 import type { BillingStore } from "./billing-store.js";
-import type { JsonObject } from "../shared/json.js";
 import { compareTimestamps } from "../shared/timestamp.js";
 import type { BillingEvent, BillingEventResult, BillingTopupResult } from "./types/index.js";
 
@@ -39,22 +38,20 @@ export class BillingFinancialEventHandlers {
         ? await this.handleSubscriptionRenewed(event)
         : { handled: true, action: "invoice_paid" };
     if (!renewalResult.handled) return renewalResult;
-    if (uid) {
-      await this.store.upsertBillingInvoice({
-        provider: event.provider,
-        providerInvoiceId: event.invoice.providerInvoiceId,
-        providerSubscriptionId: event.subscription?.providerSubscriptionId,
-        userId: uid,
-        status: event.invoice.status,
-        amountPaidMinor: event.invoice.amountPaidMinor,
-        amountDueMinor: event.invoice.amountDueMinor,
-        currency: event.invoice.currency,
-        periodStart: event.invoice.periodStart,
-        periodEnd: event.invoice.periodEnd,
-        metadata: event.metadata,
-        providerUpdatedAt: event.occurredAt,
-      });
-    }
+    await this.store.upsertBillingInvoice({
+      provider: event.provider,
+      providerInvoiceId: event.invoice.providerInvoiceId,
+      providerSubscriptionId: event.subscription?.providerSubscriptionId,
+      userId: uid,
+      status: event.invoice.status,
+      amountPaidMinor: event.invoice.amountPaidMinor,
+      amountDueMinor: event.invoice.amountDueMinor,
+      currency: event.invoice.currency,
+      periodStart: event.invoice.periodStart,
+      periodEnd: event.invoice.periodEnd,
+      metadata: event.metadata,
+      providerUpdatedAt: event.occurredAt,
+    });
     if (event.subscription?.cyclePayment !== false) {
       await this.updateCheckoutIntentFromEvent(event, "completed");
     }
@@ -70,101 +67,91 @@ export class BillingFinancialEventHandlers {
     if (!event.payment) return { handled: false, error: "no_payment_data" };
 
     const uid = await this.resolveAccountId(event);
-    if (!uid) {
-      return { handled: false, error: "account_not_found" };
-    }
-    const refs = event.payment.refs;
-    const intentId =
-      event.payment.purpose === "credit_topup" ? event.metadata?.checkout_intent_id : null;
-    const attemptId =
-      event.payment.purpose === "credit_topup" ? event.metadata?.auto_recharge_attempt_id : null;
+    if (!uid) return { handled: false, error: "account_not_found" };
+
+    const isTopup = event.payment.purpose === "credit_topup";
+    const intentId = isTopup ? (event.metadata?.checkout_intent_id ?? undefined) : undefined;
+    const attemptId = isTopup ? (event.metadata?.auto_recharge_attempt_id ?? undefined) : undefined;
     if (
-      (intentId != null && (typeof intentId !== "string" || !uid)) ||
-      (attemptId != null && (typeof attemptId !== "string" || !uid))
+      (intentId !== undefined && typeof intentId !== "string") ||
+      (attemptId !== undefined && typeof attemptId !== "string")
     ) {
       return { handled: false, error: "invalid_checkout_intent" };
     }
     let topupConfig: BillingTopupResult | null = null;
-    if (event.payment.purpose === "credit_topup" && refs) {
+    if (isTopup) {
+      const refs = event.payment.refs;
+      if (!refs) return { handled: false, error: "topup_reference_unresolved" };
       topupConfig = await this.store.resolveCreditTopup(
         event.provider,
         refs.productId ?? null,
         refs.priceId ?? null,
-        typeof intentId === "string" ? intentId : undefined,
+        intentId,
         uid,
         event.payment.providerPaymentId,
-        typeof attemptId === "string" ? attemptId : undefined,
+        attemptId,
         event.billingEventId,
       );
-    }
-    if (event.payment.purpose === "credit_topup" && !topupConfig) {
-      return { handled: false, error: "topup_reference_unresolved" };
+      if (!topupConfig) return { handled: false, error: "topup_reference_unresolved" };
     }
 
-    let paymentId: string | null = null;
-    if (uid) {
-      const subscriptionInvoiceId =
-        event.payment.purpose === "subscription" && event.subscription
-          ? (event.invoice?.providerInvoiceId ?? event.payment.providerPaymentId)
-          : null;
-      const paymentMetadata: JsonObject | null =
-        topupConfig && event.payment.purpose === "credit_topup"
-          ? { credits_per_unit: topupConfig.creditsPerUnit.toString() }
-          : null;
-      paymentId = await this.store.upsertBillingPayment({
-        billingEventId: event.billingEventId,
+    const subscriptionInvoiceId =
+      event.payment.purpose === "subscription" && event.subscription
+        ? (event.invoice?.providerInvoiceId ?? event.payment.providerPaymentId)
+        : null;
+    const paymentId = await this.store.upsertBillingPayment({
+      billingEventId: event.billingEventId,
+      provider: event.provider,
+      providerPaymentId: event.payment.providerPaymentId,
+      providerInvoiceId: subscriptionInvoiceId,
+      userId: uid,
+      amountMinor: event.payment.amountMinor,
+      taxMinor: event.payment.taxMinor,
+      currency: event.payment.currency,
+      purpose: event.payment.purpose,
+      topupId: topupConfig?.topupId ?? null,
+      status: event.payment.status,
+      providerUpdatedAt: event.occurredAt,
+      metadata: topupConfig ? { credits_per_unit: topupConfig.creditsPerUnit.toString() } : null,
+    });
+
+    const payment = await this.store.getBillingPayment(
+      event.provider,
+      event.payment.providerPaymentId,
+    );
+    if (!payment) return { handled: false, error: "payment_not_found" };
+    if (payment.status !== "succeeded") {
+      return { handled: true, action: "stale_payment_event" };
+    }
+
+    // Dodo and Paddle represent subscription receipts as payment.succeeded events,
+    // while Stripe emits invoice.paid. Materialize the payment as a
+    // paid invoice so invoice history is provider-agnostic.
+    if (subscriptionInvoiceId && event.subscription) {
+      if (event.subscription.cyclePayment !== false) {
+        const renewalResult = await this.handleSubscriptionRenewed(event);
+        if (!renewalResult.handled) return renewalResult;
+      }
+      const totalMinor = event.payment.amountMinor + event.payment.taxMinor;
+      if (!Number.isSafeInteger(totalMinor))
+        return { handled: false, error: "payment_amount_out_of_bounds" };
+      await this.store.upsertBillingInvoice({
         provider: event.provider,
-        providerPaymentId: event.payment.providerPaymentId,
         providerInvoiceId: subscriptionInvoiceId,
+        providerSubscriptionId: event.subscription.providerSubscriptionId,
         userId: uid,
-        amountMinor: event.payment.amountMinor,
-        taxMinor: event.payment.taxMinor,
+        status: "paid",
+        amountPaidMinor: totalMinor,
+        amountDueMinor: totalMinor,
         currency: event.payment.currency,
-        purpose: event.payment.purpose,
-        topupId: topupConfig?.topupId ?? null,
-        status: event.payment.status,
+        periodStart: event.subscription.periodStart,
+        periodEnd: event.subscription.periodEnd,
+        metadata: event.metadata,
         providerUpdatedAt: event.occurredAt,
-        metadata: paymentMetadata,
       });
-
-      const payment = await this.store.getBillingPayment(
-        event.provider,
-        event.payment.providerPaymentId,
-      );
-      if (!payment) return { handled: false, error: "payment_not_found" };
-      if (payment.status !== "succeeded") {
-        return { handled: true, action: "stale_payment_event" };
-      }
-
-      // Dodo and Paddle represent subscription receipts as payment.succeeded events,
-      // while Stripe emits invoice.paid. Materialize the payment as a
-      // paid invoice so invoice history is provider-agnostic.
-      if (subscriptionInvoiceId && event.subscription) {
-        if (event.subscription.cyclePayment !== false) {
-          const renewalResult = await this.handleSubscriptionRenewed(event);
-          if (!renewalResult.handled) return renewalResult;
-        }
-        const totalMinor = event.payment.amountMinor + event.payment.taxMinor;
-        if (!Number.isSafeInteger(totalMinor))
-          return { handled: false, error: "payment_amount_out_of_bounds" };
-        await this.store.upsertBillingInvoice({
-          provider: event.provider,
-          providerInvoiceId: subscriptionInvoiceId,
-          providerSubscriptionId: event.subscription.providerSubscriptionId,
-          userId: uid,
-          status: "paid",
-          amountPaidMinor: totalMinor,
-          amountDueMinor: totalMinor,
-          currency: event.payment.currency,
-          periodStart: event.subscription.periodStart,
-          periodEnd: event.subscription.periodEnd,
-          metadata: event.metadata,
-          providerUpdatedAt: event.occurredAt,
-        });
-      }
     }
 
-    if (topupConfig && event.payment.purpose === "credit_topup" && uid) {
+    if (topupConfig) {
       if (event.payment.currency !== topupConfig.currency) {
         return { handled: false, error: "topup_currency_mismatch" };
       }
@@ -218,8 +205,8 @@ export class BillingFinancialEventHandlers {
       const matchedAttempt = await this.store.updateAutoRechargeAttemptByProviderPayment({
         provider: event.provider,
         providerPaymentId: event.payment.providerPaymentId,
-        expectedAttemptId: typeof attemptId === "string" ? attemptId : undefined,
-        expectedUserId: typeof attemptId === "string" ? uid : undefined,
+        expectedAttemptId: attemptId,
+        expectedUserId: attemptId !== undefined ? uid : undefined,
         state: "succeeded",
       });
       if (attemptId && !matchedAttempt) {
@@ -299,7 +286,7 @@ export class BillingFinancialEventHandlers {
         return { handled: true, action: "stale_payment_event" };
       }
     }
-    if (uid && event.subscription && event.subscription.cyclePayment !== false) {
+    if (event.subscription && event.subscription.cyclePayment !== false) {
       const existing = await this.store.getBillingSubscription(
         event.provider,
         event.subscription.providerSubscriptionId,
@@ -326,16 +313,16 @@ export class BillingFinancialEventHandlers {
         return subscriptionResult;
       }
     }
-    const attemptId = event.metadata?.auto_recharge_attempt_id;
-    if (attemptId != null && (typeof attemptId !== "string" || !uid)) {
+    const attemptId = event.metadata?.auto_recharge_attempt_id ?? undefined;
+    if (attemptId !== undefined && typeof attemptId !== "string") {
       return { handled: false, error: "invalid_recharge_attempt" };
     }
     if (event.payment) {
       const matchedAttempt = await this.store.updateAutoRechargeAttemptByProviderPayment({
         provider: event.provider,
         providerPaymentId: event.payment.providerPaymentId,
-        expectedAttemptId: typeof attemptId === "string" ? attemptId : undefined,
-        expectedUserId: typeof attemptId === "string" ? uid : undefined,
+        expectedAttemptId: attemptId,
+        expectedUserId: attemptId !== undefined ? uid : undefined,
         state: "failed",
         failureCode: "provider_payment_failed",
       });
@@ -372,7 +359,7 @@ export class BillingFinancialEventHandlers {
       : { handled: true, action };
   }
 
-  async handleDisputeCreated(event: BillingEvent): Promise<BillingEventResult> {
+  async handleDispute(event: BillingEvent): Promise<BillingEventResult> {
     if (!event.dispute) return { handled: false, error: "no_dispute_data" };
     await this.store.upsertBillingDispute({
       provider: event.provider,
@@ -383,20 +370,9 @@ export class BillingFinancialEventHandlers {
       metadata: event.metadata,
       providerUpdatedAt: event.occurredAt,
     });
-    return { handled: true, action: "dispute_recorded" };
-  }
-
-  async handleDisputeClosed(event: BillingEvent): Promise<BillingEventResult> {
-    if (!event.dispute) return { handled: false, error: "no_dispute_data" };
-    await this.store.upsertBillingDispute({
-      provider: event.provider,
-      providerDisputeId: event.dispute.providerDisputeId,
-      providerPaymentId: event.dispute.providerPaymentId,
-      status: event.dispute.status,
-      reason: event.dispute.reason,
-      metadata: event.metadata,
-      providerUpdatedAt: event.occurredAt,
-    });
-    return { handled: true, action: "dispute_closed" };
+    return {
+      handled: true,
+      action: event.eventType === "dispute.closed" ? "dispute_closed" : "dispute_recorded",
+    };
   }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from graphlib import CycleError, TopologicalSorter
 
 from bursar.config.types import (
     Charge,
@@ -121,9 +122,12 @@ def _validate_price_charges(
 
 
 def _validate_rate_cards(pricing: PricingConfig) -> None:
+    inheritance = TopologicalSorter[str]()
     for card_key, card in pricing.rate_cards.items():
-        if card.extends is not None and card.extends not in pricing.rate_cards:
-            raise ValueError(f"pricing.rate_cards.{card_key}.extends references unknown rate card '{card.extends}'")
+        if card.extends is not None:
+            if card.extends not in pricing.rate_cards:
+                raise ValueError(f"pricing.rate_cards.{card_key}.extends references unknown rate card '{card.extends}'")
+            inheritance.add(card_key, card.extends)
         for operation, operation_price in card.operations.items():
             definition = pricing.operations.get(operation)
             if definition is None:
@@ -131,25 +135,11 @@ def _validate_rate_cards(pricing: PricingConfig) -> None:
             _validate_price_rules(card_key, operation, operation_price, definition)
             _validate_price_charges(operation, operation_price, definition)
 
-
-def _validate_rate_card_inheritance(pricing: PricingConfig) -> None:
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(key: str) -> None:
-        if key in visiting:
-            raise ValueError(f"pricing rate-card inheritance cycle includes '{key}'")
-        if key in visited:
-            return
-        visiting.add(key)
-        parent = pricing.rate_cards[key].extends
-        if parent is not None:
-            visit(parent)
-        visiting.remove(key)
-        visited.add(key)
-
-    for key in pricing.rate_cards:
-        visit(key)
+    try:
+        inheritance.prepare()
+    except CycleError as exc:
+        cycle = exc.args[1]
+        raise ValueError(f"pricing rate-card inheritance cycle includes '{cycle[0]}'") from exc
 
 
 def _validate_pricing(pricing: PricingConfig) -> PricingConfig:
@@ -160,6 +150,5 @@ def _validate_pricing(pricing: PricingConfig) -> PricingConfig:
     _validate_map_keys(pricing.operations, "pricing.operations")
     _validate_map_keys(pricing.rate_cards, "pricing.rate_cards")
     _validate_rate_cards(pricing)
-    _validate_rate_card_inheritance(pricing)
 
     return pricing

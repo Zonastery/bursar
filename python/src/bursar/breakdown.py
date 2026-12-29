@@ -1,16 +1,4 @@
-"""Aggregated cost breakdown produced by ``PricingEngine.calculate()``.
-
-The ``CostBreakdown`` model holds per-category credit costs (all
-:class:`decimal.Decimal`, quantized to 6 dp ROUND_HALF_UP) and a ``total``.
-
-``total`` is computed once by the engine,
-and passed in. The model no longer recomputes/overwrites it in a validator,
-so there is exactly one place that decides clamping + rounding.
-
-``makeCostBreakdown`` is the canonical factory — it re-derives the total
-from the named components (sum, clamp to 0, quantize) and mirrors the JS
-``makeCostBreakdown`` in ``breakdown.ts`` exactly.
-"""
+"""Quantized credit totals and pricing evidence for a usage event."""
 
 from __future__ import annotations
 
@@ -19,16 +7,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from bursar.expr import quantize_money
-
 
 class CostBreakdown(BaseModel):
-    """Granular credit cost report for a usage event or batch.
-
-    All monetary fields are :class:`decimal.Decimal`. The engine quantizes
-    every field to 6 dp ROUND_HALF_UP and clamps ``total`` to ``>= 0`` before
-    constructing this model; nothing here re-derives those numbers.
-    """
+    """The engine records the six-place operation charge in both operation_credits and total."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -40,35 +21,3 @@ class CostBreakdown(BaseModel):
     operation_credits: Decimal
     total: Decimal
     breakdown: dict[str, Any]
-
-
-def make_cost_breakdown(
-    *,
-    model_credits: Decimal | None = None,
-    tool_credits: Decimal | None = None,
-    search_credits: Decimal | None = None,
-    cache_savings: Decimal | None = None,
-    fixed_credits: Decimal | None = None,
-    operation_credits: Decimal | None = None,
-    breakdown: dict[str, Any] | None = None,
-) -> CostBreakdown:
-    model_credits = quantize_money(model_credits if model_credits is not None else Decimal(0))
-    tool_credits = quantize_money(tool_credits if tool_credits is not None else Decimal(0))
-    search_credits = quantize_money(search_credits if search_credits is not None else Decimal(0))
-    cache_savings = quantize_money(cache_savings if cache_savings is not None else Decimal(0))
-    fixed_credits = quantize_money(fixed_credits if fixed_credits is not None else Decimal(0))
-    operation_credits = quantize_money(operation_credits if operation_credits is not None else Decimal(0))
-
-    raw_total = model_credits + tool_credits + search_credits + fixed_credits + operation_credits + cache_savings
-    total = quantize_money(max(Decimal(0), raw_total))
-
-    return CostBreakdown(
-        model_credits=model_credits,
-        tool_credits=tool_credits,
-        search_credits=search_credits,
-        cache_savings=cache_savings,
-        fixed_credits=fixed_credits,
-        operation_credits=operation_credits,
-        total=total,
-        breakdown=breakdown if breakdown is not None else {},
-    )

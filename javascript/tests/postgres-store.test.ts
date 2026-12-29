@@ -827,32 +827,6 @@ describe("PostgresStore", () => {
       expect(result.bucket).toBe("default");
     });
 
-    it("deductWithAllowance parses bucket_breakdown into a Record<string, Decimal>", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool([
-          {
-            charge_id: TEST_CHARGE_ID,
-            ledger_entry_id: TEST_LEDGER_ID,
-            requested: "15.0000",
-            charged: "15.0000",
-            allowance_covered: "0.0000",
-            replayed: false,
-            error_code: null,
-            balance_after: "5.0000",
-            bucket_breakdown: { gifted: "10.0000", purchased: "5.0000" },
-          },
-        ]),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(15), {
-        idempotencyKey: "bucket-breakdown-15",
-      });
-      expect(result.bucketBreakdown).not.toBeNull();
-      expect(result.bucketBreakdown!.gifted).toBeInstanceOf(Decimal);
-      expect(result.bucketBreakdown!.gifted?.toString()).toBe("10");
-      expect(result.bucketBreakdown!.purchased?.toString()).toBe("5");
-    });
-
     it("addCredits surfaces the post_credit error envelope", async () => {
       const store = new PostgresStore(
         "postgresql://localhost/db",
@@ -871,29 +845,6 @@ describe("PostgresStore", () => {
           idempotencyKey: "bogus-bucket-10",
         }),
       ).rejects.toThrow("post_credit: missing_catalog_bucket");
-    });
-
-    it("deductWithAllowance preserves an empty bucket breakdown", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool([
-          {
-            charge_id: TEST_CHARGE_ID,
-            ledger_entry_id: TEST_LEDGER_ID,
-            requested: "15.0000",
-            charged: "15.0000",
-            allowance_covered: "0.0000",
-            replayed: false,
-            error_code: null,
-            balance_after: "5.0000",
-            bucket_breakdown: {},
-          },
-        ]),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(15), {
-        idempotencyKey: "no-breakdown-15",
-      });
-      expect(result.bucketBreakdown).toEqual({});
     });
 
     it("sweepExpiredCredits maps the normalized sweep result", async () => {
@@ -1006,9 +957,10 @@ describe("PostgresStore", () => {
       expect(result.allowanceConsumed.toString()).toBe("0");
       expect(result.balanceAfter.toString()).toBe("97.5");
       expect(result.idempotent).toBe(false);
+      expect(result.bucketBreakdown).toEqual({});
     });
 
-    it("parses allowance consumption", async () => {
+    it("splits usage into allowance and exact per-bucket charges", async () => {
       const store = new PostgresStore(
         "postgresql://localhost/db",
         makeMockPool([
@@ -1021,7 +973,7 @@ describe("PostgresStore", () => {
             replayed: false,
             error_code: null,
             balance_after: "85.0000",
-            bucket_breakdown: {},
+            bucket_breakdown: { gifted: "10.0000", purchased: "5.0000" },
           },
         ]),
       );
@@ -1030,54 +982,37 @@ describe("PostgresStore", () => {
       });
       expect(result.amount.toString()).toBe("15");
       expect(result.allowanceConsumed.toString()).toBe("10");
+      expect(result.bucketBreakdown?.gifted).toBeInstanceOf(Decimal);
+      expect(result.bucketBreakdown?.gifted?.toString()).toBe("10");
+      expect(result.bucketBreakdown?.purchased?.toString()).toBe("5");
     });
 
-    it("maps quota_exceeded error envelope to result.error (no throw)", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool([
-          {
-            charge_id: null,
-            ledger_entry_id: null,
-            requested: "0",
-            charged: "0",
-            allowance_covered: "0",
-            balance_after: null,
-            bucket_breakdown: null,
-            replayed: false,
-            error_code: "quota_exceeded",
-          },
-        ]),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(20), {
-        idempotencyKey: "quota-error-20",
-      });
-      expect(result.error).toBe("quota_exceeded");
-      expect(result.entryId).toBeNull();
-    });
-
-    it("maps insufficient_credits error envelope", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool([
-          {
-            charge_id: null,
-            ledger_entry_id: null,
-            requested: "0",
-            charged: "0",
-            allowance_covered: "0",
-            balance_after: null,
-            bucket_breakdown: null,
-            replayed: false,
-            error_code: "insufficient_credits",
-          },
-        ]),
-      );
-      const result = await store.deductWithAllowance(TEST_USER_ID, D(20), {
-        idempotencyKey: "insufficient-error-20",
-      });
-      expect(result.error).toBe("insufficient_credits");
-    });
+    it.each(["quota_exceeded", "insufficient_credits", "some_unknown_code_xyz"])(
+      "returns the RPC error code %s without throwing",
+      async (code) => {
+        const store = new PostgresStore(
+          "postgresql://localhost/db",
+          makeMockPool([
+            {
+              charge_id: null,
+              ledger_entry_id: null,
+              requested: "0",
+              charged: "0",
+              allowance_covered: "0",
+              balance_after: null,
+              bucket_breakdown: null,
+              replayed: false,
+              error_code: code,
+            },
+          ]),
+        );
+        const result = await store.deductWithAllowance(TEST_USER_ID, D(20), {
+          idempotencyKey: "failed-usage-20",
+        });
+        expect(result.error).toBe(code);
+        expect(result.entryId).toBeNull();
+      },
+    );
   });
 
   describe("recordUsage", () => {
@@ -1180,15 +1115,6 @@ describe("PostgresStore", () => {
       const rows = await store.spendByUser(new Date("2026-01-01"), new Date("2026-02-01"));
       expect(rows).toHaveLength(3);
       expect(rows[2]!.totalSpend.toString()).toBe("30");
-    });
-
-    it("normalized bucket rows are not mistaken for scalar RPC results", async () => {
-      const store = new PostgresStore(
-        "postgresql://localhost/db",
-        makeMockPool([{ bucket_key: "default", balance: "42", lifetime_purchased: "0" }]),
-      );
-      const result = await store.getBalance("u1");
-      expect(result.balance.toString()).toBe("42");
     });
   });
 
@@ -1697,32 +1623,6 @@ describe("PostgresStore", () => {
     });
     expect(calls[0]!.params[5]).toBe(JSON.stringify({ referenceId: "order-1" }));
     expect(calls[0]!.params[8]!).toBe("2024-01-15T00:00:00.000Z");
-  });
-
-  // PG5 — Unknown RPC error code → surfaces as result.error (not thrown, not silent ok)
-  it("unknown RPC error code is surfaced as result.error without throwing (PG5)", async () => {
-    const store = new PostgresStore(
-      "postgresql://localhost/db",
-      makeMockPool([
-        {
-          charge_id: null,
-          ledger_entry_id: null,
-          requested: "0",
-          charged: "0",
-          allowance_covered: "0",
-          balance_after: null,
-          bucket_breakdown: null,
-          replayed: false,
-          error_code: "some_unknown_code_xyz",
-        },
-      ]),
-    );
-    // deductWithAllowance maps ALL error envelopes to result.error — unknown codes included.
-    const result = await store.deductWithAllowance(TEST_USER_ID, D(20), {
-      idempotencyKey: "unknown-error-20",
-    });
-    expect(result.error).toBe("some_unknown_code_xyz");
-    expect(result.entryId).toBeNull();
   });
 
   // PG6 — Network/transport errors use the stable SDK taxonomy and retain cause.

@@ -3,8 +3,10 @@ import { createRequire } from "node:module";
 import { betterAuth } from "better-auth";
 import type * as DodoNext from "@dodopayments/nextjs";
 import { NextRequest } from "next/server";
-import { dodoBetterAuthWebhooks } from "../src/providers/dodo/better-auth.js";
-import type { DodoBetterAuthWebhookPayload } from "../src/providers/dodo/better-auth-core.js";
+import {
+  dodoBetterAuthWebhooks,
+  type DodoBetterAuthWebhookPayload,
+} from "../src/providers/dodo/better-auth.js";
 import type { DodoNextWebhookPayload } from "../src/providers/dodo/nextjs.js";
 import type { BillingEvent } from "../src/billing/types/events.js";
 import { describe, expect, it, vi } from "vitest";

@@ -9,12 +9,14 @@ import (
 func TestCreditsServiceRejectsUnsafeFinancialConfiguration(t *testing.T) {
 	positiveFloor := MustAmount("1")
 	zeroConcurrency := 0
+	negativeTTL := -time.Second
 	tests := map[string]CreditsServiceOptions{
-		"unknown policy":     {Policy: "unknown"},
-		"positive overdraft": {Policy: CreditPolicyOverdraft, OverdraftFloor: &positiveFloor},
-		"zero concurrency":   {MaxConcurrent: &zeroConcurrency},
-		"negative lease ttl": {DefaultLeaseTTL: -time.Second},
-		"negative threshold": {LowBalance: LowBalanceConfig{Thresholds: []Amount{MustAmount("-1")}}},
+		"unknown policy":             {Policy: "unknown"},
+		"positive overdraft":         {Policy: CreditPolicyOverdraft, OverdraftFloor: &positiveFloor},
+		"zero concurrency":           {MaxConcurrent: &zeroConcurrency},
+		"negative lease ttl":         {DefaultLeaseTTL: negativeTTL},
+		"negative catalog cache ttl": {CatalogCacheTTL: &negativeTTL},
+		"negative threshold":         {LowBalance: LowBalanceConfig{Thresholds: []Amount{MustAmount("-1")}}},
 	}
 	for name, options := range tests {
 		t.Run(name, func(t *testing.T) {

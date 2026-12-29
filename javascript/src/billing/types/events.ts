@@ -8,7 +8,7 @@ import type {
   BillingPaymentInfo,
   BillingRefundInfo,
 } from "./documents.js";
-import type { BillingSubscriptionInfo } from "./subscriptions.js";
+import { SUBSCRIPTION_STATUS, type BillingSubscriptionInfo } from "./subscriptions.js";
 
 export const BillingEventType = {
   CUSTOMER_CREATED: "customer.created",
@@ -71,17 +71,7 @@ export interface BillingEvent {
 }
 
 const BILLING_EVENT_TYPES = new Set<string>(Object.values(BillingEventType));
-const SUBSCRIPTION_STATUSES = new Set([
-  "incomplete",
-  "incomplete_expired",
-  "trialing",
-  "active",
-  "past_due",
-  "canceled",
-  "unpaid",
-  "paused",
-  "expired",
-]);
+const SUBSCRIPTION_STATUSES = new Set<string>(Object.values(SUBSCRIPTION_STATUS));
 const BILLING_INTERVALS = new Set(["day", "week", "month", "year"]);
 const INVOICE_STATUSES = new Set(["draft", "open", "paid", "void", "uncollectible"]);
 const PAYMENT_PURPOSES = new Set(["subscription", "credit_topup"]);

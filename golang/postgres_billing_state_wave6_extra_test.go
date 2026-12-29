@@ -2,6 +2,7 @@ package bursar
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 )
@@ -114,7 +115,7 @@ func TestBillingStateRowMappersRejectMalformedFinancialData(t *testing.T) {
 		{"metadata", func(row map[string]any) { row["metadata"] = "[]" }},
 	} {
 		t.Run("payment/"+tc.name, func(t *testing.T) {
-			row := cloneAnyMap(payment)
+			row := maps.Clone(payment)
 			tc.mutate(row)
 			if _, err := billingPaymentRecordFromRow(row, "payment"); err == nil {
 				t.Fatal("malformed payment accepted")
@@ -141,7 +142,7 @@ func TestBillingStateRowMappersRejectMalformedFinancialData(t *testing.T) {
 		{"metadata", func(row map[string]any) { row["metadata"] = "[]" }},
 	} {
 		t.Run("invoice/"+tc.name, func(t *testing.T) {
-			row := cloneAnyMap(invoice)
+			row := maps.Clone(invoice)
 			tc.mutate(row)
 			if _, err := commerceStateInvoiceFromRow(row, "invoice"); err == nil {
 				t.Fatal("malformed invoice accepted")

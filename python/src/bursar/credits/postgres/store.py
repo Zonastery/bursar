@@ -296,40 +296,22 @@ class PostgresStore(CreditStore):
         super().__init__()
         self._tenant_id = str(UUID(str(tenant_id)))
         self._provider_environment: ProviderEnvironment = provider_environment
-        if pool is None:
-            if not isinstance(database_url, str) or not database_url.strip():
-                raise ValueError("database_url is required when pool is not provided")
-            self._database_url = database_url
-            self._client = PostgresClient(
-                database_url,
-                max_connections=max_pool_size,
-                tenant_id=self._tenant_id,
-                usage_backend=usage_backend,
-                provider_environment=provider_environment,
-                connection_timeout_seconds=connection_timeout_seconds,
-                statement_timeout_ms=statement_timeout_ms,
-                idle_transaction_timeout_ms=idle_transaction_timeout_ms,
-                application_name=application_name,
-                on_pool_error=on_pool_error,
-                postgres_options=postgres_options,
-            )
-        else:
-            if database_url is not None:
-                raise ValueError("provide either database_url or pool, not both")
-            self._database_url = None
-            self._client = PostgresClient.from_pool(
-                pool,
-                tenant_id=self._tenant_id,
-                usage_backend=usage_backend,
-                provider_environment=provider_environment,
-                connection_timeout_seconds=connection_timeout_seconds,
-                statement_timeout_ms=statement_timeout_ms,
-                idle_transaction_timeout_ms=idle_transaction_timeout_ms,
-                application_name=application_name,
-                on_pool_error=on_pool_error,
-                postgres_options=postgres_options,
-            )
-        self._client._exact_json_numbers = True
+        self._database_url = database_url
+        self._client = PostgresClient(
+            database_url,
+            pool=pool,
+            tenant_id=self._tenant_id,
+            max_connections=max_pool_size,
+            usage_backend=usage_backend,
+            exact_json_numbers=True,
+            provider_environment=provider_environment,
+            connection_timeout_seconds=connection_timeout_seconds,
+            statement_timeout_ms=statement_timeout_ms,
+            idle_transaction_timeout_ms=idle_transaction_timeout_ms,
+            application_name=application_name,
+            on_pool_error=on_pool_error,
+            postgres_options=postgres_options,
+        )
 
     @property
     def provider_environment(self) -> ProviderEnvironment:

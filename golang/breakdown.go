@@ -1,6 +1,10 @@
 package bursar
 
-import "github.com/shopspring/decimal"
+import (
+	"maps"
+
+	"github.com/shopspring/decimal"
+)
 
 // CostBreakdown is the exact, JSON-safe cost report for a usage event. Total
 // is always recomputed from the components rather than accepted from callers.
@@ -53,6 +57,6 @@ func MakeCostBreakdown(input CostBreakdownInput) CostBreakdown {
 		FixedCredits:     fixedCredits,
 		OperationCredits: operationCredits,
 		Total:            QuantizeMoney(total),
-		Breakdown:        cloneAnyMap(input.Breakdown),
+		Breakdown:        maps.Clone(input.Breakdown),
 	}
 }

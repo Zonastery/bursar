@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
@@ -42,7 +41,6 @@ from bursar.billing.types import (
     BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
-    BillingSubscriptionInfo,
     BillingSubscriptionState,
     BillingSubscriptionStatus,
     BillingTopupResult,
@@ -94,30 +92,14 @@ def _billing_event_claim_envelope(event: BillingEvent) -> dict[str, Any]:
     return envelope
 
 
+_BLOCKING_STATUSES = ("active", "trialing", "past_due", "incomplete")
+
 IGNORED_EVENT_TYPES: frozenset[BillingEventType] = frozenset(
     {
         BillingEventType.checkout_expired,
         BillingEventType.invoice_upcoming,
     }
 )
-
-
-@dataclass
-class SubscriptionStateMerge:
-    event_data: BillingSubscriptionInfo | None
-    existing: BillingSubscriptionState | None
-
-    def resolve(self, handler_override: Any, event_field: str, default: Any = None) -> Any:
-        """Precedence: handler_override → event_data → existing → default."""
-        if handler_override is not None:
-            return handler_override
-        if self.event_data is not None:
-            event_val = getattr(self.event_data, event_field, None)
-            if event_val is not None:
-                return event_val
-        if self.existing is not None:
-            return getattr(self.existing, event_field, default)
-        return default
 
 
 class BillingService:
@@ -155,7 +137,7 @@ class BillingService:
             BillingEventType.subscription_paused: self._handle_subscription_paused,
             BillingEventType.subscription_resumed: self._handle_subscription_resumed,
             BillingEventType.subscription_trial_will_end: self._handle_trial_will_end,
-            BillingEventType.invoice_paid: self._handle_invoice_paid,
+            BillingEventType.invoice_paid: self._handle_invoice_document,
             BillingEventType.invoice_created: self._handle_invoice_document,
             BillingEventType.invoice_finalized: self._handle_invoice_document,
             BillingEventType.invoice_finalization_failed: self._handle_invoice_document,
@@ -167,8 +149,8 @@ class BillingService:
             BillingEventType.refund_created: self._handle_refund_created,
             BillingEventType.refund_updated: self._handle_refund_created,
             BillingEventType.refund_failed: self._handle_refund_created,
-            BillingEventType.dispute_created: self._handle_dispute_created,
-            BillingEventType.dispute_closed: self._handle_dispute_closed,
+            BillingEventType.dispute_created: self._handle_dispute,
+            BillingEventType.dispute_closed: self._handle_dispute,
         }
 
     @property
@@ -220,7 +202,7 @@ class BillingService:
         return self._expire_grace_if_needed(
             self._store.get_user_subscription(
                 user_id,
-                statuses=["active", "trialing", "past_due", "incomplete"],
+                statuses=list(_BLOCKING_STATUSES),
             )
         )
 
@@ -586,7 +568,7 @@ class BillingService:
 
         try:
             event.billing_event_id = claim.billing_event_id
-            result = self._route_event(event, fire_callbacks=False)
+            result = self._route_event(event)
         except Exception as exc:
             return self._record_billing_event_failure(event, claim.claim_token, exc)
 
@@ -638,11 +620,7 @@ class BillingService:
                 accepted = self._store.observe_billing_invoice_outcome(
                     event.provider, event.invoice.provider_invoice_id, outcome
                 )
-            result = (
-                self._route_event(event, fire_callbacks=False)
-                if accepted
-                else self._record_stale_invoice_payment(event)
-            )
+            result = self._route_event(event) if accepted else self._record_stale_invoice_payment(event)
             if not result.handled:
                 raise _BillingEventRejectedError(result)
             if not self._store.complete_billing_event(event.provider, event.event_id, claim_token):
@@ -726,7 +704,7 @@ class BillingService:
             )
         return BillingEventResult(handled=False, error=message)
 
-    def _route_event(self, event: BillingEvent, *, fire_callbacks: bool = True) -> BillingEventResult:
+    def _route_event(self, event: BillingEvent) -> BillingEventResult:
         handler = self._handlers.get(event.event_type)
         if handler is None:
             if event.event_type in IGNORED_EVENT_TYPES:
@@ -741,14 +719,7 @@ class BillingService:
                 {"event_type": event_type_name},
             )
             return BillingEventResult(handled=False, error="unhandled_event_type")
-        result = handler(event)
-        if (
-            fire_callbacks
-            and result.handled
-            and result.action not in {"stale_subscription_event", "stale_payment_event"}
-        ):
-            self._fire_event_handlers(event, event.account_id)
-        return result
+        return handler(event)
 
     def _update_checkout_intent_from_event(
         self,
@@ -823,9 +794,9 @@ class BillingService:
 
     def _offer_for_event(
         self, event: BillingEvent, initial: bool = False, account_id: str | None = None
-    ) -> tuple[BillingOfferResult | None, str | None, str | None, str | None]:
+    ) -> BillingOfferResult | None:
         if not event.subscription:
-            return None, None, None, None
+            return None
         refs = event.subscription.refs
         has_intent = initial and event.metadata is not None and "checkout_intent_id" in event.metadata
         intent_id = event.metadata.get("checkout_intent_id") if has_intent and event.metadata else None
@@ -834,7 +805,7 @@ class BillingService:
         if not refs:
             if has_intent:
                 raise StoreError("checkout offer reference is missing")
-            return None, None, None, None
+            return None
         if intent_id:
             offer = self._store.resolve_billing_offer(
                 event.provider,
@@ -852,9 +823,7 @@ class BillingService:
             )
         if not offer and refs.lookup_key:
             offer = self._resolve_offer_by_lookup(event.provider, refs.lookup_key)
-        if not offer:
-            return None, None, None, None
-        return offer, offer.offer_key, offer.plan, offer.offer_id
+        return offer
 
     def _resolve_offer_by_lookup(self, provider: str, lookup_key: str) -> BillingOfferResult | None:
         result = self._store.resolve_billing_offer_by_lookup(provider, lookup_key)
@@ -870,9 +839,7 @@ class BillingService:
         *,
         status: str | None = None,
         cancel_at_period_end: bool | None = None,
-        offer_key: str | None = None,
-        plan_key: str | None = None,
-        offer_id: str | None = None,
+        offer: BillingOfferResult | None = None,
         interval: str | None = None,
         interval_count: int | None = None,
         metadata: dict[str, Any] | None = None,
@@ -882,15 +849,16 @@ class BillingService:
         if not event.subscription:
             raise TypeError("billing subscription event requires subscription data")
         sub = event.subscription
-        merger = SubscriptionStateMerge(sub, existing)
-
-        _status = status
-        if _status is None and sub.status is not None:
-            _status = sub.status.value
-        if _status is None and existing is not None:
-            _status = existing.status.value if existing.status else None
-        if _status is None:
-            _status = "incomplete"
+        catalog = offer if offer is not None else existing
+        effective_status = (
+            status or sub.status or (existing.status if existing else BillingSubscriptionStatus.incomplete)
+        )
+        if cancel_at_period_end is None:
+            cancel_at_period_end = sub.cancel_at_period_end
+        if cancel_at_period_end is None:
+            cancel_at_period_end = existing.cancel_at_period_end if existing else False
+        if metadata is None and (event.metadata or (existing and existing.metadata)):
+            metadata = {**(existing.metadata or {} if existing else {}), **(event.metadata or {})}
 
         return BillingSubscriptionState(
             billing_event_id=event.billing_event_id,
@@ -899,45 +867,34 @@ class BillingService:
             provider_subscription_id=sub.provider_subscription_id,
             provider_customer_id=(event.customer.provider_customer_id if event.customer else None)
             or (existing.provider_customer_id if existing else None),
-            offer_key=merger.resolve(offer_key, "offer_key"),
-            offer_id=offer_id if offer_id is not None else (existing.offer_id if existing else None),
-            plan=merger.resolve(plan_key, "plan"),
-            status=BillingSubscriptionStatus(_status),
+            offer_key=catalog.offer_key if catalog else None,
+            offer_id=catalog.offer_id if catalog else None,
+            plan=catalog.plan if catalog else None,
+            status=BillingSubscriptionStatus(effective_status),
             current_period_start=sub.period_start or (existing.current_period_start if existing else None),
             current_period_end=sub.period_end or (existing.current_period_end if existing else None),
             trial_end=sub.trial_end or (existing.trial_end if existing else None),
             cancel_at=sub.cancel_at or (existing.cancel_at if existing else None),
             ended_at=(
                 sub.ended_at or (existing.ended_at if existing else None)
-                if _status in {"incomplete_expired", "canceled", "expired"}
+                if effective_status in {"incomplete_expired", "canceled", "expired"}
                 else None
             ),
             grace_ends_at=(
                 grace_ends_at or (existing.grace_ends_at if existing else None)
-                if _status == BillingSubscriptionStatus.past_due.value
+                if effective_status == BillingSubscriptionStatus.past_due
                 else None
             ),
             grace_expired_at=(
                 grace_expired_at or (existing.grace_expired_at if existing else None)
-                if _status == BillingSubscriptionStatus.past_due.value
+                if effective_status == BillingSubscriptionStatus.past_due
                 else None
             ),
             provider_updated_at=event.occurred_at,
-            cancel_at_period_end=merger.resolve(cancel_at_period_end, "cancel_at_period_end", False),
-            interval=merger.resolve(interval, "interval"),
-            interval_count=merger.resolve(interval_count, "interval_count"),
-            metadata=(
-                metadata
-                if metadata is not None
-                else (
-                    {
-                        **(existing.metadata or {} if existing else {}),
-                        **(event.metadata or {}),
-                    }
-                    if event.metadata or (existing and existing.metadata)
-                    else None
-                )
-            ),
+            cancel_at_period_end=cancel_at_period_end,
+            interval=interval or sub.interval or (existing.interval if existing else None),
+            interval_count=interval_count or sub.interval_count or (existing.interval_count if existing else None),
+            metadata=metadata,
         )
 
     def _apply_subscription_event(
@@ -961,12 +918,8 @@ class BillingService:
             event.subscription.provider_subscription_id,
         )
 
-        offer = None
-        offer_key = None
-        plan_key = None
-        offer_id = None
-        if resolve_offers:
-            offer, offer_key, plan_key, offer_id = self._offer_for_event(event, existing is None, uid)
+        offer = self._offer_for_event(event, existing is None, uid) if resolve_offers else None
+        offer_id = offer.offer_id if offer else None
 
         # Paddle sends subscription.updated for item changes as well as
         # status-only changes. Only a new price can settle a plan change.
@@ -1002,9 +955,7 @@ class BillingService:
             existing,
             status=status,
             cancel_at_period_end=cancel_at_period_end,
-            offer_key=offer_key if offer_key is not None else (existing.offer_key if existing else None),
-            plan_key=plan_key if plan_key is not None else (existing.plan if existing else None),
-            offer_id=offer_id if offer_id is not None else (existing.offer_id if existing else None),
+            offer=offer,
             interval=offer.interval if offer else None,
             interval_count=offer.interval_count if offer else None,
             metadata=state_metadata,
@@ -1028,16 +979,16 @@ class BillingService:
 
         return BillingEventResult(handled=True, action=action)
 
+    def _upsert_event_customer(self, event: BillingEvent, uid: str | None = None) -> None:
+        customer = event.customer
+        if not customer or not customer.provider_customer_id:
+            return
+        uid = uid or self._resolve_account_id(event)
+        if uid:
+            self._store.upsert_billing_customer(event.provider, customer.provider_customer_id, uid, customer.email)
+
     def _handle_customer_upserted(self, event: BillingEvent) -> BillingEventResult:
-        if event.customer and event.customer.provider_customer_id:
-            uid = self._resolve_account_id(event)
-            if uid:
-                self._store.upsert_billing_customer(
-                    event.provider,
-                    event.customer.provider_customer_id,
-                    uid,
-                    event.customer.email,
-                )
+        self._upsert_event_customer(event)
         action = "customer_created" if event.event_type == BillingEventType.customer_created else "customer_updated"
         return BillingEventResult(handled=True, action=action)
 
@@ -1049,105 +1000,58 @@ class BillingService:
         return BillingEventResult(handled=True, action="customer_deleted")
 
     def _handle_checkout_completed(self, event: BillingEvent) -> BillingEventResult:
-        if event.customer and event.customer.provider_customer_id:
-            uid = self._resolve_account_id(event)
-            if uid:
-                self._store.upsert_billing_customer(
-                    event.provider,
-                    event.customer.provider_customer_id,
-                    uid,
-                    event.customer.email,
-                )
         if event.subscription:
             return self._handle_subscription_created(event)
+        self._upsert_event_customer(event)
         self._update_checkout_intent_from_event(event, "completed")
         return BillingEventResult(handled=True, action="checkout_completed")
+
+    def _record_subscription_conflict(self, event: BillingEvent, uid: str, sub_id: str) -> bool:
+        for current in self._store.get_user_subscriptions(uid):
+            if (
+                current.provider != event.provider
+                or current.provider_subscription_id == sub_id
+                or current.status not in _BLOCKING_STATUSES
+            ):
+                continue
+            self._store.record_subscription_conflict(
+                BillingSubscriptionConflictCreate(
+                    user_id=uid,
+                    provider=event.provider,
+                    duplicate_subscription_id=sub_id,
+                    existing_subscription_id=current.provider_subscription_id,
+                    event_id=event.event_id,
+                    metadata=event.metadata or {},
+                )
+            )
+            return True
+        return False
 
     def _handle_subscription_created(self, event: BillingEvent) -> BillingEventResult:
         uid = self._resolve_account_id(event)
         if not uid:
             return BillingEventResult(handled=False, error="account_not_found")
-        if event.customer and event.customer.provider_customer_id:
-            self._store.upsert_billing_customer(
-                event.provider,
-                event.customer.provider_customer_id,
-                uid,
-                event.customer.email,
-            )
+        self._upsert_event_customer(event, uid)
         if not event.subscription or not event.subscription.provider_subscription_id:
             return BillingEventResult(handled=False, error="no_subscription_data")
 
         sub_id = event.subscription.provider_subscription_id
         existing = self._store.get_billing_subscription(event.provider, sub_id)
 
-        blocking_statuses = {"active", "trialing", "past_due", "incomplete"}
-        all_user_subs = (
-            self._store.get_user_subscriptions(uid)
-            if (event.subscription.status or BillingSubscriptionStatus.incomplete) in blocking_statuses
-            else []
-        )
-        existing_for_provider = next(
-            (
-                s
-                for s in all_user_subs
-                if s.provider == event.provider
-                and s.provider_subscription_id != sub_id
-                and s.status in blocking_statuses
-            ),
-            None,
-        )
-        if existing_for_provider is not None:
-            self._store.record_subscription_conflict(
-                BillingSubscriptionConflictCreate(
-                    user_id=uid,
-                    provider=event.provider,
-                    duplicate_subscription_id=sub_id,
-                    existing_subscription_id=(existing_for_provider.provider_subscription_id),
-                    event_id=event.event_id,
-                    metadata=event.metadata or {},
-                )
-            )
+        status = event.subscription.status or BillingSubscriptionStatus.incomplete
+        if status in _BLOCKING_STATUSES and self._record_subscription_conflict(event, uid, sub_id):
             return BillingEventResult(handled=False, error="subscription_conflict")
 
-        _, offer_key, plan_key, offer_id = self._offer_for_event(event, existing is None, uid)
-        st = event.subscription.status.value if event.subscription.status else None
-        subscription_state = self._subscription_state(
-            event,
-            uid,
-            existing,
-            status=st,
-            cancel_at_period_end=event.subscription.cancel_at_period_end,
-            offer_key=offer_key if offer_key is not None else (existing.offer_key if existing else None),
-            offer_id=offer_id if offer_id is not None else (existing.offer_id if existing else None),
-            plan_key=plan_key if plan_key is not None else (existing.plan if existing else None),
-        )
+        offer = self._offer_for_event(event, existing is None, uid)
+        subscription_state = self._subscription_state(event, uid, existing, offer=offer)
         try:
             self._store.upsert_billing_subscription(subscription_state)
         except StoreError as exc:
             if not exc.details or exc.details.get("reason") != "blocking_subscription_conflict":
                 raise
-            concurrent = next(
-                (
-                    s
-                    for s in self._store.get_user_subscriptions(uid)
-                    if s.provider == event.provider
-                    and s.provider_subscription_id != sub_id
-                    and s.status in blocking_statuses
-                ),
-                None,
-            )
-            if concurrent is None:
+            # Another subscription may have been inserted since the preflight.
+            if not self._record_subscription_conflict(event, uid, sub_id):
                 raise
-            self._store.record_subscription_conflict(
-                BillingSubscriptionConflictCreate(
-                    user_id=uid,
-                    provider=event.provider,
-                    duplicate_subscription_id=sub_id,
-                    existing_subscription_id=(concurrent.provider_subscription_id),
-                    event_id=event.event_id,
-                    metadata=event.metadata or {},
-                )
-            )
             return BillingEventResult(handled=False, error="subscription_conflict")
 
         outcome = self._reconcile_subscription_event(uid, event, subscription_state)
@@ -1157,7 +1061,7 @@ class BillingService:
                 action="stale_subscription_event",
                 subscription_id=sub_id,
             )
-        if st in ("active", "trialing"):
+        if status in ("active", "trialing"):
             self._update_checkout_intent_from_event(event, "completed")
 
         return BillingEventResult(
@@ -1167,12 +1071,7 @@ class BillingService:
         )
 
     def _handle_subscription_updated(self, event: BillingEvent) -> BillingEventResult:
-        return self._apply_subscription_event(
-            event,
-            status=event.subscription.status.value if event.subscription and event.subscription.status else None,
-            cancel_at_period_end=event.subscription.cancel_at_period_end if event.subscription else None,
-            action="subscription_updated",
-        )
+        return self._apply_subscription_event(event, action="subscription_updated")
 
     def _handle_subscription_activated(self, event: BillingEvent) -> BillingEventResult:
         return self._apply_subscription_event(
@@ -1202,7 +1101,7 @@ class BillingService:
             and financial_grant
             and (result.action != "stale_subscription_event" or event.payment or event.invoice)
         ):
-            offer, _, _, _ = self._offer_for_event(event, existing is None)
+            offer = self._offer_for_event(event, existing is None)
             self._grant_subscription_cycle(event, offer)
         return result
 
@@ -1240,12 +1139,9 @@ class BillingService:
         sub_id = event.subscription.provider_subscription_id
         existing = self._store.get_billing_subscription(event.provider, sub_id)
         offer = None
-        offer_key = None
-        plan_key = None
-        offer_id = None
         if existing is None:
-            offer, offer_key, plan_key, offer_id = self._offer_for_event(event, True, uid)
-            if not offer_id:
+            offer = self._offer_for_event(event, True, uid)
+            if not offer or not offer.offer_id:
                 raise StoreError(
                     "cannot persist cancellation for unknown subscription "
                     f"{event.provider}/{sub_id}: offer could not be resolved",
@@ -1261,9 +1157,7 @@ class BillingService:
             cancel_at_period_end=(
                 event.subscription.cancel_at_period_end if event.subscription.cancel_at_period_end is not None else True
             ),
-            offer_key=offer_key if offer_key is not None else (existing.offer_key if existing else None),
-            offer_id=offer_id if offer_id is not None else (existing.offer_id if existing else None),
-            plan_key=plan_key if plan_key is not None else (existing.plan if existing else None),
+            offer=offer,
             interval=offer.interval if offer is not None else None,
             interval_count=offer.interval_count if offer is not None else None,
         )
@@ -1315,6 +1209,15 @@ class BillingService:
         if not uid:
             return BillingEventResult(handled=False, error="account_not_found")
         invoice = event.invoice
+        paid = event.event_type == BillingEventType.invoice_paid
+        cycle_payment = event.subscription is not None and event.subscription.cycle_payment is not False
+        if paid and cycle_payment:
+            result = self._handle_subscription_renewed(event)
+            if not result.handled:
+                return result
+        else:
+            result = BillingEventResult(handled=True, action=event.event_type.value.replace(".", "_"))
+
         self._store.upsert_billing_invoice(
             BillingInvoiceUpsert(
                 provider=event.provider,
@@ -1331,43 +1234,9 @@ class BillingService:
                 metadata=event.metadata,
             )
         )
-        return BillingEventResult(handled=True, action=event.event_type.value.replace(".", "_"))
-
-    def _handle_invoice_paid(self, event: BillingEvent) -> BillingEventResult:
-        if event.invoice is None:
-            return BillingEventResult(handled=False, error="no_invoice_data")
-        uid = self._resolve_account_id(event)
-        if not uid:
-            return BillingEventResult(handled=False, error="account_not_found")
-        renewal_result = (
-            self._handle_subscription_renewed(event)
-            if event.subscription and event.subscription.cycle_payment is not False
-            else BillingEventResult(handled=True, action="invoice_paid")
-        )
-        if not renewal_result.handled:
-            return renewal_result
-        if uid:
-            self._store.upsert_billing_invoice(
-                BillingInvoiceUpsert(
-                    provider=event.provider,
-                    provider_invoice_id=event.invoice.provider_invoice_id,
-                    provider_subscription_id=(
-                        event.subscription.provider_subscription_id if event.subscription else None
-                    ),
-                    user_id=uid,
-                    status=event.invoice.status,
-                    amount_paid_minor=event.invoice.amount_paid_minor,
-                    amount_due_minor=event.invoice.amount_due_minor,
-                    currency=event.invoice.currency,
-                    period_start=event.invoice.period_start,
-                    period_end=event.invoice.period_end,
-                    provider_updated_at=event.occurred_at,
-                    metadata=event.metadata,
-                )
-            )
-        if event.subscription is None or event.subscription.cycle_payment is not False:
+        if paid and (event.subscription is None or cycle_payment):
             self._update_checkout_intent_from_event(event, "completed")
-        return renewal_result
+        return result
 
     @staticmethod
     def _payment_credits_per_unit(provider: str, amount: Decimal) -> str:
@@ -1423,10 +1292,8 @@ class BillingService:
         if topup_config and event.payment.purpose == "credit_topup":
             # A Paddle checkout may create the customer only at payment time.
             # Binding here shares the verified receipt and credit transaction.
-            if event.provider == "paddle" and event.customer and event.customer.provider_customer_id:
-                self._store.upsert_billing_customer(
-                    event.provider, event.customer.provider_customer_id, uid, event.customer.email
-                )
+            if event.provider == "paddle":
+                self._upsert_event_customer(event, uid)
             result = self._post_topup_payment(event, payment_id, charge_amount, topup_config)
             if result is not None:
                 return result
@@ -1599,7 +1466,7 @@ class BillingService:
             return BillingEventResult(handled=False, error=action)
         return BillingEventResult(handled=True, action=action)
 
-    def _handle_dispute_created(self, event: BillingEvent) -> BillingEventResult:
+    def _handle_dispute(self, event: BillingEvent) -> BillingEventResult:
         if event.dispute is None:
             return BillingEventResult(handled=False, error="no_dispute_data")
         self._store.upsert_billing_dispute(
@@ -1613,23 +1480,8 @@ class BillingService:
                 metadata=event.metadata,
             )
         )
-        return BillingEventResult(handled=True, action="dispute_recorded")
-
-    def _handle_dispute_closed(self, event: BillingEvent) -> BillingEventResult:
-        if event.dispute is None:
-            return BillingEventResult(handled=False, error="no_dispute_data")
-        self._store.upsert_billing_dispute(
-            BillingDisputeUpsert(
-                provider=event.provider,
-                provider_dispute_id=event.dispute.provider_dispute_id,
-                provider_payment_id=event.dispute.provider_payment_id,
-                status=event.dispute.status,
-                reason=event.dispute.reason,
-                provider_updated_at=event.occurred_at,
-                metadata=event.metadata,
-            )
-        )
-        return BillingEventResult(handled=True, action="dispute_closed")
+        action = "dispute_closed" if event.event_type == BillingEventType.dispute_closed else "dispute_recorded"
+        return BillingEventResult(handled=True, action=action)
 
     def _subscription_plan_anchor(
         self,

@@ -6,6 +6,7 @@ package bursar
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 )
@@ -344,7 +345,7 @@ func cloneAutoRechargeAttempt(value *AutoRechargeAttempt) *AutoRechargeAttempt {
 		return nil
 	}
 	clone := *value
-	clone.Metadata = cloneAnyMap(value.Metadata)
+	clone.Metadata = maps.Clone(value.Metadata)
 	return &clone
 }
 

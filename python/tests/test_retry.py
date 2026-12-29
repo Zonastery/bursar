@@ -83,3 +83,26 @@ async def test_async_retry_does_not_schedule_a_delay_beyond_elapsed_budget() -> 
             ),
         )
     assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_async_retry_awaits_each_result_from_a_synchronous_factory() -> None:
+    calls: list[str] = []
+    retries: list[tuple[str, int, float]] = []
+
+    async def run(key: str) -> str:
+        calls.append(key)
+        if len(calls) == 1:
+            raise OSError("temporary")
+        return "settled"
+
+    options = BursarRetryOptions(
+        base_delay_seconds=0,
+        jitter=False,
+        should_retry=lambda error: isinstance(error, OSError),
+        on_retry=lambda error, attempt, delay: retries.append((str(error), attempt, delay)),
+    )
+    result = await retry_bursar_operation_async(lambda key: run(key), key="op", retry_options=options)
+    assert result == "settled"
+    assert calls == ["op", "op"]
+    assert retries == [("temporary", 2, 0)]

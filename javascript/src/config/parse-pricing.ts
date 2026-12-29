@@ -324,15 +324,22 @@ export function parsePricing(value: JsonValue): PricingConfig {
   return { operations, rateCards };
 }
 
-export function resolvesOperation(
+/** Plans and quotes use the nearest card declaring this operation. */
+export function resolveOperationPricing(
   pricing: PricingConfig,
   cardKey: string,
   operation: string,
-): boolean {
-  const card = Object.hasOwn(pricing.rateCards, cardKey) ? pricing.rateCards[cardKey] : undefined;
-  if (!card) return false;
-  return (
-    Object.hasOwn(card.operations, operation) ||
-    (card.extends != null && resolvesOperation(pricing, card.extends, operation))
-  );
+): OperationPricing | undefined {
+  const seen = new Set<string>();
+  for (let key: string | undefined = cardKey; key != null;) {
+    if (seen.has(key)) semanticError(`pricing rate-card inheritance cycle includes '${key}'`);
+    seen.add(key);
+    const card: RateCard | undefined = Object.hasOwn(pricing.rateCards, key)
+      ? pricing.rateCards[key]
+      : undefined;
+    if (!card) semanticError(`unknown rate card '${key}'`);
+    if (Object.hasOwn(card.operations, operation)) return card.operations[operation];
+    key = card.extends;
+  }
+  return undefined;
 }

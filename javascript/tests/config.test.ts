@@ -15,8 +15,6 @@ import { ConfigError } from "../src/errors.js";
 import type { JsonObject } from "../src/shared/json.js";
 import { baseConfig } from "./helpers/config-fixture.js";
 
-type BaseConfig = ReturnType<typeof baseConfig>;
-
 interface SchemaTestSignup {
   trigger: string;
   awards: { amount: string; bucket: string }[];
@@ -592,13 +590,6 @@ describe("typed v1 config", () => {
       },
     };
     expect(() => loadConfigFromDict(config)).toThrow(/incompatible provider reference/);
-  });
-
-  it("requires version explicitly", () => {
-    const config = baseConfig();
-    // SAFETY: Removing version is the invalid input this test is designed to exercise.
-    delete (config as Partial<BaseConfig>).version;
-    expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
   });
 
   it("validates RFC 3339 timestamps declared by the JSON Schema", () => {

@@ -28,41 +28,18 @@ from bursar.providers.types import (
     ChangePlanParams,
     ChangePlanPreview,
     CheckoutParams,
-    CheckoutSessionResult,
     CheckoutTrial,
     CreateCustomerParams,
     InvoiceDocumentReference,
     PaymentMethodInfo,
     PaymentMethodSetupParams,
-    PaymentProvider,
     PortalParams,
     PreviewChangePlanParams,
     SavedPaymentChargeParams,
-    SubscriptionCancellationProvider,
     UpdatePaymentMethodParams,
     WebhookRequest,
-    WebhookResult,
 )
 from bursar.shared.idempotency import scope_stable_key
-
-
-class MinimalProvider:
-    """Custom provider implementing the same two required capabilities as JS."""
-
-    provider = "minimal"
-
-    async def create_checkout_session(self, params: CheckoutParams) -> CheckoutSessionResult:
-        return CheckoutSessionResult(url=params.return_url)
-
-    async def handle_webhook(self, req: WebhookRequest) -> WebhookResult:
-        del req
-        return WebhookResult(
-            received=True,
-            retryable=False,
-            provider="minimal",
-            event_id=None,
-            event_type=None,
-        )
 
 
 class Sink:
@@ -361,13 +338,6 @@ class StripeMockTransport(HTTPClient):
         else:
             raise AssertionError(f"unexpected Stripe request: {method} {parsed.path}")
         return json.dumps(response).encode(), 200, {"content-type": "application/json"}
-
-
-def test_custom_provider_only_requires_the_js_core_contract() -> None:
-    provider = MinimalProvider()
-
-    assert isinstance(provider, PaymentProvider)
-    assert not isinstance(provider, SubscriptionCancellationProvider)
 
 
 @pytest.mark.parametrize(

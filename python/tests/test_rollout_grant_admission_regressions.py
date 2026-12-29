@@ -5,9 +5,12 @@ from copy import deepcopy
 from threading import Barrier
 
 import psycopg2
+import pytest
 from psycopg2.extras import Json
 
 from tests.conftest import TEST_TENANT_ID
+
+pytestmark = pytest.mark.integration
 
 SUBJECT = "00000000-0000-0000-0000-000000009901"
 

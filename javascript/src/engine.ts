@@ -8,17 +8,34 @@ import {
   type BursarConfigData,
   type Charge,
   type DimensionMatcher,
-  type OperationPricing,
+  type MatcherScalar,
+  type PricingConfig,
   type ParsedBursarConfig,
   type PriceRule,
 } from "./config.js";
+import { resolveOperationPricing } from "./config/parse-pricing.js";
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
 import { evaluateExpression, quantizeMoney } from "./expr.js";
 import { PricingDecimal, isDecimalValue, pricingDecimal } from "./pricing-decimal.js";
 import type { UsageMetrics } from "./metrics.js";
 
-type DimensionValue = string | Decimal | boolean;
+const stringDimension = z.string();
+const booleanDimension = z.boolean();
+const numericDimension = z.union([z.string(), z.number(), z.bigint()]);
+const bigintDimension = z.bigint();
+
+function resolveRateCard(pricing: PricingConfig, requested?: string): string {
+  if (requested) return requested;
+  const keys = Object.keys(pricing.rateCards);
+  if (keys.length === 1 && keys[0] !== undefined) return keys[0];
+  throw new ConfigError("rateCard is required when more than one rate card is configured");
+}
+
+// Both the catalog parser and the usage validator normalize numeric dimensions to Decimal.
+function scalarEquals(left: MatcherScalar, right: MatcherScalar): boolean {
+  return left instanceof Decimal && right instanceof Decimal ? left.eq(right) : left === right;
+}
 
 function usageDecimal(value: Decimal.Value, message: string): Decimal {
   try {
@@ -79,7 +96,7 @@ export class PricingEngine {
         `operation '${metrics.operation}' received undeclared dimensions ${unknownDimensions.join(", ")}`,
       );
 
-    const dimensions: Record<string, DimensionValue> = {};
+    const dimensions: Record<string, MatcherScalar> = {};
     for (const [name, definition] of Object.entries(operation.dimensions)) {
       const input = Object.hasOwn(dimensionsInput, name) ? dimensionsInput[name] : undefined;
       if (input == null) {
@@ -88,11 +105,11 @@ export class PricingEngine {
         continue;
       }
       if (definition.type === "string") {
-        const parsed = z.string().safeParse(input);
+        const parsed = stringDimension.safeParse(input);
         if (!parsed.success) throw new ConfigError(`dimension '${name}' must be string`);
         dimensions[name] = parsed.data;
       } else if (definition.type === "boolean") {
-        const parsed = z.boolean().safeParse(input);
+        const parsed = booleanDimension.safeParse(input);
         if (!parsed.success) throw new ConfigError(`dimension '${name}' must be boolean`);
         dimensions[name] = parsed.data;
       } else {
@@ -100,7 +117,7 @@ export class PricingEngine {
         if (isDecimalValue(input)) {
           numeric = pricingDecimal(input);
         } else {
-          const parsed = z.union([z.string(), z.number(), z.bigint()]).safeParse(input);
+          const parsed = numericDimension.safeParse(input);
           if (!parsed.success) throw new ConfigError(`dimension '${name}' must be number`);
           numeric = usageDecimal(parsed.data, `dimension '${name}' must be number`);
         }
@@ -119,10 +136,12 @@ export class PricingEngine {
         throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
       measures[name] = value;
     }
-    const requestedRateCard =
-      options != null && "rateCard" in options ? options.rateCard : undefined;
-    const cardKey = this.resolveRateCard(requestedRateCard);
-    const operationPrice = this.operationPricing(cardKey, metrics.operation);
+    const cardKey = resolveRateCard(pricing, options?.rateCard);
+    const operationPrice = resolveOperationPricing(pricing, cardKey, metrics.operation);
+    if (!operationPrice)
+      throw new ConfigError(
+        `rate card '${cardKey}' has no price for operation '${metrics.operation}'`,
+      );
     const matched = operationPrice.rules.find((rule) => this.matches(rule, dimensions));
     const selected =
       matched?.charge ??
@@ -151,7 +170,7 @@ export class PricingEngine {
             key,
             isDecimalValue(value)
               ? value.toString()
-              : z.bigint().safeParse(value).success
+              : bigintDimension.safeParse(value).success
                 ? String(value)
                 : value,
           ]),
@@ -169,47 +188,21 @@ export class PricingEngine {
     return this.config.plans[planId]?.rateCard;
   }
 
-  private resolveRateCard(requested?: string): string {
-    const cards = this.config.pricing!.rateCards;
-    if (requested) {
-      if (!Object.hasOwn(cards, requested))
-        throw new ConfigError(`unknown rate card '${requested}'`);
-      return requested;
-    }
-    const keys = Object.keys(cards);
-    const onlyCard = keys[0];
-    if (keys.length === 1 && onlyCard !== undefined) return onlyCard;
-    throw new ConfigError("rateCard is required when more than one rate card is configured");
-  }
-
-  private operationPricing(cardKey: string, operation: string): OperationPricing {
-    const cards = this.config.pricing!.rateCards;
-    const card = Object.hasOwn(cards, cardKey) ? cards[cardKey] : undefined;
-    if (!card) throw new ConfigError(`unknown rate card '${cardKey}'`);
-    const operationPrice = Object.hasOwn(card.operations, operation)
-      ? card.operations[operation]
-      : undefined;
-    if (operationPrice) return operationPrice;
-    if (!card.extends)
-      throw new ConfigError(`rate card '${cardKey}' has no price for operation '${operation}'`);
-    return this.operationPricing(card.extends, operation);
-  }
-
-  private matches(rule: PriceRule, dimensions: Record<string, DimensionValue>): boolean {
+  private matches(rule: PriceRule, dimensions: Record<string, MatcherScalar>): boolean {
     return Object.entries(rule.when).every(([name, matcher]) =>
       this.matchesOne(matcher, dimensions[name]),
     );
   }
 
-  private matchesOne(matcher: DimensionMatcher, value: DimensionValue | undefined): boolean {
+  private matchesOne(matcher: DimensionMatcher, value: MatcherScalar | undefined): boolean {
     if (value == null) return false;
-    if (matcher.op === "eq") return this.scalarEquals(value, matcher.value);
-    if (matcher.op === "in")
-      return matcher.values.some((candidate) => this.scalarEquals(value, candidate));
-    if (matcher.op === "not_in")
-      return !matcher.values.some((candidate) => this.scalarEquals(value, candidate));
+    if (matcher.op === "eq") return scalarEquals(value, matcher.value);
+    if (matcher.op === "in" || matcher.op === "not_in") {
+      const found = matcher.values.some((candidate) => scalarEquals(value, candidate));
+      return matcher.op === "in" ? found : !found;
+    }
     if (matcher.op === "prefix") {
-      const parsed = z.string().safeParse(value);
+      const parsed = stringDimension.safeParse(value);
       return parsed.success && parsed.data.startsWith(matcher.value);
     }
     if (matcher.op !== "range" || !(value instanceof Decimal)) return false;
@@ -218,26 +211,6 @@ export class PricingEngine {
     if (matcher.lt && !value.lt(matcher.lt)) return false;
     if (matcher.lte && !value.lte(matcher.lte)) return false;
     return true;
-  }
-
-  private scalarEquals(left: DimensionValue, right: string | Decimal | boolean): boolean {
-    if (left instanceof Decimal || right instanceof Decimal) {
-      const leftValue =
-        left instanceof Decimal
-          ? { success: true as const, data: left }
-          : z.union([z.string(), z.number(), z.bigint()]).safeParse(left);
-      const rightValue =
-        right instanceof Decimal
-          ? { success: true as const, data: right }
-          : z.union([z.string(), z.number(), z.bigint()]).safeParse(right);
-      if (!leftValue.success || !rightValue.success) return false;
-      try {
-        return pricingDecimal(leftValue.data).eq(pricingDecimal(rightValue.data));
-      } catch {
-        return false;
-      }
-    }
-    return left === right;
   }
 
   private evaluateCharge(charge: Charge, measures: Record<string, Decimal>): Decimal {

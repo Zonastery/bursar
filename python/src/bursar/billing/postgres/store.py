@@ -127,39 +127,19 @@ class PostgresBillingStore(BillingStore):
     ) -> None:
         self._tenant_id = str(UUID(str(tenant_id)))
         self._provider_environment: ProviderEnvironment = provider_environment
-        self._billing_payload_backend = billing_payload_backend
-        if pool is None:
-            if not isinstance(database_url, str) or not database_url.strip():
-                raise ValueError("database_url is required when pool is not provided")
-            self._database_url = database_url
-            self._client = PostgresClient(
-                database_url,
-                tenant_id=self._tenant_id,
-                billing_payload_backend=billing_payload_backend,
-                provider_environment=provider_environment,
-                connection_timeout_seconds=connection_timeout_seconds,
-                statement_timeout_ms=statement_timeout_ms,
-                idle_transaction_timeout_ms=idle_transaction_timeout_ms,
-                application_name=application_name,
-                on_pool_error=on_pool_error,
-                postgres_options=postgres_options,
-            )
-        else:
-            if database_url is not None:
-                raise ValueError("provide either database_url or pool, not both")
-            self._database_url = None
-            self._client = PostgresClient.from_pool(
-                pool,
-                tenant_id=self._tenant_id,
-                billing_payload_backend=billing_payload_backend,
-                provider_environment=provider_environment,
-                connection_timeout_seconds=connection_timeout_seconds,
-                statement_timeout_ms=statement_timeout_ms,
-                idle_transaction_timeout_ms=idle_transaction_timeout_ms,
-                application_name=application_name,
-                on_pool_error=on_pool_error,
-                postgres_options=postgres_options,
-            )
+        self._client = PostgresClient(
+            database_url,
+            pool=pool,
+            tenant_id=self._tenant_id,
+            billing_payload_backend=billing_payload_backend,
+            provider_environment=provider_environment,
+            connection_timeout_seconds=connection_timeout_seconds,
+            statement_timeout_ms=statement_timeout_ms,
+            idle_transaction_timeout_ms=idle_transaction_timeout_ms,
+            application_name=application_name,
+            on_pool_error=on_pool_error,
+            postgres_options=postgres_options,
+        )
 
     @property
     def tenant_id(self) -> str:

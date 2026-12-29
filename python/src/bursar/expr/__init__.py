@@ -18,7 +18,6 @@ from bursar.expr.evaluator import (
 evaluate_expression = evaluate
 validate_expression = validate
 
-_MONEY_DECIMAL_PLACES = 6
 _MONEY_QUANTUM = Decimal("1e-6")
 
 

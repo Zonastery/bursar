@@ -5,6 +5,7 @@ package bursar
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 )
@@ -34,7 +35,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("available = %+v, %v", got, err)
 		}
 		for _, field := range []string{"balance", "reserved", "available"} {
-			row := cloneAnyMap(valid)
+			row := maps.Clone(valid)
 			row[field] = nil
 			if _, err := availableFromState("user", row, "state"); err == nil {
 				t.Errorf("invalid %s accepted", field)
@@ -50,7 +51,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 		if got, err := usageRecordFromRow("user", valid); err != nil || got.UsageID != "charge" {
 			t.Fatalf("usage record = %+v, %v", got, err)
 		}
-		denied := cloneAnyMap(valid)
+		denied := maps.Clone(valid)
 		denied["charge_id"], denied["error_code"] = nil, "denied"
 		if got, err := usageRecordFromRow("user", denied); err != nil || got.ErrorCode != "denied" {
 			t.Fatalf("usage denial = %+v, %v", got, err)
@@ -59,7 +60,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			"requested": nil, "charge_id": nil, "replayed": "invalid", "error_code": "denied", "charged": "1",
 			"allowance_covered": "1", "ledger_entry_id": "entry", "balance_after": "2", "bucket_breakdown": "{}",
 		} {
-			row := cloneAnyMap(valid)
+			row := maps.Clone(valid)
 			row[key] = value
 			if _, err := usageRecordFromRow("user", row); err == nil {
 				t.Errorf("invalid usage row accepted: %#v", row)
@@ -101,14 +102,14 @@ func TestPostgresStorePureProjections(t *testing.T) {
 				!got.Available.Equal(MustAmount("8.000001")) || !got.ReservedTotal.Equal(MustAmount("3.000002")) {
 				t.Fatalf("%s lease = %+v, %v", operation, got, err)
 			}
-			overdraft := cloneAnyMap(lease)
+			overdraft := maps.Clone(lease)
 			overdraft["minimum_balance"] = "-5"
 			got, err = leaseResultFromRow("user", BillingModeStrict, operation, overdraft)
 			if err != nil || got.BillingMode != BillingModeOverdraft || got.MinimumBalance == nil || !got.MinimumBalance.Equal(MustAmount("-5")) {
 				t.Fatalf("%s overdraft lease = %+v, %v", operation, got, err)
 			}
 			for field := range lease {
-				row := cloneAnyMap(lease)
+				row := maps.Clone(lease)
 				row[field] = nil
 				if _, err := leaseResultFromRow("user", BillingModeStrict, operation, row); err == nil {
 					t.Errorf("%s accepted a missing %s", operation, field)
@@ -138,7 +139,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			!got.Amount.Equal(MustAmount("1")) || !got.BucketBreakdown["general"].Equal(MustAmount("1")) {
 			t.Fatalf("settlement = %+v, %v", got, err)
 		}
-		covered := cloneAnyMap(settled)
+		covered := maps.Clone(settled)
 		covered["ledger_entry_id"], covered["allowance_covered"], covered["bucket_breakdown"] = nil, "1.5", `{}`
 		if got, err := settlementResultFromRow("user", actual, covered); err != nil || !got.Amount.IsZero() || got.EntryID != "" {
 			t.Fatalf("fully covered settlement = %+v, %v", got, err)
@@ -155,14 +156,14 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatal("incorrect settlement total accepted")
 		}
 		for _, allowance := range []string{"-0.1", "2"} {
-			row := cloneAnyMap(settled)
+			row := maps.Clone(settled)
 			row["allowance_covered"] = allowance
 			if _, err := settlementResultFromRow("user", actual, row); err == nil {
 				t.Errorf("settlement accepted allowance %s", allowance)
 			}
 		}
 
-		charged := cloneAnyMap(settled)
+		charged := maps.Clone(settled)
 		delete(charged, "settled_amount")
 		charged["charged"], charged["requested"], charged["replayed"] = "1", "1.5", false
 		if got, err := deductionResultFromRow("user", charged); err != nil || got.EntryID != "entry" || got.Idempotent || !got.Amount.Equal(MustAmount("1")) {
@@ -173,7 +174,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 		}
 		for _, valid := range []map[string]any{settled, charged} {
 			for field := range valid {
-				row := cloneAnyMap(valid)
+				row := maps.Clone(valid)
 				row[field] = nil
 				if _, ok := valid["charged"]; ok {
 					_, err = deductionResultFromRow("user", row)
@@ -186,7 +187,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			}
 		}
 		for _, value := range []string{"bad", "null", `{"general":"bad"}`} {
-			row := cloneAnyMap(charged)
+			row := maps.Clone(charged)
 			row["bucket_breakdown"] = value
 			if _, err := deductionResultFromRow("user", row); err == nil {
 				t.Errorf("invalid bucket breakdown accepted: %s", value)
@@ -225,7 +226,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("buckets = %+v, %v", got, err)
 		}
 		for _, field := range []string{"bucket_key", "label", "priority", "expires", "balance"} {
-			row := cloneAnyMap(bucket)
+			row := maps.Clone(bucket)
 			row[field] = nil
 			if _, err := bucketBalancesFromRows("user", []map[string]any{row}); err == nil {
 				t.Errorf("invalid bucket %s accepted", field)
@@ -256,7 +257,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("sweep = %+v, %v", got, err)
 		}
 		for _, field := range []string{"expired_count", "expired_amount", "expired_by_bucket"} {
-			row := cloneAnyMap(sweep)
+			row := maps.Clone(sweep)
 			row[field] = "bad"
 			if _, err := sweepResultFromRow(row, false); err == nil {
 				t.Errorf("invalid sweep %s accepted", field)
@@ -283,7 +284,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("catalog summaries = %+v, %v", got, err)
 		}
 		for _, field := range []string{"id", "revision_no", "created_at"} {
-			invalid := cloneAnyMap(row)
+			invalid := maps.Clone(row)
 			invalid[field] = nil
 			if _, err := catalogRevisionSummariesFromRows([]map[string]any{invalid}); err == nil {
 				t.Errorf("invalid catalog %s accepted", field)
@@ -340,7 +341,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("quota states = %+v, %v", got, err)
 		}
 		for _, field := range []string{"quota_limit", "consumed", "reserved", "remaining", "overage", "window_start", "window_end", "emit_at_percent"} {
-			row := cloneAnyMap(state)
+			row := maps.Clone(state)
 			row[field] = "bad"
 			if _, err := quotaStatesFromRows([]map[string]any{row}); err == nil {
 				t.Errorf("invalid quota %s accepted", field)
@@ -354,7 +355,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("nil allowance = %+v, %v", got, err)
 		}
 		for _, field := range []string{"allowance_remaining", "period_start", "period_end"} {
-			row := cloneAnyMap(allowance)
+			row := maps.Clone(allowance)
 			row[field] = nil
 			if _, err := allowanceFromRow(row); err == nil {
 				t.Errorf("invalid allowance %s accepted", field)
@@ -454,7 +455,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("create team = %+v, %v", got, err)
 		}
 		for _, field := range []string{"team_id", "name", "idempotent"} {
-			row := cloneAnyMap(team)
+			row := maps.Clone(team)
 			row[field] = nil
 			if _, err := createTeamResultFromRow(row); err == nil {
 				t.Errorf("invalid team %s accepted", field)
@@ -468,7 +469,7 @@ func TestPostgresStorePureProjections(t *testing.T) {
 			t.Fatalf("nil team balance = %+v, %v", got, err)
 		}
 		for _, field := range []string{"balance", "member_count"} {
-			row := cloneAnyMap(balance)
+			row := maps.Clone(balance)
 			row[field] = nil
 			if _, err := teamBalanceFromRow(row); err == nil {
 				t.Errorf("invalid team balance %s accepted", field)

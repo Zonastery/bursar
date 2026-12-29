@@ -28,7 +28,7 @@ import type { BillingEventSink } from "../../bursar.js";
 import { ProviderResponseError } from "../../errors.js";
 import { requireStableKey, scopedStableKey } from "../../shared/idempotency.js";
 import { isDefinitiveProviderRejection } from "../../shared/provider-rejection.js";
-import { handleStripeWebhook } from "./event-mapper.js";
+import { expandableId, handleStripeWebhook } from "./event-mapper.js";
 
 function requireStripeText(
   value: string | null | undefined,
@@ -85,29 +85,23 @@ function requireStripeNumber(
   return parsed;
 }
 
-function savedPaymentStatus(
-  status: Stripe.PaymentIntent.Status,
-): SavedPaymentChargeResult["status"] {
-  switch (status) {
-    case "succeeded":
-      return "succeeded";
-    case "processing":
-      return "processing";
-    case "requires_action":
-      return "requires_customer_action";
-    case "requires_payment_method":
-      return "requires_payment_method";
-    case "requires_confirmation":
-      return "requires_confirmation";
-    case "requires_capture":
-      return "requires_capture";
-    case "canceled":
-      return "cancelled";
-    default:
-      throw new ProviderResponseError("stripe", "chargeSavedPaymentMethod", {
-        details: { field: "status" },
-      });
-  }
+const paymentIntentSchema = z.object({
+  status: z.enum([
+    "succeeded",
+    "processing",
+    "requires_action",
+    "requires_payment_method",
+    "requires_confirmation",
+    "requires_capture",
+    "canceled",
+  ] satisfies Stripe.PaymentIntent.Status[]),
+});
+
+function paymentIntentStatus(intent: Stripe.PaymentIntent | string | null): CheckoutPaymentStatus {
+  const status = paymentIntentSchema.safeParse(intent).data?.status;
+  if (status === "requires_action") return "requires_customer_action";
+  if (status === "canceled") return "cancelled";
+  return status ?? null;
 }
 
 function scheduleOptions(
@@ -130,34 +124,6 @@ function subscriptionItem(
   }
   requireStripeText(item.id, operation, "subscription.items.id");
   return item;
-}
-
-function expandableId(value: string | { id: string } | null | undefined): string | undefined {
-  const stringValue = z.string().min(1).safeParse(value);
-  if (stringValue.success) return stringValue.data;
-  const objectValue = z.object({ id: z.string().min(1) }).safeParse(value);
-  return objectValue.success ? objectValue.data.id : undefined;
-}
-
-function mapPaymentIntentStatus(status: Stripe.PaymentIntent.Status | null): CheckoutPaymentStatus {
-  switch (status) {
-    case "succeeded":
-      return "succeeded";
-    case "processing":
-      return "processing";
-    case "requires_action":
-      return "requires_customer_action";
-    case "requires_payment_method":
-      return "requires_payment_method";
-    case "requires_confirmation":
-      return "requires_confirmation";
-    case "requires_capture":
-      return "requires_capture";
-    case "canceled":
-      return "cancelled";
-    default:
-      return null;
-  }
 }
 
 function schedulePhaseParams(
@@ -324,22 +290,7 @@ export class StripeProvider implements PaymentProvider {
       return { paymentStatus: "succeeded" };
     }
     if (session.status === "open") return { paymentStatus: "processing" };
-    const parsedIntent = z
-      .object({
-        status: z.enum([
-          "succeeded",
-          "processing",
-          "requires_action",
-          "requires_payment_method",
-          "requires_confirmation",
-          "requires_capture",
-          "canceled",
-        ]),
-      })
-      .safeParse(session.payment_intent);
-    return {
-      paymentStatus: mapPaymentIntentStatus(parsedIntent.success ? parsedIntent.data.status : null),
-    };
+    return { paymentStatus: paymentIntentStatus(session.payment_intent) };
   }
 
   async createCustomerPortalSession(params: PortalParams): Promise<{ url: string }> {
@@ -464,7 +415,7 @@ export class StripeProvider implements PaymentProvider {
     ]);
     if (customer.deleted) return [];
     const defaultPaymentMethod = customer.invoice_settings.default_payment_method;
-    const defaultId = expandableId(defaultPaymentMethod) ?? null;
+    const defaultId = expandableId(defaultPaymentMethod);
     return deduplicatePaymentMethods(
       methods.data.map((method) => {
         const card = method.card;
@@ -535,9 +486,16 @@ export class StripeProvider implements PaymentProvider {
       },
       { idempotencyKey: params.idempotencyKey },
     );
+    const providerPaymentId = requireStripeText(intent.id, "chargeSavedPaymentMethod", "id");
+    const status = paymentIntentStatus(intent);
+    if (status === null) {
+      throw new ProviderResponseError("stripe", "chargeSavedPaymentMethod", {
+        details: { field: "status" },
+      });
+    }
     return {
-      providerPaymentId: requireStripeText(intent.id, "chargeSavedPaymentMethod", "id"),
-      status: savedPaymentStatus(intent.status),
+      providerPaymentId,
+      status,
       amountMinor: requireStripeInteger(intent.amount, "chargeSavedPaymentMethod", "amount"),
       currency: requireStripeText(intent.currency, "chargeSavedPaymentMethod", "currency"),
     };
@@ -638,7 +596,7 @@ export class StripeProvider implements PaymentProvider {
       idempotencyKey: scopedStableKey(idempotencyKey, "subscription-update"),
     });
     const latestInvoiceId = expandableId(updated.latest_invoice);
-    return latestInvoiceId === undefined ? {} : { providerOperationId: latestInvoiceId };
+    return latestInvoiceId === null ? {} : { providerOperationId: latestInvoiceId };
   }
 
   async previewChangePlan(params: PreviewChangePlanParams): Promise<ChangePlanPreview> {

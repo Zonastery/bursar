@@ -12,7 +12,7 @@ import type {
   BillingSubscriptionStatus,
   SubscriptionEntitlementOutcome,
 } from "./types/index.js";
-import { BillingEventType } from "./types/index.js";
+import { BillingEventType, BLOCKING_SUBSCRIPTION_STATUSES } from "./types/index.js";
 import { BillingFinancialEventHandlers } from "./financial-event-handlers.js";
 import { StoreError } from "../errors.js";
 import type { BillingProvisioningPort, BillingServiceOptions } from "./service-types.js";
@@ -132,8 +132,8 @@ export class BillingEventHandlers {
       [BillingEventType.REFUND_CREATED]: this.financial.handleRefundCreated.bind(this.financial),
       [BillingEventType.REFUND_UPDATED]: this.financial.handleRefundCreated.bind(this.financial),
       [BillingEventType.REFUND_FAILED]: this.financial.handleRefundCreated.bind(this.financial),
-      [BillingEventType.DISPUTE_CREATED]: this.financial.handleDisputeCreated.bind(this.financial),
-      [BillingEventType.DISPUTE_CLOSED]: this.financial.handleDisputeClosed.bind(this.financial),
+      [BillingEventType.DISPUTE_CREATED]: this.financial.handleDispute.bind(this.financial),
+      [BillingEventType.DISPUTE_CLOSED]: this.financial.handleDispute.bind(this.financial),
     };
   }
 
@@ -219,22 +219,24 @@ export class BillingEventHandlers {
     return result?.offer ?? null;
   }
 
+  private async upsertCustomer(event: BillingEvent): Promise<void> {
+    if (!event.customer?.providerCustomerId) return;
+    const userId = await this.resolveAccountId(event);
+    if (!userId) return;
+    await this.store.upsertBillingCustomer(
+      event.provider,
+      event.customer.providerCustomerId,
+      userId,
+      event.customer.email ?? null,
+    );
+  }
+
   private async handleCustomerCreated(event: BillingEvent): Promise<BillingEventResult> {
     this.logger.info("[BillingService] handleCustomerCreated", {
       provider: event.provider,
       customerId: event.customer?.providerCustomerId,
     });
-    if (event.customer?.providerCustomerId) {
-      const uid = await this.resolveAccountId(event);
-      if (uid) {
-        await this.store.upsertBillingCustomer(
-          event.provider,
-          event.customer.providerCustomerId,
-          uid,
-          event.customer.email ?? null,
-        );
-      }
-    }
+    await this.upsertCustomer(event);
     return { handled: true, action: "customer_created" };
   }
 
@@ -258,20 +260,10 @@ export class BillingEventHandlers {
       eventId: event.eventId,
       hasAccountId: Boolean(event.accountId),
     });
-    if (event.customer?.providerCustomerId) {
-      const uid = await this.resolveAccountId(event);
-      if (uid) {
-        await this.store.upsertBillingCustomer(
-          event.provider,
-          event.customer.providerCustomerId,
-          uid,
-          event.customer.email ?? null,
-        );
-      }
-    }
     if (event.subscription?.providerSubscriptionId) {
       return this.handleSubscriptionCreated(event);
     }
+    await this.upsertCustomer(event);
     await this.updateCheckoutIntentFromEvent(event, "completed");
     return { handled: true, action: "checkout_completed" };
   }
@@ -566,6 +558,29 @@ export class BillingEventHandlers {
     return { handled: true, action: isPlanChange ? "subscription_plan_changed" : options.action };
   }
 
+  private async recordSubscriptionConflict(
+    event: BillingEvent,
+    userId: string,
+    subscriptionId: string,
+  ): Promise<boolean> {
+    const current = (await this.store.getUserSubscriptions(userId)).find(
+      (candidate) =>
+        candidate.provider === event.provider &&
+        candidate.providerSubscriptionId !== subscriptionId &&
+        BLOCKING_SUBSCRIPTION_STATUSES.has(candidate.status),
+    );
+    if (!current) return false;
+    await this.store.recordSubscriptionConflict({
+      userId,
+      provider: event.provider,
+      duplicateSubscriptionId: subscriptionId,
+      existingSubscriptionId: current.providerSubscriptionId,
+      eventId: event.eventId,
+      metadata: event.metadata ?? {},
+    });
+    return true;
+  }
+
   private async handleSubscriptionCreated(event: BillingEvent): Promise<BillingEventResult> {
     const uid = await this.resolveAccountId(event);
     this.logger.info("[BillingService] handleSubscriptionCreated", {
@@ -574,36 +589,15 @@ export class BillingEventHandlers {
       hasAccountId: Boolean(uid),
     });
     if (!uid) return { handled: false, error: "account_not_found" };
-    if (event.customer?.providerCustomerId) {
-      await this.store.upsertBillingCustomer(
-        event.provider,
-        event.customer.providerCustomerId,
-        uid,
-        event.customer.email ?? null,
-      );
-    }
+    await this.upsertCustomer(event);
     if (!event.subscription?.providerSubscriptionId)
       return { handled: false, error: "no_subscription_data" };
     const subscriptionId = event.subscription.providerSubscriptionId;
     const existing = await this.getExistingSubscription(event);
-    const blockingStatuses = new Set(["active", "trialing", "past_due", "incomplete"]);
-    const existingForProvider =
-      blockingStatuses.has(event.subscription.status ?? "incomplete") &&
-      (await this.store.getUserSubscriptions(uid)).find(
-        (candidate) =>
-          candidate.provider === event.provider &&
-          candidate.providerSubscriptionId !== subscriptionId &&
-          blockingStatuses.has(candidate.status ?? ""),
-      );
-    if (existingForProvider) {
-      await this.store.recordSubscriptionConflict({
-        userId: uid,
-        provider: event.provider,
-        duplicateSubscriptionId: subscriptionId,
-        existingSubscriptionId: existingForProvider.providerSubscriptionId,
-        eventId: event.eventId,
-        metadata: event.metadata ?? {},
-      });
+    if (
+      BLOCKING_SUBSCRIPTION_STATUSES.has(event.subscription.status ?? "incomplete") &&
+      (await this.recordSubscriptionConflict(event, uid, subscriptionId))
+    ) {
       return { handled: false, error: "subscription_conflict" };
     }
     const { offer, offerId, offerKey, plan } = await this.resolveOfferAndKeys(
@@ -639,21 +633,7 @@ export class BillingEventHandlers {
         error.details?.reason !== "blocking_subscription_conflict"
       )
         throw error;
-      const concurrent = (await this.store.getUserSubscriptions(uid)).find(
-        (candidate) =>
-          candidate.provider === event.provider &&
-          candidate.providerSubscriptionId !== subscriptionId &&
-          blockingStatuses.has(candidate.status ?? ""),
-      );
-      if (!concurrent) throw error;
-      await this.store.recordSubscriptionConflict({
-        userId: uid,
-        provider: event.provider,
-        duplicateSubscriptionId: subscriptionId,
-        existingSubscriptionId: concurrent.providerSubscriptionId,
-        eventId: event.eventId,
-        metadata: event.metadata ?? {},
-      });
+      if (!(await this.recordSubscriptionConflict(event, uid, subscriptionId))) throw error;
       return { handled: false, error: "subscription_conflict" };
     }
     const outcome = await this.reconcileSubscriptionEvent(uid, event, subscriptionState);

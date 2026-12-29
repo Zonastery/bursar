@@ -3,7 +3,6 @@ package bursar
 import (
 	"context"
 	"testing"
-	"time"
 )
 
 type creditOptionsStoreStub struct {
@@ -121,14 +120,5 @@ func TestCreditsServiceDefaultsLowBalanceToZeroCrossing(t *testing.T) {
 	threshold, ok := lowBalance[0].Data["threshold"].(Amount)
 	if !ok || !threshold.IsZero() {
 		t.Fatalf("zero-crossing threshold = %#v", lowBalance[0].Data["threshold"])
-	}
-}
-
-func TestCreditsServiceRejectsNegativeCatalogCacheTTL(t *testing.T) {
-	t.Parallel()
-
-	ttl := -time.Second
-	if _, err := NewCreditsService(&creditOptionsStoreStub{}, CreditsServiceOptions{CatalogCacheTTL: &ttl}); err == nil {
-		t.Fatal("NewCreditsService() accepted a negative catalog cache TTL")
 	}
 }

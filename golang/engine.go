@@ -2,7 +2,9 @@ package bursar
 
 import (
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/shopspring/decimal"
 )
@@ -126,13 +128,13 @@ func (e *PricingEngine) Calculate(metrics UsageMetrics, options ...PricingOption
 	if err != nil {
 		return CostBreakdown{}, err
 	}
-	operationPricing, err := e.operationPricing(cardKey, metrics.Operation)
+	operationPricing, err := pricing.operationPricing(cardKey, metrics.Operation)
 	if err != nil {
 		return CostBreakdown{}, err
 	}
 	var selected *Charge
 	for _, rule := range operationPricing.Rules {
-		if e.matches(rule, dimensions) {
+		if rule.matches(dimensions) {
 			charge := rule.Charge
 			selected = &charge
 			break
@@ -159,13 +161,13 @@ func (e *PricingEngine) Calculate(metrics UsageMetrics, options ...PricingOption
 		measureBreakdown[name] = amount.String()
 	}
 	return MakeCostBreakdown(CostBreakdownInput{
-		OperationCredits: QuantizeMoney(value),
+		OperationCredits: value,
 		Breakdown: map[string]any{
 			"operation":  metrics.Operation,
 			"rateCard":   cardKey,
 			"chargeType": selected.Type,
 			"measures":   measureBreakdown,
-			"dimensions": cloneAnyMap(metrics.Dimensions),
+			"dimensions": maps.Clone(metrics.Dimensions),
 		},
 	}), nil
 }
@@ -227,44 +229,18 @@ func validateRuntimeDimension(value any, definition DimensionDefinition, name st
 
 func (e *PricingEngine) resolveRateCard(requested string) (string, error) {
 	if requested != "" {
-		if _, exists := e.config.Pricing.RateCards[requested]; !exists {
-			return "", newConfigError("unknown rate card '"+requested+"'", nil)
-		}
 		return requested, nil
 	}
-	keys := make([]string, 0, len(e.config.Pricing.RateCards))
-	for key := range e.config.Pricing.RateCards {
-		keys = append(keys, key)
+	cards := e.config.Pricing.RateCards
+	if len(cards) == 1 {
+		for key := range cards {
+			return key, nil
+		}
 	}
-	if len(keys) == 1 {
-		return keys[0], nil
-	}
-	sort.Strings(keys)
 	return "", newConfigError("rateCard is required when more than one rate card is configured", nil)
 }
 
-func (e *PricingEngine) operationPricing(cardKey, operation string) (OperationPricing, error) {
-	seen := map[string]struct{}{}
-	for key := cardKey; ; {
-		if _, exists := seen[key]; exists {
-			return OperationPricing{}, newConfigError("pricing rate-card inheritance cycle detected", nil)
-		}
-		seen[key] = struct{}{}
-		card, exists := e.config.Pricing.RateCards[key]
-		if !exists {
-			return OperationPricing{}, newConfigError("unknown rate card '"+key+"'", nil)
-		}
-		if operationPricing, exists := card.Operations[operation]; exists {
-			return operationPricing, nil
-		}
-		if card.Extends == nil {
-			return OperationPricing{}, newConfigError(fmt.Sprintf("rate card '%s' has no price for operation '%s'", cardKey, operation), nil)
-		}
-		key = *card.Extends
-	}
-}
-
-func (e *PricingEngine) matches(rule PriceRule, dimensions map[string]MatcherScalar) bool {
+func (rule PriceRule) matches(dimensions map[string]MatcherScalar) bool {
 	for name, matcher := range rule.When {
 		value, exists := dimensions[name]
 		if !exists || !matchesDimension(matcher, value) {
@@ -278,24 +254,18 @@ func matchesDimension(matcher DimensionMatcher, value MatcherScalar) bool {
 	switch matcher.Op {
 	case "eq":
 		return equalMatcherScalars(value, matcher.Value)
-	case "in":
-		for _, candidate := range matcher.Values {
-			if equalMatcherScalars(value, candidate) {
-				return true
-			}
+	case "in", "not_in":
+		found := slices.ContainsFunc(matcher.Values, func(candidate MatcherScalar) bool {
+			return equalMatcherScalars(value, candidate)
+		})
+		if matcher.Op == "not_in" {
+			return !found
 		}
-		return false
-	case "not_in":
-		for _, candidate := range matcher.Values {
-			if equalMatcherScalars(value, candidate) {
-				return false
-			}
-		}
-		return true
+		return found
 	case "prefix":
 		stringValue, stringOK := value.(string)
 		prefix, prefixOK := matcher.Value.(string)
-		return stringOK && prefixOK && len(prefix) <= len(stringValue) && stringValue[:len(prefix)] == prefix
+		return stringOK && prefixOK && strings.HasPrefix(stringValue, prefix)
 	case "range":
 		amount, ok := value.(decimal.Decimal)
 		if !ok {
@@ -320,12 +290,10 @@ func matchesDimension(matcher DimensionMatcher, value MatcherScalar) bool {
 }
 
 func equalMatcherScalars(left, right MatcherScalar) bool {
-	leftDecimal, leftIsDecimal := left.(decimal.Decimal)
-	rightDecimal, rightIsDecimal := right.(decimal.Decimal)
-	if leftIsDecimal || rightIsDecimal {
-		return leftIsDecimal && rightIsDecimal && leftDecimal.Equal(rightDecimal)
-	}
 	switch leftValue := left.(type) {
+	case decimal.Decimal:
+		rightValue, ok := right.(decimal.Decimal)
+		return ok && leftValue.Equal(rightValue)
 	case string:
 		rightValue, ok := right.(string)
 		return ok && leftValue == rightValue
