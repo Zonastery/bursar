@@ -75,13 +75,16 @@ from bursar.credits.types import (
     TeamDeductionResult,
     TopUserRow,
     UnsetUserPlanResult,
+    UsageCharge,
     UsageChargeCursor,
     UsageChargePage,
     UsageChargeReversal,
     UsageRecordResult,
 )
+from bursar.credits.types.analytics import UsageChargeReferenceStore
 from bursar.engine import PricingEngine
 from bursar.errors import (
+    CapabilityNotSupportedError,
     ConcurrencyLimitError,
     CreditError,
     FeatureNotEntitledError,
@@ -1922,6 +1925,26 @@ class CreditsService:
             limit,
             cursor,
             include_record_only,
+        )
+
+    def list_usage_charges_by_reference(
+        self, user_id: str, *, reference_type: str, reference_ids: list[str]
+    ) -> list[UsageCharge]:
+        """Return all retained billable charges for these references, newest first."""
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string")
+        if not isinstance(reference_type, str) or not reference_type.strip():
+            raise ValueError("reference_type must be a non-empty string")
+        if not isinstance(reference_ids, list) or any(
+            not isinstance(ref, str) or not ref.strip() for ref in reference_ids
+        ):
+            raise ValueError("reference_ids must be a list of non-empty strings")
+        if not reference_ids:
+            return []
+        if not isinstance(self._usage_store, UsageChargeReferenceStore):
+            raise CapabilityNotSupportedError("list_usage_charges_by_reference not supported by this store")
+        return self._usage_store.list_usage_charges_by_reference(
+            user_id, reference_type=reference_type, reference_ids=list(dict.fromkeys(reference_ids))
         )
 
     def get_ledger_entry(self, user_id: str, entry_id: str) -> LedgerEntry | None:

@@ -242,6 +242,7 @@ The full documentation — concepts, guides, CLI, and API references — is at
 - [TypeScript and JavaScript package](javascript/README.md) — `@zonastery/bursar` on npm
 - [Go package](docs/docs/go-api/index.mdx) — core SDK plus the optional Google ADK module
 - [Build a prepaid credit system for AI SaaS](https://zonastery.github.io/bursar/docs/guides/ai-saas-credits)
+- [Show Google ADK run and session costs in assistant-ui](https://zonastery.github.io/bursar/docs/guides/google-adk#show-costs-in-assistant-ui)
 - [Changelog](CHANGELOG.md)
 - [Citation metadata](CITATION.cff)
 - [Contributing](CONTRIBUTING.md)

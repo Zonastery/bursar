@@ -21,6 +21,7 @@ from bursar.storage.cutover import _clickhouse_page, run_cutover
 from bursar.storage.ports import UsageChargeExport
 from bursar.storage.runtime import BursarRuntimeOptions, create_bursar_runtime
 from tests.conftest import TEST_TENANT_ID
+from tests.test_storage import _usage_export
 from tests.test_storage_integration import _operator_database_url, _seed_usage_row
 
 pytestmark = pytest.mark.integration
@@ -211,6 +212,28 @@ def test_live_worker_preserves_precise_usage_json_through_reverse_cutover(pg_dat
         measures, metadata = row
         assert "0.123456789012345678901234567890123456789" in measures
         assert "0.123456789012345678901234567890123456789" in metadata
+
+
+def test_live_usage_reference_lookup_matches_both_metadata_spellings(clickhouse):
+    store = ClickHouseUsageStore(
+        ClickHouseUsageStoreOptions(client=clickhouse, tenant_id=UUID(TEST_TENANT_ID), create_table=True)
+    )
+    store.initialize_schema()
+    original = _usage_export()
+    refs = [
+        {"referenceType": "chat", "referenceId": "a'1"},
+        {"reference_type": "chat", "reference_id": "second"},
+        {"referenceType": "chat", "referenceId": "other"},
+        {"referenceType": "article", "referenceId": "second"},
+    ]
+    ids = [str(uuid4()) for _ in refs]
+    for charge_id, metadata in zip(ids, refs, strict=True):
+        store.write_usage(original.model_copy(update={"charge_id": charge_id, "metadata": metadata}), "0")
+    store.write_usage(original.model_copy(update={"billing_disposition": "record_only", "metadata": refs[0]}), "0")
+    charges = store.list_usage_charges_by_reference(
+        original.subject_id, reference_type="chat", reference_ids=["a'1", "second"]
+    )
+    assert {charge.usage_id for charge in charges} == set(ids[:2])
 
 
 def test_live_usage_history_cursor_keeps_microseconds(pg_database_url, clickhouse):

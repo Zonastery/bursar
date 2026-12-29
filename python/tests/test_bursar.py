@@ -57,6 +57,7 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "list_ledger_entries",
         "list_quota_events",
         "list_usage_charges",
+        "list_usage_charges_by_reference",
         "list_usage_entries",
         "migrate_plan_batch",
         "record_usage",

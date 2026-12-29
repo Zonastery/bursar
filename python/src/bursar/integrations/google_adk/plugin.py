@@ -20,6 +20,13 @@ from bursar.errors import (
     is_retryable_bursar_error,
 )
 from bursar.integrations.ai import ProviderReceipt, ProviderReceiptSource
+from bursar.integrations.google_adk.costs import (
+    COST_RECEIPT_PREFIX,
+    LATEST_COST_KEY,
+    CostReceipt,
+    make_cost_receipt,
+    token_count,
+)
 from bursar.metrics import UsageMetrics
 from bursar.retry import BursarRetryOptions, retry_bursar_operation
 from bursar.shared.logger import Logger, NormalizedLogger, normalize_logger
@@ -77,6 +84,9 @@ class BursarPlugin(BasePlugin):
     ``estimate`` is also the accounting schema for the adapter: only measures
     and dimensions present on it are forwarded to Bursar. This keeps the plugin
     compatible with each application's declared pricing operation.
+
+    Opt into ``publish_costs`` to store a public receipt for every settled call
+    with a known model and input/output token counts in ADK session state.
     """
 
     def __init__(
@@ -97,6 +107,7 @@ class BursarPlugin(BasePlugin):
         reference_type: str = "adk_invocation",
         operation_key_prefix: str = "adk-model",
         state_namespace: str = "default",
+        publish_costs: bool = False,
         retry_options: BursarRetryOptions | None = None,
         logger: Logger | None = None,
         name: str = "bursar",
@@ -126,6 +137,10 @@ class BursarPlugin(BasePlugin):
         self._reference_type = reference_type
         self._operation_key_prefix = operation_key_prefix
         self._state_prefix = f"_bursar_model_leases:{state_namespace}:"
+        self._publish_costs = publish_costs
+        self._recovery_delta: contextvars.ContextVar[dict[str, object] | None] = contextvars.ContextVar(
+            f"bursar_adk_recovery_{id(self)}", default=None
+        )
         self._retry_options = retry_options or BursarRetryOptions()
         self._logger: NormalizedLogger = normalize_logger(logger)
         self._active_operation: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -137,8 +152,25 @@ class BursarPlugin(BasePlugin):
         """Replay completed settlements left by an interrupted prior run."""
 
         user_id, state = self._invocation_scope(invocation_context)
+        # Unlike model callbacks, before_run gets a bare session dict. Carry
+        # newly recovered costs into the first durable event, without copying
+        # any pending operations or other private state into its delta.
+        recovery: dict[str, object] | None = {} if self._publish_costs else None
+        if self._publish_costs:
+            self._recovery_delta.set(recovery)
         if user_id and state is not None:
-            await self._settle_ready_leases(state, user_id)
+            await self._settle_ready_leases(state, user_id, recovery=recovery)
+
+    async def on_event_callback(self, *, invocation_context: Any, event: Any) -> None:
+        """Persist a before-run recovery without overriding the current event."""
+        del invocation_context
+        if not self._publish_costs or event.partial:
+            return
+        delta = self._recovery_delta.get()
+        if delta:
+            for key, value in delta.items():
+                event.actions.state_delta.setdefault(key, value)
+            self._recovery_delta.set(None)
 
     async def before_model_callback(self, *, callback_context: Any, llm_request: Any) -> LlmResponse | None:
         """Reserve a lease before provider transport begins."""
@@ -394,11 +426,29 @@ class BursarPlugin(BasePlugin):
 
         metrics = self._actual_metrics(receipt, llm_response, request_model)
         metadata = self._settlement_metadata(entry, receipt)
+        if self._publish_costs and not self._has_observed_usage(receipt, llm_response):
+            # Pricing fills absent measures with zero and may use the configured
+            # model. Never present those defaults as observed usage on replay.
+            entry["cost_incomplete"] = True
         entry["metrics"] = metrics.model_dump(mode="json")
         entry["metadata"] = metadata.model_dump(mode="json", exclude_none=True)
         state[lease_key] = pending
         self._active_operation.set(None)
-        await self._settle_ready_leases(state, user_id, lease_keys=[lease_key])
+        await self._settle_ready_leases(
+            state, user_id, lease_keys=[lease_key], active_operation=str(entry["operation_key"])
+        )
+
+    @staticmethod
+    def _has_observed_usage(receipt: ProviderReceipt | None, llm_response: Any | None) -> bool:
+        model = receipt.metrics.dimensions.get("model") if receipt else None
+        if not model and not getattr(llm_response, "model_version", None):
+            return False
+        measures = receipt.metrics.measures if receipt else {}
+        usage = getattr(llm_response, "usage_metadata", None)
+        return (
+            token_count(measures.get("input_tokens", getattr(usage, "prompt_token_count", None))) is not None
+            and token_count(measures.get("output_tokens", getattr(usage, "candidates_token_count", None))) is not None
+        )
 
     async def _release_active_call(self, callback_context: Any) -> None:
         user_id = self._resolve_subject(callback_context)
@@ -533,12 +583,32 @@ class BursarPlugin(BasePlugin):
             )
             return CreditMetadata.model_validate(base)
 
+    def _record_cost(
+        self,
+        state: Any,
+        cost: CostReceipt,
+        *,
+        latest: bool,
+        recovery: dict[str, object] | None,
+        has_pending: bool,
+    ) -> None:
+        key = COST_RECEIPT_PREFIX + cost["chargeId"]
+        state[key] = cost
+        if latest:
+            state[LATEST_COST_KEY] = cost["invocationId"]
+        if recovery is not None:
+            recovery[key] = cost
+            if not has_pending:
+                recovery[self._lease_key(cost["invocationId"])] = []
+
     async def _settle_ready_leases(
         self,
         state: Any,
         user_id: str,
         *,
         lease_keys: list[str] | None = None,
+        active_operation: str | None = None,
+        recovery: dict[str, object] | None = None,
     ) -> None:
         keys = lease_keys or [key for key in self._state_keys(state) if key.startswith(self._state_prefix)]
         for lease_key in keys:
@@ -602,6 +672,22 @@ class BursarPlugin(BasePlugin):
                     )
                 else:
                     self._remove_entry(state, lease_key, pending, entry)
+                    if self._publish_costs and not entry.get("cost_incomplete") and result.usage_charge_id:
+                        cost = make_cost_receipt(
+                            result.usage_charge_id,
+                            invocation_id,
+                            metrics.dimensions.get("model"),
+                            metrics.measures,
+                            result.amount + result.allowance_consumed,
+                        )
+                        if cost is not None:
+                            self._record_cost(
+                                state,
+                                cost,
+                                latest=operation_key == active_operation,
+                                recovery=recovery,
+                                has_pending=bool(pending),
+                            )
                     self._logger.info(
                         "adk_billing_settled",
                         {
@@ -661,6 +747,8 @@ class BursarPlugin(BasePlugin):
                 if not isinstance(lease_id, str) or not isinstance(operation_key, str) or not operation_key:
                     continue
                 entry: dict[str, object] = {"lease_id": lease_id, "operation_key": operation_key}
+                if candidate.get("cost_incomplete") is True:
+                    entry["cost_incomplete"] = True
                 for field in ("metrics", "metadata"):
                     if isinstance(candidate.get(field), Mapping):
                         entry[field] = dict(candidate[field])

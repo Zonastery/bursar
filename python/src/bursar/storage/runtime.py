@@ -21,6 +21,7 @@ from bursar.credits.events import CreditEventEmitter
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service_types import CreditsServiceOptions
 from bursar.credits.types import UsageAnalyticsStore, UsageChargeStore
+from bursar.credits.types.analytics import UsageChargeReferenceStore
 from bursar.errors import CatalogNotLoadedError, ConfigError, StoreClosedError, is_retryable_bursar_error
 from bursar.providers.types import ProviderEnvironment
 from bursar.retry import BursarRetryOptions, retry_bursar_operation
@@ -92,6 +93,8 @@ class _GuardedUsageReads:
         self.daily_spend = guard(target.daily_spend)
         self.aggregate_stats = guard(target.aggregate_stats)
         self.list_usage_charges = guard(target.list_usage_charges)
+        if isinstance(target, UsageChargeReferenceStore):
+            self.list_usage_charges_by_reference = guard(target.list_usage_charges_by_reference)
 
 
 class _RuntimeModel(BaseModel):

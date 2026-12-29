@@ -105,6 +105,7 @@ class FakeClickHouseClient:
         self.commands: list[str] = []
         self.inserts: list[tuple[str, Sequence[Sequence[Any]], Sequence[str]]] = []
         self.queries: list[str] = []
+        self.query_parameters: list[dict[str, Any]] = []
         self.query_rows = [
             {
                 "key": "00000000-0000-0000-0000-000000000007",
@@ -134,6 +135,7 @@ class FakeClickHouseClient:
         assert query
         assert parameters is not None
         self.queries.append(query)
+        self.query_parameters.append(parameters)
         return FakeClickHouseResult(self.query_rows)
 
 
@@ -784,5 +786,22 @@ def test_runtime_routes_usage_history_through_clickhouse() -> None:
     )
 
     assert page.items[0].metadata == {"trace_id": "trace-42"}
+    user_id = "00000000-0000-0000-0000-000000000007"
+    charges = runtime.bursar.credits.list_usage_charges_by_reference(
+        user_id, reference_type="chat", reference_ids=["a'1", "b", "b"]
+    )
+    assert charges == page.items
+    query = client.queries[-1]
+    assert "tenant_id = {tenant_id:UUID}" in query and "subject_id = {subject_id:UUID}" in query
+    assert "billing_disposition = 'billable'" in query and "LIMIT" not in query
+    assert "referenceType" in query and "referenceId" in query
+    assert "{reference_type:String}" in query and "{reference_ids:Array(String)}" in query
+    assert "a'1" not in query
+    assert client.query_parameters[-1] == {
+        "tenant_id": TENANT_ID,
+        "subject_id": user_id,
+        "reference_type": "chat",
+        "reference_ids": ["a'1", "b"],
+    }
     runtime.close()
     pool.closeall.assert_not_called()

@@ -31,6 +31,7 @@ from bursar.credits.postgres.repositories.schemas import (
     DeductParams,
     LeaseRow,
     SettleLeaseParams,
+    UsageChargeRow,
 )
 from bursar.credits.postgres.repositories.team import TeamRepository
 from bursar.credits.store import (
@@ -1351,31 +1352,38 @@ class PostgresStore(CreditStore):
             include_record_only,
         )
         has_more = len(rows) > limit
-        items = [
-            UsageCharge(
-                usage_id=str(row.usage_id),
-                account_id=str(row.account_id),
-                operation=str(row.operation),
-                requested=_dec(row.requested),
-                charged=_dec(row.charged),
-                allowance_requested=_dec(row.allowance_requested),
-                allowance_covered=_dec(row.allowance_covered),
-                billing_disposition=row.billing_disposition,
-                feature=row.feature,
-                model=row.model,
-                region=row.region,
-                event_at=_text(row.event_at),
-                idempotency_key=str(row.idempotency_key),
-                metadata=row.metadata,
-                created_at=_text(row.created_at),
-            )
-            for row in rows[:limit]
-        ]
+        items = [self._usage_charge(row) for row in rows[:limit]]
         next_cursor = None
         if has_more and items:
             last = items[-1]
             next_cursor = UsageChargeCursor(event_at=last.event_at, usage_id=last.usage_id)
         return UsageChargePage(items=items, next_cursor=next_cursor)
+
+    def list_usage_charges_by_reference(
+        self, user_id: str, *, reference_type: str, reference_ids: list[str]
+    ) -> list[UsageCharge]:
+        rows = self._analytics_repo.list_usage_charges_by_reference(user_id, reference_type, reference_ids)
+        return [self._usage_charge(row) for row in rows]
+
+    @staticmethod
+    def _usage_charge(row: UsageChargeRow) -> UsageCharge:
+        return UsageCharge(
+            usage_id=str(row.usage_id),
+            account_id=str(row.account_id),
+            operation=str(row.operation),
+            requested=_dec(row.requested),
+            charged=_dec(row.charged),
+            allowance_requested=_dec(row.allowance_requested),
+            allowance_covered=_dec(row.allowance_covered),
+            billing_disposition=row.billing_disposition,
+            feature=row.feature,
+            model=row.model,
+            region=row.region,
+            event_at=_text(row.event_at),
+            idempotency_key=str(row.idempotency_key),
+            metadata=row.metadata,
+            created_at=_text(row.created_at),
+        )
 
     def get_ledger_entry(self, user_id: str, entry_id: str) -> LedgerEntry | None:
         row = self._analytics_repo.get_ledger_entry(user_id, entry_id)

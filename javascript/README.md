@@ -177,8 +177,12 @@ Paddle can retry.
 
 ## Framework integrations
 
-Framework integrations are optional subpaths; the credits, metering, and
-billing core does not import them. For Next.js, Dodo's official adapter verifies
+Framework integrations are optional subpaths. For Google ADK conversations,
+[`useBursarCost` from `@zonastery/bursar/assistant-ui`](https://zonastery.github.io/bursar/docs/guides/google-adk#show-costs-in-assistant-ui)
+turns the Python plugin's receipts into run and session totals for assistant-ui's
+`CostMeter`. Only this subpath needs the `@assistant-ui/react-google-adk` peer.
+
+For Next.js, Dodo's official adapter verifies
 and validates the request before Bursar maps the event:
 
 ```ts

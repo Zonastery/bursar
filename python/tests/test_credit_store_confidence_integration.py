@@ -486,6 +486,59 @@ def test_dimension_routing_persists_exact_fallback_charges(pg_store: PostgresSto
     assert sum((item.charged for item in usage.items), start=Decimal(0)) == Decimal("12")
 
 
+def test_reference_lookup_returns_every_billable_call_only_for_the_tenant_and_subject(pg_store: PostgresStore) -> None:
+    service = CreditsService(store=pg_store)
+    service.catalog.publish_and_activate(deepcopy(CONFIG))
+    for subject in (LEDGER_USER_ID, PLAN_USER_ID):
+        service.add_credits(subject, Decimal("500"), entry_type="purchase", idempotency_key=f"fund:{subject}")
+    chat = CreditMetadata(reference_type="chat", reference_id="first")
+    calls = [
+        service.deduct(
+            LEDGER_USER_ID,
+            _usage(1),
+            idempotency_key=f"call:{index}",
+            metadata=chat,
+        )
+        for index in range(201)
+    ]
+    last = service.deduct(
+        LEDGER_USER_ID,
+        _usage(2, 1, model="another-model"),
+        idempotency_key="last-call",
+        metadata=CreditMetadata(reference_type="chat", reference_id="second"),
+    )
+    service.record_usage(LEDGER_USER_ID, _usage(1), metadata=chat, idempotency_key="telemetry")
+    service.deduct(PLAN_USER_ID, _usage(1), metadata=chat, idempotency_key="other-user")
+    for kind, ref in (("chat", "unrelated"), ("article", "first")):
+        service.deduct(
+            LEDGER_USER_ID,
+            _usage(1),
+            idempotency_key=kind,
+            metadata=CreditMetadata(reference_type=kind, reference_id=ref),
+        )
+    another_tenant = "00000000-0000-0000-0000-000000000002"
+    with psycopg2.connect(pg_store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        cursor.execute("SELECT bursar.create_tenant(%s, 'other', 'Other', 'test')", (another_tenant,))
+    with PostgresStore(pg_store.database_url, tenant_id=another_tenant, provider_environment="test") as store:
+        other = CreditsService(store=store)
+        other.catalog.publish_and_activate(deepcopy(CONFIG))
+        other.add_credits(LEDGER_USER_ID, Decimal("5"), entry_type="purchase", idempotency_key="other-funds")
+        other.deduct(LEDGER_USER_ID, _usage(1), metadata=chat, idempotency_key="other-tenant")
+
+    charges = service.list_usage_charges_by_reference(
+        LEDGER_USER_ID, reference_type="chat", reference_ids=["first", "second", "first", "missing"]
+    )
+    assert [charge.usage_id for charge in charges] == [
+        last.usage_charge_id,
+        *(call.usage_charge_id for call in reversed(calls)),
+    ]
+    assert charges[0].requested == last.amount
+    assert charges[0].model == "another-model"
+    assert charges[0].metadata and charges[0].metadata["measures"]["input_tokens"] == "2"
+    assert service.list_usage_charges_by_reference(LEDGER_USER_ID, reference_type="chat", reference_ids=["none"]) == []
+
+
 def test_ledger_cursor_analytics_and_expiry_are_persisted(pg_store: PostgresStore) -> None:
     store = pg_store
     service = CreditsService(store=store)

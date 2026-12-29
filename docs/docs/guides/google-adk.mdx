@@ -1,7 +1,7 @@
 ---
 title: Meter Google ADK model calls
 sidebar_label: Meter Google ADK calls
-description: Add replay-safe credit admission and settlement to Google ADK model calls.
+description: Meter Google ADK model calls and use Python settlement receipts to show run and session costs in assistant-ui.
 ---
 
 # Meter Google ADK model calls
@@ -170,6 +170,163 @@ under one ADK invocation.
 The plugin keeps unresolved lease state in ADK's durable session state. Its
 keys start with `_bursar_model_leases:` and should remain server-managed rather
 than being accepted from or returned to an untrusted client.
+
+## Show costs in assistant-ui
+
+The Python plugin can publish a receipt for each settled model call. The
+optional JavaScript adapter reads those receipts from the conversation's ADK
+events, so the browser needs no billing credentials or separate cost request.
+
+### Publish settled costs
+
+Add `publish_costs=True` to the Python `BursarPlugin` registration above.
+Publication is off by default. Declare `input_tokens` and `output_tokens` in
+the estimate's measures and `model` in its dimensions. The plugin needs an
+observed model and both token counts from ADK or a
+[provider receipt](#authoritative-provider-receipts). A reservation or an
+estimate alone cannot produce a cost receipt.
+
+For example, ADK state can contain one receipt and the ID of the latest
+settled invocation.
+
+```json
+{
+  "bursar:cost:charge-7": {
+    "version": 1,
+    "chargeId": "charge-7",
+    "invocationId": "turn-3",
+    "model": "support-model",
+    "inputTokens": 480,
+    "outputTokens": 120,
+    "credits": "1.25"
+  },
+  "bursar:latest": "turn-3"
+}
+```
+
+The key must be `bursar:cost:<chargeId>`. Version 1 accepts only the fields
+shown. IDs and the model name must be nonblank strings. Token counts must be
+nonnegative safe integers. Encode credits as a nonnegative decimal string
+with up to six fractional digits.
+
+`credits` is the gross price from Bursar's pricing rules, including any
+allowance applied. A fully covered call can have a positive price and a zero
+balance debit. The provider's own cost can also differ from that price.
+
+### Send only public receipts
+
+Authenticate the caller and load the session for the authorized application
+and user on the server. Keep billing state server-owned. Reject client writes
+to these keys and never send raw session state, private lease entries,
+provider metadata or usage charge records to the browser.
+
+For live events, add only validated billing entries to the public event's
+`actions.stateDelta`. This helper selects the billing fields from a Python
+ADK event. Apply your usual access rules to the rest of the event.
+
+```python
+from bursar.integrations.google_adk import LATEST_COST_KEY, parse_cost_receipt
+
+
+def public_cost_delta(event):
+    result = {}
+    if event.partial:
+        return result
+    delta = event.actions.state_delta
+    for key, value in delta.items():
+        receipt = parse_cost_receipt(key, value)
+        if receipt is not None:
+            result[key] = receipt
+            if delta.get(LATEST_COST_KEY) == receipt["invocationId"]:
+                result[LATEST_COST_KEY] = receipt["invocationId"]
+    return result
+```
+
+Replaying a settlement writes the same charge key. A late settlement adds
+to the session total without moving `bursar:latest` back to an older turn.
+
+### Restore conversation history
+
+Run [`bursar migrate`](../cli.mdx) through migration
+`032_usage_charge_references.sql` before using the PostgreSQL reference
+lookup. In your async history handler, pass the full, trusted ADK session
+before filtering rewound replies. Match the feature, reference type and
+operation from your plugin registration.
+
+```python
+from bursar.integrations.google_adk import restore_cost_state
+
+costs = await restore_cost_state(
+    bursar.credits,
+    session,
+    feature="agent_chat",
+    reference_type="chat",
+    operation="completion",
+)
+```
+
+The helper reads receipts from events and session state. For gaps, it
+[looks up retained billable charges](../python-api/credit-manager.mdx#ledger-and-usage-charges)
+for the current tenant, billing subject, reference type and missing ADK
+invocation IDs. Keep invocation IDs as the charge references. If you use a
+custom `subject_resolver`, pass the same trusted billing subject as `subject_id`.
+The default is `session.user_id`. Recovery neither runs the model nor charges
+the account.
+
+- When `costs` contains entries, merge them into `actions.stateDelta` on the
+  last visible event in the public response. assistant-ui reconstructs state
+  from event deltas. Setting only the top-level session state is insufficient.
+- An empty dictionary means there are no receipts. If a measured call still
+  lacks a price, the helper returns `None`. Withhold the meter for that
+  history response to avoid showing a partial total.
+
+Rewinding hides a reply but leaves settled charges in the session total.
+Regenerating a reply adds the new calls. Retrying settlement for the same
+call counts it once. Restored history selects the latest settled invocation
+in conversation order, even if an earlier call settled later.
+
+### Render the meter
+
+In a React application using assistant-ui's Google ADK runtime, install the
+adapter's optional peer. Other Bursar entry points do not require it.
+
+```bash
+npm install @zonastery/bursar @assistant-ui/react-google-adk@^0.0.48
+```
+
+Render this component under the conversation's `AssistantRuntimeProvider`.
+Adjust the import to your copy of assistant-ui's `CostMeter` element.
+
+```tsx
+"use client";
+
+import { useBursarCost } from "@zonastery/bursar/assistant-ui";
+import { CostMeter } from "@/components/assistant-ui/elements/cost-meter";
+
+export function ChatCost() {
+  const cost = useBursarCost({ unitsPerMajor: "1000", currency: "USD" });
+  return cost ? <CostMeter {...cost} /> : null;
+}
+```
+
+Pass your catalog's `credits.display.units_per_major` as a positive decimal
+string. The adapter divides credits by this value. `currency` defaults to
+`USD` and controls formatting only. The example converts `"1.25"` credits to
+`$0.00125`. The meter uses three to six fractional digits. It displays zero
+as `$0.000` and positive amounts below one millionth as
+`<$0.000001`.
+
+`useBursarCost` reads `useAdkSessionState()`. The same subpath exports
+`getBursarCost(state, options)` for callers with an accumulated state object.
+Both ignore malformed receipts and return `null` without a usable run or
+valid display settings. A successful result supplies three `CostMeter` props.
+
+- `sessionCost` sums each distinct charge once across the conversation.
+- `runCost` sums all calls in `bursar:latest`. Without that key, the adapter
+  uses the last valid receipt in state order.
+- `lines` groups that run by model, highest cost first. Each row has `model`,
+  `inputTokens`, `outputTokens`, formatted `cost` and `share` as a fraction of
+  the run cost. Shares are zero for a free run.
 
 ## Authoritative provider receipts
 

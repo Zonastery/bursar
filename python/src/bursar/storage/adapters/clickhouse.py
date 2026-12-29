@@ -434,14 +434,8 @@ class ClickHouseUsageStore:
         if cursor is not None and (not cursor.event_at or not cursor.usage_id):
             raise ValueError("usage charge cursor requires event_at and usage_id")
 
-        predicates = [
-            "tenant_id = {tenant_id:UUID}",
-            "subject_id = {subject_id:UUID}",
-        ]
-        parameters: dict[str, Any] = {
-            "tenant_id": str(self._tenant_id),
-            "subject_id": user_id,
-        }
+        predicates: list[str] = []
+        parameters: dict[str, Any] = {}
         if from_date is not None:
             predicates.append("event_at >= parseDateTime64BestEffort({from_date:String}, 6)")
             parameters["from_date"] = from_date.isoformat()
@@ -458,6 +452,35 @@ class ClickHouseUsageStore:
             parameters["cursor_event_at"] = cursor.event_at
             parameters["cursor_usage_id"] = cursor.usage_id
 
+        rows = self._usage_charges(user_id, predicates, parameters, limit=limit + 1)
+        items = rows[:limit]
+        next_cursor = None
+        if len(rows) > limit:
+            last = items[-1]
+            next_cursor = UsageChargeCursor(event_at=last.event_at, usage_id=last.usage_id)
+        return UsageChargePage(items=items, next_cursor=next_cursor)
+
+    def list_usage_charges_by_reference(
+        self, user_id: str, *, reference_type: str, reference_ids: list[str]
+    ) -> list[UsageCharge]:
+        if not reference_ids:
+            return []
+        return self._usage_charges(
+            user_id,
+            [
+                "billing_disposition = 'billable'",
+                "coalesce(nullIf(JSONExtractString(metadata, 'referenceType'), ''), "
+                "JSONExtractString(metadata, 'reference_type')) = {reference_type:String}",
+                "coalesce(nullIf(JSONExtractString(metadata, 'referenceId'), ''), "
+                "JSONExtractString(metadata, 'reference_id')) IN {reference_ids:Array(String)}",
+            ],
+            {"reference_type": reference_type, "reference_ids": reference_ids},
+        )
+
+    def _usage_charges(
+        self, user_id: str, predicates: list[str], parameters: dict[str, Any], *, limit: int | None = None
+    ) -> list[UsageCharge]:
+        filters = ["tenant_id = {tenant_id:UUID}", "subject_id = {subject_id:UUID}", *predicates]
         # Predicates are selected from fixed strings above; values remain bound ClickHouse parameters.
         rows = self._query_rows_with_parameters(
             f"""
@@ -478,15 +501,13 @@ class ClickHouseUsageStore:
                 metadata,
                 toString(created_at) AS created_at
             FROM {self._quoted_table} FINAL
-            WHERE {" AND ".join(predicates)}
+            WHERE {" AND ".join(filters)}
             ORDER BY event_at DESC, charge_id DESC
-            LIMIT {limit + 1}
+            {f"LIMIT {limit}" if limit is not None else ""}
             """,  # noqa: S608
-            parameters,
+            {**parameters, "tenant_id": str(self._tenant_id), "subject_id": user_id},
         )
-        has_more = len(rows) > limit
-        visible = rows[:limit]
-        items = [
+        return [
             UsageCharge(
                 usage_id=str(row["usage_id"]),
                 account_id=str(row["account_id"]),
@@ -504,13 +525,8 @@ class ClickHouseUsageStore:
                 metadata=self._json_object(row.get("metadata")),
                 created_at=self._read_timestamp(str(row["created_at"])).isoformat(),
             )
-            for row in visible
+            for row in rows
         ]
-        next_cursor = None
-        if has_more and items:
-            last = items[-1]
-            next_cursor = UsageChargeCursor(event_at=last.event_at, usage_id=last.usage_id)
-        return UsageChargePage(items=items, next_cursor=next_cursor)
 
     def _create_projection_table(self) -> None:
         ttl = "" if self._retention_days is None else f"\nTTL event_at + toIntervalDay({self._retention_days}) DELETE"
