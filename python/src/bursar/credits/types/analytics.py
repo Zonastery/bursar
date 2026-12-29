@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
@@ -81,6 +82,8 @@ class UsageChargeStore(Protocol):
 class UsageChargeReferenceStore(Protocol):
     """Optional lookup capability for stores with indexed caller references."""
 
+    @abstractmethod
     def list_usage_charges_by_reference(
         self, user_id: str, *, reference_type: str, reference_ids: list[str]
-    ) -> list[UsageCharge]: ...
+    ) -> list[UsageCharge]:
+        """Return retained billable charges for the supplied references, newest first."""

@@ -470,9 +470,9 @@ class ClickHouseUsageStore:
             [
                 "billing_disposition = 'billable'",
                 "coalesce(nullIf(JSONExtractString(metadata, 'referenceType'), ''), "
-                "JSONExtractString(metadata, 'reference_type')) = {reference_type:String}",
+                + "JSONExtractString(metadata, 'reference_type')) = {reference_type:String}",
                 "coalesce(nullIf(JSONExtractString(metadata, 'referenceId'), ''), "
-                "JSONExtractString(metadata, 'reference_id')) IN {reference_ids:Array(String)}",
+                + "JSONExtractString(metadata, 'reference_id')) IN {reference_ids:Array(String)}",
             ],
             {"reference_type": reference_type, "reference_ids": reference_ids},
         )
