@@ -13,7 +13,7 @@ require (
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/dodopayments/dodopayments-go v1.131.0
 	github.com/google/uuid v1.6.0
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	github.com/pashagolub/pgxmock/v6 v6.0.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/shopspring/decimal v1.6.0
