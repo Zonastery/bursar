@@ -59,6 +59,11 @@
       "import": "./dist/browser.js",
       "default": "./dist/browser.js"
     },
+    "./assistant-ui": {
+      "types": "./dist/assistant-ui.d.ts",
+      "import": "./dist/assistant-ui.js",
+      "default": "./dist/assistant-ui.js"
+    },
     "./opentelemetry": {
       "types": "./dist/telemetry/opentelemetry.d.ts",
       "import": "./dist/telemetry/opentelemetry.js",
@@ -146,6 +151,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@assistant-ui/react-google-adk": "0.0.48",
     "@aws-sdk/client-s3": "^3.1184.0",
     "@dodopayments/better-auth": "^1.6.7",
     "@dodopayments/nextjs": "^0.4.1",
@@ -172,6 +178,7 @@
     "vitest": "^5.1.2"
   },
   "peerDependencies": {
+    "@assistant-ui/react-google-adk": "^0.0.48",
     "@aws-sdk/client-s3": "^3.1097.0",
     "@dodopayments/better-auth": "^1.6.4",
     "@dodopayments/nextjs": "^0.3.7",
@@ -185,6 +192,9 @@
     "stripe": "^23.1.0"
   },
   "peerDependenciesMeta": {
+    "@assistant-ui/react-google-adk": {
+      "optional": true
+    },
     "@paddle/paddle-node-sdk": {
       "optional": true
     },

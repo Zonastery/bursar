@@ -28,6 +28,10 @@ provider. Other extras include `s3` (billing archive), `clickhouse` (usage analy
 (telemetry adapter), `google-adk` (model-call admission and settlement),
 and `test` (dev/test tooling).
 
+The [Google ADK guide](https://zonastery.github.io/bursar/docs/guides/google-adk#show-costs-in-assistant-ui)
+shows how to publish settled costs with `BursarPlugin(..., publish_costs=True)`
+and restore them when a user reopens a conversation.
+
 Apply the SQL baseline before starting an application:
 
 ```bash

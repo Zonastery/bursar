@@ -18,6 +18,7 @@ from bursar.credits.service_types import (
 )
 from bursar.engine import PricingEngine
 from bursar.errors import (
+    CapabilityNotSupportedError,
     CapReachedError,
     IdempotencyConflictError,
     InsufficientCreditsError,
@@ -59,6 +60,19 @@ CONFIG = {
 
 def _service(store: object) -> CreditsService:
     return CreditsService(store=cast(Any, store))
+
+
+def test_reference_lookup_validates_scope_and_keeps_legacy_stores_usable() -> None:
+    service = _service(object())
+    assert service.list_usage_charges_by_reference("user", reference_type="chat", reference_ids=[]) == []
+    with pytest.raises(ValueError, match="user_id"):
+        service.list_usage_charges_by_reference(" ", reference_type="chat", reference_ids=["run"])
+    with pytest.raises(ValueError, match="reference_type"):
+        service.list_usage_charges_by_reference("user", reference_type=" ", reference_ids=["run"])
+    with pytest.raises(ValueError, match="reference_ids"):
+        service.list_usage_charges_by_reference("user", reference_type="chat", reference_ids=["run", ""])
+    with pytest.raises(CapabilityNotSupportedError, match="by_reference"):
+        service.list_usage_charges_by_reference("user", reference_type="chat", reference_ids=["run"])
 
 
 def test_service_options_reject_unsafe_financial_and_concurrency_values() -> None:

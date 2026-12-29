@@ -256,6 +256,22 @@ while page.next_cursor:
 | `list_usage_entries`  | `user_id: str`, `*`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`                             | `LedgerPage`          |
 | `list_usage_charges`  | `user_id: str`, `*`, `from_date=None`, `to_date=None`, `limit=50`, `cursor=None`, `include_record_only=True` | `UsageChargePage`     |
 
+Use `list_usage_charges_by_reference` when the server already knows the
+authorized references, for example when [restoring Google ADK history](../guides/google-adk.mdx#restore-conversation-history).
+
+```python
+charges = bursar.credits.list_usage_charges_by_reference(
+    user_id, reference_type="chat", reference_ids=["turn-3", "turn-4"]
+)
+```
+
+This returns a `list[UsageCharge]` of retained billable charges for the
+current tenant and subject matching the exact reference type and IDs, newest
+first. Duplicate IDs count once. An empty list of IDs returns no charges.
+PostgreSQL requires migration `032_usage_charge_references.sql`. The
+ClickHouse usage store also supports the lookup. A custom usage store without
+this capability raises `CapabilityNotSupportedError` for nonempty requests.
+
 ## Analytics
 
 Usage analytics aggregate across all users of the tenant within a

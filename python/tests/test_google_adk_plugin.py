@@ -23,8 +23,15 @@ from bursar import (
     StoreUnavailableError,
     UsageMetrics,
 )
+from bursar.credits.types import DeductionResult, UsageCharge
 from bursar.integrations import ProviderReceipt
-from bursar.integrations.google_adk import BursarPlugin
+from bursar.integrations.google_adk import (
+    COST_RECEIPT_PREFIX,
+    LATEST_COST_KEY,
+    BursarPlugin,
+    cost_receipt_from_charge,
+    parse_cost_receipt,
+)
 
 USER_ID = "00000000-0000-0000-0000-000000000901"
 LEASE_ID = "00000000-0000-0000-0000-000000000902"
@@ -348,17 +355,18 @@ async def test_plugin_can_exclude_models_without_creating_a_lease() -> None:
 
 
 @pytest.mark.asyncio
-async def test_plugin_runs_through_the_real_adk_app_lifecycle() -> None:
+@pytest.mark.parametrize("publish_costs", [False, True])
+async def test_plugin_runs_through_the_real_adk_app_lifecycle(publish_costs: bool) -> None:
     credits = MagicMock()
     credits.begin_billed_operation.return_value = SimpleNamespace(lease_id=LEASE_ID)
     operation = MagicMock()
-    operation.settle.return_value = SimpleNamespace(amount=Decimal("1"), usage_charge_id="usage-adk")
+    operation.settle.return_value = _settled()
     credits.resume_billed_operation.return_value = operation
     runner = Runner(
         app=App(
             name="bursar_plugin_test",
             root_agent=Agent(name="billing_agent", model=FinalResponseLlm(model="request-model")),
-            plugins=[_plugin(credits)],
+            plugins=[_plugin(credits, publish_costs=publish_costs)],
         ),
         session_service=InMemorySessionService(),
         auto_create_session=True,
@@ -392,6 +400,15 @@ async def test_plugin_runs_through_the_real_adk_app_lifecycle() -> None:
     )
     assert session is not None
     assert session.state.get(STATE_KEY) in (None, [])
+    key = COST_RECEIPT_PREFIX + "charge-1"
+    if publish_costs:
+        assert events[-1].actions.state_delta[key] == session.state[key] == session.events[-1].actions.state_delta[key]
+        assert events[-1].actions.state_delta[LATEST_COST_KEY] == "invocation-1"
+        assert session.state[key]["credits"] == "0.150011"
+        assert session.state[key]["model"] == "provider-model"
+    else:
+        assert key not in events[-1].actions.state_delta
+        assert LATEST_COST_KEY not in session.state
 
 
 def test_missing_receipt_does_not_charge_estimated_usage() -> None:
@@ -402,3 +419,173 @@ def test_missing_receipt_does_not_charge_estimated_usage() -> None:
     assert actual.measures["input_tokens"] == 0
     assert actual.measures["provider_cost_usd_micros"] == 0
     logger.warn.assert_any_call("adk_billing_provider_cost_missing", {"action": "settle_known_usage"})
+
+
+def _settled(charge_id: str | None = "charge-1", *, replay: bool = False) -> DeductionResult:
+    return DeductionResult(
+        entry_id="private-entry",
+        usage_charge_id=charge_id,
+        user_id=USER_ID,
+        amount=Decimal("0.040011"),
+        balance_after=Decimal("1000"),
+        allowance_consumed=Decimal("0.11"),
+        idempotent=replay,
+    )
+
+
+def _historical_charge() -> UsageCharge:
+    return UsageCharge(
+        usage_id="charge-1",
+        account_id="private-account",
+        operation="completion",
+        requested=Decimal("0.150011"),
+        charged=Decimal("0.040011"),
+        allowance_requested=Decimal("0.11"),
+        allowance_covered=Decimal("0.11"),
+        billing_disposition="billable",
+        feature="chat",
+        model="provider-model",
+        region=None,
+        event_at="2026-01-01T00:00:00Z",
+        idempotency_key="private-key",
+        created_at="2026-01-01T00:00:00Z",
+        metadata={
+            "referenceId": "invocation-1",
+            "measures": {"input_tokens": "11", "output_tokens": 5, "provider_cost_usd_micros": "1200"},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_opt_in_costs_publish_only_completed_calls_using_the_served_model_and_rated_credits() -> None:
+    credits = MagicMock()
+    credits.begin_billed_operation.return_value = SimpleNamespace(lease_id=LEASE_ID)
+    credits.resume_billed_operation.return_value.settle.side_effect = [_settled(), _settled("charge-2")]
+    source = ReceiptSource()
+    plugin = _plugin(credits, source, publish_costs=True)
+    context = _context()
+    await plugin.before_model_callback(callback_context=context, llm_request=_request())
+    source.receipt = _provider_receipt()
+    await plugin.after_model_callback(callback_context=context, llm_response=_response(partial=True))
+    assert list(context.state) == [STATE_KEY]
+    await plugin.after_model_callback(callback_context=context, llm_response=_response())
+    assert context.state == {
+        "bursar:latest": "invocation-1",
+        "bursar:cost:charge-1": {
+            "version": 1,
+            "chargeId": "charge-1",
+            "invocationId": "invocation-1",
+            "model": "provider-model",
+            "inputTokens": 11,
+            "outputTokens": 5,
+            "credits": "0.150011",
+        },
+    }
+    assert cost_receipt_from_charge(_historical_charge()) == context.state["bursar:cost:charge-1"]
+    await plugin.before_model_callback(callback_context=context, llm_request=_request())
+    await plugin.after_model_callback(callback_context=context, llm_response=_response())
+    assert context.state["bursar:cost:charge-2"]["model"] == "response-model"
+    assert context.state["bursar:cost:charge-2"]["inputTokens"] == 10
+    assert context.state["bursar:cost:charge-1"]["inputTokens"] == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["model", "usage", "token", "charge_id"])
+async def test_incomplete_costs_are_not_fabricated_on_replay(missing: str) -> None:
+    credits = MagicMock()
+    credits.begin_billed_operation.return_value = SimpleNamespace(lease_id=LEASE_ID)
+    result = _settled(None if missing == "charge_id" else "charge-1", replay=True)
+    credits.resume_billed_operation.return_value.settle.side_effect = [StoreUnavailableError("offline"), result]
+    plugin = _plugin(credits, publish_costs=True)
+    context = _context()
+    response = _response()
+    if missing == "model":
+        response.model_version = None
+    elif missing == "usage":
+        response.usage_metadata = None
+    elif missing == "token":
+        response.usage_metadata.candidates_token_count = True
+    await plugin.before_model_callback(callback_context=context, llm_request=_request())
+    await plugin.after_model_callback(callback_context=context, llm_response=response)
+    await plugin.before_run_callback(invocation_context=_invocation(context.state))
+    assert not any(key.startswith("bursar:") for key in context.state)
+    assert credits.resume_billed_operation.return_value.settle.call_count == 2
+
+
+def test_historical_charge_and_public_state_validation() -> None:
+    charge = _historical_charge()
+    receipt = cost_receipt_from_charge(charge)
+    assert receipt is not None
+    key = COST_RECEIPT_PREFIX + charge.usage_id
+    assert parse_cost_receipt(key, receipt) == receipt
+    assert parse_cost_receipt("bursar:cost:other", receipt) is None
+    assert parse_cost_receipt(key, None) is None
+    for changes in (
+        {"version": True},
+        {"version": 2},
+        {"credits": 12},
+        {"credits": "-1"},
+        {"credits": "NaN"},
+        {"model": " "},
+        {"invocationId": ""},
+        {"inputTokens": -1},
+        {"outputTokens": 2.5},
+        {"inputTokens": True},
+        {"inputTokens": "17"},
+        {"secret": "private"},
+    ):
+        assert parse_cost_receipt(key, {**receipt, **changes}) is None
+    assert cost_receipt_from_charge(charge.model_copy(update={"billing_disposition": "record_only"})) is None
+    assert cost_receipt_from_charge(charge.model_copy(update={"metadata": None})) is None
+    charge.metadata = {"reference_id": "invocation-1", "measures": {"input_tokens": 11, "output_tokens": "5"}}
+    assert cost_receipt_from_charge(charge) == receipt
+    for invalid in [True, -1, 1.25, "3.1", "none", "1" * 100, None]:
+        charge.metadata["measures"]["output_tokens"] = invalid
+        assert cost_receipt_from_charge(charge) is None
+
+
+@pytest.mark.asyncio
+async def test_before_run_recovery_survives_adk_persistence_without_replacing_latest() -> None:
+    credits = MagicMock()
+    credits.begin_billed_operation.return_value = SimpleNamespace(lease_id=LEASE_ID)
+    operation = credits.resume_billed_operation.return_value
+    operation.settle.side_effect = [StoreUnavailableError("offline"), _settled(replay=True)]
+    plugin = _plugin(credits, publish_costs=True)
+    context = _context()
+    await plugin.before_model_callback(callback_context=context, llm_request=_request())
+    await plugin.after_model_callback(callback_context=context, llm_response=_response())
+    assert list(context.state) == [STATE_KEY]
+
+    # The next run recovers the charge before the new model starts, even if
+    # the new model itself is free. The previously displayed run stays latest.
+    context.state[LATEST_COST_KEY] = "invocation-2"
+    service = InMemorySessionService()
+    await service.create_session(app_name="recovery", user_id=USER_ID, session_id="test", state=context.state)
+    runner = Runner(
+        app=App(
+            name="recovery",
+            root_agent=Agent(name="billing_agent", model=FinalResponseLlm(model="free")),
+            plugins=[_plugin(credits, publish_costs=True, should_bill=lambda *_: False)],
+        ),
+        session_service=service,
+    )
+    try:
+        events = [
+            event
+            async for event in runner.run_async(
+                user_id=USER_ID,
+                session_id="test",
+                invocation_id="invocation-3",
+                new_message=genai_types.Content(role="user", parts=[genai_types.Part(text="hello")]),
+            )
+        ]
+    finally:
+        await runner.close()
+    restored = await service.get_session(app_name="recovery", user_id=USER_ID, session_id="test")
+    assert restored is not None
+    key = COST_RECEIPT_PREFIX + "charge-1"
+    assert events[-1].actions.state_delta[key] == restored.state[key] == restored.events[-1].actions.state_delta[key]
+    assert restored.state[key]["invocationId"] == "invocation-1"
+    assert restored.state[LATEST_COST_KEY] == "invocation-2"
+    assert restored.state[STATE_KEY] == []
+    assert operation.settle.call_count == 2

@@ -110,3 +110,13 @@ class AnalyticsRepository:
             ],
         )
         return [validate_row(UsageChargeRow, row, "list_usage_charges") for row in rows]
+
+    def list_usage_charges_by_reference(
+        self, user_id: str, reference_type: str, reference_ids: list[str]
+    ) -> list[UsageChargeRow]:
+        validate_non_empty(user_id, "user_id")
+        validate_non_empty(reference_type, "reference_type")
+        rows = self._callproc(
+            "list_usage_charges_by_reference", [user_id, reference_type, psycopg2.extensions.adapt(reference_ids)]
+        )
+        return [validate_row(UsageChargeRow, row, "list_usage_charges_by_reference") for row in rows]

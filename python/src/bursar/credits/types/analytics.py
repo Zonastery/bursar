@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
-from bursar.credits.types.ledger import UsageChargeCursor, UsageChargePage
+from bursar.credits.types.ledger import UsageCharge, UsageChargeCursor, UsageChargePage
 
 
 class SpendByUserRow(BaseModel):
@@ -75,3 +76,14 @@ class UsageChargeStore(Protocol):
         cursor: UsageChargeCursor | None = None,
         include_record_only: bool = True,
     ) -> UsageChargePage: ...
+
+
+@runtime_checkable
+class UsageChargeReferenceStore(Protocol):
+    """Optional lookup capability for stores with indexed caller references."""
+
+    @abstractmethod
+    def list_usage_charges_by_reference(
+        self, user_id: str, *, reference_type: str, reference_ids: list[str]
+    ) -> list[UsageCharge]:
+        """Return retained billable charges for the supplied references, newest first."""
