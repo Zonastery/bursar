@@ -3,7 +3,7 @@ module github.com/Zonastery/bursar/golang/v3
 go 1.27.4
 
 require (
-	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
+	github.com/ClickHouse/clickhouse-go/v2 v2.53.0
 	github.com/PaddleHQ/paddle-go-sdk/v6 v6.1.0
 	github.com/aws/aws-sdk-go-v2 v1.51.2
 	github.com/aws/aws-sdk-go-v2/config v1.34.2
