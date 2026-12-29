@@ -1,5 +1,7 @@
 import { createHmac } from "node:crypto";
+import { createRequire } from "node:module";
 import { betterAuth } from "better-auth";
+import type * as DodoNext from "@dodopayments/nextjs";
 import { NextRequest } from "next/server";
 import { dodoBetterAuthWebhooks } from "../src/providers/dodo/better-auth.js";
 import type { DodoBetterAuthWebhookPayload } from "../src/providers/dodo/better-auth-core.js";
@@ -10,6 +12,7 @@ import { createDodoNextWebhookHandler } from "../src/providers/dodo/nextjs.js";
 
 const secret = Buffer.from("local-test-secret");
 const webhookKey = `whsec_${secret.toString("base64")}`;
+const require = createRequire(import.meta.url);
 
 function delivery(chargeType: string, account: string, update = false): NextRequest {
   const now = new Date().toISOString();
@@ -74,16 +77,31 @@ describe("signed Dodo Next.js ingress", () => {
         callbacks.push(payload);
       },
     });
-    const responses = await Promise.all([
-      handler(delivery("renewal", "tenant_a")),
-      handler(delivery("plan_change", "tenant_b")),
-      handler(delivery("renewal", "tenant_c", true)),
+    const requests = [
+      delivery("renewal", "tenant_a"),
+      delivery("plan_change", "tenant_b"),
+      delivery("renewal", "tenant_c", true),
+    ];
+    const officialCallbacks: DodoNextWebhookPayload[] = [];
+    // SAFETY: The CommonJS entry exposes the same Webhooks API as the type entry.
+    const official = (require("@dodopayments/nextjs") as typeof DodoNext).Webhooks({
+      webhookKey,
+      onPayload: async (payload) => {
+        officialCallbacks.push(payload);
+      },
+    });
+    const [responses, officialResponses] = await Promise.all([
+      Promise.all(requests.map((request) => handler(new NextRequest(request.clone())))),
+      Promise.all(requests.map((request) => official(new NextRequest(request.clone())))),
     ]);
     expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(officialResponses.map((r) => r.status)).toEqual([200, 200, 200]);
     expect(
       Object.fromEntries(events.map((e) => [e.accountId, e.subscription?.cyclePayment])),
     ).toEqual({ tenant_a: true, tenant_b: false, tenant_c: false });
-    expect(callbacks.every((p) => !("charge_type" in p.data))).toBe(true);
+    expect(callbacks.map((payload) => JSON.stringify(payload)).sort()).toEqual(
+      officialCallbacks.map((payload) => JSON.stringify(payload)).sort(),
+    );
   });
 
   it("passes a retry with the same stable event identity to the existing dedupe sink", async () => {
