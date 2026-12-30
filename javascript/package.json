@@ -234,6 +234,7 @@
   },
   "packageManager": "bun@1.4.5",
   "knip": {
+    "ignoreDependencies": ["lefthook"],
     "entry": [
       "src/{index,cli,main}.{js,cjs,mjs,jsx,ts,cts,mts,tsx}",
       "tests/browser-entry-smoke.ts",
