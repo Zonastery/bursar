@@ -5,6 +5,7 @@ package bursar
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -350,7 +351,7 @@ func TestPostgresCommerceStateAutoRechargeMappersFailClosed(t *testing.T) {
 	if err != nil || mapped.UserID != postgresStateCoverageTenant || mapped.Quantity != 2 || !mapped.Threshold.Equal(MustAmount("1.25")) {
 		t.Fatalf("auto-recharge profile = %#v, %v", mapped, err)
 	}
-	disabled := cloneAnyMap(profile)
+	disabled := maps.Clone(profile)
 	disabled["enabled"], disabled["state"] = false, string(AutoRechargeStateDisabled)
 	if mapped, err := commerceStateAutoRechargeProfileFromRow(disabled, "profile"); err != nil || mapped.Enabled {
 		t.Fatalf("disabled auto-recharge profile = %#v, %v", mapped, err)
@@ -364,7 +365,7 @@ func TestPostgresCommerceStateAutoRechargeMappersFailClosed(t *testing.T) {
 		func(row map[string]any) { row["window_anchor"] = "invalid" },
 		func(row map[string]any) { row["updated_at"] = "bad" },
 	} {
-		row := cloneAnyMap(profile)
+		row := maps.Clone(profile)
 		mutate(row)
 		if _, err := commerceStateAutoRechargeProfileFromRow(row, "profile"); err == nil {
 			t.Fatalf("malformed auto-recharge profile accepted: %#v", row)
@@ -390,7 +391,7 @@ func TestPostgresCommerceStateAutoRechargeMappersFailClosed(t *testing.T) {
 		func(row map[string]any) { row["currency"] = nil },
 		func(row map[string]any) { row["metadata"] = "[]" },
 	} {
-		row := cloneAnyMap(attempt)
+		row := maps.Clone(attempt)
 		mutate(row)
 		if _, err := commerceStateAutoRechargeAttemptFromRow(row, "attempt"); err == nil {
 			t.Fatalf("malformed auto-recharge attempt accepted: %#v", row)

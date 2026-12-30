@@ -3,6 +3,8 @@
 
 package bursar
 
+import "maps"
+
 // ProviderReceipt is the framework-neutral accounting projection from one
 // completed AI provider call. Operational telemetry remains with the host;
 // only exact pricing inputs and financial correlation metadata belong here.
@@ -21,15 +23,13 @@ func (r ProviderReceipt) Validate() error {
 // themselves be immutable while a settlement is pending.
 func (r ProviderReceipt) Clone() ProviderReceipt {
 	measures := make(map[string]Amount, len(r.Metrics.Measures))
-	for key, value := range r.Metrics.Measures {
-		measures[key] = value
-	}
+	maps.Copy(measures, r.Metrics.Measures)
 	return ProviderReceipt{
 		Metrics: UsageMetrics{
 			Operation:  r.Metrics.Operation,
 			Measures:   measures,
-			Dimensions: cloneAnyMap(r.Metrics.Dimensions),
-			Metadata:   cloneAnyMap(r.Metrics.Metadata),
+			Dimensions: maps.Clone(r.Metrics.Dimensions),
+			Metadata:   maps.Clone(r.Metrics.Metadata),
 		},
 		Metadata: r.Metadata.Clone(),
 	}

@@ -1,8 +1,10 @@
 package bursar
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 )
 
 // ErrorCategory is the transport-neutral classification of a Bursar failure.
@@ -133,28 +135,20 @@ func (e *BursarError) Serialize() SerializedError {
 		Category:      e.Category,
 		Retryable:     e.Retryable,
 		Indeterminate: e.Indeterminate,
-		Details:       cloneAnyMap(e.Details),
+		Details:       maps.Clone(e.Details),
 	}
 }
 
 // NewError builds a structured Bursar failure. Code and category default to
 // BURSAR_ERROR/internal when omitted.
 func NewError(message string, options ErrorOptions) *BursarError {
-	code := options.Code
-	if code == "" {
-		code = ErrorCodeBursar
-	}
-	category := options.Category
-	if category == "" {
-		category = ErrorCategoryInternal
-	}
 	return &BursarError{
 		Message:       message,
-		Code:          code,
-		Category:      category,
+		Code:          cmp.Or(options.Code, ErrorCodeBursar),
+		Category:      cmp.Or(options.Category, ErrorCategoryInternal),
 		Retryable:     options.Retryable,
 		Indeterminate: options.Indeterminate,
-		Details:       cloneAnyMap(options.Details),
+		Details:       maps.Clone(options.Details),
 		cause:         options.Cause,
 	}
 }
@@ -170,8 +164,8 @@ func newExpressionError(message string, cause error) *BursarError {
 // NewStoreError creates a structured storage failure. Callers must retry an
 // indeterminate mutation only with the exact same idempotency key.
 func NewStoreError(message string, options ErrorOptions) *BursarError {
-	options.Code = firstErrorCode(options.Code, ErrorCodeStore)
-	options.Category = firstErrorCategory(options.Category, ErrorCategoryUnavailable)
+	options.Code = cmp.Or(options.Code, ErrorCodeStore)
+	options.Category = cmp.Or(options.Category, ErrorCategoryUnavailable)
 	return NewError(message, options)
 }
 
@@ -195,28 +189,10 @@ func NewStoreTimeoutError(message string, cause error) *BursarError {
 	})
 }
 
-func firstErrorCode(value, fallback ErrorCode) ErrorCode {
-	if value == "" {
-		return fallback
-	}
-	return value
-}
-
-func firstErrorCategory(value, fallback ErrorCategory) ErrorCategory {
-	if value == "" {
-		return fallback
-	}
-	return value
-}
-
 // AsBursarError recognizes wrapped Bursar errors using Go's standard error
 // chain semantics.
 func AsBursarError(err error) (*BursarError, bool) {
-	var target *BursarError
-	if errors.As(err, &target) {
-		return target, true
-	}
-	return nil, false
+	return errors.AsType[*BursarError](err)
 }
 
 // IsRetryableError reports whether a classified Bursar error is safe to retry
@@ -274,17 +250,6 @@ func PublicErrorMessage(err error) string {
 	default:
 		return "Billing service is temporarily unavailable. Please try again."
 	}
-}
-
-func cloneAnyMap(value map[string]any) map[string]any {
-	if value == nil {
-		return nil
-	}
-	cloned := make(map[string]any, len(value))
-	for key, item := range value {
-		cloned[key] = item
-	}
-	return cloned
 }
 
 func errorf(code ErrorCode, category ErrorCategory, format string, args ...any) *BursarError {

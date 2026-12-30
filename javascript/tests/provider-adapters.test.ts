@@ -717,6 +717,45 @@ describe("payment provider adapter contracts", () => {
     ).rejects.toBeInstanceOf(ProviderResponseError);
   });
 
+  it.each([
+    ["succeeded", "succeeded"],
+    ["processing", "processing"],
+    ["requires_action", "requires_customer_action"],
+    ["requires_payment_method", "requires_payment_method"],
+    ["requires_confirmation", "requires_confirmation"],
+    ["requires_capture", "requires_capture"],
+    ["canceled", "cancelled"],
+    ["unknown", null],
+  ])("normalizes Stripe intent %s for checkout and saved charges", async (status, expected) => {
+    const intent = { id: "pi_1", status, amount: 500, currency: "usd" };
+    const stripe = testStripeClient({
+      checkout: { sessions: { retrieve: async () => ({ payment_intent: intent }) } },
+      prices: { retrieve: async () => ({ unit_amount: 500, currency: "usd" }) },
+      paymentIntents: { create: async () => intent },
+    });
+    const provider = new StripeProvider({
+      getClient: () => stripe,
+      webhookSecret: "secret",
+      eventSink: sink,
+    });
+    await expect(provider.getCheckoutSessionStatus("cs_1")).resolves.toEqual({
+      paymentStatus: expected,
+    });
+    const charge = provider.chargeSavedPaymentMethod({
+      customerId: "cus_1",
+      paymentMethodId: "pm_1",
+      productId: "price_1",
+      quantity: 1,
+      metadata: {},
+      idempotencyKey: "charge_1",
+    });
+    if (expected === null) {
+      await expect(charge).rejects.toMatchObject({ details: { field: "status" } });
+    } else {
+      await expect(charge).resolves.toMatchObject({ status: expected });
+    }
+  });
+
   it("uses Stripe's current checkout-status and subscription-schedule APIs", async () => {
     const subscriptionUpdate = vi.fn(async () => ({ latest_invoice: "in_1" }));
     const scheduleCreate = vi.fn(async () => ({

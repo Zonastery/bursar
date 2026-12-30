@@ -67,6 +67,26 @@ function event(eventId: string, eventType: BillingEventType): BillingEvent {
 }
 
 describe("BillingEventProcessor lifecycle acknowledgements", () => {
+  it.each([
+    [BillingEventType.DISPUTE_CREATED, "needs_response", "dispute_recorded"],
+    [BillingEventType.DISPUTE_CLOSED, "won", "dispute_closed"],
+  ] as const)("records %s with its distinct acknowledgement", async (type, status, action) => {
+    const store = testStore({ ...claimedStore(), upsertBillingDispute: vi.fn() });
+    const dispute = { providerDisputeId: "dispute_1", providerPaymentId: "pay_1", status };
+    const payload = { ...event("evt_dispute", type), dispute };
+    await expect(new BillingEventProcessor(store).ingestBillingEvent(payload)).resolves.toEqual({
+      handled: true,
+      action,
+    });
+    expect(store.upsertBillingDispute).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        ...dispute,
+        provider: "stripe",
+        providerUpdatedAt: payload.occurredAt,
+      }),
+    );
+  });
+
   it.each([null, { status: "failed" }, { status: "pending" }])(
     "defers a Paddle adjustment before claiming until its payment succeeds (%o)",
     async (payment) => {
@@ -409,6 +429,29 @@ describe("BillingEventProcessor lifecycle acknowledgements", () => {
         }),
       );
       expect(store.completeBillingEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["checkout_intent_id", "auto_recharge_attempt_id"])(
+    "rejects a top-up with non-string %s before resolving credits",
+    async (key) => {
+      const store = testStore({ ...claimedStore(), resolveCreditTopup: vi.fn() });
+      const result = await new BillingEventProcessor(store).ingestBillingEvent({
+        ...event("evt_invalid_topup", BillingEventType.PAYMENT_SUCCEEDED),
+        accountId: "account",
+        metadata: { [key]: 123 },
+        payment: {
+          providerPaymentId: "pay_1",
+          amountMinor: 100,
+          taxMinor: 0,
+          currency: "USD",
+          purpose: "credit_topup",
+          status: "succeeded",
+          refs: { priceId: "price_1" },
+        },
+      });
+      expect(result).toEqual({ handled: false, error: "invalid_checkout_intent" });
+      expect(store.resolveCreditTopup).not.toHaveBeenCalled();
     },
   );
 
@@ -757,6 +800,43 @@ describe("billing diagnostic and repository boundaries", () => {
 });
 
 describe("subscription plan-change provisioning", () => {
+  it("binds the checkout customer once and records any existing subscription conflict", async () => {
+    const store = testStore({
+      getBillingSubscription: vi.fn().mockResolvedValue(null),
+      getBillingCustomer: vi.fn().mockResolvedValue("user-1"),
+      upsertBillingCustomer: vi.fn(),
+      getUserSubscriptions: vi.fn().mockResolvedValue([
+        { provider: "stripe", providerSubscriptionId: "old", status: "expired" },
+        { provider: "stripe", providerSubscriptionId: "winner", status: "past_due" },
+      ]),
+      recordSubscriptionConflict: vi.fn(),
+    });
+    const handler = new BillingEventHandlers(store).getHandler(
+      BillingEventType.CHECKOUT_COMPLETED,
+    )!;
+    await expect(
+      handler({
+        ...event("evt_checkout", BillingEventType.CHECKOUT_COMPLETED),
+        customer: { providerCustomerId: "cus_1", email: "user@example.test" },
+        subscription: { providerSubscriptionId: "loser", status: "active" },
+      }),
+    ).resolves.toEqual({ handled: false, error: "subscription_conflict" });
+    expect(store.upsertBillingCustomer).toHaveBeenCalledExactlyOnceWith(
+      "stripe",
+      "cus_1",
+      "user-1",
+      "user@example.test",
+    );
+    expect(store.recordSubscriptionConflict).toHaveBeenCalledExactlyOnceWith({
+      userId: "user-1",
+      provider: "stripe",
+      duplicateSubscriptionId: "loser",
+      existingSubscriptionId: "winner",
+      eventId: "evt_checkout",
+      metadata: {},
+    });
+  });
+
   it.each([true, false])(
     "only classifies the atomic blocking-subscription conflict: %s",
     async (blocking) => {

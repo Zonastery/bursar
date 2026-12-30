@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestStoragePostgresDecodingAndValidationBoundaries(t *testing.T) {
 		t.Fatalf("event=%#v err=%v", event, err)
 	}
 	for _, key := range []string{"event_id", "tenant_id", "topic", "payload"} {
-		row := cloneAnyMap(validRow)
+		row := maps.Clone(validRow)
 		delete(row, key)
 		if _, err := outboxEventFromRow(row); err == nil {
 			t.Errorf("missing %s accepted", key)

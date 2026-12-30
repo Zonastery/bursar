@@ -1028,8 +1028,7 @@ func stripeRequestError(operation string, cause error, mutation bool) *bursar.Bu
 		Cause:         cause,
 		Details:       map[string]any{"provider": ProviderName, "operation": operation},
 	}
-	var stripeError *stripego.Error
-	if errors.As(cause, &stripeError) && stripeError != nil {
+	if stripeError, ok := errors.AsType[*stripego.Error](cause); ok && stripeError != nil {
 		switch {
 		case stripeError.Type == stripego.ErrorTypeCard:
 			options.Category = bursar.ErrorCategoryPaymentRequired

@@ -1,6 +1,6 @@
 {
   "name": "@zonastery/bursar",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "description": "Open-source PostgreSQL credit ledger, usage metering, and billing SDK for AI SaaS",
   "keywords": [
     "ai-billing",
@@ -234,6 +234,7 @@
   },
   "packageManager": "bun@1.4.5",
   "knip": {
+    "ignoreDependencies": ["lefthook"],
     "entry": [
       "src/{index,cli,main}.{js,cjs,mjs,jsx,ts,cts,mts,tsx}",
       "tests/browser-entry-smoke.ts",
@@ -241,9 +242,6 @@
     ],
     "ignore": [
       "scripts/export-contract-results.mjs"
-    ],
-    "ignoreDependencies": [
-      "lefthook"
     ]
   }
 }

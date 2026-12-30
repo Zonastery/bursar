@@ -2,6 +2,7 @@ package bursar
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -48,7 +49,7 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 			return NewStoreError("mapper subscription row did not map optional timestamps", ErrorOptions{Cause: mapErr})
 		}
 		for _, key := range []string{"current_period_start", "current_period_end", "trial_end", "cancel_at", "ended_at", "grace_ends_at", "grace_expired_at", "provider_updated_at", "cancel_at_period_end", "metadata"} {
-			row := cloneAnyMap(subscriptionRow)
+			row := maps.Clone(subscriptionRow)
 			row[key] = "bad"
 			if _, mapErr := commerceStateSubscriptionFromRow(row, "mapper_subscription"); mapErr == nil {
 				return NewStoreError("malformed subscription row was accepted", ErrorOptions{Details: map[string]any{"field": key}})
@@ -72,7 +73,7 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 			func(row map[string]any) { row["cycle_grant_amount"] = "bad" },
 			func(row map[string]any) { row["cycle_grant_bucket_key"] = nil },
 		} {
-			row := cloneAnyMap(offerRow)
+			row := maps.Clone(offerRow)
 			mutate(row)
 			if _, mapErr := commerceStateBillingOfferFromRow(row, "alpha", "", "alpha-pro-month", "", "mapper"); mapErr == nil {
 				return NewStoreError("malformed offer row was accepted", ErrorOptions{})
@@ -98,7 +99,7 @@ func TestPostgresStateMapperRealRows(t *testing.T) {
 			func(row map[string]any) { row["updated_at"] = "bad" },
 			func(row map[string]any) { row["idempotency_key"] = "" },
 		} {
-			row := cloneAnyMap(changeRow)
+			row := maps.Clone(changeRow)
 			mutate(row)
 			if _, mapErr := commerceStateSubscriptionChangeFromRow(ctx, tx, row, "alpha", providerSubscriptionID, "mapper_change"); mapErr == nil {
 				return NewStoreError("malformed change row was accepted", ErrorOptions{})

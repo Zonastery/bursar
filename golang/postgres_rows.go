@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -272,7 +273,7 @@ func jsonMap(value any, field string) (map[string]any, error) {
 		return nil, nil
 	}
 	if mapped, ok := value.(map[string]any); ok {
-		return cloneAnyMap(mapped), nil
+		return maps.Clone(mapped), nil
 	}
 	var raw []byte
 	switch typed := value.(type) {

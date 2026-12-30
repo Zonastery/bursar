@@ -554,8 +554,7 @@ func normalizePostgresError(err error, operation string, indeterminate bool) err
 	if errors.Is(err, context.Canceled) {
 		return NewError(operation+" canceled", ErrorOptions{Code: ErrorCodeStore, Category: ErrorCategoryUnavailable, Cause: err})
 	}
-	var postgresErr *pgconn.PgError
-	if errors.As(err, &postgresErr) {
+	if postgresErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		code := postgresErr.Code
 		if code == "PZ002" {
 			return NewStoreError("Usage backend is unavailable or does not match the tenant", ErrorOptions{Cause: err})

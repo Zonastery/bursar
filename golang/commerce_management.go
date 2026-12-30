@@ -492,8 +492,8 @@ func replayPlanChange(change BillingSubscriptionChange, input ConfirmPlanChangeI
 }
 
 func definitivePlanChangeError(err error) bool {
-	var providerErr *BursarError
-	if !errors.As(err, &providerErr) || providerErr.Indeterminate || providerErr.Retryable {
+	providerErr, ok := AsBursarError(err)
+	if !ok || providerErr.Indeterminate || providerErr.Retryable {
 		return false
 	}
 	switch providerErr.Category {

@@ -238,36 +238,6 @@ describe("canonical event IDs", () => {
     );
   });
 
-  it("uses the subscription ID for subscription.active", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        eventId: dodoEventId("subscription.active", "sub_dodo_active_001"),
-      }),
-    );
-  });
-
-  it("uses the subscription ID for subscription.renewed", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        eventId: dodoEventId("subscription.renewed", "sub_dodo_renewed_001"),
-      }),
-    );
-  });
-
-  it("uses the subscription ID for subscription.updated", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.updated", DODO_SUBSCRIPTION_UPDATED, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        eventId: dodoEventId("subscription.updated", "sub_dodo_updated_001"),
-      }),
-    );
-  });
-
   it("produces unique rawIds for different subscriptions of the same event type", async () => {
     const sink = makeSink();
     await mapDodoEvent(
@@ -291,8 +261,6 @@ describe("canonical event IDs", () => {
 
   it("rejects a customer ID as the subscription identifier", async () => {
     const sink = makeSink();
-    // subscription.active doesn't guard on subscription_id — the rawId fallback
-    // to customer_id is exercised when both data.id and data.subscription_id are absent.
     const payload = { customer_id: "cus_dodo_001", status: "active" };
     await expect(mapDodoEvent("subscription.active", payload, "user_1", {}, sink)).rejects.toThrow(
       "subscription_id",
@@ -309,40 +277,34 @@ describe("canonical event IDs", () => {
   });
 });
 
-// ── Date normalization (Bug 2 regression tests) ──────────────────────
-
-describe("date normalization through event mapper", () => {
-  it("converts JS Date.toString() dates to ISO 8601 for subscription.active → subscription.created", async () => {
+describe("subscription event mapping", () => {
+  it("maps subscription.active to a created event with product and billing dates", async () => {
     const sink = makeSink();
     await mapDodoEvent("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink);
-    const call = recordedEvent(sink);
-    if (!call.subscription) throw new Error("Expected subscription event data");
-    expect(call.subscription.periodStart).toBe(DODO_ISO_DATE);
-    // next_billing_date in fixture is August — verify it's different from periodStart
-    expect(call.subscription.periodEnd).toBe("2026-08-18T05:15:24.000Z");
+    const event = recordedEvent(sink);
+    expect(event.eventId).toBe(dodoEventId("subscription.active", "sub_dodo_active_001"));
+    expect(event.eventType).toBe("subscription.created");
+    expect(event.subscription?.refs).toEqual({ productId: "prod_monk" });
+    expect(event.subscription?.periodStart).toBe(DODO_ISO_DATE);
+    expect(event.subscription?.periodEnd).toBe("2026-08-18T05:15:24.000Z");
   });
 
-  it("converts JS Date.toString() dates to ISO 8601 for subscription.renewed → subscription.activated", async () => {
+  it("maps subscription.renewed with its subscription ID and billing dates", async () => {
     const sink = makeSink();
     await mapDodoEvent("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        subscription: expect.objectContaining({
-          periodStart: DODO_ISO_DATE,
-          periodEnd: DODO_ISO_DATE,
-        }),
-      }),
-    );
+    const event = recordedEvent(sink);
+    expect(event.eventId).toBe(dodoEventId("subscription.renewed", "sub_dodo_renewed_001"));
+    expect(event.eventType).toBe("subscription.renewed");
+    expect(event.subscription?.periodStart).toBe(DODO_ISO_DATE);
+    expect(event.subscription?.periodEnd).toBe(DODO_ISO_DATE);
   });
 
-  it("converts JS Date.toString() dates to ISO 8601 for subscription.updated", async () => {
+  it("maps subscription.updated with its subscription ID and next billing date", async () => {
     const sink = makeSink();
     await mapDodoEvent("subscription.updated", DODO_SUBSCRIPTION_UPDATED, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        subscription: expect.objectContaining({ periodEnd: DODO_ISO_DATE }),
-      }),
-    );
+    const event = recordedEvent(sink);
+    expect(event.eventId).toBe(dodoEventId("subscription.updated", "sub_dodo_updated_001"));
+    expect(event.subscription?.periodEnd).toBe(DODO_ISO_DATE);
   });
 
   it("omits periodStart/periodEnd when dates are absent", async () => {
@@ -365,14 +327,6 @@ describe("date normalization through event mapper", () => {
 // ── Event type routing ──────────────────────────────────────────────
 
 describe("event type routing", () => {
-  it("subscription.active → subscription.created", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ eventType: "subscription.created" }),
-    );
-  });
-
   it("preserves trialing status on subscription.active", async () => {
     const sink = makeSink();
     await mapDodoEvent(
@@ -386,14 +340,6 @@ describe("event type routing", () => {
       expect.objectContaining({
         subscription: expect.objectContaining({ status: "trialing" }),
       }),
-    );
-  });
-
-  it("subscription.renewed → subscription.renewed", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.renewed", DODO_SUBSCRIPTION_RENEWED, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ eventType: "subscription.renewed" }),
     );
   });
 
@@ -682,16 +628,6 @@ describe("event type routing", () => {
 // ── Ref resolution ──────────────────────────────────────────────────
 
 describe("ref resolution", () => {
-  it("uses data.product_id for refs when present", async () => {
-    const sink = makeSink();
-    await mapDodoEvent("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink);
-    expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        subscription: expect.objectContaining({ refs: { productId: "prod_monk" } }),
-      }),
-    );
-  });
-
   it("falls back to metadata.plan_slug when data.product_id is absent", async () => {
     const sink = makeSink();
     await mapDodoEvent(

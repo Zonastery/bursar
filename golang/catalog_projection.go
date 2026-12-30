@@ -1,8 +1,9 @@
 package bursar
 
 import (
+	"cmp"
+	"maps"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -107,7 +108,7 @@ func projectPublicCatalog(config *BursarConfig, options *PublicCatalogOptions, e
 	for key, plan := range config.Plans {
 		projected := PublicCatalogPlan{
 			Key: key, DisplayName: plan.DisplayName, Description: cloneStringPointer(plan.Description), Rank: plan.Rank,
-			Features: cloneAnyMap(plan.Features), Quotas: make(map[string]PublicCatalogQuota, len(plan.Quotas)), Offers: []PublicCatalogOffer{},
+			Features: maps.Clone(plan.Features), Quotas: make(map[string]PublicCatalogQuota, len(plan.Quotas)), Offers: []PublicCatalogOffer{},
 		}
 		if plan.CreditAllowance != nil {
 			projected.Allowance = &PublicCatalogAllowance{
@@ -134,11 +135,8 @@ func projectPublicCatalog(config *BursarConfig, options *PublicCatalogOptions, e
 			result.Topups = append(result.Topups, projectPublicOffer(key, offer))
 		}
 	}
-	sort.Slice(result.Plans, func(left, right int) bool {
-		if result.Plans[left].Rank != result.Plans[right].Rank {
-			return result.Plans[left].Rank < result.Plans[right].Rank
-		}
-		return result.Plans[left].Key < result.Plans[right].Key
+	slices.SortFunc(result.Plans, func(left, right PublicCatalogPlan) int {
+		return cmp.Or(cmp.Compare(left.Rank, right.Rank), cmp.Compare(left.Key, right.Key))
 	})
 	sortPublicOffers(result.Topups)
 	return result
@@ -192,11 +190,8 @@ func projectPublicOffer(key string, offer CommerceOffer) PublicCatalogOffer {
 }
 
 func sortPublicOffers(offers []PublicCatalogOffer) {
-	sort.Slice(offers, func(left, right int) bool {
-		if offers[left].SortOrder != offers[right].SortOrder {
-			return offers[left].SortOrder < offers[right].SortOrder
-		}
-		return offers[left].Key < offers[right].Key
+	slices.SortFunc(offers, func(left, right PublicCatalogOffer) int {
+		return cmp.Or(cmp.Compare(left.SortOrder, right.SortOrder), cmp.Compare(left.Key, right.Key))
 	})
 }
 

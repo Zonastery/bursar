@@ -833,11 +833,22 @@ class PricingConfig(StrictModel):
         _validate_map_keys(self.rate_cards, "pricing.rate_cards")
         return self
 
+    def operation_pricing(self, card_key: str, operation: str) -> OperationPricing | None:
+        """Select the nearest price for both plan authorization and runtime quotes."""
+        seen: set[str] = set()
+        while True:
+            if card_key in seen:
+                raise ConfigError(f"pricing rate-card inheritance cycle includes '{card_key}'")
+            seen.add(card_key)
+            card = self.rate_cards[card_key]
+            if operation in card.operations:
+                return card.operations[operation]
+            if card.extends is None:
+                return None
+            card_key = card.extends
+
     def resolves_operation(self, card_key: str, operation: str) -> bool:
-        card = self.rate_cards[card_key]
-        return operation in card.operations or (
-            card.extends is not None and self.resolves_operation(card.extends, operation)
-        )
+        return self.operation_pricing(card_key, operation) is not None
 
 
 class CatalogConfig(StrictModel):

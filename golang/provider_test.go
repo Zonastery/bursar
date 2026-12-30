@@ -30,17 +30,20 @@ func (p providerStub) HandleWebhook(_ context.Context, _ WebhookRequest) (Webhoo
 	}, nil
 }
 
-func TestProviderRegistryLazilyInitializesOnce(t *testing.T) {
+func TestProviderRegistryCachesUntilCleared(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
 	registry, err := NewProviderRegistry(ProviderFactoryContext{ProviderEnvironment: ProviderEnvironmentTest}, map[string]ProviderFactory{
 		"stub": func(context.Context, ProviderFactoryContext) (PaymentProvider, error) {
 			calls.Add(1)
-			return providerStub{name: "stub"}, nil
+			return &providerStub{name: "stub"}, nil
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("factory calls before first lookup = %d, want 0", got)
 	}
 	first, err := registry.Get(context.Background(), "stub")
 	if err != nil {
@@ -56,30 +59,13 @@ func TestProviderRegistryLazilyInitializesOnce(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("factory calls = %d, want 1", got)
 	}
-}
 
-func TestProviderRegistryClearCreatesFreshInstance(t *testing.T) {
-	t.Parallel()
-	var calls atomic.Int32
-	registry, err := NewProviderRegistry(ProviderFactoryContext{ProviderEnvironment: ProviderEnvironmentTest}, map[string]ProviderFactory{
-		"stub": func(context.Context, ProviderFactoryContext) (PaymentProvider, error) {
-			calls.Add(1)
-			return &providerStub{name: "stub"}, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := registry.Get(context.Background(), "stub")
-	if err != nil {
-		t.Fatal(err)
-	}
 	registry.Clear()
-	second, err := registry.Get(context.Background(), "stub")
+	third, err := registry.Get(context.Background(), "stub")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first == second {
+	if first == third {
 		t.Fatal("Clear() reused the cached provider instance")
 	}
 	if got := calls.Load(); got != 2 {

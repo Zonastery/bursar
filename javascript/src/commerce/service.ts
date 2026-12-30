@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
+import { BLOCKING_SUBSCRIPTION_STATUSES } from "../billing/types/subscriptions.js";
 import type { BillingCapability, CheckoutIntentCreate } from "../billing/contracts.js";
 import type {
   BillingPreferences,
@@ -126,7 +127,6 @@ function assertCreateCheckoutInput(input: CreateCheckoutInput): void {
 }
 
 const TERMINAL_CHECKOUT_STATUSES = new Set(["failed", "cancelled", "requires_payment_method"]);
-const CURRENT_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "incomplete"]);
 const TERMINAL_SUBSCRIPTION_STATUSES = new Set([
   "canceled",
   "unpaid",
@@ -886,7 +886,7 @@ export class CommerceService {
       };
     }
     const status = subscription?.status ?? null;
-    const isCurrent = status != null && CURRENT_SUBSCRIPTION_STATUSES.has(status);
+    const isCurrent = status != null && BLOCKING_SUBSCRIPTION_STATUSES.has(status);
     const isEntitled = entitlement.planKey != null;
     const planKey = entitlement.planKey ?? (isCurrent ? (subscription?.plan ?? null) : null);
     if (planKey && !config.plans[planKey]) {
@@ -904,7 +904,7 @@ export class CommerceService {
       accessState: isEntitled ? (inGrace ? "grace" : "entitled") : status ? "blocked" : "none",
       isCurrent,
       isEntitled,
-      isBlockingCheckout: status != null && CURRENT_SUBSCRIPTION_STATUSES.has(status),
+      isBlockingCheckout: isCurrent,
       isCancellable:
         status != null &&
         ["active", "trialing", "past_due"].includes(status) &&

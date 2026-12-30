@@ -10,10 +10,14 @@ from bursar.billing.postgres.repositories.event import BillingEventRepository
 from bursar.billing.service_types import BillingServiceOptions
 from bursar.billing.types import (
     BillingCustomerInfo,
+    BillingDisputeInfo,
     BillingEvent,
     BillingEventClaim,
     BillingEventType,
     BillingInvoiceInfo,
+    BillingSubscriptionInfo,
+    BillingSubscriptionState,
+    BillingSubscriptionStatus,
 )
 from bursar.errors import StoreError
 from bursar.shared.diagnostics import bounded_diagnostic_message, optional_bounded_diagnostic_message
@@ -94,12 +98,123 @@ def test_checkout_completion_passes_expected_provider_and_account() -> None:
     store = _claimed_store()
     service = BillingService(store)
     event = _event("evt_checkout_owner", BillingEventType.checkout_completed).model_copy(
-        update={"account_id": USER_ID, "metadata": {"checkout_intent_id": "intent"}}
+        update={
+            "account_id": USER_ID,
+            "customer": BillingCustomerInfo(provider_customer_id="cus"),
+            "metadata": {"checkout_intent_id": "intent"},
+        }
     )
     assert service.ingest_billing_event(event).handled
+    store.upsert_billing_customer.assert_called_once_with("stripe", "cus", USER_ID, None)
     update = store.update_checkout_intent.call_args.args[1]
     assert update.expected_provider == "stripe"
     assert update.expected_account_id == USER_ID
+
+
+def _subscription_checkout() -> BillingEvent:
+    return _event("evt_subscription", BillingEventType.checkout_completed).model_copy(
+        update={
+            "account_id": USER_ID,
+            "customer": BillingCustomerInfo(provider_customer_id="cus"),
+            "subscription": BillingSubscriptionInfo(
+                provider_subscription_id="sub_new", status=BillingSubscriptionStatus.active
+            ),
+        }
+    )
+
+
+def test_subscription_checkout_binds_the_customer_once() -> None:
+    store = _claimed_store()
+    store.get_billing_subscription.side_effect = [None, MagicMock(subscription_id="local-sub")]
+    store.get_user_subscriptions.return_value = []
+    store.reconcile_subscription_entitlement.return_value = "preserved"
+    result = BillingService(store).ingest_billing_event(_subscription_checkout())
+    assert result.action == "subscription_created"
+    store.upsert_billing_customer.assert_called_once_with("stripe", "cus", USER_ID, None)
+    store.upsert_billing_subscription.assert_called_once()
+    store.complete_billing_event.assert_called_once()
+
+
+def test_partial_subscription_update_preserves_omissions_and_honors_explicit_false() -> None:
+    store = _claimed_store()
+    event = _event("evt_partial", BillingEventType.checkout_completed).model_copy(
+        update={
+            "event_type": BillingEventType.subscription_updated,
+            "account_id": USER_ID,
+            "subscription": BillingSubscriptionInfo(provider_subscription_id="sub", cancel_at_period_end=False),
+            "metadata": {"new": "value"},
+        }
+    )
+    store.get_billing_subscription.return_value = BillingSubscriptionState(
+        user_id=USER_ID,
+        provider="stripe",
+        subscription_id="local-sub",
+        provider_subscription_id="sub",
+        status=BillingSubscriptionStatus.trialing,
+        provider_updated_at=event.occurred_at,
+        cancel_at_period_end=True,
+        offer_id="offer",
+        offer_key="yearly",
+        plan="pro",
+        interval="year",
+        interval_count=1,
+        metadata={"old": "value"},
+    )
+    store.reconcile_subscription_entitlement.return_value = "preserved"
+    assert BillingService(store).ingest_billing_event(event).handled
+    updated = store.upsert_billing_subscription.call_args.args[0]
+    assert updated.cancel_at_period_end is False
+    assert updated.status == BillingSubscriptionStatus.trialing
+    assert (updated.offer_id, updated.offer_key, updated.plan) == ("offer", "yearly", "pro")
+    assert (updated.interval, updated.interval_count) == ("year", 1)
+    assert updated.metadata == {"old": "value", "new": "value"}
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_subscription_conflict_is_recorded_before_write_or_after_a_concurrent_insert(concurrent: bool) -> None:
+    store = _claimed_store()
+    event = _subscription_checkout()
+    existing = BillingSubscriptionState(
+        user_id=USER_ID,
+        provider="stripe",
+        provider_subscription_id="sub_existing",
+        status=BillingSubscriptionStatus.trialing,
+        provider_updated_at=event.occurred_at,
+        cancel_at_period_end=False,
+    )
+    store.get_billing_subscription.return_value = None
+    store.get_user_subscriptions.side_effect = [[], [existing]] if concurrent else [[existing]]
+    if concurrent:
+        store.upsert_billing_subscription.side_effect = StoreError(
+            "conflict", details={"reason": "blocking_subscription_conflict"}
+        )
+    result = BillingService(store).ingest_billing_event(event)
+    assert result.error == "subscription_conflict"
+    assert store.upsert_billing_subscription.call_count == int(concurrent)
+    store.record_subscription_conflict.assert_called_once()
+    conflict = store.record_subscription_conflict.call_args.args[0]
+    assert conflict.existing_subscription_id == "sub_existing"
+    assert conflict.duplicate_subscription_id == "sub_new"
+    store.complete_billing_event.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("event_type", "action"),
+    [(BillingEventType.dispute_created, "dispute_recorded"), (BillingEventType.dispute_closed, "dispute_closed")],
+)
+def test_dispute_events_preserve_their_action(event_type: BillingEventType, action: str) -> None:
+    store = _claimed_store()
+    event = BillingEvent(
+        provider="stripe",
+        event_type=event_type,
+        event_id="evt_dispute",
+        occurred_at="2026-08-05T00:00:00Z",
+        dispute=BillingDisputeInfo(provider_dispute_id="dp", provider_payment_id="pay", status="won"),
+    )
+    result = BillingService(store).ingest_billing_event(event)
+    assert result.action == action
+    store.upsert_billing_dispute.assert_called_once()
+    assert store.upsert_billing_dispute.call_args.args[0].provider_dispute_id == "dp"
 
 
 def test_unhandled_event_is_failed_instead_of_completed() -> None:

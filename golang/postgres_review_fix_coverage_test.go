@@ -5,6 +5,7 @@ package bursar
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -100,10 +101,16 @@ func TestBillingStateReviewFixEntitlementInputContract(t *testing.T) {
 	}
 }
 
-func TestBillingPreferencesRead(t *testing.T) {
+func newBillingTransaction(t *testing.T) (context.Context, *PostgresStore, pgxmock.PgxConnIface) {
+	t.Helper()
 	mock, tx := newReviewFixTransaction(t)
 	store := &PostgresStore{client: &PostgresClient{}}
-	ctx := context.WithValue(context.Background(), postgresStoreTxKey{}, postgresStoreTxContext{client: store.client, tx: tx})
+	ctx := context.WithValue(t.Context(), postgresStoreTxKey{}, postgresStoreTxContext{client: store.client, tx: tx})
+	return ctx, store, mock
+}
+
+func TestBillingPreferencesRead(t *testing.T) {
+	ctx, store, mock := newBillingTransaction(t)
 	const subjectID = "00000000-0000-4000-8000-000000000401"
 	mock.ExpectQuery(`SELECT subject_id, auto_recharge, overage_protection, email_notifications, usage_alerts, invoice_reminders
 		FROM bursar.billing_preferences WHERE subject_id = $1::uuid`).
@@ -116,10 +123,58 @@ func TestBillingPreferencesRead(t *testing.T) {
 	}
 }
 
+func TestSubscriptionCheckoutWritesCustomerOnce(t *testing.T) {
+	ctx, store, mock := newBillingTransaction(t)
+	const accountID = "00000000-0000-4000-8000-000000000401"
+	mock.ExpectQuery("SELECT * FROM upsert_billing_customer($1, $2, $3, $4)").
+		WithArgs(pgxmock.AnyArg(), "stripe", "cus-a", "billing@example.test").
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow("customer-a")).RowsWillBeClosed()
+	lookupErr := errors.New("subscription lookup failed")
+	mock.ExpectQuery(subscriptionSelect+"bursar.list_billing_subscriptions(NULL::uuid, $1::text, $2::text) AS s"+subscriptionOfferJoin).
+		WithArgs("stripe", "sub-a").WillReturnError(lookupErr)
+	processor := postgresBillingLifecycle{store: store}
+	_, err := processor.process(ctx, BillingEvent{
+		Provider: "stripe", Type: BillingEventCheckoutCompleted,
+		Customer:     &BillingCustomer{ProviderCustomerID: "cus-a", Email: "billing@example.test"},
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-a"},
+	}, accountID)
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("expected subscription lookup after one customer upsert, got %v", err)
+	}
+}
+
+func TestSubscriptionConflictRequiresAnotherCurrentSubscriptionAtSameProvider(t *testing.T) {
+	ctx, store, mock := newBillingTransaction(t)
+	const accountID = "00000000-0000-4000-8000-000000000401"
+	rows := pgxmock.NewRows([]string{
+		"id", "subject_id", "provider", "provider_subscription_id", "status",
+		"offer_id", "catalog_revision_id", "offer_key", "plan_id", "plan_key", "billing_unit", "billing_count",
+		"provider_updated_at", "cancel_at_period_end",
+	})
+	for _, sub := range []struct{ provider, id, status string }{
+		{"stripe", "sub-incoming", "active"},
+		{"dodo", "sub-elsewhere", "active"},
+		{"stripe", "sub-old", "expired"},
+		{"stripe", "sub-current", "trialing"},
+	} {
+		rows.AddRow(sub.id, accountID, sub.provider, sub.id, sub.status,
+			"offer", "rev", "pro_month", "p1", "pro", "month", 1, time.Unix(100, 0).UTC(), false)
+	}
+	mock.ExpectQuery(subscriptionSelect + "bursar.list_billing_subscriptions($1::uuid) AS s" + subscriptionOfferJoin + " ORDER BY s.created_at, s.id").
+		WithArgs(pgxmock.AnyArg()).WillReturnRows(rows).RowsWillBeClosed()
+	processor := postgresBillingLifecycle{store: store}
+	conflict, err := processor.subscriptionConflict(ctx, BillingEvent{
+		Provider: "stripe", EventID: "evt-1",
+		Subscription: &BillingSubscription{ProviderSubscriptionID: "sub-incoming"},
+	}, accountID)
+	if err != nil || conflict == nil || conflict.input.ExistingProviderSubscriptionID != "sub-current" ||
+		conflict.input.DuplicateProviderSubscriptionID != "sub-incoming" || conflict.input.ProviderEventID != "evt-1" {
+		t.Fatalf("unexpected conflict: %#v, err=%v", conflict, err)
+	}
+}
+
 func TestBillingSubscriptionReadsJoinOfferInOneQuery(t *testing.T) {
-	mock, tx := newReviewFixTransaction(t)
-	store := &PostgresStore{client: &PostgresClient{}}
-	ctx := context.WithValue(context.Background(), postgresStoreTxKey{}, postgresStoreTxContext{client: store.client, tx: tx})
+	ctx, store, mock := newBillingTransaction(t)
 	now := time.Unix(100, 0).UTC()
 	columns := []string{
 		"id", "subject_id", "provider", "provider_subscription_id", "offer_id", "catalog_revision_id",

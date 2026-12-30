@@ -58,10 +58,6 @@ def _finite_non_negative(value: float, name: str) -> None:
         raise ValueError(f"{name} must be a finite non-negative number")
 
 
-def _retry_decider(options: BursarRetryOptions) -> Callable[[BaseException], bool]:
-    return options.should_retry or is_retryable_bursar_error
-
-
 def _before_sleep(options: BursarRetryOptions, state: RetryCallState) -> None:
     if options.on_retry is None or state.outcome is None:
         return
@@ -72,46 +68,15 @@ def _before_sleep(options: BursarRetryOptions, state: RetryCallState) -> None:
     options.on_retry(error, state.attempt_number + 1, delay)
 
 
-def _retrying(options: BursarRetryOptions) -> Retrying:
-    wait = (
-        wait_random_exponential(
+def _retrying[T: (Retrying, AsyncRetrying)](controller: type[T], options: BursarRetryOptions) -> T:
+    wait = wait_random_exponential if options.jitter else wait_exponential
+    return controller(
+        retry=retry_if_exception(options.should_retry or is_retryable_bursar_error),
+        wait=wait(
             multiplier=options.base_delay_seconds,
             exp_base=options.factor,
             max=options.max_delay_seconds,
-        )
-        if options.jitter
-        else wait_exponential(
-            multiplier=options.base_delay_seconds,
-            exp_base=options.factor,
-            max=options.max_delay_seconds,
-        )
-    )
-    return Retrying(
-        retry=retry_if_exception(_retry_decider(options)),
-        wait=wait,
-        stop=stop_any(stop_after_attempt(options.max_attempts), stop_before_delay(options.max_elapsed_seconds)),
-        before_sleep=lambda state: _before_sleep(options, state),
-        reraise=True,
-    )
-
-
-def _async_retrying(options: BursarRetryOptions) -> AsyncRetrying:
-    wait = (
-        wait_random_exponential(
-            multiplier=options.base_delay_seconds,
-            exp_base=options.factor,
-            max=options.max_delay_seconds,
-        )
-        if options.jitter
-        else wait_exponential(
-            multiplier=options.base_delay_seconds,
-            exp_base=options.factor,
-            max=options.max_delay_seconds,
-        )
-    )
-    return AsyncRetrying(
-        retry=retry_if_exception(_retry_decider(options)),
-        wait=wait,
+        ),
         stop=stop_any(stop_after_attempt(options.max_attempts), stop_before_delay(options.max_elapsed_seconds)),
         before_sleep=lambda state: _before_sleep(options, state),
         reraise=True,
@@ -129,7 +94,7 @@ def retry_bursar_operation[R](
     options = retry_options or BursarRetryOptions()
     if not callable(operation):
         raise TypeError("operation must be callable")
-    return _retrying(options)(operation, *args, **kwargs)
+    return _retrying(Retrying, options)(operation, *args, **kwargs)
 
 
 async def retry_bursar_operation_async[R](
@@ -143,11 +108,12 @@ async def retry_bursar_operation_async[R](
     options = retry_options or BursarRetryOptions()
     if not callable(operation):
         raise TypeError("operation must be callable")
-    retrying = _async_retrying(options)
-    async for attempt in retrying:
-        with attempt:
-            return await operation(*args, **kwargs)
-    raise AssertionError("unreachable")
+
+    # A regular callable can return an awaitable. Always await it inside Tenacity's retry boundary.
+    async def invoke() -> R:
+        return await operation(*args, **kwargs)
+
+    return await _retrying(AsyncRetrying, options)(invoke)
 
 
 __all__ = [

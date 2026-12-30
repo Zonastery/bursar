@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -66,8 +67,7 @@ func (s *PostgresStore) processBillingEvent(ctx context.Context, event BillingEv
 		}
 		return nil
 	})
-	var conflict *billingSubscriptionConflictError
-	if errors.As(err, &conflict) {
+	if conflict, ok := errors.AsType[*billingSubscriptionConflictError](err); ok {
 		if recordErr := s.RecordSubscriptionConflict(ctx, conflict.input); recordErr != nil {
 			return result, errors.Join(err, recordErr)
 		}
@@ -158,22 +158,18 @@ func (p postgresBillingLifecycle) process(ctx context.Context, event BillingEven
 	}
 	switch event.Type {
 	case BillingEventCustomerCreated, BillingEventCustomerUpdated:
-		if event.Customer != nil && accountID != "" && event.Customer.ProviderCustomerID != "" {
-			if err := p.store.UpsertBillingCustomer(ctx, BillingCustomerRecord{Provider: event.Provider, ProviderCustomerID: event.Customer.ProviderCustomerID, AccountID: accountID, Email: event.Customer.Email}); err != nil {
-				return BillingEventResult{}, err
-			}
+		if err := p.upsertCustomer(ctx, event, accountID); err != nil {
+			return BillingEventResult{}, err
 		}
 		return handledBilling(event.Type, accountID, ""), nil
 	case BillingEventCustomerDeleted:
 		return handledBilling(event.Type, accountID, ""), nil
 	case BillingEventCheckoutCompleted:
-		if event.Customer != nil && accountID != "" && event.Customer.ProviderCustomerID != "" {
-			if err := p.store.UpsertBillingCustomer(ctx, BillingCustomerRecord{Provider: event.Provider, ProviderCustomerID: event.Customer.ProviderCustomerID, AccountID: accountID, Email: event.Customer.Email}); err != nil {
-				return BillingEventResult{}, err
-			}
-		}
 		if event.Subscription != nil {
 			return p.applySubscription(ctx, event, accountID, "subscription_created")
+		}
+		if err := p.upsertCustomer(ctx, event, accountID); err != nil {
+			return BillingEventResult{}, err
 		}
 		if err := p.updateCheckoutFromEvent(ctx, event, accountID, "completed"); err != nil {
 			return BillingEventResult{}, err
@@ -301,7 +297,34 @@ func (p postgresBillingLifecycle) resolveAccount(ctx context.Context, event Bill
 		return id, nil
 	}
 	return p.store.ResolveBillingEventAccount(ctx, event)
+}
 
+func (p postgresBillingLifecycle) upsertCustomer(ctx context.Context, event BillingEvent, accountID string) error {
+	if accountID == "" || customerProviderID(event.Customer) == "" {
+		return nil
+	}
+	return p.store.UpsertBillingCustomer(ctx, BillingCustomerRecord{
+		Provider: event.Provider, ProviderCustomerID: event.Customer.ProviderCustomerID,
+		AccountID: accountID, Email: event.Customer.Email,
+	})
+}
+
+func (p postgresBillingLifecycle) subscriptionConflict(ctx context.Context, event BillingEvent, accountID string) (*billingSubscriptionConflictError, error) {
+	subscriptions, err := p.store.ListBillingSubscriptions(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	incoming := event.Subscription.ProviderSubscriptionID
+	for _, other := range subscriptions {
+		if other.Provider == event.Provider && other.ProviderSubscriptionID != incoming && oneOf(other.Status, currentSubscriptionStatuses...) {
+			return &billingSubscriptionConflictError{input: BillingSubscriptionConflictCreate{
+				AccountID: accountID, Provider: event.Provider, ProviderEventID: event.EventID,
+				DuplicateProviderSubscriptionID: incoming, ExistingProviderSubscriptionID: other.ProviderSubscriptionID,
+				Metadata: event.Metadata,
+			}}, nil
+		}
+	}
+	return nil, nil
 }
 
 func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event BillingEvent, accountID, action string) (BillingEventResult, error) {
@@ -310,10 +333,8 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 	}
 	subscription := event.Subscription
 	providerSubscriptionID := subscription.ProviderSubscriptionID
-	if event.Customer != nil && event.Customer.ProviderCustomerID != "" {
-		if err := p.store.UpsertBillingCustomer(ctx, BillingCustomerRecord{Provider: event.Provider, ProviderCustomerID: event.Customer.ProviderCustomerID, AccountID: accountID, Email: event.Customer.Email}); err != nil {
-			return BillingEventResult{}, err
-		}
+	if err := p.upsertCustomer(ctx, event, accountID); err != nil {
+		return BillingEventResult{}, err
 	}
 	existing, err := p.store.GetBillingSubscriptionByProvider(ctx, event.Provider, providerSubscriptionID)
 	if err != nil {
@@ -363,14 +384,12 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 		action = "subscription_plan_changed"
 	}
 	if action == "subscription_created" {
-		all, listErr := p.store.ListBillingSubscriptions(ctx, accountID)
-		if listErr != nil {
-			return BillingEventResult{}, listErr
+		conflict, err := p.subscriptionConflict(ctx, event, accountID)
+		if err != nil {
+			return BillingEventResult{}, err
 		}
-		for _, other := range all {
-			if other.Provider == event.Provider && other.ProviderSubscriptionID != providerSubscriptionID && oneOf(other.Status, "active", "trialing", "past_due", "incomplete") {
-				return BillingEventResult{}, &billingSubscriptionConflictError{input: BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.EventID, Metadata: event.Metadata}}
-			}
+		if conflict != nil {
+			return BillingEventResult{}, conflict
 		}
 	}
 	status := subscription.Status
@@ -430,13 +449,10 @@ func (p postgresBillingLifecycle) applySubscription(ctx context.Context, event B
 	subscriptionID, err := p.store.UpsertBillingSubscriptionState(ctx, state)
 	if err != nil {
 		if action == "subscription_created" {
-			all, listErr := p.store.ListBillingSubscriptions(ctx, accountID)
-			if listErr == nil {
-				for _, other := range all {
-					if other.Provider == event.Provider && other.ProviderSubscriptionID != providerSubscriptionID && oneOf(other.Status, "active", "trialing", "past_due", "incomplete") {
-						return BillingEventResult{}, &billingSubscriptionConflictError{input: BillingSubscriptionConflictCreate{AccountID: accountID, Provider: event.Provider, DuplicateProviderSubscriptionID: providerSubscriptionID, ExistingProviderSubscriptionID: other.ProviderSubscriptionID, ProviderEventID: event.EventID, Metadata: event.Metadata}}
-					}
-				}
+			// A competing checkout may have committed since the first check.
+			// Keep the write error if the follow-up read also fails.
+			if conflict, _ := p.subscriptionConflict(ctx, event, accountID); conflict != nil {
+				return BillingEventResult{}, conflict
 			}
 		}
 		return BillingEventResult{}, err
@@ -562,7 +578,7 @@ func (p postgresBillingLifecycle) paymentSucceeded(ctx context.Context, event Bi
 			return BillingEventResult{}, NewStoreError("billing subscription offer could not be resolved", ErrorOptions{Retryable: true})
 		}
 	}
-	metadata := cloneAnyMap(event.Metadata)
+	metadata := maps.Clone(event.Metadata)
 	if event.Provider == "dodo" || event.Provider == "paddle" {
 		// Only project catalog values into payment metadata for these providers.
 		metadata = nil

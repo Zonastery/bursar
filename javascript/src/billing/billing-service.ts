@@ -16,7 +16,7 @@ import type {
   CheckoutIntent,
   ListBillingInvoicesOptions,
 } from "./types/index.js";
-import { SUBSCRIPTION_STATUS } from "./types/index.js";
+import { BLOCKING_SUBSCRIPTION_STATUSES, SUBSCRIPTION_STATUS } from "./types/index.js";
 import { AutoRechargeService } from "./auto-recharge-service.js";
 import { BillingEventProcessor } from "./event-processor.js";
 import type {
@@ -33,10 +33,7 @@ import type { JsonObject } from "../shared/json.js";
 export type { BillingProvisioningPort, BillingServiceOptions } from "./service-types.js";
 
 const CANCELLABLE_STATUSES = new Set<BillingSubscriptionStatus>([
-  SUBSCRIPTION_STATUS.ACTIVE,
-  SUBSCRIPTION_STATUS.TRIALING,
-  SUBSCRIPTION_STATUS.PAST_DUE,
-  SUBSCRIPTION_STATUS.INCOMPLETE,
+  ...BLOCKING_SUBSCRIPTION_STATUSES,
   SUBSCRIPTION_STATUS.UNPAID,
   SUBSCRIPTION_STATUS.PAUSED,
 ]);
@@ -278,10 +275,7 @@ export class BillingService {
     // reports its cancellation later. Only fall back to canceled history when
     // no current subscription exists.
     const subscription = await this.store.getUserSubscription(userId, [
-      SUBSCRIPTION_STATUS.ACTIVE,
-      SUBSCRIPTION_STATUS.TRIALING,
-      SUBSCRIPTION_STATUS.PAST_DUE,
-      SUBSCRIPTION_STATUS.INCOMPLETE,
+      ...BLOCKING_SUBSCRIPTION_STATUSES,
       SUBSCRIPTION_STATUS.CANCELED,
     ]);
     return this.expireGraceIfNeeded(subscription);
@@ -289,10 +283,7 @@ export class BillingService {
 
   async getBlockingSubscription(userId: string): Promise<BillingSubscriptionState | null> {
     const subscription = await this.store.getUserSubscription(userId, [
-      SUBSCRIPTION_STATUS.ACTIVE,
-      SUBSCRIPTION_STATUS.TRIALING,
-      SUBSCRIPTION_STATUS.PAST_DUE,
-      SUBSCRIPTION_STATUS.INCOMPLETE,
+      ...BLOCKING_SUBSCRIPTION_STATUSES,
     ]);
     return this.expireGraceIfNeeded(subscription);
   }

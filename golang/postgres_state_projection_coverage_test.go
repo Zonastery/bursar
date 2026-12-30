@@ -4,6 +4,7 @@
 package bursar
 
 import (
+	"maps"
 	"testing"
 	"time"
 )
@@ -63,7 +64,7 @@ func TestPostgresBillingStateProjectionHelpers(t *testing.T) {
 			"amount_minor": int64(500), "currency": "USD", "min_quantity": 1, "max_quantity": 10, "default_quantity": 2,
 		}
 		invalid := func(mutate func(map[string]any)) []map[string]any {
-			row := cloneAnyMap(base)
+			row := maps.Clone(base)
 			mutate(row)
 			return []map[string]any{row}
 		}

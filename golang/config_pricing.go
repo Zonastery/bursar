@@ -508,26 +508,31 @@ func validateRateCardInheritance(pricing *PricingConfig) error {
 // ResolvesOperation reports whether a rate card or one of its parents prices
 // an operation. It is useful when validating plan authorization rules.
 func ResolvesOperation(pricing *PricingConfig, cardKey, operation string) bool {
-	if pricing == nil {
+	if pricing == nil || cardKey == "" {
 		return false
 	}
+	_, err := pricing.operationPricing(cardKey, operation)
+	return err == nil
+}
+
+// Plan authorization and runtime pricing must use the same nearest ancestor.
+func (pricing *PricingConfig) operationPricing(cardKey, operation string) (OperationPricing, error) {
 	seen := map[string]struct{}{}
-	for key := cardKey; key != ""; {
+	for key := cardKey; ; {
 		if _, exists := seen[key]; exists {
-			return false
+			return OperationPricing{}, newConfigError("pricing rate-card inheritance cycle detected", nil)
 		}
 		seen[key] = struct{}{}
 		card, exists := pricing.RateCards[key]
 		if !exists {
-			return false
+			return OperationPricing{}, newConfigError("unknown rate card '"+key+"'", nil)
 		}
-		if _, exists := card.Operations[operation]; exists {
-			return true
+		if operationPricing, exists := card.Operations[operation]; exists {
+			return operationPricing, nil
 		}
 		if card.Extends == nil {
-			return false
+			return OperationPricing{}, newConfigError(fmt.Sprintf("rate card '%s' has no price for operation '%s'", cardKey, operation), nil)
 		}
 		key = *card.Extends
 	}
-	return false
 }

@@ -27,6 +27,15 @@ func TestProviderReceiptValidatesAndClonesPricingInputs(t *testing.T) {
 	}
 }
 
+func TestEmptyProviderReceiptClonePreservesOptionalMaps(t *testing.T) {
+	clone := (ProviderReceipt{}).Clone()
+	if clone.Metrics.Metadata != nil || clone.Metrics.Dimensions != nil {
+		t.Fatal("absent optional metadata and dimensions should stay nil")
+	}
+	clone.Metrics.Measures["tokens"] = MustAmount("1")
+	clone.Metadata["trace_id"] = "trace-1"
+}
+
 func TestProviderReceiptRejectsInvalidMetrics(t *testing.T) {
 	t.Parallel()
 

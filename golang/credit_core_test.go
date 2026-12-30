@@ -188,6 +188,58 @@ func TestRunBilledReleasesLeaseWhenWorkFails(t *testing.T) {
 	}
 }
 
+func TestRunBilledReleasesAfterCancellationAndReportsBothFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	releaseErr := errors.New("release failed")
+	service := newCreditsSurfaceService(t, &creditsSurfaceStore{
+		releaseLease: func(cleanup context.Context, _, _ string) (ReleaseResult, error) {
+			if _, bounded := cleanup.Deadline(); cleanup.Err() != nil || !bounded {
+				t.Fatal("cleanup must use an independent bounded context")
+			}
+			return ReleaseResult{}, releaseErr
+		},
+	})
+	_, err := service.RunBilled(ctx, "user", RunBilledOptions{
+		Estimate: MustAmount("2"), OperationKey: "canceled-work",
+		DoWork: func(ctx context.Context) (any, Amount, error) {
+			cancel()
+			return nil, DecimalZero, ctx.Err()
+		},
+	})
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, releaseErr) {
+		t.Fatalf("expected both work and release failures, got %v", err)
+	}
+}
+
+func TestRunBilledRetainsLeaseAfterSettlementRetries(t *testing.T) {
+	var work, settlements int
+	timeout := NewStoreTimeoutError("response lost", nil)
+	service := newCreditsSurfaceService(t, &creditsSurfaceStore{
+		settleLease: func(_ context.Context, _, _ string, amount Amount, opts SettleLeaseOptions) (DeductionResult, error) {
+			settlements++
+			if !amount.Equal(MustAmount("1")) || opts.IdempotencyKey != "job:settle" {
+				t.Fatalf("settlement changed across retries: %s / %q", amount, opts.IdempotencyKey)
+			}
+			return DeductionResult{}, timeout
+		},
+		releaseLease: func(context.Context, string, string) (ReleaseResult, error) {
+			t.Fatal("successful work must not release the lease")
+			return ReleaseResult{}, nil
+		},
+	})
+	_, err := service.RunBilled(t.Context(), "user", RunBilledOptions{
+		Estimate: MustAmount("2"), OperationKey: " job ", SettlementAttempts: 2,
+		DoWork: func(context.Context) (any, Amount, error) {
+			work++
+			return "done", MustAmount("1"), nil
+		},
+	})
+	if err != timeout || work != 1 || settlements != 2 {
+		t.Fatalf("work=%d, settlements=%d, err=%v", work, settlements, err)
+	}
+}
+
 func TestDeductMapsBusinessDenialToTypedError(t *testing.T) {
 	t.Parallel()
 	store := &creditStoreStub{

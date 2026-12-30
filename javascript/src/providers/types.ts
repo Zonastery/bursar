@@ -151,19 +151,7 @@ export type {
   NormalizedLogger as NormalizedProviderLogger,
 } from "../shared/logger.js";
 
-export type CheckoutPaymentStatus =
-  | null
-  | "succeeded"
-  | "failed"
-  | "cancelled"
-  | "processing"
-  | "requires_customer_action"
-  | "requires_merchant_action"
-  | "requires_payment_method"
-  | "requires_confirmation"
-  | "requires_capture"
-  | "partially_captured"
-  | "partially_captured_and_capturable";
+export type CheckoutPaymentStatus = SavedPaymentChargeStatus | null;
 
 export interface ChangePlanParams {
   providerSubscriptionId: string;

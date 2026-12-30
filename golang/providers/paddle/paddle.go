@@ -155,8 +155,7 @@ func (p *Provider) GetCheckoutSessionStatus(ctx context.Context, id string) (str
 	}
 	txn, err := p.client.GetTransaction(ctx, &sdk.GetTransactionRequest{TransactionID: id})
 	if err != nil {
-		var api *paddleerr.Error
-		if errors.As(err, &api) && api.Status == http.StatusNotFound {
+		if api, ok := errors.AsType[*paddleerr.Error](err); ok && api.Status == http.StatusNotFound {
 			return "", nil
 		}
 		return "", requestError("get transaction", err, false)
@@ -355,9 +354,8 @@ func responseError(operation string, mutation bool) *bursar.BursarError {
 }
 
 func requestError(operation string, cause error, mutation bool) *bursar.BursarError {
-	var api *paddleerr.Error
 	category := bursar.ErrorCategoryUnavailable
-	if errors.As(cause, &api) && api.Status >= 400 && api.Status < 500 {
+	if api, ok := errors.AsType[*paddleerr.Error](cause); ok && api.Status >= 400 && api.Status < 500 {
 		switch api.Status {
 		case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
 			// Keep a pending mutation for reconciliation.

@@ -6,6 +6,7 @@ package bursar
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"testing"
 	"time"
 
@@ -143,14 +144,14 @@ func TestPostgresStoreLedgerAndUsageMappers(t *testing.T) {
 		t.Fatalf("usage charge = %+v, error = %v", charge, err)
 	}
 	for _, key := range []string{"entry_id", "account_id", "amount", "created_at"} {
-		row := cloneAnyMap(ledgerRow)
+		row := maps.Clone(ledgerRow)
 		delete(row, key)
 		if _, err := ledgerEntryFromRow(row, "ledger"); err == nil {
 			t.Errorf("ledger row missing %s accepted", key)
 		}
 	}
 	for _, key := range []string{"usage_id", "account_id", "requested", "charged", "allowance_requested", "allowance_covered", "event_at", "created_at"} {
-		row := cloneAnyMap(usageRow)
+		row := maps.Clone(usageRow)
 		delete(row, key)
 		if _, err := usageChargeFromRow(row, "usage"); err == nil {
 			t.Errorf("usage row missing %s accepted", key)

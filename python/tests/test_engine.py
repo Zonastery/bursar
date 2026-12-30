@@ -87,6 +87,23 @@ def test_typed_match_rule_wins() -> None:
     assert result.total == Decimal("4.000000")
 
 
+def test_nearest_inherited_charge_preserves_requested_rate_card() -> None:
+    config = base_config()
+    cards = config["pricing"]["rate_cards"]
+    cards["team"] = {
+        "extends": "standard",
+        "operations": {"completion": {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "7"}}}},
+    }
+    cards["trial"] = {"extends": "team", "operations": {}}
+    engine = PricingEngine.from_dict(config)
+    result = engine.calculate(
+        UsageMetrics(operation="completion", dimensions={"model": "gpt-fast"}, measures={"input_tokens": 1}),
+        rate_card="trial",
+    )
+    assert result.total == Decimal("7.000000")
+    assert result.breakdown["rate_card"] == "trial"
+
+
 def test_unmatched_charge_is_explicit() -> None:
     engine = PricingEngine.from_dict(base_config())
     result = engine.calculate(

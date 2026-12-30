@@ -8,6 +8,7 @@ from uuid import UUID
 import pytest
 from pydantic import TypeAdapter
 
+from bursar import PostgresBillingStore, PostgresStore
 from bursar.errors import (
     StoreError,
     StoreTimeoutError,
@@ -176,6 +177,52 @@ def test_postgres_client_configures_deadlines_and_tenant_scope() -> None:
     assert configuration[1] == [TENANT_ID, "live", "postgres", "postgres", "1234", "5678"]
     assert cursor.calls[2][0] == "SET LOCAL search_path TO bursar, public"
     assert pool.put_calls == [(connection, False)]
+
+
+@pytest.mark.parametrize("store", [PostgresStore, PostgresBillingStore])
+def test_stores_require_exactly_one_connection_source(store) -> None:
+    options = {"tenant_id": TENANT_ID, "provider_environment": "test"}
+    with pytest.raises(ValueError, match="database_url is required"):
+        store(**options)
+    with pytest.raises(ValueError, match="either database_url or pool"):
+        store("postgresql://database.test/bursar", pool=FakePool(FakeConnection(FakeCursor())), **options)
+
+
+@pytest.mark.parametrize("borrowed", [True, False])
+@pytest.mark.parametrize(
+    ("store", "backend", "expected"),
+    [
+        (PostgresStore, {"usage_backend": "clickhouse"}, ["clickhouse", "postgres"]),
+        (PostgresBillingStore, {"billing_payload_backend": "s3"}, ["postgres", "s3"]),
+    ],
+)
+def test_store_pool_ownership_and_configuration(monkeypatch, borrowed, store, backend, expected) -> None:
+    cursor = FakeCursor()
+    pool = FakePool(FakeConnection(cursor))
+    create = Mock(return_value=pool)
+    monkeypatch.setattr("bursar.shared.postgres_client.psycopg2.pool.ThreadedConnectionPool", create)
+    dsn = "postgresql://database.test/bursar"
+    options = PostgresConnectionOptions(
+        connection_timeout_seconds=1.5, max_connections=4, statement_timeout_ms=100, application_name="  app  "
+    )
+    with store(
+        None if borrowed else dsn,
+        pool=pool if borrowed else None,
+        tenant_id=TENANT_ID,
+        provider_environment="test",
+        postgres_options=options,
+        **backend,
+    ) as instance:
+        create.assert_not_called()
+        instance._client.query("SELECT 1")
+        assert cursor.calls[1][1] == [TENANT_ID, "test", *expected, "100", "30000"]
+        assert instance._client.connection_kwargs == {"connect_timeout": 2, "application_name": "app"}
+    if borrowed:
+        create.assert_not_called()
+        assert pool.close_calls == 0
+    else:
+        create.assert_called_once_with(1, 4, dsn, connect_timeout=2, application_name="app")
+        assert pool.close_calls == 1
 
 
 def test_postgres_client_preserves_primary_failure_and_discards_poisoned_connection() -> None:

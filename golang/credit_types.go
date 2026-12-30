@@ -2,6 +2,7 @@ package bursar
 
 import (
 	"context"
+	"maps"
 	"time"
 )
 
@@ -13,13 +14,8 @@ type CreditMetadata map[string]any
 
 // Clone returns an independent copy suitable for adding SDK-owned fields.
 func (m CreditMetadata) Clone() CreditMetadata {
-	if m == nil {
-		return CreditMetadata{}
-	}
 	clone := make(CreditMetadata, len(m))
-	for key, value := range m {
-		clone[key] = value
-	}
+	maps.Copy(clone, m)
 	return clone
 }
 

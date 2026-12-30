@@ -154,14 +154,7 @@ func runMaintenanceTask(ctx context.Context, operation func(context.Context, int
 		return unavailableMaintenanceTask(limit, "")
 	}
 	count, err := operation(ctx, limit)
-	if count < 0 && err == nil {
-		err = errors.New("maintenance task returned an invalid count")
-	}
-	if err != nil {
-		summary := persistedDiagnosticSummary(err, "maintenance_task_failed")
-		return MaintenanceTaskResult{Status: MaintenanceTaskFailed, Limit: limit, HasMore: true, Error: &summary}
-	}
-	return MaintenanceTaskResult{Status: MaintenanceTaskCompleted, Count: count, Limit: limit, HasMore: count == limit}
+	return maintenanceTaskResult(limit, count, err)
 }
 
 func runTimeMaintenanceTask(ctx context.Context, operation func(context.Context, time.Time) (int, error), now time.Time, limit int, reason string) MaintenanceTaskResult {
@@ -169,6 +162,10 @@ func runTimeMaintenanceTask(ctx context.Context, operation func(context.Context,
 		return unavailableMaintenanceTask(limit, reason)
 	}
 	count, err := operation(ctx, now)
+	return maintenanceTaskResult(limit, count, err)
+}
+
+func maintenanceTaskResult(limit, count int, err error) MaintenanceTaskResult {
 	if count < 0 && err == nil {
 		err = errors.New("maintenance task returned an invalid count")
 	}

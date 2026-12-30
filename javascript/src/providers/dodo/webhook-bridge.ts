@@ -33,3 +33,15 @@ export function createDodoWebhookBridge(
   });
   return <TData>(payload: DodoWebhookEnvelope<TData>) => processor.handle<TData>(payload);
 }
+
+/** Ingest the complete verified payload, then notify the caller with the original SDK payload. */
+export function createDodoPayloadHandler<TPayload extends DodoWebhookEnvelope<object>>(
+  options: DodoWebhookBridgeOptions,
+  onProcessed?: (result: WebhookResult, payload: TPayload) => void | Promise<void>,
+) {
+  const processPayload = createDodoWebhookBridge(options);
+  return async (payload: TPayload, verifiedPayload?: TPayload) => {
+    const result = await processPayload(verifiedPayload ?? payload);
+    await onProcessed?.(result, payload);
+  };
+}

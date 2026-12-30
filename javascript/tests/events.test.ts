@@ -7,163 +7,56 @@ function makeEvent(type: CreditEventType = "credits.deducted"): CreditEvent {
 }
 
 describe("CreditEventEmitter", () => {
-  // ── off() removes handler ──────────────────────────────────────────────────
-  describe("off() removes a specific handler", () => {
-    it("unregistered handler stops firing after off()", () => {
-      const emitter = new CreditEventEmitter();
-      const calls1: number[] = [];
-      const calls2: number[] = [];
+  it("allows a listener to remove itself without skipping other listeners", () => {
+    const emitter = new CreditEventEmitter();
+    const other = vi.fn();
+    const removeSelf = vi.fn(() => emitter.off("credits.deducted", removeSelf));
 
-      const handler1 = () => {
-        calls1.push(1);
-      };
-      const handler2 = () => {
-        calls2.push(2);
-      };
+    emitter.off("credits.deducted", other);
+    emitter.on("credits.deducted", removeSelf);
+    emitter.on("credits.deducted", other);
 
-      emitter.on("credits.deducted", handler1);
-      emitter.on("credits.deducted", handler2);
+    emitter.emit(makeEvent());
+    expect(removeSelf).toHaveBeenCalledOnce();
+    expect(other).toHaveBeenCalledOnce();
 
-      // Both fire on first emit.
-      emitter.emit(makeEvent("credits.deducted"));
-      expect(calls1).toHaveLength(1);
-      expect(calls2).toHaveLength(1);
-
-      // Remove handler1 only.
-      emitter.off("credits.deducted", handler1);
-
-      // Only handler2 fires.
-      emitter.emit(makeEvent("credits.deducted"));
-      expect(calls1).toHaveLength(1); // unchanged
-      expect(calls2).toHaveLength(2);
-    });
-
-    it("off() for a handler that was never registered is a no-op (no error)", () => {
-      const emitter = new CreditEventEmitter();
-      const handler = () => {};
-      expect(() => emitter.off("credits.deducted", handler)).not.toThrow();
-    });
+    emitter.emit(makeEvent());
+    expect(removeSelf).toHaveBeenCalledOnce();
+    expect(other).toHaveBeenCalledTimes(2);
   });
 
-  // ── clearType() clears one event type ─────────────────────────────────────
-  describe("clearType() clears all handlers for one type only", () => {
-    it("clears deducted handlers but leaves added handlers intact", () => {
-      const emitter = new CreditEventEmitter();
-      const deductedCalls: number[] = [];
-      const addedCalls: number[] = [];
+  it("clears every listener of one type and keeps other subscriptions active", () => {
+    const emitter = new CreditEventEmitter();
+    const first = vi.fn();
+    const second = vi.fn();
+    const renewed = vi.fn();
+    const cycle = makeEvent("credits.cycle_renewed");
+    emitter.on("credits.deducted", first);
+    emitter.on("credits.deducted", second);
+    emitter.on(cycle.type, renewed);
 
-      emitter.on("credits.deducted", () => {
-        deductedCalls.push(1);
-      });
-      emitter.on("credits.added", () => {
-        addedCalls.push(1);
-      });
+    emitter.clearType("credits.low_balance");
+    emitter.clearType("credits.deducted");
+    emitter.emit(makeEvent());
+    emitter.emit(cycle);
 
-      emitter.clearType("credits.deducted");
-
-      emitter.emit(makeEvent("credits.deducted"));
-      emitter.emit(makeEvent("credits.added"));
-
-      // credits.deducted handler was cleared.
-      expect(deductedCalls).toHaveLength(0);
-      // credits.added handler is still active.
-      expect(addedCalls).toHaveLength(1);
-    });
-
-    it("clearType for a type with no registered handlers is a no-op", () => {
-      const emitter = new CreditEventEmitter();
-      expect(() => emitter.clearType("credits.low_balance")).not.toThrow();
-    });
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    expect(renewed).toHaveBeenCalledExactlyOnceWith(cycle);
   });
 
-  // ── clearAll() clears every handler ───────────────────────────────────────
-  describe("clearAll() removes all handlers for all event types", () => {
-    it("no handler fires after clearAll()", () => {
-      const emitter = new CreditEventEmitter();
-      const calls: string[] = [];
+  it("clears subscriptions across all event types", () => {
+    const emitter = new CreditEventEmitter();
+    const listener = vi.fn();
+    emitter.on("credits.deducted", listener);
+    emitter.on("credits.added", listener);
 
-      emitter.on("credits.deducted", () => {
-        calls.push("deducted");
-      });
-      emitter.on("credits.added", () => {
-        calls.push("added");
-      });
-      emitter.on("credits.refunded", () => {
-        calls.push("refunded");
-      });
-      emitter.on("credits.low_balance", () => {
-        calls.push("low_balance");
-      });
-
-      emitter.clearAll();
-
-      emitter.emit(makeEvent("credits.deducted"));
-      emitter.emit(makeEvent("credits.added"));
-      emitter.emit(makeEvent("credits.refunded"));
-      emitter.emit(makeEvent("credits.low_balance"));
-
-      expect(calls).toHaveLength(0);
-    });
+    emitter.clearAll();
+    emitter.emit(makeEvent());
+    emitter.emit(makeEvent("credits.added"));
+    expect(listener).not.toHaveBeenCalled();
   });
 
-  // ── Snapshot isolation: handler removes itself during emit ────────────────
-  describe("snapshot isolation during emit", () => {
-    it("a handler that calls off(itself) fires exactly once without error", () => {
-      const emitter = new CreditEventEmitter();
-      let callCount = 0;
-
-      const selfRemovingHandler = () => {
-        callCount++;
-        // Remove itself mid-emit — must not cause a RangeError or skip other handlers.
-        emitter.off("credits.deducted", selfRemovingHandler);
-      };
-
-      const otherCalls: number[] = [];
-      emitter.on("credits.deducted", selfRemovingHandler);
-      emitter.on("credits.deducted", () => {
-        otherCalls.push(1);
-      });
-
-      expect(() => emitter.emit(makeEvent("credits.deducted"))).not.toThrow();
-
-      // Self-removing handler fired exactly once.
-      expect(callCount).toBe(1);
-      // Other handler still ran in the same emit cycle.
-      expect(otherCalls).toHaveLength(1);
-
-      // On the next emit the self-removed handler does not fire.
-      emitter.emit(makeEvent("credits.deducted"));
-      expect(callCount).toBe(1); // still 1
-      expect(otherCalls).toHaveLength(2);
-    });
-  });
-
-  // ── Unregistered event type is a no-op ─────────────────────────────────────
-  describe("unregistered event type", () => {
-    it("emitting an event type with no handlers does not throw", () => {
-      const emitter = new CreditEventEmitter();
-      // No handlers registered for any type.
-      expect(() => emitter.emit(makeEvent("credits.quota_blocked"))).not.toThrow();
-      expect(() => emitter.emit(makeEvent("credits.deduct_failed"))).not.toThrow();
-    });
-  });
-
-  // ── Subscription-cycle events ──────────────────────────────────────────────
-  describe("credits.cycle_renewed", () => {
-    it("credits.cycle_renewed round-trips through on()/emit() like any other type", () => {
-      const emitter = new CreditEventEmitter();
-      const calls: CreditEvent[] = [];
-      emitter.on("credits.cycle_renewed", (event) => {
-        calls.push(event);
-      });
-
-      emitter.emit(makeEvent("credits.cycle_renewed"));
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.type).toBe("credits.cycle_renewed");
-    });
-  });
-
-  // ── Handler exception isolation ────────────────────────────────────────────
   describe("handler exception isolation", () => {
     it("logs a synchronous handler failure through the injected normalized logger", () => {
       const error = new Error("handler 1 explosion");

@@ -1,17 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  createDodoNextWebhookHandlerCore as createDodoNextWebhookHandler,
+  createDodoNextWebhookHandler,
   type DodoNextWebhookAdapter,
   type DodoNextWebhookAdapterConfig,
   type DodoNextWebhookHandler,
-} from "../src/providers/dodo/nextjs-core.js";
+} from "../src/providers/dodo/nextjs.js";
 import {
-  dodoBetterAuthWebhooksCore as dodoBetterAuthWebhooks,
+  dodoBetterAuthWebhooks,
   type DodoBetterAuthWebhookAdapter,
   type DodoBetterAuthWebhookAdapterConfig,
   type DodoBetterAuthWebhookPlugin,
-} from "../src/providers/dodo/better-auth-core.js";
+} from "../src/providers/dodo/better-auth.js";
 import type { BillingEventSink } from "../src/billing/contracts.js";
 import { DODO_ISO_DATE, dodoEventId } from "./helpers/dodo-fixtures.js";
 

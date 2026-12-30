@@ -265,23 +265,22 @@ func TestPricingEngineChargeDefensiveBoundaries(t *testing.T) {
 
 func TestPricingEngineInheritanceDefensiveBoundaries(t *testing.T) {
 	engine := engineWithFlatPrice("1")
-	parent := "parent"
-	engine.config.Pricing.RateCards = map[string]RateCard{
-		"child":  {Extends: &parent, Operations: map[string]OperationPricing{}},
-		"parent": {Operations: map[string]OperationPricing{}},
-	}
-	if _, err := engine.operationPricing("child", "usage"); err == nil {
-		t.Fatal("operationPricing accepted missing inherited pricing")
-	}
-	missing := "missing"
-	engine.config.Pricing.RateCards["child"] = RateCard{Extends: &missing}
-	if _, err := engine.operationPricing("child", "usage"); err == nil {
-		t.Fatal("operationPricing accepted an unknown parent")
-	}
-	cycle := "child"
-	engine.config.Pricing.RateCards["child"] = RateCard{Extends: &cycle}
-	if _, err := engine.operationPricing("child", "usage"); err == nil {
-		t.Fatal("operationPricing accepted an inheritance cycle")
+	engine.config.Pricing.RateCards = map[string]RateCard{"parent": {}}
+	for _, tc := range []struct{ name, parent string }{
+		{"missing inherited price", "parent"},
+		{"unknown parent", "missing"},
+		{"cycle", "child"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pricing := engine.config.Pricing
+			pricing.RateCards["child"] = RateCard{Extends: &tc.parent}
+			if ResolvesOperation(pricing, "child", "usage") {
+				t.Fatal("authorized an unpriced operation")
+			}
+			if _, err := pricing.operationPricing("child", "usage"); err == nil {
+				t.Fatal("expected pricing lookup to fail")
+			}
+		})
 	}
 }
 

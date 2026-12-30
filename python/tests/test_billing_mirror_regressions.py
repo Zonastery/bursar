@@ -417,7 +417,10 @@ def test_stale_renewal_suppresses_cycle_grant_and_callback() -> None:
         billing_event_id="00000000-0000-0000-0000-000000000099",
     )
 
-    result = service._route_event(event)
+    store.claim_billing_event.return_value = BillingEventClaim(
+        status="claimed", claim_token="token", billing_event_id=event.billing_event_id
+    )
+    result = service.ingest_billing_event(event)
 
     assert result == BillingEventResult(handled=True, action="stale_subscription_event")
     store.grant_billing_credit.assert_not_called()
@@ -1133,7 +1136,9 @@ def test_noncycle_financial_document_is_recorded_without_subscription_mutation(p
                 currency="USD",
             ),
         )
-        result = service._handle_invoice_paid(event)
+        result = service._route_event(event)
+        store.upsert_billing_invoice.assert_called_once()
+        assert result.action == "invoice_paid"
         store.upsert_billing_payment.assert_not_called()
     else:
         event = BillingEvent(

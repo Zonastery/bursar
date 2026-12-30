@@ -73,6 +73,3 @@ class UsageMetrics(BaseModel):
             if isinstance(value, Decimal) and not value.is_finite():
                 raise ValueError("numeric usage dimensions must be finite")
         return values
-
-
-METRIC_VARIABLES: frozenset[str] = frozenset()

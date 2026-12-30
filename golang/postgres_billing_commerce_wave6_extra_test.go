@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -284,7 +285,7 @@ func TestCheckoutIntentProjectionRejectsIncompleteFinancialRows(t *testing.T) {
 		"expires_at", "created_at", "updated_at", "request_digest",
 	} {
 		t.Run(key, func(t *testing.T) {
-			row := cloneAnyMap(valid)
+			row := maps.Clone(valid)
 			delete(row, key)
 			if _, err := checkoutIntentFromRows([]map[string]any{row}); err == nil {
 				t.Fatalf("checkout projection missing %s was accepted", key)
@@ -343,7 +344,7 @@ func TestPostgresCommerceAndBillingProjectionRowsFailClosed(t *testing.T) {
 		t.Fatalf("invoice JSON projection = %#v, %v", invoice, err)
 	}
 	for _, key := range []string{"provider_invoice_id", "subject_id", "status", "currency", "amount_paid_minor", "amount_due_minor"} {
-		row := cloneAnyMap(valid)
+		row := maps.Clone(valid)
 		delete(row, key)
 		if _, err := commerceStateInvoiceFromRow(row, "invoice"); err == nil {
 			t.Errorf("invoice missing %s accepted", key)
