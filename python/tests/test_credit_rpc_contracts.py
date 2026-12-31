@@ -544,6 +544,7 @@ def test_plan_repository_uses_public_subject_plan_projection() -> None:
                 "credit_limit": "20",
                 "admission_max_in_flight": 3,
                 "operation_admission": {"completion": {"max_in_flight": 1}},
+                "deferred_settlement": {"completion": "assist"},
                 "catalog_revision_no": 4,
                 "entitlements": {"tutor_chat": {"value": True}},
             }

@@ -355,7 +355,25 @@ func parseAdmission(value any) (AdmissionConfig, error) {
 			}
 			operations[operation] = OperationAdmission{MaxInFlight: max}
 		}
-		policies[key] = AdmissionPolicy{MaxInFlight: maxInFlight, Operations: operations}
+		var deferred map[string]string
+		if policyRaw["deferred_settlement"] != nil {
+			mapping, err := configMap(policyRaw, "deferred_settlement", path+".deferred_settlement")
+			if err != nil {
+				return AdmissionConfig{}, err
+			}
+			if err := validateConfigIdentifiers(mapping, path+".deferred_settlement"); err != nil {
+				return AdmissionConfig{}, err
+			}
+			deferred = make(map[string]string, len(mapping))
+			for operation, value := range mapping {
+				feature, err := configString(value, path+".deferred_settlement."+operation)
+				if err != nil {
+					return AdmissionConfig{}, err
+				}
+				deferred[operation] = feature
+			}
+		}
+		policies[key] = AdmissionPolicy{MaxInFlight: maxInFlight, Operations: operations, DeferredSettlement: deferred}
 	}
 	return AdmissionConfig{Policies: policies}, nil
 }

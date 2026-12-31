@@ -133,6 +133,9 @@ class CreditStore(ABC):
     ) -> UsageChargeReversal:
         raise CapabilityNotSupportedError("reverse_usage_charge not supported by this store")
 
+    def cancel_missing_charge(self, user_id: str, key: str) -> str:
+        raise CapabilityNotSupportedError("cancel_missing_charge not supported by this store")
+
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         raise CapabilityNotSupportedError("get_operation_receipt not supported by this store")
 

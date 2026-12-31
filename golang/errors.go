@@ -45,6 +45,7 @@ const (
 	ErrorCodeIdempotencyConflict            ErrorCode = "IDEMPOTENCY_CONFLICT"
 	ErrorCodeLeaseExpired                   ErrorCode = "LEASE_EXPIRED"
 	ErrorCodeLeaseNotFound                  ErrorCode = "LEASE_NOT_FOUND"
+	ErrorCodeOperationCancelled             ErrorCode = "OPERATION_CANCELLED"
 	ErrorCodeOperationNotAllowed            ErrorCode = "OPERATION_NOT_ALLOWED"
 	ErrorCodePaymentMethodRequired          ErrorCode = "PAYMENT_METHOD_REQUIRED"
 	ErrorCodeProviderCapabilityNotSupported ErrorCode = "PROVIDER_CAPABILITY_NOT_SUPPORTED"

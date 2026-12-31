@@ -32,6 +32,7 @@ export interface PlanCreditPolicy {
 export interface PlanAdmissionPolicy {
   maxInFlight: number | null;
   operations: Record<string, { maxInFlight: number | null }>;
+  deferredSettlement: Record<string, string>;
 }
 
 export interface AllowanceResult {

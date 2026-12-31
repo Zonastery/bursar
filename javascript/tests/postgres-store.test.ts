@@ -618,6 +618,26 @@ describe("PostgresStore", () => {
     expect(result.lifetimePurchased.toString()).toBe("0");
   });
 
+  it.each(["recorded", "cancelled"] as const)(
+    "maps charge cancellation result %s",
+    async (result) => {
+      const store = new PostgresStore(
+        "postgresql://localhost/db",
+        makeMockPool([{ cancel_missing_charge: result }]),
+      );
+      await expect(store.cancelMissingCharge(TEST_USER_ID, "fixed-job-key")).resolves.toBe(result);
+    },
+  );
+  it("rejects malformed charge cancellation results", async () => {
+    const store = new PostgresStore(
+      "postgresql://localhost/db",
+      makeMockPool([{ cancel_missing_charge: "unknown" }]),
+    );
+    await expect(store.cancelMissingCharge(TEST_USER_ID, "fixed-job-key")).rejects.toThrow(
+      /malformed/,
+    );
+  });
+
   it("maps the allowance priority returned by get_subject_plan", async () => {
     const store = new PostgresStore(
       "postgresql://localhost/db",
@@ -646,6 +666,7 @@ describe("PostgresStore", () => {
           credit_limit: null,
           admission_max_in_flight: null,
           operation_admission: {},
+          deferred_settlement: { completion: "tutor_chat" },
           catalog_revision_no: 1,
         },
       ]),
@@ -655,6 +676,7 @@ describe("PostgresStore", () => {
 
     expect(result.allowance?.amount.toString()).toBe("100");
     expect(result.allowance?.priority).toBe(20);
+    expect(result.admission?.deferredSettlement).toEqual({ completion: "tutor_chat" });
   });
 
   it("addCredits fails closed for an empty mutation result", async () => {

@@ -163,6 +163,13 @@ WHERE billing_disposition = 'record_only';
 CREATE INDEX usage_charge_tenant_event_idx
 ON bursar.credit_usage_charges (tenant_id, event_at, id);
 
+-- Resolve reference metadata without indexing rows lacking a reference.
+CREATE INDEX usage_payload_reference_idx ON bursar.usage_charge_payloads (
+    tenant_id,
+    pg_catalog.hashtext(COALESCE(metadata ->> 'referenceId', metadata ->> 'reference_id'))
+)
+WHERE COALESCE(metadata ->> 'referenceId', metadata ->> 'reference_id') IS NOT null;
+
 -- The payload PK (event_at, charge_id) already pins a single row for each join.
 -- Analytics scans all accounts within a tenant and a half-open range of UTC days.
 CREATE INDEX usage_rollup_tenant_day_idx

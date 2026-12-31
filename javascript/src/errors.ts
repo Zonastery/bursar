@@ -55,6 +55,7 @@ export const BURSAR_ERROR_CODES = [
   "LEASE_EXPIRED",
   "LEASE_NOT_FOUND",
   "OPERATION_NOT_ALLOWED",
+  "OPERATION_CANCELLED",
   "PAYMENT_METHOD_REQUIRED",
   "PROVIDER_CAPABILITY_NOT_SUPPORTED",
   "PROVIDER_RESPONSE_INVALID",
@@ -314,6 +315,13 @@ export class OperationNotAllowedError extends CreditError {
   override readonly name = "OperationNotAllowedError";
   override readonly code = "OPERATION_NOT_ALLOWED";
   override readonly category = "forbidden" as const;
+}
+
+/** The operation key was cancelled before its charge could commit. */
+export class OperationCancelledError extends CreditError {
+  override readonly name = "OperationCancelledError";
+  override readonly code = "OPERATION_CANCELLED";
+  override readonly category = "conflict" as const;
 }
 
 export class QuotaExceededError extends CreditError {

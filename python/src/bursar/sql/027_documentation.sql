@@ -453,3 +453,6 @@ COMMENT ON FUNCTION bursar.reverse_usage_charge(uuid, uuid, text, text, jsonb) I
 
 COMMENT ON TABLE bursar.usage_charge_reversals IS
 'Immutable receipts for atomic failed-usage reversals, including restored allowance and remaining debit refund.';
+
+COMMENT ON TABLE bursar.cancelled_charge_keys IS
+'Account-scoped charge keys permanently fenced against late posting after cancellation.';

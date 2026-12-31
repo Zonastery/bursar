@@ -193,8 +193,9 @@ type OperationAdmission struct {
 }
 
 type AdmissionPolicy struct {
-	MaxInFlight *int
-	Operations  map[string]OperationAdmission
+	DeferredSettlement map[string]string
+	MaxInFlight        *int
+	Operations         map[string]OperationAdmission
 }
 
 type AdmissionConfig struct {

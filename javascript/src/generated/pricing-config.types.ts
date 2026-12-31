@@ -201,6 +201,9 @@ export type Maximum = number | null;
 export type Type20 = "string";
 export type Default3 = string;
 export type Pattern = string | null;
+export type DeferredSettlement = {
+  [k: string]: string;
+} | null;
 export type MaxInFlight = number | null;
 export type MaxInFlight1 = number;
 /**
@@ -601,6 +604,7 @@ export interface Policies1 {
   [k: string]: AdmissionPolicy;
 }
 export interface AdmissionPolicy {
+  deferred_settlement?: DeferredSettlement;
   max_in_flight?: MaxInFlight;
   operations?: Operations2;
 }

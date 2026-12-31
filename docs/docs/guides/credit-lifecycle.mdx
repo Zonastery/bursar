@@ -331,3 +331,24 @@ allowance covered (`allowance_requested`, `allowance_covered`). Filter by
 date range in either call. Only the ledger view supports an entry-type filter. Usage pages use a separate cursor ordered by `event_at` and `usage_id`.
 
 After these operations, `get_balance` and the ledger must agree: the balance equals the sum of its entries.
+
+## Recover an undelivered fixed job
+
+The host must first establish that a result was not delivered and fence any
+late publication. Only then can it reconcile the original operation key with
+Bursar. In Python, call `credits.recover_fixed_job(user_id, operation_key,
+expected_operations)`. It validates any existing charge against the permitted
+operations and reverses an unreversed receipt with the deterministic
+`fixed-job:{charge_id}:refund` key. An already reversed receipt is safe to
+replay. The host retains responsibility for durable work ownership, delivery
+proof, and retry scheduling.
+
+If the debit is missing, Bursar locks the account and permanently cancels the
+charge key before returning `cancelled`. A concurrent posting either commits
+first and is recovered by its receipt, or sees the fence and fails with
+`operation_cancelled` (`OperationCancelledError` in Python). This fence is
+scoped to the tenant and account and does not cancel lease settlement.
+`credits.cancel_missing_charge` exposes the atomic decision directly;
+`credits.refund_fixed_job` reverses a known failed charge with the shared key.
+Use stable reasons and metadata on retries. Unknown or transient failures must
+remain recoverable rather than being treated as proof of cancellation.

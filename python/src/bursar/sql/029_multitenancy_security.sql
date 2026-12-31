@@ -369,7 +369,7 @@ GRANT UPDATE (
 ) ON bursar.billing_auto_recharge_profiles TO bursar_runtime;
 GRANT UPDATE (failure_code, failure_message, metadata, provider_attempt_id, state)
 ON bursar.billing_auto_recharge_attempts TO bursar_runtime;
-GRANT UPDATE (checkout_url, provider_customer_id, provider_session_id, status)
+GRANT UPDATE (checkout_url, dispatch_started_at, provider_customer_id, provider_session_id, status)
 ON bursar.billing_checkout_intents TO bursar_runtime;
 GRANT UPDATE (
     amount_due_minor, amount_paid_minor, metadata, period_end, period_start,
@@ -476,6 +476,8 @@ bursar.upsert_billing_invoice(
 bursar.upsert_billing_dispute(text, text, uuid, text, text, jsonb, timestamptz),
 bursar.create_checkout_intent(uuid, text, text, text, text, bytea, timestamptz, text, uuid, uuid, text),
 bursar.advance_checkout_intent(uuid, text, text, text, text, uuid),
+bursar.claim_checkout_dispatch(uuid),
+bursar.checkout_session_matches(uuid, uuid, text, text),
 bursar.check_usage_backend(text),
 bursar.set_subject_plan(uuid, text, timestamptz),
 bursar.unassign_plan(uuid, text),
@@ -511,6 +513,8 @@ bursar.find_billing_subscription_change(text, text, text),
 bursar.list_billing_invoices(uuid, timestamptz, uuid, integer),
 bursar.list_ledger(uuid, timestamptz, uuid, integer, text[], timestamptz, timestamptz, boolean),
 bursar.list_usage_charges(uuid, timestamptz, uuid, integer, timestamptz, timestamptz, boolean),
+bursar.list_usage_charges_by_reference(uuid, text, text[]),
+bursar.cancel_missing_charge(uuid, text),
 bursar.get_ledger_entry(uuid, uuid),
 bursar.spend_by_user(timestamptz, timestamptz, integer),
 bursar.spend_by_model(timestamptz, timestamptz),

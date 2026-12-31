@@ -99,6 +99,13 @@ export function parseAdmission(value: JsonValue | undefined): ParsedAdmission {
             ]),
           ),
         };
+        if (policy.deferred_settlement != null) {
+          const mapping = asObject(policy.deferred_settlement);
+          validateIdentifiers(mapping, `admission.policies.${key}.deferred_settlement`);
+          parsedPolicy.deferredSettlement = Object.fromEntries(
+            Object.entries(mapping).map(([operation, feature]) => [operation, asString(feature)]),
+          );
+        }
         if (policy.max_in_flight != null) {
           parsedPolicy.maxInFlight = asInteger(policy.max_in_flight);
         }

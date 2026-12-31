@@ -122,6 +122,7 @@ GROUPS = (
     (
         "Usage and leases",
         {
+            "cancelled_charge_keys",
             "credit_usage_charges",
             "credit_leases",
             "credit_lease_quota_reservations",

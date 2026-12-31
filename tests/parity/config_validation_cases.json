@@ -1624,6 +1624,11 @@
           }
         }
       }
-    }
+    },
+    {"name": "deferred_settlement_valid", "expect": "accept", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "tutor_chat"}}}}}},
+    {"name": "deferred_settlement_unknown_operation", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"missing": "tutor_chat"}}}}}},
+    {"name": "deferred_settlement_unknown_feature", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "missing"}}}}}},
+    {"name": "deferred_settlement_nonboolean_feature", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "other"}}}}}},
+    {"name": "deferred_settlement_invalid_operation_key", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"Bad Key": "tutor_chat"}}}}}}
   ]
 }

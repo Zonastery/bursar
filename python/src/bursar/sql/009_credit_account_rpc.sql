@@ -848,6 +848,7 @@ DECLARE
     v_bucket_key text;
     v_bucket bursar.catalog_buckets;
     v_policy_minimum numeric := 0;
+    v_deferred_settlement boolean := false;
     v_lot_amount numeric;
     v_lot_id uuid;
     v_source_type text;
@@ -992,6 +993,14 @@ BEGIN
             WHERE assignment.account_id = v_account AND policy.policy_type = 'credit_line'
               AND assignment.starts_at <= now() AND (assignment.ends_at IS NULL OR assignment.ends_at > now())
         ), 0) INTO v_policy_minimum;
+        -- Only settle_lease can put a lease in this state while holding the
+        -- account lock; the policy is snapshotted at admission.
+        SELECT p_kind = 'usage' AND EXISTS (
+            SELECT 1 FROM bursar.credit_leases AS lease
+            WHERE lease.account_id = v_account AND lease.status = 'settling'
+              AND lease.operation = p_operation AND lease.deferred_settlement
+              AND lease.minimum_balance = p_minimum_balance
+        ) INTO v_deferred_settlement;
     END IF;
 
     IF p_minimum_balance IS NULL THEN
@@ -1105,7 +1114,7 @@ BEGIN
               AND lease.expires_at > now();
         END IF;
 
-        IF p_kind <> 'refund_clawback'
+        IF p_kind <> 'refund_clawback' AND NOT v_deferred_settlement
            AND (
                v_balance + p_amount - v_reserved < p_minimum_balance
                OR (

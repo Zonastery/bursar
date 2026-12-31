@@ -13,14 +13,14 @@ CREATE FUNCTION bursar.post_usage(
     p_requested numeric,
     p_idempotency_key text,
     p_billing_disposition text,
-    p_feature text DEFAULT NULL,
-    p_model text DEFAULT NULL,
-    p_region text DEFAULT NULL,
+    p_feature text DEFAULT null,
+    p_model text DEFAULT null,
+    p_region text DEFAULT null,
     p_metadata jsonb DEFAULT '{}'::jsonb,
     p_measures jsonb DEFAULT '{}'::jsonb,
     p_dimensions jsonb DEFAULT '{}'::jsonb,
-    p_expected_plan_id uuid DEFAULT NULL,
-    p_expected_revision_no bigint DEFAULT NULL
+    p_expected_plan_id uuid DEFAULT null,
+    p_expected_revision_no bigint DEFAULT null
 )
 RETURNS TABLE (
     charge_id uuid,
@@ -133,6 +133,15 @@ BEGIN
             RETURN NEXT;
             RETURN;
         END IF;
+    END IF;
+
+    IF v_receipt.id IS NULL AND EXISTS (
+        SELECT 1 FROM bursar.cancelled_charge_keys AS cancelled
+        WHERE cancelled.account_id = v_account AND cancelled.idempotency_key = p_idempotency_key
+    ) THEN
+        error_code := 'operation_cancelled';
+        RETURN NEXT;
+        RETURN;
     END IF;
 
     IF v_receipt.id IS NULL THEN
@@ -250,13 +259,37 @@ BEGIN
 END
 $$;
 
+-- Fence a missing charge against late posting, or report an existing receipt.
+CREATE FUNCTION bursar.cancel_missing_charge(p_subject_id uuid, p_idempotency_key text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+DECLARE
+    v_account uuid;
+BEGIN
+    IF p_subject_id IS NULL OR p_idempotency_key IS NULL
+       OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255) THEN
+        RAISE EXCEPTION 'invalid charge cancellation request' USING ERRCODE = '22023';
+    END IF;
+    v_account := bursar.account_for_subject(p_subject_id);
+    IF EXISTS (SELECT 1 FROM bursar.credit_usage_charges
+        WHERE account_id = v_account AND idempotency_key = p_idempotency_key) THEN
+        RETURN 'recorded';
+    END IF;
+    INSERT INTO bursar.cancelled_charge_keys (account_id, idempotency_key)
+    VALUES (v_account, p_idempotency_key) ON CONFLICT DO NOTHING;
+    RETURN 'cancelled';
+END
+$$;
+
+COMMENT ON FUNCTION bursar.cancel_missing_charge(uuid, text) IS
+'Atomically fences a missing charge or reports a recorded charge; safe to repeat.';
+
 -- Reverse one failed billable operation. The immutable reversal receipt fences
 -- retries while the account lock serializes refunds, quota and allowance changes.
 CREATE FUNCTION bursar.reverse_usage_charge(
     p_subject_id uuid,
     p_charge_id uuid,
     p_idempotency_key text,
-    p_reason text DEFAULT NULL,
+    p_reason text DEFAULT null,
     p_metadata jsonb DEFAULT '{}'::jsonb
 )
 RETURNS TABLE (

@@ -9,6 +9,7 @@ import {
   LeaseExpiredError,
   LeaseNotFoundError,
   OperationNotAllowedError,
+  OperationCancelledError,
   QuotaExceededError,
   StoreError,
   StaleQuoteError,
@@ -26,6 +27,8 @@ export function raiseLeaseError(error: string, userId: string, amount: Decimal):
       throw new QuotaExceededError(`Usage quota exceeded. user=${userId}`);
     case "feature_not_entitled":
       throw new FeatureNotEntitledError(`Feature not entitled. user=${userId}`);
+    case "operation_cancelled":
+      throw new OperationCancelledError(`Operation was cancelled. user=${userId}`);
     case "operation_not_allowed":
       throw new OperationNotAllowedError(`Operation is not allowed. user=${userId}`);
     case "insufficient_headroom":
@@ -65,6 +68,8 @@ export function raiseDeductError(error: string, userId: string, cost: Decimal): 
       throw new QuotaExceededError(`Usage quota exceeded. user=${userId}`);
     case "feature_not_entitled":
       throw new FeatureNotEntitledError(`Feature not entitled. user=${userId}`);
+    case "operation_cancelled":
+      throw new OperationCancelledError(`Operation was cancelled. user=${userId}`);
     case "operation_not_allowed":
       throw new OperationNotAllowedError(`Operation is not allowed. user=${userId}`);
     case "insufficient_headroom":

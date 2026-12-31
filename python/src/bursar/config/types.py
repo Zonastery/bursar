@@ -539,6 +539,7 @@ class OperationAdmission(StrictModel):
 
 
 class AdmissionPolicy(StrictModel):
+    deferred_settlement: dict[str, str] | None = None
     max_in_flight: PositiveSafeInteger | None = None
     operations: dict[str, OperationAdmission] = Field(default_factory=dict)
 

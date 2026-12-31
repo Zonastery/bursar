@@ -224,7 +224,7 @@ subscription. Product creation and synchronization remain application-owned.
 
 ### Use Paddle Billing
 
-Apply the bundled migrations through `031_paddle_billing.sql` before publishing a Paddle catalog. In each Paddle environment, set an [approved default payment link](https://developer.paddle.com/build/transactions/default-payment-link/) to a page that initializes Paddle.js. The browser uses a client-side token. Keep the API key and notification destination secret on the server.
+Apply the bundled PostgreSQL baseline before publishing a Paddle catalog. In each Paddle environment, set an [approved default payment link](https://developer.paddle.com/build/transactions/default-payment-link/) to a page that initializes Paddle.js. The browser uses a client-side token. Keep the API key and notification destination secret on the server.
 
 Register the provider as `paddle`. Both subscription and one-time offers use Paddle **price** IDs (`pri_…`). Define the plan and credit bucket elsewhere in the same catalog. Replace the example IDs with prices from your own accounts.
 

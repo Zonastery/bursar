@@ -68,6 +68,8 @@ LANGUAGE plpgsql SET search_path TO '' AS $$
 DECLARE
     v_start timestamptz;
     v_end timestamptz;
+    v_available numeric;
+    v_floor numeric := 0;
 BEGIN
     covered := 0;
     IF p_plan.id IS NOT NULL
@@ -142,6 +144,26 @@ BEGIN
                 p_plan.credit_allowance_amount
             )
             RETURNING id, allowance INTO window_id, covered;
+        END IF;
+    END IF;
+
+    -- Allowance-only fixed charges still need to cover any existing debt.
+    -- A zero-cost job remains available. The account is already locked by
+    -- the caller, so this check and its charge are one atomic decision.
+    IF p_requested > 0 THEN
+        SELECT state.available INTO v_available
+        FROM bursar.credit_accounts AS account
+        CROSS JOIN LATERAL bursar.get_credit_state(account.subject_id) AS state
+        WHERE account.id = p_account_id;
+        SELECT CASE WHEN policy.policy_type = 'credit_line' THEN -policy.credit_limit ELSE 0 END
+        INTO v_floor FROM bursar.catalog_credit_policies AS policy
+        WHERE policy.catalog_revision_id = p_plan.catalog_revision_id
+          AND policy.policy_key = p_plan.credit_policy_key;
+        v_floor := COALESCE(v_floor, 0);
+        IF v_available < v_floor AND v_available + covered - p_requested < v_floor THEN
+            error_code := 'insufficient_credits';
+            RETURN NEXT;
+            RETURN;
         END IF;
     END IF;
 

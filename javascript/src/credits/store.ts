@@ -133,6 +133,10 @@ export abstract class CreditStore {
   ): Promise<OperationReceipt | null> {
     throw new CapabilityNotSupportedError("getOperationReceipt is not supported by this store");
   }
+  /** Fence a missing charge against a late post, or report an existing charge. */
+  async cancelMissingCharge(_userId: string, _key: string): Promise<"recorded" | "cancelled"> {
+    throw new CapabilityNotSupportedError("cancelMissingCharge is not supported by this store");
+  }
   /** Tenant bound to this store, when the backend partitions data by tenant. */
   readonly tenantId?: string;
   /** Optional provider namespace exposed by environment-aware stores. */

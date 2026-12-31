@@ -91,6 +91,7 @@ func TestPostgresStorePlanProjectionMappers(t *testing.T) {
 		"empty":         {},
 		"max only":      {"admission_max_in_flight": "4"},
 		"operation raw": {"operation_admission": map[string]any{"completion": `{"max_in_flight":2}`}},
+		"deferred only": {"deferred_settlement": `{"completion":"tutor_chat"}`},
 	} {
 		t.Run("admission/"+name, func(t *testing.T) {
 			policy, err := admissionPolicy(value, "admission")
@@ -102,11 +103,18 @@ func TestPostgresStorePlanProjectionMappers(t *testing.T) {
 	for _, value := range []map[string]any{
 		{"admission_max_in_flight": "bad"},
 		{"operation_admission": `[]`},
+		{"deferred_settlement": `[]`},
+		{"deferred_settlement": map[string]any{"completion": true}},
 		{"operation_admission": map[string]any{"completion": 7}},
 	} {
 		if _, err := admissionPolicy(value, "admission"); err == nil {
 			t.Errorf("malformed admission accepted: %#v", value)
 		}
+	}
+
+	deferredOnly, err := admissionPolicy(map[string]any{"deferred_settlement": `{"completion":"tutor_chat"}`}, "admission")
+	if err != nil || deferredOnly == nil || deferredOnly.DeferredSettlement["completion"] != "tutor_chat" {
+		t.Fatalf("deferred-only admission = %+v, error = %v", deferredOnly, err)
 	}
 
 	malformed := []map[string]any{

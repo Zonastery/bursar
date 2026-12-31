@@ -850,3 +850,118 @@ func TestCreditsServiceNilAndClosePaths(t *testing.T) {
 		t.Fatal("nil billed operation usage-settled")
 	}
 }
+
+func TestCanAffordDeferredSettlement(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, balance, allowance, operation, feature string
+		opted                                        bool
+		want                                         bool
+	}{
+		{"positive cash", "1", "0", "completion", "tutor_chat", true, true},
+		{"zero net", "0", "0", "completion", "tutor_chat", true, false},
+		{"credit line excluded", "-1", "0", "completion", "tutor_chat", true, false},
+		{"positive allowance net", "-1", "2", "completion", "tutor_chat", true, true},
+		{"allowance offsets debt exactly", "-1", "1", "completion", "tutor_chat", true, false},
+		{"free unmapped operation during debt", "-12", "0", "article_import", "", true, true},
+		{"non opted plan unchanged", "-12", "0", "article_import", "", false, false},
+		{"mismatched feature uses regular policy", "-1", "0", "completion", "other", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &creditsSurfaceStore{}
+			admission := &PlanAdmissionPolicy{DeferredSettlement: map[string]string{"completion": "tutor_chat"}}
+			if !tc.opted {
+				admission = nil
+			}
+			store.getUserPlan = func(context.Context, string) (GetUserPlanResult, error) {
+				limit := MustAmount("10")
+				return GetUserPlanResult{PlanID: "plan", Admission: admission, CreditPolicy: &PlanCreditPolicy{Type: "credit_line", CreditLimit: &limit}}, nil
+			}
+			store.getAvailable = func(context.Context, string) (AvailableResult, error) {
+				return AvailableResult{Available: MustAmount(tc.balance)}, nil
+			}
+			store.checkAllowance = func(context.Context, string) (*AllowanceResult, error) {
+				return &AllowanceResult{AllowanceRemaining: MustAmount(tc.allowance)}, nil
+			}
+			store.checkFeature = func(context.Context, string, string) (CheckFeatureResult, error) {
+				return CheckFeatureResult{HasFeature: true}, nil
+			}
+			result, err := newCreditsSurfaceService(t, store).CanAfford(ctx, "user", DecimalZero, CanAffordOptions{OperationType: tc.operation, Feature: tc.feature})
+			if err != nil || result.Affordable != tc.want {
+				t.Fatalf("CanAfford = %+v, error = %v, want affordable=%v", result, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanAffordUsageDeferredSettlement(t *testing.T) {
+	ctx := context.Background()
+	store := &creditsSurfaceStore{activeCatalog: &CatalogRevision{ID: "catalog", Version: 1, Config: pricedCreditsCatalog("pro", "0")}}
+	store.getUserPlan = func(context.Context, string) (GetUserPlanResult, error) {
+		return GetUserPlanResult{PlanID: "plan", PlanKey: "pro", RateCard: "pro", Admission: &PlanAdmissionPolicy{DeferredSettlement: map[string]string{"completion": "tutor_chat"}}}, nil
+	}
+	store.getAvailable = func(context.Context, string) (AvailableResult, error) {
+		return AvailableResult{Available: DecimalZero}, nil
+	}
+	store.checkAllowance = func(context.Context, string) (*AllowanceResult, error) { return nil, nil }
+	service := newCreditsSurfaceService(t, store)
+	if err := service.Catalog().Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.CanAffordUsage(ctx, "user", pricedCreditsMetrics("1"), CanAffordOptions{Feature: "tutor_chat"})
+	if err != nil || result.Affordable || result.Reason != "insufficient_credits" {
+		t.Fatalf("CanAffordUsage = %+v, %v", result, err)
+	}
+}
+
+func TestCanAffordPaidWorkUsesCurrentCreditFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name, balance, remaining, estimate, policy string
+		hasAllowance, hasPolicy, want              bool
+	}{
+		{"credit line within debt", "-2", "1", "1", "credit_line", true, true, true},
+		{"credit line at floor", "-10", "1", "1", "credit_line", true, true, true},
+		{"credit line beyond floor", "-11", "1", "1", "credit_line", true, true, false},
+		{"prepaid at floor", "-2", "3", "1", "prepaid", true, true, true},
+		{"prepaid beyond floor", "-2", "2", "1", "prepaid", true, true, false},
+		{"prepaid after plan change", "-2", "2", "1", "prepaid", true, false, false},
+		{"zero cost job", "-2", "1", "0", "credit_line", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &creditsSurfaceStore{}
+			store.getUserPlan = func(context.Context, string) (GetUserPlanResult, error) {
+				limit := MustAmount("10")
+				plan := GetUserPlanResult{PlanID: "plan", CreditPolicy: &PlanCreditPolicy{Type: tc.policy, CreditLimit: &limit}}
+				if tc.hasPolicy {
+					plan.Admission = &PlanAdmissionPolicy{DeferredSettlement: map[string]string{"completion": "tutor_chat"}}
+				}
+				if tc.hasAllowance {
+					plan.Allowance = &PlanAllowancePolicy{}
+				}
+				return plan, nil
+			}
+			store.getAvailable = func(context.Context, string) (AvailableResult, error) {
+				return AvailableResult{Available: MustAmount(tc.balance)}, nil
+			}
+			store.checkAllowance = func(context.Context, string) (*AllowanceResult, error) {
+				return &AllowanceResult{AllowanceRemaining: MustAmount(tc.remaining)}, nil
+			}
+			result, err := newCreditsSurfaceService(t, store).CanAfford(context.Background(), "user", MustAmount(tc.estimate), CanAffordOptions{OperationType: "article_import"})
+			if err != nil || result.Affordable != tc.want {
+				t.Fatalf("CanAfford = %+v, error = %v, want %v", result, err, tc.want)
+			}
+			if !tc.want && result.Reason != "insufficient_credits" {
+				t.Fatalf("unexpected reason: %+v", result)
+			}
+			if tc.name == "credit line within debt" {
+				store.getUserPlan = func(context.Context, string) (GetUserPlanResult, error) {
+					return GetUserPlanResult{PlanID: "prepaid", CreditPolicy: &PlanCreditPolicy{Type: "prepaid"}}, nil
+				}
+				changed, err := newCreditsSurfaceService(t, store).CanAfford(context.Background(), "user", MustAmount(tc.estimate), CanAffordOptions{OperationType: "article_import"})
+				if err != nil || changed.Affordable {
+					t.Fatalf("CanAfford after plan change = %+v, error = %v", changed, err)
+				}
+			}
+		})
+	}
+}

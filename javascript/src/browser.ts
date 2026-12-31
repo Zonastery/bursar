@@ -5,3 +5,5 @@
  */
 export { AUTO_RECHARGE_STATES } from "./billing/types/index.js";
 export type { BillingAutoRechargeStatus } from "./billing/types/index.js";
+
+export { creditsToMajorUnits, minorToMajorUnits } from "./display-conversion.js";

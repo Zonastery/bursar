@@ -199,7 +199,19 @@ func admissionPolicy(row map[string]any, operation string) (*PlanAdmissionPolicy
 	if err != nil {
 		return nil, err
 	}
-	if maxInFlight == nil && len(operationsDocument) == 0 {
+	deferredDocument, err := jsonMap(rowValue(row, "deferred_settlement"), operation+".deferred_settlement")
+	if err != nil {
+		return nil, err
+	}
+	deferred := make(map[string]string, len(deferredDocument))
+	for key, raw := range deferredDocument {
+		feature, ok := raw.(string)
+		if !ok || feature == "" {
+			return nil, NewStoreError(operation+" returned an invalid deferred settlement policy", ErrorOptions{})
+		}
+		deferred[key] = feature
+	}
+	if maxInFlight == nil && len(operationsDocument) == 0 && len(deferred) == 0 {
 		return nil, nil
 	}
 	operations := make(map[string]PlanAdmissionOperation, len(operationsDocument))
@@ -220,7 +232,7 @@ func admissionPolicy(row map[string]any, operation string) (*PlanAdmissionPolicy
 		}
 		operations[key] = PlanAdmissionOperation{MaxInFlight: limit}
 	}
-	return &PlanAdmissionPolicy{MaxInFlight: maxInFlight, Operations: operations}, nil
+	return &PlanAdmissionPolicy{MaxInFlight: maxInFlight, Operations: operations, DeferredSettlement: deferred}, nil
 }
 
 func userPlanFromRow(userID string, row map[string]any) (GetUserPlanResult, error) {

@@ -389,6 +389,17 @@ func parseBursarConfig(raw map[string]any) (*BursarConfig, error) {
 		}
 	}
 	for policyKey, policy := range admission.Policies {
+		for operation, feature := range policy.DeferredSettlement {
+			if pricing == nil {
+				return nil, newConfigError(fmt.Sprintf("admission policy %q references unknown operation %s", policyKey, operation), nil)
+			}
+			if _, exists := pricing.Operations[operation]; !exists {
+				return nil, newConfigError(fmt.Sprintf("admission policy %q references unknown operation %s", policyKey, operation), nil)
+			}
+			if definition, exists := entitlements.Features[feature]; !exists || definition.Type != "boolean" {
+				return nil, newConfigError(fmt.Sprintf("admission policy %q references unknown or non-boolean feature %s", policyKey, feature), nil)
+			}
+		}
 		for operation := range policy.Operations {
 			if pricing == nil {
 				return nil, newConfigError(fmt.Sprintf("admission policy '%s' references unknown operation %s", policyKey, operation), nil)

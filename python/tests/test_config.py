@@ -546,3 +546,15 @@ def test_account_created_grants_are_once_per_subject(scope: str, maximum: int) -
         load_config_from_dict(data)
     program["trigger"] = "referral_completed"
     load_config_from_dict(data)
+
+
+def test_deferred_settlement_canonical_round_trip_and_absence() -> None:
+    config = base_config()
+    config["admission"]["policies"]["interactive"]["deferred_settlement"] = {"completion": "chat"}
+    config["entitlements"]["features"]["chat"] = {"type": "boolean", "default": False}
+    canonical = canonical_bursar_config_dict(config)
+    assert canonical["admission"]["policies"]["interactive"]["deferred_settlement"] == {"completion": "chat"}
+    assert canonical_bursar_config_dict(canonical) == canonical
+    assert (
+        "deferred_settlement" not in canonical_bursar_config_dict(base_config())["admission"]["policies"]["interactive"]
+    )

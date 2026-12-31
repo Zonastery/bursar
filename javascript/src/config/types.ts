@@ -142,6 +142,7 @@ export interface EntitlementsConfig {
 }
 
 export interface AdmissionPolicy {
+  deferredSettlement?: Record<string, string>;
   maxInFlight?: number;
   operations: Record<string, { maxInFlight: number }>;
 }

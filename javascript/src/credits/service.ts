@@ -244,6 +244,11 @@ export class CreditsService {
     return this.store.getOperationReceipt(userId, requireStableKey(key), kind);
   }
 
+  /** Atomically cancel an absent charge key or report that a charge already exists. */
+  async cancelMissingCharge(userId: string, key: string): Promise<"recorded" | "cancelled"> {
+    return this.store.cancelMissingCharge(userId, requireStableKey(key));
+  }
+
   getUserPlan(userId: string): Promise<GetUserPlanResult> {
     return this.store.getUserPlan(userId);
   }
@@ -630,6 +635,14 @@ export class CreditsService {
     options?: CanAffordOptions,
   ): Promise<CanAffordResult> {
     return this.leases.canAfford(userId, metricsOrAmount, options);
+  }
+
+  canAffordMany(
+    userId: string,
+    requests: readonly { metricsOrAmount: MetricsOrAmount; options?: CanAffordOptions }[],
+    planSnapshot?: GetUserPlanResult,
+  ): Promise<CanAffordResult[]> {
+    return this.leases.canAffordMany(userId, requests, planSnapshot);
   }
 
   getBucketBalances(userId: string): Promise<BucketBalancesResult> {

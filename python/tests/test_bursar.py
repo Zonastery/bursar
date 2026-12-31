@@ -38,6 +38,7 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "aggregate_stats",
         "begin_billed_operation",
         "can_afford",
+        "cancel_missing_charge",
         "check_allowance",
         "check_feature",
         "daily_spend",
@@ -61,7 +62,9 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "list_usage_entries",
         "migrate_plan_batch",
         "record_usage",
+        "recover_fixed_job",
         "refund_credits",
+        "refund_fixed_job",
         "reverse_usage_charge",
         "release",
         "renew",
@@ -84,6 +87,9 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
     assert {
         name for name, value in CreditsCapability.__dict__.items() if callable(value) and not name.startswith("_")
     } == (expected_operations)
+    credits = Bursar(credit_store=Mock(spec=CreditStore)).credits
+    for name in ("cancel_missing_charge", "recover_fixed_job", "refund_fixed_job"):
+        assert callable(getattr(credits, name))
 
 
 def test_catalog_owns_history_and_shares_the_credits_cache():

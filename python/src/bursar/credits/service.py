@@ -92,6 +92,7 @@ from bursar.errors import (
     InsufficientCreditsError,
     LeaseExpiredError,
     LeaseNotFoundError,
+    OperationCancelledError,
     OperationNotAllowedError,
     QuotaExceededError,
     StaleQuoteError,
@@ -225,6 +226,33 @@ class CreditsService:
         if not result.reversal_id or result.refunded_amount is None or result.allowance_restored is None:
             raise StoreError("successful usage reversal is missing committed fields")
         return result
+
+    def cancel_missing_charge(self, user_id: str, key: str) -> str:
+        """Atomically cancel a missing charge or report that its receipt exists."""
+        return self._store.cancel_missing_charge(user_id, require_stable_key(key))
+
+    def refund_fixed_job(
+        self, user_id: str, charge_id: str, *, reason: str, metadata: CreditMetadata | None = None
+    ) -> UsageChargeReversal:
+        """Reverse a fixed-job receipt using its deterministic shared refund key."""
+        key = require_stable_key(f"fixed-job:{charge_id}:refund")
+        return self.reverse_usage_charge(user_id, charge_id, key, reason=reason, metadata=metadata)
+
+    def recover_fixed_job(
+        self, user_id: str, key: str, expected_operations: set[str], *, reason: str = "orphaned_fixed_job"
+    ) -> str:
+        """Fence a missing debit or reverse an undelivered recorded fixed charge."""
+        if self.cancel_missing_charge(user_id, key) == "cancelled":
+            return "cancelled"
+        receipt = self.get_operation_receipt(user_id, key, "charge")
+        if receipt is None or receipt.operation not in expected_operations or not receipt.usage_charge_id:
+            raise StoreError("fixed charge receipt is missing or does not match the expected operation")
+        if receipt.status == "reversed":
+            return "reversed"
+        if receipt.status != "recorded":
+            raise StoreError("invalid fixed charge receipt status")
+        self.refund_fixed_job(user_id, receipt.usage_charge_id, reason=reason)
+        return "reversed"
 
     def get_operation_receipt(
         self, user_id: str, key: str, kind: Literal["charge", "lease"]
@@ -827,6 +855,8 @@ class CreditsService:
             raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
         if error == "feature_not_entitled":
             raise FeatureNotEntitledError(f"Feature not entitled. User={user_id}")
+        if error == "operation_cancelled":
+            raise OperationCancelledError(f"Operation was cancelled. User={user_id}")
         if error == "operation_not_allowed":
             raise OperationNotAllowedError(f"Operation is not allowed. User={user_id}")
         if error in ("insufficient_credits", "insufficient_headroom"):
@@ -1138,11 +1168,15 @@ class CreditsService:
             worst_case = self._non_negative_amount(metrics_or_amount)
         avail = self._store.get_available(user_id)
 
+        operation = options.operation_type or (
+            metrics_or_amount.operation if isinstance(metrics_or_amount, UsageMetrics) else "usage"
+        )
         try:
+            if plan is None:
+                plan = self._store.get_user_plan(user_id)
             policy = self._resolve_policy(
                 user_id,
-                options.operation_type
-                or (metrics_or_amount.operation if isinstance(metrics_or_amount, UsageMetrics) else "usage"),
+                operation,
                 options.billing_mode,
                 plan_snapshot=plan,
             )
@@ -1176,7 +1210,15 @@ class CreditsService:
             if not check.has_feature:
                 affordable = False
                 reason = "feature_not_entitled"
-        if affordable and spendable < worst_case:
+        deferred_mapping = plan.admission.deferred_settlement if plan and plan.plan_id and plan.admission else {}
+        mapped_feature = deferred_mapping.get(operation)
+        deferred = worst_case == 0 and feature is not None and mapped_feature == feature
+        net = avail.available + allowance_credit
+        deferred_without_headroom = deferred and net <= 0
+        free_unmapped = worst_case == 0 and bool(deferred_mapping) and mapped_feature is None
+        ordinary_without_headroom = not deferred and not free_unmapped and spendable < worst_case
+        insufficient = deferred_without_headroom or ordinary_without_headroom
+        if affordable and insufficient:
             affordable = False
             reason = "insufficient_credits"
 
@@ -1424,6 +1466,8 @@ class CreditsService:
             raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
         if error == "feature_not_entitled":
             raise FeatureNotEntitledError(f"Feature not entitled. User={user_id}")
+        if error == "operation_cancelled":
+            raise OperationCancelledError(f"Operation was cancelled. User={user_id}")
         if error == "operation_not_allowed":
             raise OperationNotAllowedError(f"Operation is not allowed. User={user_id}")
         if error in {"missing_quota_measure", "invalid_measure", "policy_mismatch"}:
