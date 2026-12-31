@@ -147,7 +147,6 @@ admission:
 
 Declare `completion` in `pricing.operations` and `tutor_chat` as a boolean entitlement. The account's effective feature must be true. For an eligible operation, a zero-value hold is admitted only when net availability is positive; settlement charges the final measured usage and can take the balance below its usual floor. Other operations retain their ordinary reservation and settlement behavior. A policy can contain only `deferred_settlement`; concurrency limits are optional.
 
-
 ### Preview metered access in JavaScript
 
 Use `previewMeteredEntitlements` to show an advisory plan, quota, and credit
@@ -157,7 +156,10 @@ set `requireDeferredSettlement` to require the policy's operation-to-feature
 mapping.
 
 ```ts
-import { meteredEntitlementReasonAt, previewMeteredEntitlements } from "@zonastery/bursar";
+import {
+  meteredEntitlementReasonAt,
+  previewMeteredEntitlements,
+} from "@zonastery/bursar";
 
 const preview = await previewMeteredEntitlements(bursar.credits, userId, {
   export: {
@@ -178,7 +180,6 @@ cost and quota units; it returns a denial reason or `null`. Both helpers are
 non-locking previews: balances, quotas, prices, or assignments can change after
 the read. They do not authorize work. Use `deduct` or `reserve` for the actual
 atomic admission decision.
-
 
 ## Credit policies
 

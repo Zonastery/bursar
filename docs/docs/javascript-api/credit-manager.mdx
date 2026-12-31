@@ -125,15 +125,35 @@ an idempotent replay; missing, mismatched, and unknown receipt states fail
 closed.
 
 ```ts
-import { chargeFixedJob, findFixedJobCharge, refundFixedJob } from "@zonastery/bursar";
+import {
+  chargeFixedJob,
+  findFixedJobCharge,
+  refundFixedJob,
+} from "@zonastery/bursar";
 
 // Use the same stable operation key when recovering a lost response.
-const charge = await chargeFixedJob(credits, userId, "article_import", operationKey, "article_import");
+const charge = await chargeFixedJob(
+  credits,
+  userId,
+  "article_import",
+  operationKey,
+  "article_import",
+);
 if (charge.status === "recorded") {
   // After an independently confirmed failure to deliver the work:
-  await refundFixedJob(credits, userId, charge.usageChargeId, "import_rejected");
+  await refundFixedJob(
+    credits,
+    userId,
+    charge.usageChargeId,
+    "import_rejected",
+  );
 }
-const receipt = await findFixedJobCharge(credits, userId, "article_import", operationKey);
+const receipt = await findFixedJobCharge(
+  credits,
+  userId,
+  "article_import",
+  operationKey,
+);
 ```
 
 `admitFixedJob` coordinates replay without owning the application's workflow
@@ -144,7 +164,11 @@ charge without authorizing the prepared work. Lookup, preparation, and charge
 errors propagate to the caller; an uncertain lookup is not a denial.
 
 ```ts
-import { admitFixedJob, chargeFixedJob, findFixedJobCharge } from "@zonastery/bursar";
+import {
+  admitFixedJob,
+  chargeFixedJob,
+  findFixedJobCharge,
+} from "@zonastery/bursar";
 
 const admission = await admitFixedJob({
   resume: isReclaimed,
@@ -153,7 +177,8 @@ const admission = await admitFixedJob({
     // Check application state and, for a new charge, hold the application lease.
     return await prepareWork(existing);
   },
-  charge: () => chargeFixedJob(credits, userId, operation, operationKey, feature),
+  charge: () =>
+    chargeFixedJob(credits, userId, operation, operationKey, feature),
 });
 if (admission.status === "recorded") {
   await deliver(admission.prepared, admission.charge.usageChargeId);
