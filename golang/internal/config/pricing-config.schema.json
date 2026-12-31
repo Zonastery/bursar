@@ -17,6 +17,21 @@
     "AdmissionPolicy": {
       "additionalProperties": false,
       "properties": {
+        "deferred_settlement": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deferred Settlement"
+        },
         "max_in_flight": {
           "anyOf": [
             {

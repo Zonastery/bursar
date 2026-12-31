@@ -189,11 +189,18 @@ def _validate_configured_plan(
 def _validate_admission_operations(config: BursarConfig) -> None:
     operations = set(config.pricing.operations) if config.pricing is not None else set()
     for policy_key, policy in config.admission.policies.items():
-        unknown = set(policy.operations) - operations
+        unknown = (set(policy.operations) | set(policy.deferred_settlement or {})) - operations
         if unknown:
             raise ValueError(
                 f"admission.policies.{policy_key}.operations references unknown operations {sorted(unknown)}"
             )
+        for feature in (policy.deferred_settlement or {}).values():
+            definition = config.entitlements.features.get(feature)
+            if definition is None or definition.type != "boolean":
+                raise ValueError(
+                    f"admission.policies.{policy_key}.deferred_settlement "
+                    f"references unknown or non-boolean feature {feature!r}"
+                )
 
 
 def _validate_grant_programs(config: BursarConfig) -> None:

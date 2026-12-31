@@ -261,6 +261,12 @@ class PostgresStore(CreditStore):
                 row[field] = str(row[field])
         return UsageChargeReversal.model_validate(row)
 
+    def cancel_missing_charge(self, user_id: str, key: str) -> str:
+        rows = self._callproc("cancel_missing_charge", [user_id, key])
+        if len(rows) != 1 or rows[0] not in ("recorded", "cancelled"):
+            raise StoreError("cancel_missing_charge returned a malformed result")
+        return str(rows[0])
+
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         if kind not in ("charge", "lease"):
             raise ValueError("kind must be charge or lease")
@@ -947,9 +953,10 @@ class PostgresStore(CreditStore):
                     {
                         "max_in_flight": result.admission_max_in_flight,
                         "operations": admission_operations,
+                        "deferred_settlement": result.deferred_settlement,
                     }
                 )
-                if result.admission_max_in_flight is not None or admission_operations
+                if result.admission_max_in_flight is not None or admission_operations or result.deferred_settlement
                 else None
             ),
             allowed_operations=result.allowed_operations,

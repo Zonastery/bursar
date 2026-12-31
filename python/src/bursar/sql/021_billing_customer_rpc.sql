@@ -40,7 +40,7 @@ BEGIN
 
     v_pseudonymized := (bursar.lock_subject(p_subject_id)).pseudonymized_at IS NOT NULL;
 
-    INSERT INTO bursar.billing_customers(
+    INSERT INTO bursar.billing_customers AS customer(
         subject_id,provider,provider_environment,provider_customer_id,email
     )
     VALUES (
@@ -53,8 +53,17 @@ BEGIN
         provider,
         provider_environment
     ) DO UPDATE
-    SET provider_customer_id=EXCLUDED.provider_customer_id,email=EXCLUDED.email
+    SET provider_customer_id = EXCLUDED.provider_customer_id,
+        email = CASE WHEN p_provider = 'paddle' AND NOT v_pseudonymized
+            THEN COALESCE(EXCLUDED.email, customer.email)
+            ELSE EXCLUDED.email
+        END
+    WHERE p_provider <> 'paddle' OR customer.provider_customer_id = EXCLUDED.provider_customer_id
     RETURNING id INTO v_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Paddle customer already bound to a different identity' USING ERRCODE = '23505';
+    END IF;
 
     RETURN v_id;
 
@@ -707,3 +716,52 @@ BEGIN
     RETURN v_id;
 
 END $$;
+
+-- Reserve a single external checkout dispatch for an open intent.
+CREATE FUNCTION bursar.claim_checkout_dispatch(p_intent_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+BEGIN
+    UPDATE bursar.billing_checkout_intents AS intent
+    SET dispatch_started_at = clock_timestamp()
+    WHERE intent.id = p_intent_id
+      AND intent.provider_environment = bursar.current_provider_environment()
+      AND intent.status = 'open' AND intent.expires_at > clock_timestamp()
+      AND intent.dispatch_started_at IS NULL
+      AND intent.provider_session_id IS NULL AND intent.checkout_url IS NULL
+      AND NOT EXISTS (
+          SELECT FROM bursar.subjects
+          WHERE id IN (intent.subject_id, intent.account_id) AND pseudonymized_at IS NOT NULL
+      );
+    RETURN FOUND;
+END
+$$;
+
+-- Match a verified provider session to its original checkout.
+CREATE FUNCTION bursar.checkout_session_matches(
+    p_intent_id uuid,
+    p_account_id uuid,
+    p_provider text,
+    p_provider_session_id text
+)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+    SELECT EXISTS (
+        SELECT FROM bursar.billing_checkout_intents
+        WHERE id = p_intent_id AND account_id = p_account_id
+          AND provider_environment = bursar.current_provider_environment()
+          AND provider = p_provider AND provider_session_id = p_provider_session_id
+    )
+$$;
+
+COMMENT ON FUNCTION bursar.claim_checkout_dispatch(uuid)
+IS 'Atomically reserve one external checkout creation for an open intent in this tenant and environment.';
+COMMENT ON FUNCTION bursar.checkout_session_matches(uuid, uuid, text, text)
+IS 'Verify the provider, account and original checkout session without exposing the checkout URL.';

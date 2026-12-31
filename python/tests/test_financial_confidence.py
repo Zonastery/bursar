@@ -256,3 +256,100 @@ def test_run_billed_preserves_work_error_if_release_fails() -> None:
 
     with pytest.raises(ValueError, match="work failed"):
         service.run_billed(USER_ID, RunBilledOptions(estimate=Decimal(1), do_work=fail, operation_key="job:failure"))
+
+
+@pytest.mark.parametrize(
+    ("balance", "allowance", "feature", "has_feature", "operation", "amount", "expected"),
+    [
+        ("-2", "3", "assist", True, "completion", "0", True),
+        ("-3", "3", "assist", True, "completion", "0", False),
+        ("-2", "0", "assist", False, "completion", "0", False),
+        ("-2", "0", None, True, "import", "0", True),
+        ("-12", "0", None, True, "completion", "0", False),
+        ("-12", "0", "other", True, "completion", "0", False),
+        ("-2", "0", None, True, "import", "1", True),
+    ],
+)
+def test_can_afford_deferred_net_headroom(balance, allowance, feature, has_feature, operation, amount, expected):
+    plan = SimpleNamespace(
+        plan_id="plan",
+        allowance=SimpleNamespace(),
+        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("10")),
+        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
+    )
+    store = _planless_store(
+        get_user_plan=MagicMock(return_value=plan),
+        get_available=MagicMock(
+            return_value=AvailableResult(
+                user_id=USER_ID,
+                balance=Decimal(balance),
+                reserved=Decimal(0),
+                available=Decimal(balance),
+            )
+        ),
+        check_allowance=MagicMock(return_value=SimpleNamespace(allowance_remaining=Decimal(allowance))),
+        check_feature=MagicMock(return_value=SimpleNamespace(has_feature=has_feature)),
+    )
+    result = CreditsService(store=cast(Any, store)).can_afford(
+        USER_ID,
+        Decimal(amount),
+        CanAffordOptions(operation_type=operation, feature=feature),
+    )
+    assert result.affordable is expected
+
+
+def test_can_afford_paid_credit_line_without_allowance_keeps_ordinary_floor() -> None:
+    plan = SimpleNamespace(
+        plan_id="plan",
+        allowance=None,
+        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("10")),
+        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
+    )
+    store = _planless_store(
+        get_user_plan=MagicMock(return_value=plan),
+        get_available=MagicMock(
+            return_value=AvailableResult(
+                user_id=USER_ID, balance=Decimal("-2"), reserved=Decimal(0), available=Decimal("-2")
+            )
+        ),
+        check_allowance=MagicMock(return_value=None),
+    )
+    result = CreditsService(store=cast(Any, store)).can_afford(
+        USER_ID, Decimal("1"), CanAffordOptions(operation_type="import")
+    )
+    assert result.affordable is True
+
+
+@pytest.mark.parametrize(
+    ("policy", "balance", "allowance", "expected"),
+    [
+        ("credit_line", "-2", "1", True),
+        ("credit_line", "-10", "1", True),
+        ("credit_line", "-11", "1", False),
+        ("prepaid", "-2", "3", True),
+        ("prepaid", "-2", "2", False),
+    ],
+)
+def test_can_afford_paid_work_uses_current_credit_floor(policy, balance, allowance, expected):
+    plan = SimpleNamespace(
+        plan_id="plan",
+        allowance=SimpleNamespace(),
+        credit_policy=SimpleNamespace(type=policy, credit_limit=Decimal("10") if policy == "credit_line" else None),
+        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
+    )
+    store = _planless_store(
+        get_user_plan=MagicMock(return_value=plan),
+        get_available=MagicMock(
+            return_value=AvailableResult(
+                user_id=USER_ID, balance=Decimal(balance), reserved=Decimal(0), available=Decimal(balance)
+            )
+        ),
+        check_allowance=MagicMock(return_value=SimpleNamespace(allowance_remaining=Decimal(allowance))),
+    )
+    service = CreditsService(store=cast(Any, store))
+    options = CanAffordOptions(operation_type="import")
+    assert service.can_afford(USER_ID, Decimal("1"), options).affordable is expected
+    # An effective plan change must replace the old credit floor on the next quote.
+    plan.credit_policy = SimpleNamespace(type="prepaid", credit_limit=None)
+    plan.admission = None
+    assert service.can_afford(USER_ID, Decimal("1"), options).affordable is (Decimal(balance) + Decimal(allowance) >= 1)

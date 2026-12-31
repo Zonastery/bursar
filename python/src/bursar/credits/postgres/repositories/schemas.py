@@ -386,6 +386,7 @@ class UserPlanRow(BaseModel):
     credit_limit: str | Decimal | None
     admission_max_in_flight: int | None = Field(gt=0)
     operation_admission: dict[str, AdmissionOperationRow]
+    deferred_settlement: dict[str, str]
     catalog_revision_no: int = Field(gt=0)
 
     @field_validator("plan_assigned_at", "plan_assignment_ends_at")

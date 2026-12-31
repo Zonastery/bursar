@@ -760,6 +760,264 @@ describe("credit lease workflow", () => {
     expect(calculate).toHaveBeenCalledExactlyOnceWith(metrics, { rateCard: "pro" });
   });
 
+  it("shares plan, funds, allowance, and feature reads across affordability quotes", async () => {
+    const getUserPlan = vi
+      .fn()
+      .mockResolvedValue({ planId: "pro", creditPolicy: { type: "prepaid" } });
+    const getAvailable = vi.fn().mockResolvedValue({ available: new Decimal(5) });
+    const checkAllowance = vi.fn().mockResolvedValue({ allowanceRemaining: new Decimal(2) });
+    const checkFeature = vi.fn().mockResolvedValue({ hasFeature: true });
+    const service = makeService({ getUserPlan, getAvailable, checkAllowance, checkFeature });
+    const results = await service.canAffordMany("user", [
+      { metricsOrAmount: new Decimal(1), options: { feature: "x" } },
+      { metricsOrAmount: new Decimal(8), options: { feature: "x" } },
+    ]);
+    expect(results.map((result) => result.affordable)).toEqual([true, false]);
+    expect(getUserPlan).toHaveBeenCalledOnce();
+    expect(getAvailable).toHaveBeenCalledOnce();
+    expect(checkAllowance).toHaveBeenCalledOnce();
+    expect(checkFeature).toHaveBeenCalledOnce();
+  });
+
+  it("uses the supplied plan snapshot for feature checks", async () => {
+    const checkFeature = vi.fn().mockResolvedValue({ hasFeature: false });
+    const service = makeService({
+      getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(5) }),
+      checkAllowance: vi.fn().mockResolvedValue(null),
+      checkFeature,
+    });
+    const plan = {
+      userId: "user",
+      planId: "pro",
+      planKey: null,
+      planLabel: null,
+      allowance: null,
+      creditPolicy: { type: "prepaid", creditLimit: null },
+      admission: null,
+      entitlements: { enabled: { value: true }, disabled: { value: false } },
+      rateCard: null,
+      allowedOperations: [],
+      operationAccess: null,
+      planAssignedAt: null,
+      planAssignmentEndsAt: null,
+      assignmentSourceType: null,
+      assignmentSourceId: null,
+      catalogRevisionPinned: false,
+      catalogVersion: null,
+    } satisfies Awaited<ReturnType<typeof service.getUserPlan>>;
+    const results = await service.canAffordMany(
+      "user",
+      [
+        { metricsOrAmount: new Decimal(1), options: { feature: "enabled" } },
+        { metricsOrAmount: new Decimal(1), options: { feature: "disabled" } },
+      ],
+      plan,
+    );
+    expect(results.map((result) => result.reason)).toEqual([null, "feature_not_entitled"]);
+    expect(checkFeature).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      balance: "0",
+      allowance: "0",
+      operation: "completion",
+      feature: "tutor_chat",
+      expected: false,
+    },
+    {
+      balance: "-1",
+      allowance: "1",
+      operation: "completion",
+      feature: "tutor_chat",
+      expected: false,
+    },
+    {
+      balance: "-1",
+      allowance: "1.5",
+      operation: "completion",
+      feature: "tutor_chat",
+      expected: true,
+    },
+    {
+      balance: "-1",
+      allowance: "0",
+      operation: "article_import",
+      feature: "article_import",
+      expected: true,
+    },
+    { balance: "-1", allowance: "0", operation: "completion", feature: "other", expected: true },
+  ])(
+    "uses deferred settlement funds for $operation at $balance + $allowance",
+    async ({ balance, allowance, operation, feature, expected }) => {
+      const service = makeService({
+        getUserPlan: vi.fn().mockResolvedValue({
+          planId: "pro",
+          creditPolicy: { type: "credit_line", creditLimit: new Decimal(20) },
+          admission: {
+            maxInFlight: null,
+            operations: {},
+            deferredSettlement: { completion: "tutor_chat" },
+          },
+        }),
+        getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(balance) }),
+        checkAllowance: vi.fn().mockResolvedValue({ allowanceRemaining: new Decimal(allowance) }),
+        checkFeature: vi.fn().mockResolvedValue({ hasFeature: true }),
+      });
+      const result = await service.canAfford("user", new PricingDecimal(0), {
+        operationType: operation,
+        feature,
+      });
+      expect(result.affordable).toBe(expected);
+      expect(result.reason).toBe(expected ? null : "insufficient_credits");
+    },
+  );
+
+  it("uses ordinary headroom for mapped operations with a mismatched or missing feature", async () => {
+    const service = makeService({
+      getUserPlan: vi.fn().mockResolvedValue({
+        planId: "pro",
+        creditPolicy: { type: "prepaid" },
+        admission: {
+          maxInFlight: null,
+          operations: {},
+          deferredSettlement: { completion: "tutor_chat" },
+        },
+      }),
+      getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(-1) }),
+      checkAllowance: vi.fn().mockResolvedValue(null),
+      checkFeature: vi.fn().mockResolvedValue({ hasFeature: true }),
+    });
+    for (const feature of [undefined, "other"]) {
+      expect(
+        (
+          await service.canAfford("user", new PricingDecimal(0), {
+            operationType: "completion",
+            feature,
+          })
+        ).affordable,
+      ).toBe(false);
+    }
+    expect(
+      (await service.canAfford("user", new PricingDecimal(0), { operationType: "article_import" }))
+        .affordable,
+    ).toBe(true);
+  });
+
+  it.each([
+    {
+      policy: "credit_line",
+      balance: "-2",
+      allowance: "1",
+      amount: "1",
+      optedIn: true,
+      expected: true,
+    },
+    {
+      policy: "credit_line",
+      balance: "-20",
+      allowance: "1",
+      amount: "1",
+      optedIn: true,
+      expected: true,
+    },
+    {
+      policy: "credit_line",
+      balance: "-21",
+      allowance: "1",
+      amount: "1",
+      optedIn: true,
+      expected: false,
+    },
+    {
+      policy: "prepaid",
+      balance: "-2",
+      allowance: "3",
+      amount: "1",
+      optedIn: true,
+      expected: true,
+    },
+    {
+      policy: "prepaid",
+      balance: "-2",
+      allowance: "2",
+      amount: "1",
+      optedIn: true,
+      expected: false,
+    },
+    {
+      policy: "prepaid",
+      balance: "-2",
+      allowance: "2",
+      amount: "1",
+      optedIn: false,
+      expected: false,
+    },
+  ])(
+    "applies the current $policy floor for paid work",
+    async ({ policy, balance, allowance, amount, optedIn, expected }) => {
+      const service = makeService({
+        getUserPlan: vi.fn().mockResolvedValue({
+          planId: "pro",
+          allowance: {},
+          creditPolicy:
+            policy === "credit_line"
+              ? { type: policy, creditLimit: new Decimal(20) }
+              : { type: policy },
+          admission: optedIn
+            ? {
+                maxInFlight: null,
+                operations: {},
+                deferredSettlement: { completion: "tutor_chat" },
+              }
+            : null,
+        }),
+        getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(balance) }),
+        checkAllowance: vi.fn().mockResolvedValue({ allowanceRemaining: new Decimal(allowance) }),
+      });
+      expect((await service.canAfford("user", new PricingDecimal(amount))).affordable).toBe(
+        expected,
+      );
+    },
+  );
+
+  it("uses the new plan floor after a plan change", async () => {
+    const getUserPlan = vi.fn().mockResolvedValue({
+      planId: "line",
+      allowance: {},
+      creditPolicy: { type: "credit_line", creditLimit: new Decimal(20) },
+      admission: {
+        maxInFlight: null,
+        operations: {},
+        deferredSettlement: { completion: "tutor_chat" },
+      },
+    });
+    const service = makeService({
+      getUserPlan,
+      getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(-2) }),
+      checkAllowance: vi.fn().mockResolvedValue({ allowanceRemaining: new Decimal(1) }),
+    });
+    expect((await service.canAfford("user", new PricingDecimal(1))).affordable).toBe(true);
+    getUserPlan.mockResolvedValue({
+      planId: "prepaid",
+      allowance: {},
+      creditPolicy: { type: "prepaid" },
+      admission: null,
+    });
+    expect((await service.canAfford("user", new PricingDecimal(1))).affordable).toBe(false);
+  });
+
+  it("keeps the normal zero-cost affordability rule without deferred policy", async () => {
+    const service = makeService({
+      getUserPlan: vi
+        .fn()
+        .mockResolvedValue({ planId: "pro", creditPolicy: { type: "prepaid" }, admission: null }),
+      getAvailable: vi.fn().mockResolvedValue({ available: new Decimal(-1) }),
+      checkAllowance: vi.fn().mockResolvedValue(null),
+    });
+    expect((await service.canAfford("user", new PricingDecimal(0))).affordable).toBe(false);
+  });
+
   it("reports affordability against available balance", async () => {
     const service = makeService({
       getUserPlan: vi.fn().mockResolvedValue({

@@ -191,6 +191,12 @@ References [`catalog_buckets`](#table-catalog-buckets), [`credit_accounts`](#tab
 
 ## Usage and leases
 
+### `cancelled_charge_keys` {/* #table-cancelled-charge-keys */}
+
+Account-scoped charge keys permanently fenced against late posting after cancellation.
+
+References [`credit_accounts`](#table-credit-accounts).
+
 ### `credit_lease_quota_reservations` {/* #table-credit-lease-quota-reservations */}
 
 Per-quota capacity reserved by an active credit lease.
@@ -738,6 +744,12 @@ erDiagram
         timestamp_with_time_zone entitlement_selected_at
         timestamp_with_time_zone entitlement_deselected_at
     }
+    cancelled_charge_keys {
+        uuid tenant_id PK,FK
+        uuid account_id PK,FK
+        text idempotency_key PK
+        timestamp_with_time_zone created_at
+    }
     catalog_activation_history {
         uuid tenant_id FK
         bigint id PK
@@ -974,6 +986,7 @@ erDiagram
         uuid usage_charge_id FK
         timestamp_with_time_zone created_at
         timestamp_with_time_zone updated_at
+        boolean deferred_settlement
     }
     credit_ledger_entries {
         uuid tenant_id PK,FK
@@ -1350,6 +1363,7 @@ erDiagram
     billing_events |o--o{ billing_subscriptions : "tenant_id, entitlement_billing_event_id to tenant_id, id"
     catalog_offers ||--o{ billing_subscriptions : "tenant_id, offer_id, catalog_revision_id to tenant_id, id, catalog_revision_id"
     subjects ||--o{ billing_subscriptions : "tenant_id, subject_id to tenant_id, id"
+    credit_accounts ||--o{ cancelled_charge_keys : "tenant_id, account_id to tenant_id, id"
     catalog_revisions ||--o{ catalog_activation_history : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_revisions ||--o{ catalog_admission_policies : "tenant_id, catalog_revision_id to tenant_id, id"
     catalog_revisions ||--o| catalog_auto_recharge_policies : "tenant_id, catalog_revision_id to tenant_id, id"

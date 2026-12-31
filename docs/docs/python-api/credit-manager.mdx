@@ -268,9 +268,8 @@ charges = bursar.credits.list_usage_charges_by_reference(
 This returns a `list[UsageCharge]` of retained billable charges for the
 current tenant and subject matching the exact reference type and IDs, newest
 first. Duplicate IDs count once. An empty list of IDs returns no charges.
-PostgreSQL requires migration `032_usage_charge_references.sql`. The
-ClickHouse usage store also supports the lookup. A custom usage store without
-this capability raises `CapabilityNotSupportedError` for nonempty requests.
+The bundled PostgreSQL baseline and the ClickHouse usage store support this
+lookup. A custom usage store without this capability raises `CapabilityNotSupportedError` for nonempty requests.
 
 ## Analytics
 

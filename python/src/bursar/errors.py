@@ -296,6 +296,13 @@ class OperationNotAllowedError(CreditError):
     category: BursarErrorCategory = "forbidden"
 
 
+class OperationCancelledError(CreditError):
+    """Raised when an absent charge has been permanently cancelled."""
+
+    code = "OPERATION_CANCELLED"
+    category: BursarErrorCategory = "conflict"
+
+
 class QuotaExceededError(CreditError):
     """Raised when an operation would exceed a blocking usage quota."""
 

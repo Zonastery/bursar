@@ -278,6 +278,7 @@ func isKnownTelemetryErrorCode(code ErrorCode) bool {
 		ErrorCodeInsufficientCredits,
 		ErrorCodeLeaseExpired,
 		ErrorCodeLeaseNotFound,
+		ErrorCodeOperationCancelled,
 		ErrorCodeOperationNotAllowed,
 		ErrorCodePaymentMethodRequired,
 		ErrorCodeProviderCapabilityNotSupported,

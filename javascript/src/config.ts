@@ -126,9 +126,17 @@ export function loadConfigFromDict<T extends object>(
   const admission = parseAdmission(raw.admission);
 
   for (const [policyKey, policy] of Object.entries(admission.policies)) {
-    const unknown = Object.keys(policy.operations).filter(
-      (operation) => !Object.hasOwn(pricing?.operations ?? {}, operation),
-    );
+    const unknown = [
+      ...Object.keys(policy.operations),
+      ...Object.keys(policy.deferredSettlement ?? {}),
+    ].filter((operation) => !Object.hasOwn(pricing?.operations ?? {}, operation));
+    for (const feature of Object.values(policy.deferredSettlement ?? {})) {
+      if (entitlements.features[feature]?.type !== "boolean") {
+        semanticError(
+          `admission policy '${policyKey}' references unknown or non-boolean feature '${feature}'`,
+        );
+      }
+    }
     if (unknown.length) {
       semanticError(
         `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,

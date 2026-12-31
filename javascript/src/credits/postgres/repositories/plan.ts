@@ -57,6 +57,7 @@ const UserPlanRowSchema = z
     credit_limit: decimal.nullable(),
     admission_max_in_flight: z.number().int().positive().nullable(),
     operation_admission: z.record(z.string().min(1), admissionOperation),
+    deferred_settlement: z.record(z.string().min(1), z.string().min(1)),
     catalog_revision_no: safeInteger,
   })
   .strict()

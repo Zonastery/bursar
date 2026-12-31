@@ -293,10 +293,11 @@ type PlanAdmissionOperation struct {
 	MaxInFlight *int
 }
 
-// PlanAdmissionPolicy configures global and per-operation admission limits.
+// PlanAdmissionPolicy configures admission limits and deferred settlement eligibility.
 type PlanAdmissionPolicy struct {
-	MaxInFlight *int
-	Operations  map[string]PlanAdmissionOperation
+	DeferredSettlement map[string]string
+	MaxInFlight        *int
+	Operations         map[string]PlanAdmissionOperation
 }
 
 // GetUserPlanResult is the database projection of the subject's effective

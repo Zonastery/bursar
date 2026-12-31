@@ -53,6 +53,7 @@ export {
   LeaseExpiredError,
   LeaseNotFoundError,
   OperationNotAllowedError,
+  OperationCancelledError,
   PaymentMethodRequiredError,
   ProviderCapabilityNotSupportedError,
   ProviderResponseError,
@@ -76,6 +77,14 @@ export type {
   SerializedBursarError,
   StoreErrorOptions,
 } from "./errors.js";
+export {
+  chargeFixedJob,
+  admitFixedJob,
+  findFixedJobCharge,
+  refundFixedJob,
+  isDefiniteFixedJobDenial,
+} from "./credits/fixed-job.js";
+export type { FixedJobCharge, FixedJobCredits } from "./credits/fixed-job.js";
 export { retryBursarOperation } from "./retry.js";
 export type { BursarRetryOptions } from "./retry.js";
 export { validateExpression, evaluateExpression } from "./expr.js";
@@ -161,3 +170,15 @@ export type {
   PostgresBillingStoreOptions,
 } from "./billing/index.js";
 export type { BillingRefundAction } from "./billing/billing-store.js";
+
+export {
+  previewMeteredEntitlements,
+  fixedJobEntitlement,
+  capacityEntitlement,
+  meteredEntitlementReasonAt,
+} from "./credits/metered-entitlements.js";
+export type {
+  MeteredEntitlement,
+  MeteredEntitlementDescriptor,
+  MeteredEntitlementsResult,
+} from "./credits/metered-entitlements.js";

@@ -300,64 +300,98 @@ export class CreditLeaseWorkflow {
     metricsOrAmount: MetricsOrAmount,
     options?: CanAffordOptions,
   ): Promise<CanAffordResult> {
-    rejectNativeCreditAmount(metricsOrAmount);
-    if (
-      !isAmount(metricsOrAmount) &&
-      options?.operationType != null &&
-      options.operationType !== metricsOrAmount.operation
-    ) {
-      throw new TypeError("operationType must match the usage metrics operation");
-    }
-    await this.hooks.maybeLazyExpire(userId);
-    const feature = options?.feature ?? null;
-    let plan: GetUserPlanResult;
-    try {
-      plan = await this.store.getUserPlan(userId);
-    } catch (error) {
-      // A raw estimate remains meaningful without plan pricing.
-      if (!isAmount(metricsOrAmount)) throw error;
-      const { amount: worstCase } = await this.catalogRuntime.costOf(metricsOrAmount);
-      const { available } = await this.store.getAvailable(userId);
-      return { affordable: false, spendable: available, worstCase, reason: "policy_unavailable" };
-    }
-    const { amount: worstCase } = await this.catalogRuntime.costOf(
-      metricsOrAmount,
-      userId,
-      null,
-      plan,
-    );
-    const avail = await this.store.getAvailable(userId);
-    const expectedPolicy = this.expectedAdmissionPolicy(
-      plan,
-      options?.operationType ?? (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation),
-      options?.billingMode,
-    );
-    let allowanceRemaining = new Decimal(0);
-    try {
-      allowanceRemaining =
-        (await this.store.checkAllowance(userId))?.allowanceRemaining ?? new Decimal(0);
-    } catch (error) {
-      this.logger.debug("[CreditsService] allowance fetch failed in canAfford", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    const spendable = avail.available.plus(allowanceRemaining).minus(expectedPolicy.floor);
+    return (await this.canAffordMany(userId, [{ metricsOrAmount, options }]))[0]!;
+  }
 
-    let affordable = true;
-    let reason: string | null = null;
-    if (feature != null) {
-      const check = await this.store.checkFeature(userId, feature);
-      if (!check.hasFeature) {
-        affordable = false;
-        reason = "feature_not_entitled";
+  /** Shared non-locking snapshot for a batch of advisory quotes. */
+  async canAffordMany(
+    userId: string,
+    requests: readonly { metricsOrAmount: MetricsOrAmount; options?: CanAffordOptions }[],
+    planSnapshot?: GetUserPlanResult,
+  ): Promise<CanAffordResult[]> {
+    for (const { metricsOrAmount, options } of requests) {
+      rejectNativeCreditAmount(metricsOrAmount);
+      if (
+        !isAmount(metricsOrAmount) &&
+        options?.operationType != null &&
+        options.operationType !== metricsOrAmount.operation
+      ) {
+        throw new TypeError("operationType must match the usage metrics operation");
       }
     }
-    if (affordable && spendable.lt(worstCase)) {
-      affordable = false;
-      reason = "insufficient_credits";
+    await this.hooks.maybeLazyExpire(userId);
+    let plan: GetUserPlanResult;
+    try {
+      plan = planSnapshot ?? (await this.store.getUserPlan(userId));
+    } catch (error) {
+      if (requests.some(({ metricsOrAmount }) => !isAmount(metricsOrAmount))) throw error;
+      const { available } = await this.store.getAvailable(userId);
+      return await Promise.all(
+        requests.map(async ({ metricsOrAmount }) => {
+          const { amount: worstCase } = await this.catalogRuntime.costOf(metricsOrAmount);
+          return {
+            affordable: false,
+            spendable: available,
+            worstCase,
+            reason: "policy_unavailable",
+          };
+        }),
+      );
     }
-
-    return { affordable, spendable, worstCase, reason };
+    const [avail, allowance] = await Promise.all([
+      this.store.getAvailable(userId),
+      this.store.checkAllowance(userId).catch((error: unknown) => {
+        this.logger.debug("[CreditsService] allowance fetch failed in canAfford", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }),
+    ]);
+    const funds = avail.available.plus(allowance?.allowanceRemaining ?? new Decimal(0));
+    const checks = new Map<string, Promise<boolean>>();
+    return await Promise.all(
+      requests.map(async ({ metricsOrAmount, options }) => {
+        const feature = options?.feature ?? null;
+        const { amount: worstCase } = await this.catalogRuntime.costOf(
+          metricsOrAmount,
+          userId,
+          null,
+          plan,
+        );
+        const operation =
+          options?.operationType ??
+          (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation);
+        const expectedPolicy = this.expectedAdmissionPolicy(plan, operation, options?.billingMode);
+        const spendable = funds.minus(expectedPolicy.floor);
+        const deferred = plan.admission?.deferredSettlement ?? {};
+        const isMappedOperation = Object.hasOwn(deferred, operation);
+        const isDeferred = worstCase.isZero() && feature != null && deferred[operation] === feature;
+        const isUnmappedFreeOperation =
+          worstCase.isZero() && Object.keys(deferred).length > 0 && !isMappedOperation;
+        const insufficientFunds = isDeferred
+          ? funds.lte(0)
+          : !isUnmappedFreeOperation && spendable.lt(worstCase);
+        if (feature != null && planSnapshot) {
+          const value = plan.entitlements[feature]?.value;
+          if (value === null || value === undefined || value === false)
+            return { affordable: false, spendable, worstCase, reason: "feature_not_entitled" };
+        } else if (feature != null) {
+          let check = checks.get(feature);
+          if (!check) {
+            check = this.store.checkFeature(userId, feature).then((result) => result.hasFeature);
+            checks.set(feature, check);
+          }
+          if (!(await check))
+            return { affordable: false, spendable, worstCase, reason: "feature_not_entitled" };
+        }
+        return {
+          affordable: !insufficientFunds,
+          spendable,
+          worstCase,
+          reason: insufficientFunds ? "insufficient_credits" : null,
+        };
+      }),
+    );
   }
 
   /** Get a user's per-bucket credit balances (credit buckets). Thin pass-through, no event emission. */

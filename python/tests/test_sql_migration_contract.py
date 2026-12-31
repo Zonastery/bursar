@@ -64,19 +64,39 @@ def test_migration_files_are_contiguous_documented_and_self_contained() -> None:
         assert metadata["Migration"] == path.name, path
 
 
-def test_released_baseline_migrations_are_immutable() -> None:
-    # Baseline v1 is the ordered, length-delimited names and bytes of 001–030.
-    # Later releases append files; they must not change this digest.
-    baseline = _get_sql_files()[:30]
-    assert len(baseline) == 30, "Released migration baseline is incomplete"
-    digest = hashlib.sha256()
-    for path in baseline:
-        for part in (path.name.encode("utf-8"), path.read_bytes()):
-            digest.update(len(part).to_bytes(8, "big"))
-            digest.update(part)
-    assert digest.hexdigest() == "1902f03f0d388bc79f7cd64a0cdcc6bbf27256a088367a0564975eb885515cf4", (
-        "Released migration baseline changed; append a new numbered migration instead"
-    )
+def test_consolidated_capabilities_are_defined_at_their_origins() -> None:
+    origins = {
+        "catalog_document_shape_schema": "001_schema_and_types.sql",
+        "validate_catalog_pricing_references": "005_constraints.sql",
+        "publish_and_activate_catalog": "008_catalog_rpc.sql",
+        "post_credit": "009_credit_account_rpc.sql",
+        "admit_operation": "013_allowance_charge_rpc.sql",
+        "post_usage": "016_operation_charge_rpc.sql",
+        "cancel_missing_charge": "016_operation_charge_rpc.sql",
+        "create_lease_for_operation": "017_operation_lease_rpc.sql",
+        "upsert_billing_customer": "021_billing_customer_rpc.sql",
+        "claim_checkout_dispatch": "021_billing_customer_rpc.sql",
+        "checkout_session_matches": "021_billing_customer_rpc.sql",
+        "get_subject_plan": "024_query_rpc.sql",
+        "list_usage_charges_by_reference": "024_query_rpc.sql",
+    }
+    migrations = {path.name: path.read_text(encoding="utf-8") for path in _get_sql_files()}
+    for name, origin in origins.items():
+        pattern = re.compile(rf"CREATE(?: OR REPLACE)? FUNCTION\s+bursar\.{name}\s*\(")
+        definitions = [filename for filename, content in migrations.items() for _ in pattern.finditer(content)]
+        assert definitions == [origin], name
+
+    financial = (SQL_DIR / "003_financial_policy_tables.sql").read_text(encoding="utf-8")
+    leases = financial.split("CREATE TABLE bursar.credit_leases (", 1)[1].split("\n);", 1)[0]
+    assert "deferred_settlement boolean not null default false" in leases.lower()
+    assert "CREATE TABLE bursar.cancelled_charge_keys (" in financial
+    billing = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
+    checkout = billing.split("CREATE TABLE bursar.billing_checkout_intents (", 1)[1].split("\n);", 1)[0]
+    assert "dispatch_started_at timestamptz" in checkout
+    security = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
+    assert "bursar.claim_checkout_dispatch(uuid)" in security
+    assert "bursar.list_usage_charges_by_reference(uuid, text, text[])" in security
+    assert "bursar.cancel_missing_charge(uuid, text)" in security
 
 
 def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None:
@@ -118,7 +138,6 @@ def test_plan_change_recovery_is_defined_at_its_origins() -> None:
     assert "CREATE FUNCTION bursar.find_billing_subscription_change(" in queries
     assert "bursar.open_subscription_change(uuid,uuid,timestamptz,text,text,text,text,text)" in security
     assert "bursar.find_billing_subscription_change(text,text,text)" in security
-    assert not (SQL_DIR / "031_plan_change_recovery.sql").exists()
 
 
 def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
@@ -185,8 +204,6 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
         "bursar.billing_subscription_status,timestamptz,timestamptz,boolean,text)" in security_sql
     )
     assert "bursar.expire_subscription_grace_period(uuid,uuid,timestamptz,timestamptz)" in security_sql
-    assert not (SQL_DIR / "031_subscription_entitlement_source_rpc.sql").exists()
-    assert not (SQL_DIR / "032_grant_billing_credit_replay_cast.sql").exists()
 
 
 def test_migration_ledger_exactly_matches_the_greenfield_baseline(

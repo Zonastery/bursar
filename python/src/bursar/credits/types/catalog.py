@@ -51,3 +51,4 @@ class PlanAdmissionPolicy(BaseModel):
 
     max_in_flight: int | None = Field(default=None, gt=0)
     operations: dict[str, _PlanAdmissionOperation]
+    deferred_settlement: dict[str, str] = Field(default_factory=dict)

@@ -13,7 +13,7 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { loadConfigFromDict } from "../src/config.js";
+import { canonicalBursarConfigDict, loadConfigFromDict } from "../src/config.js";
 import { ConfigError } from "../src/errors.js";
 import { z } from "zod";
 
@@ -40,4 +40,18 @@ describe("parity fixture — config_validation_cases", () => {
       }
     });
   }
+});
+
+it("preserves deferred settlement in canonical output and omits absent defaults", () => {
+  const item = fixture.cases.find((entry) => entry.name === "deferred_settlement_valid")!;
+  const canonical = canonicalBursarConfigDict(item.config);
+  expect(canonical.admission?.policies?.interactive?.deferred_settlement).toEqual({
+    completion: "tutor_chat",
+  });
+  expect(canonicalBursarConfigDict(canonical)).toEqual(canonical);
+  const omitted = canonicalBursarConfigDict({
+    version: 1,
+    admission: { policies: { interactive: {} } },
+  });
+  expect(omitted.admission?.policies?.interactive).not.toHaveProperty("deferred_settlement");
 });

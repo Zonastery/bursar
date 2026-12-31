@@ -962,6 +962,22 @@ BEGIN
                 ) THEN
                     RAISE EXCEPTION 'admission policy references an unknown operation' USING ERRCODE = '23503';
                 END IF;
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS policy
+                    JOIN bursar.catalog_revisions AS revision
+                      ON revision.tenant_id = policy.tenant_id AND revision.id = policy.catalog_revision_id
+                    CROSS JOIN LATERAL jsonb_each_text(
+                        CASE WHEN jsonb_typeof(policy.definition->'deferred_settlement') = 'object'
+                            THEN policy.definition->'deferred_settlement' ELSE '{}'::jsonb END
+                    ) AS mapping(operation, feature)
+                    WHERE policy.tenant_id = v_revision.tenant_id AND policy.catalog_revision_id = v_revision.id
+                      AND (NOT v_operations ? mapping.operation
+                           OR (revision.source_document #>> ARRAY['entitlements', 'features', mapping.feature, 'type'])
+                              IS DISTINCT FROM 'boolean')
+                ) THEN
+                    RAISE EXCEPTION 'deferred settlement references an unknown operation or non-boolean feature'
+                        USING ERRCODE = '23503';
+                END IF;
         END CASE;
     END LOOP;
 

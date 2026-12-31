@@ -332,6 +332,17 @@ export class PostgresStore extends CreditStore {
       usageChargeId: row.usage_charge_id,
     };
   }
+  async cancelMissingCharge(userId: string, key: string): Promise<"recorded" | "cancelled"> {
+    const rows = await this.callproc("cancel_missing_charge", [userId, requireStableKey(key)]);
+    const parsed = z
+      .object({ cancel_missing_charge: z.enum(["recorded", "cancelled"]) })
+      .strict()
+      .safeParse(rows[0]);
+    if (rows.length !== 1 || !parsed.success) {
+      throw new StoreError("cancel_missing_charge returned a malformed result");
+    }
+    return parsed.data.cancel_missing_charge;
+  }
   readonly tenantId: string;
   readonly providerEnvironment: NonNullable<PostgresConnectionOptions["providerEnvironment"]>;
   private readonly postgres: PostgresClient;
@@ -798,11 +809,14 @@ export class PostgresStore extends CreditStore {
               creditLimit: row.credit_limit == null ? null : dec(row.credit_limit),
             },
       admission:
-        row.admission_max_in_flight == null && Object.keys(admissionOperations).length === 0
+        row.admission_max_in_flight == null &&
+        Object.keys(admissionOperations).length === 0 &&
+        Object.keys(row.deferred_settlement).length === 0
           ? null
           : {
               maxInFlight: row.admission_max_in_flight,
               operations: admissionOperations,
+              deferredSettlement: row.deferred_settlement,
             },
       allowedOperations: row.allowed_operations,
       operationAccess: row.operation_access,

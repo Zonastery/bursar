@@ -113,6 +113,74 @@ no receipt is found, reconcile the original outcome before retrying the charge.
 See [financial safety](/docs/guides/financial-safety) and the
 [Python recovery example](/docs/python-api/credit-manager#metered-charging).
 
+## Fixed-price jobs
+
+The JavaScript SDK exposes `chargeFixedJob`, `findFixedJobCharge`,
+`admitFixedJob`, `refundFixedJob`, and `isDefiniteFixedJobDenial` for durable
+fixed-price work.
+Each takes the configured `credits` service; the charge and lookup functions
+return a usage charge ID and a `recorded` or `reversed` status. A reversed
+receipt must not authorize work. Charge validates the durable receipt even on
+an idempotent replay; missing, mismatched, and unknown receipt states fail
+closed.
+
+```ts
+import { chargeFixedJob, findFixedJobCharge, refundFixedJob } from "@zonastery/bursar";
+
+// Use the same stable operation key when recovering a lost response.
+const charge = await chargeFixedJob(credits, userId, "article_import", operationKey, "article_import");
+if (charge.status === "recorded") {
+  // After an independently confirmed failure to deliver the work:
+  await refundFixedJob(credits, userId, charge.usageChargeId, "import_rejected");
+}
+const receipt = await findFixedJobCharge(credits, userId, "article_import", operationKey);
+```
+
+`admitFixedJob` coordinates replay without owning the application's workflow
+store. Set `resume` for a reclaimed attempt and supply callbacks for lookup,
+preparation, and charge. It returns a reversed receipt before preparation, reuses
+an existing recorded receipt without charging, and returns a newly reversed
+charge without authorizing the prepared work. Lookup, preparation, and charge
+errors propagate to the caller; an uncertain lookup is not a denial.
+
+```ts
+import { admitFixedJob, chargeFixedJob, findFixedJobCharge } from "@zonastery/bursar";
+
+const admission = await admitFixedJob({
+  resume: isReclaimed,
+  find: () => findFixedJobCharge(credits, userId, operation, operationKey),
+  prepare: async (existing) => {
+    // Check application state and, for a new charge, hold the application lease.
+    return await prepareWork(existing);
+  },
+  charge: () => chargeFixedJob(credits, userId, operation, operationKey, feature),
+});
+if (admission.status === "recorded") {
+  await deliver(admission.prepared, admission.charge.usageChargeId);
+} else {
+  await handleReversedReceipt(admission.charge);
+}
+```
+
+Preparation can run before a new charge is found to be reversed, so it should
+not deliver the work. The application remains responsible for fencing concurrent
+attempts and handling durable delivery and rejection.
+
+A lookup returning `null` only means no receipt was visible at that instant;
+it does not prove an in-flight charge cannot commit. To atomically fence a
+missing key, call `credits.cancelMissingCharge(userId, operationKey)`. It
+returns `recorded` if a charge exists, or `cancelled` if the key was fenced;
+a later charge against a cancelled key raises `OperationCancelledError`.
+Refunds reverse the complete usage charge, including allowance and quota, with
+the stable key `fixed-job:{usageChargeId}:refund`. Reuse the same reason on
+retries because it is part of the reversal request. A refund failure remains
+an unknown outcome until reconciled.
+
+`isDefiniteFixedJobDenial(error)` identifies typed admission denials, including
+cancellation. Use it for a first charge attempt; a reclaimed workflow can have
+a prior ambiguous outcome that still needs reconciliation. Applications own
+resource delivery checks and decide when a confirmed failure warrants a refund.
+
 ## AI and batch usage accounting
 
 Bursar records financial events, not workflow execution state. Charge a

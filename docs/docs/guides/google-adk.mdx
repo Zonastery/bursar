@@ -247,10 +247,9 @@ to the session total without moving `bursar:latest` back to an older turn.
 
 ### Restore conversation history
 
-Run [`bursar migrate`](../cli.mdx) through migration
-`032_usage_charge_references.sql` before using the PostgreSQL reference
-lookup. In your async history handler, pass the full, trusted ADK session
-before filtering rewound replies. Match the feature, reference type and
+Run [`bursar migrate`](../cli.mdx) to install the bundled PostgreSQL
+baseline before using the reference lookup. In your async history handler, pass
+the full, trusted ADK session before filtering rewound replies. Match the feature, reference type and
 operation from your plugin registration.
 
 ```python

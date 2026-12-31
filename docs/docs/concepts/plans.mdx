@@ -135,6 +135,51 @@ A plan references one policy (`pro` uses `default`). `reserve` enforces the
 limit; exceeding it raises `ConcurrencyLimitError` before any hold is taken.
 The same policy can be shared by several plans. The global limit counts all active leases for the account; an operation override also limits leases for that operation.
 
+A policy may opt operations into deferred settlement when the account has a required boolean feature:
+
+```yaml
+admission:
+  policies:
+    interactive:
+      deferred_settlement:
+        completion: tutor_chat
+```
+
+Declare `completion` in `pricing.operations` and `tutor_chat` as a boolean entitlement. The account's effective feature must be true. For an eligible operation, a zero-value hold is admitted only when net availability is positive; settlement charges the final measured usage and can take the balance below its usual floor. Other operations retain their ordinary reservation and settlement behavior. A policy can contain only `deferred_settlement`; concurrency limits are optional.
+
+
+### Preview metered access in JavaScript
+
+Use `previewMeteredEntitlements` to show an advisory plan, quota, and credit
+snapshot for caller-defined features. Supply the operation and pricing measures,
+and identify any blocking quota by its key and measure. For a deferred operation,
+set `requireDeferredSettlement` to require the policy's operation-to-feature
+mapping.
+
+```ts
+import { meteredEntitlementReasonAt, previewMeteredEntitlements } from "@zonastery/bursar";
+
+const preview = await previewMeteredEntitlements(bursar.credits, userId, {
+  export: {
+    feature: "exports",
+    operation: "export_document",
+    quota: { key: "monthly_exports", measure: "jobs", units: 1 },
+    metrics: { measures: { jobs: 1 } },
+  },
+});
+
+const access = preview.features.export; // allowed, reason, cost, remaining, resetsAt
+// Estimate whether the third identical job fits after two earlier jobs.
+const thirdReason = meteredEntitlementReasonAt(access, preview.available, 2);
+```
+
+`meteredEntitlementReasonAt` uses a zero-based offset and the snapshot's fixed
+cost and quota units; it returns a denial reason or `null`. Both helpers are
+non-locking previews: balances, quotas, prices, or assignments can change after
+the read. They do not authorize work. Use `deduct` or `reserve` for the actual
+atomic admission decision.
+
+
 ## Credit policies
 
 `credits.policies` name prepaid or credit-line policies:

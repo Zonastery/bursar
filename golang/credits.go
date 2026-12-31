@@ -675,6 +675,13 @@ func (s *CreditsService) canAfford(ctx context.Context, userID string, worstCase
 	if _, err := requireNonNegativeAmount(worstCase, "can afford"); err != nil {
 		return CanAffordResult{}, err
 	}
+	if plan == nil {
+		current, err := s.store.GetUserPlan(ctx, userID)
+		if err != nil {
+			return CanAffordResult{}, err
+		}
+		plan = &current
+	}
 	policy, err := s.admissionPolicy(ctx, userID, options.OperationType, options.BillingMode, plan)
 	if err != nil {
 		return CanAffordResult{}, err
@@ -692,6 +699,18 @@ func (s *CreditsService) canAfford(ctx context.Context, userID string, worstCase
 		spendable = spendable.Add(allowance.AllowanceRemaining)
 	}
 	result := CanAffordResult{Affordable: spendable.GreaterThanOrEqual(worstCase), Spendable: spendable, WorstCase: QuantizeMoney(worstCase)}
+	if worstCase.IsZero() && plan.Admission != nil && len(plan.Admission.DeferredSettlement) > 0 {
+		feature, mapped := plan.Admission.DeferredSettlement[options.OperationType]
+		if mapped && feature == options.Feature {
+			net := available.Available
+			if allowance != nil {
+				net = net.Add(allowance.AllowanceRemaining)
+			}
+			result.Affordable = net.GreaterThan(DecimalZero)
+		} else if !mapped {
+			result.Affordable = true
+		}
+	}
 	if options.Feature != "" {
 		feature, err := s.store.CheckFeature(ctx, userID, options.Feature)
 		if err != nil {
@@ -1720,6 +1739,8 @@ func creditBusinessError(operation, userID, code string) error {
 		return NewError(message, ErrorOptions{Code: ErrorCodeQuotaExceeded, Category: ErrorCategoryRateLimited, Details: details})
 	case "feature_not_entitled":
 		return NewError(message, ErrorOptions{Code: ErrorCodeFeatureNotEntitled, Category: ErrorCategoryForbidden, Details: details})
+	case "operation_cancelled":
+		return NewError(message, ErrorOptions{Code: ErrorCodeOperationCancelled, Category: ErrorCategoryConflict, Details: details})
 	case "operation_not_allowed", "not_team_member":
 		return NewError(message, ErrorOptions{Code: ErrorCodeOperationNotAllowed, Category: ErrorCategoryForbidden, Details: details})
 	case "lease_expired", "expired_lease":

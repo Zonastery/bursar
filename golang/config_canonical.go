@@ -230,6 +230,13 @@ func canonicalAdmission(value AdmissionConfig) map[string]any {
 			operations[operation] = map[string]any{"max_in_flight": definition.MaxInFlight}
 		}
 		entry := map[string]any{"operations": operations}
+		if policy.DeferredSettlement != nil {
+			mapping := make(map[string]any, len(policy.DeferredSettlement))
+			for operation, feature := range policy.DeferredSettlement {
+				mapping[operation] = feature
+			}
+			entry["deferred_settlement"] = mapping
+		}
 		if policy.MaxInFlight != nil {
 			entry["max_in_flight"] = *policy.MaxInFlight
 		}

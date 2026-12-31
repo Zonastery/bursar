@@ -25,6 +25,7 @@ func TestCreditBusinessErrorMatchesStoreCodeTaxonomy(t *testing.T) {
 		wantCode ErrorCode
 		wantKind ErrorCategory
 	}{
+		{name: "cancelled operation", code: "operation_cancelled", wantCode: ErrorCodeOperationCancelled, wantKind: ErrorCategoryConflict},
 		{name: "concurrency alias", code: "concurrency_limit", wantCode: ErrorCodeConcurrencyLimitReached, wantKind: ErrorCategoryRateLimited},
 		{name: "not found alias", code: "not_found", wantCode: ErrorCodeLeaseNotFound, wantKind: ErrorCategoryNotFound},
 		{name: "settled lease", code: "settled_lease", wantCode: ErrorCodeLeaseNotFound, wantKind: ErrorCategoryNotFound},

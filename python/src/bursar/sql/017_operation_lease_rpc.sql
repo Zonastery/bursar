@@ -15,13 +15,13 @@ CREATE FUNCTION bursar.create_lease_for_operation(
     p_idempotency_key text,
     p_ttl interval DEFAULT interval '10 minutes',
     p_metadata jsonb DEFAULT '{}'::jsonb,
-    p_feature text DEFAULT NULL,
+    p_feature text DEFAULT null,
     p_measures jsonb DEFAULT '{}'::jsonb,
     p_dimensions jsonb DEFAULT '{}'::jsonb,
-    p_minimum_balance numeric DEFAULT NULL,
-    p_max_concurrent integer DEFAULT NULL,
-    p_expected_plan_id uuid DEFAULT NULL,
-    p_expected_revision_no bigint DEFAULT NULL
+    p_minimum_balance numeric DEFAULT null,
+    p_max_concurrent integer DEFAULT null,
+    p_expected_plan_id uuid DEFAULT null,
+    p_expected_revision_no bigint DEFAULT null
 )
 RETURNS TABLE (
     lease_id uuid,
@@ -59,6 +59,11 @@ DECLARE
     v_at timestamptz;
     v_expires_at timestamptz;
     v_negative_estimate boolean := p_estimate < 0;
+    v_deferred boolean := false;
+    v_deferred_count bigint;
+    v_allowance_available numeric := 0;
+    v_window_start timestamptz;
+    v_window_end timestamptz;
 BEGIN
     status := 'active';
     reserved_amount := 0;
@@ -179,7 +184,8 @@ BEGIN
             (admission.definition->'operations'->p_operation->'max_in_flight')::integer,
             admission.max_in_flight
         ) AS max_concurrent,
-        admission.max_in_flight AS global_max_concurrent
+        admission.max_in_flight AS global_max_concurrent,
+        admission.definition->'deferred_settlement'->>p_operation AS deferred_feature
     INTO v_policy
     FROM bursar.account_plan_assignments AS assignment
     JOIN bursar.catalog_plans AS plan
@@ -205,6 +211,19 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'stale_quote' USING ERRCODE = 'PZ003';
     END IF;
+
+    v_deferred := p_estimate = 0 AND p_feature IS NOT NULL
+        AND p_feature IS NOT DISTINCT FROM v_policy.deferred_feature
+        AND EXISTS (
+            SELECT 1 FROM bursar.catalog_entitlement_features AS feature
+            LEFT JOIN bursar.catalog_plan_features AS override
+              ON override.catalog_revision_id = feature.catalog_revision_id
+             AND override.plan_key = v_plan.plan_key
+             AND override.feature_key = feature.feature_key
+            WHERE feature.catalog_revision_id = v_plan.catalog_revision_id
+              AND feature.feature_key = p_feature
+              AND COALESCE(override.feature_value, feature.default_value) = 'true'::jsonb
+        );
 
     IF v_plan_id IS NOT NULL THEN
         IF (p_minimum_balance IS NOT NULL AND p_minimum_balance <> v_policy.minimum_balance)
@@ -251,8 +270,9 @@ BEGIN
     SELECT
         COALESCE(sum(lease.reserved_amount - lease.reserved_allowance), 0),
         count(*),
-        count(*) FILTER (WHERE lease.operation = p_operation)
-    INTO v_reserved, v_active_count, v_operation_count
+        count(*) FILTER (WHERE lease.operation = p_operation),
+        count(*) FILTER (WHERE lease.deferred_settlement)
+    INTO v_reserved, v_active_count, v_operation_count, v_deferred_count
     FROM bursar.credit_leases AS lease
     WHERE lease.account_id = v_account
       AND lease.status = 'active'
@@ -260,9 +280,44 @@ BEGIN
 
     v_credit_estimate := p_estimate - v_allowance_reserved;
 
-    IF v_balance - v_expired - v_reserved - v_credit_estimate
-       < p_minimum_balance
+    -- Deferred calls never compete with a monetary lease. This protects
+    -- already admitted fixed-cost work if a caller adds such leases later.
+    IF (v_deferred AND v_reserved > 0)
+       OR (NOT v_deferred AND v_credit_estimate > 0 AND v_deferred_count > 0)
     THEN
+        error_code := 'max_concurrent_reached';
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
+    IF v_deferred THEN
+        -- admit_operation checks entitlement, operation, quotas and creates the
+        -- allowance window even though the estimate itself is zero. Admission
+        -- is based on net credit and unused allowance, under the account lock.
+        IF v_plan.credit_allowance_amount IS NOT NULL THEN
+            IF v_plan.credit_allowance_reset_anchor = 'rolling' THEN
+                SELECT window_start, window_end INTO v_window_start, v_window_end
+                FROM bursar.policy_period_window(
+                    v_policy.starts_at, v_plan.credit_allowance_reset_unit,
+                    v_plan.credit_allowance_reset_count, v_plan.credit_allowance_reset_anchor,
+                    v_plan.credit_allowance_reset_timezone, v_at
+                );
+                v_allowance_available := bursar.rolling_allowance_remaining(
+                    v_account, v_plan.id, v_plan.catalog_revision_id,
+                    v_plan.credit_allowance_amount, v_window_start, v_window_end
+                );
+            ELSIF v_allowance_window_id IS NOT NULL THEN
+                SELECT greatest(allowance - reserved - consumed, 0)
+                INTO v_allowance_available FROM bursar.allowance_windows
+                WHERE id = v_allowance_window_id;
+            END IF;
+        END IF;
+        IF v_balance - v_expired - v_reserved + v_allowance_available <= 0 THEN
+            error_code := 'insufficient_headroom';
+            RETURN NEXT;
+            RETURN;
+        END IF;
+    ELSIF v_balance - v_expired - v_reserved - v_credit_estimate < p_minimum_balance THEN
         error_code := 'insufficient_headroom';
         RETURN NEXT;
         RETURN;
@@ -304,6 +359,7 @@ BEGIN
         reserved_allowance,
         allowance_window_id,
         minimum_balance,
+        deferred_settlement,
         max_concurrent,
         created_at,
         updated_at,
@@ -324,6 +380,7 @@ BEGIN
         v_allowance_reserved,
         v_allowance_window_id,
         p_minimum_balance,
+        v_deferred,
         v_max_concurrent,
         v_at,
         v_at,

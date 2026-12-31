@@ -721,6 +721,8 @@ CREATE TABLE bursar.billing_checkout_intents (
     CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
+    dispatch_started_at timestamptz
+    CHECK (dispatch_started_at IS NULL OR pg_catalog.isfinite(dispatch_started_at)),
     CONSTRAINT billing_checkout_intents_operation_key_unique
     UNIQUE (
         tenant_id,

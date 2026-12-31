@@ -269,11 +269,10 @@ retention and queue scans have their own time-leading indexes.
 
 ## Change policy
 
-The baseline is still greenfield, so the numbered files may be reorganised
-until the schema is declared stable. Fold pre-production behavior into the
-owning definitions instead of appending compatibility migrations. Once deployed,
-migration files are immutable: formatting or logic changes must be appended as
-a new migration because the runner rejects checksum changes.
+This is a greenfield baseline. Fold pre-production behavior into the owning
+definitions instead of appending compatibility migrations. The migration runner
+checks applied filenames and checksums and rejects drift. Use a fresh database;
+there is no in-place upgrade path from earlier baselines.
 
 ## Checks
 

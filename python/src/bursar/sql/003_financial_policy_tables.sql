@@ -264,6 +264,16 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path TO '' AS $$
     END
 $$;
 
+-- Permanently fence cancelled charge keys against late posting.
+CREATE TABLE bursar.cancelled_charge_keys (
+    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
+    account_id uuid NOT NULL,
+    idempotency_key text NOT NULL CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
+    created_at timestamptz NOT NULL DEFAULT now() CHECK (pg_catalog.isfinite(created_at)),
+    PRIMARY KEY (tenant_id, account_id, idempotency_key),
+    FOREIGN KEY (tenant_id, account_id) REFERENCES bursar.credit_accounts (tenant_id, id)
+);
+
 -- Store the durable, low-cardinality usage charge fact with exact accounting:
 -- billable usage must split fully, while record-only usage moves no credits.
 CREATE TABLE bursar.credit_usage_charges (
@@ -753,6 +763,7 @@ CREATE TABLE bursar.credit_leases (
     CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
+    deferred_settlement boolean NOT NULL DEFAULT FALSE,
     UNIQUE (tenant_id, account_id, idempotency_key),
     CHECK ((status = 'settled') = (settlement_request_digest IS NOT NULL)),
     CHECK ((status = 'settled') = (usage_charge_id IS NOT NULL)),

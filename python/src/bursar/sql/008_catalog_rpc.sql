@@ -71,6 +71,7 @@ DECLARE
     v_status bursar.catalog_revision_status;
     v_binding record;
     v_provider_field text;
+    v_reference_type text;
     v_reference jsonb;
     v_recharge jsonb := NULLIF(p_source_document #> '{commerce,auto_recharge}', 'null'::jsonb);
     v_eligible_topups text[];
@@ -116,21 +117,27 @@ BEGIN
         FROM jsonb_each(p_source_document #> '{commerce,offers}') AS offer
         CROSS JOIN LATERAL jsonb_each(offer.value->'providers') AS provider
     LOOP
+        v_reference_type := CASE v_binding.provider_type
+            WHEN 'stripe' THEN 'stripe_price'
+            WHEN 'paddle' THEN 'paddle_price'
+            WHEN 'dodo' THEN 'dodo_product'
+            WHEN 'custom' THEN 'custom_object'
+        END;
         v_provider_field := CASE v_binding.provider_type
             WHEN 'stripe' THEN 'price_id'
+            WHEN 'paddle' THEN 'price_id'
             WHEN 'dodo' THEN 'product_id'
             WHEN 'custom' THEN 'external_id'
         END;
-        IF v_provider_field IS NULL OR NOT v_binding.reference ? v_provider_field THEN
+        -- Stripe and Paddle both use price_id. A supplied discriminator must
+        -- still agree with the provider, including for environment maps.
+        IF v_reference_type IS NULL OR NOT v_binding.reference ? v_provider_field
+           OR (v_binding.reference ? 'type' AND v_binding.reference->>'type' IS DISTINCT FROM v_reference_type)
+        THEN
             RAISE EXCEPTION 'unknown or incompatible catalog provider reference' USING ERRCODE = '22023';
         END IF;
 
-        v_reference := v_binding.reference;
-        IF NOT v_reference ? 'type' THEN
-            v_reference := v_reference || jsonb_build_object(
-                'type', CASE v_binding.provider_type WHEN 'stripe' THEN 'stripe_price' ELSE 'dodo_product' END
-            );
-        END IF;
+        v_reference := v_binding.reference || jsonb_build_object('type', v_reference_type);
         IF jsonb_typeof(v_reference->v_provider_field) = 'string' THEN
             v_reference := jsonb_set(
                 v_reference, ARRAY[v_provider_field],
@@ -581,6 +588,7 @@ BEGIN
         binding.key,
         CASE provider_entry.value->>'type'
             WHEN 'stripe_price' THEN 'price_id'
+            WHEN 'paddle_price' THEN 'price_id'
             WHEN 'dodo_product' THEN 'product_id'
             WHEN 'custom_object'
                 THEN provider_entry.value->>'object_kind'
@@ -595,6 +603,7 @@ BEGIN
     CROSS JOIN LATERAL jsonb_each(offer_entry.value->'providers') AS provider_entry
     CROSS JOIN LATERAL jsonb_each_text(CASE provider_entry.value->>'type'
         WHEN 'stripe_price' THEN provider_entry.value->'price_id'
+        WHEN 'paddle_price' THEN provider_entry.value->'price_id'
         WHEN 'dodo_product' THEN provider_entry.value->'product_id'
         WHEN 'custom_object' THEN provider_entry.value->'external_id'
     END) AS binding(key, value);
