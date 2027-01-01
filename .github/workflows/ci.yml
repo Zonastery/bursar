@@ -739,6 +739,7 @@ jobs:
 
   release-go-tag:
     needs: release-preflight
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -761,6 +762,7 @@ jobs:
 
   release-pypi:
     needs: [release-preflight, release-go-tag]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-go-tag.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -789,6 +791,7 @@ jobs:
 
   release-npm:
     needs: [release-preflight, release-pypi]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-pypi.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -830,6 +833,7 @@ jobs:
 
   release-github:
     needs: [release-preflight, release-npm]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-npm.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -856,6 +860,7 @@ jobs:
 
   refresh-context7:
     needs: release-github
+    if: ${{ !cancelled() && needs.release-github.result == 'success' }}
     uses: ./.github/workflows/context7-refresh.yml
     secrets:
       CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
