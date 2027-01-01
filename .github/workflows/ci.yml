@@ -8,6 +8,11 @@ on:
     branches: [main]
   merge_group:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing root tag to recover after a skipped release
+        required: false
+        type: string
 
 # Supersede validation runs. Allow active main deployments and tag publishes to finish.
 concurrency:
@@ -18,6 +23,9 @@ concurrency:
 # opt in explicitly.
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
 
 defaults:
   run:
@@ -484,7 +492,7 @@ jobs:
           /tmp/bursar-python-consumer/bin/python docs/scripts/generate_erd.py
           git diff --exit-code -- docs/docs/concepts/database-schema.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         with:
           name: python-package
           path: /tmp/bursar-wheel/
@@ -512,7 +520,7 @@ jobs:
       - name: Verify and retain tested npm artifact
         run: cd /tmp/bursar-npm && sha512sum --check SHA512SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         with:
           name: npm-package
           path: /tmp/bursar-npm/
@@ -672,7 +680,7 @@ jobs:
   # release.
 
   release-preflight:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.parity-gate.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }}
     needs: parity-gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -701,13 +709,17 @@ jobs:
         run: |
           set -euo pipefail
           directory="$RUNNER_TEMP/bursar-release"
-          python .github/release/check-metadata.py "$directory/python-package"
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+          release_commit=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+          git merge-base --is-ancestor "$release_commit" refs/remotes/origin/main || {
             echo "The release commit must be on main" >&2
             exit 1
           }
-          bash .github/release/go-tags.sh check
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # A recovery run may change only this workflow, never the tested SDKs.
+          git diff --exit-code "$release_commit" HEAD -- . ':(exclude).github/workflows/ci.yml'
+          git checkout --detach "$release_commit"
+          GITHUB_REF_NAME="$RELEASE_TAG" python .github/release/check-metadata.py "$directory/python-package"
+          GITHUB_REF_NAME="$RELEASE_TAG" bash .github/release/go-tags.sh check
+          echo "commit=$release_commit" >> "$GITHUB_OUTPUT"
 
           cd "$directory/python-package"
           sha512sum -- *.whl *.tar.gz | diff SHA512SUMS -
@@ -719,7 +731,7 @@ jobs:
           packages=(*.tgz)
           [[ ${#packages[@]} == 1 ]]
           sha512sum "${packages[0]}" | diff SHA512SUMS -
-          state=$(bash "$GITHUB_WORKSPACE/.github/release/npm-state.sh" "${packages[0]}")
+          state=$(GITHUB_REF_NAME="$RELEASE_TAG" bash "$GITHUB_WORKSPACE/.github/release/npm-state.sh" "${packages[0]}")
           if [[ $state == missing ]]; then
             npm publish "./${packages[0]}" --dry-run --ignore-scripts --access public
           fi
@@ -727,6 +739,7 @@ jobs:
 
   release-go-tag:
     needs: release-preflight
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -742,13 +755,14 @@ jobs:
           ref: ${{ needs.release-preflight.outputs.commit }}
       - name: Publish the nested Go module tags atomically
         if: needs.release-preflight.outputs.publish-go == 'true'
-        run: bash .github/release/go-tags.sh publish
+        run: GITHUB_REF_NAME="$RELEASE_TAG" bash .github/release/go-tags.sh publish
       - name: Report deferred Go release
         if: needs.release-preflight.outputs.publish-go == 'false'
         run: echo 'Go remains on v3; this release publishes Python and JavaScript only.'
 
   release-pypi:
     needs: [release-preflight, release-go-tag]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-go-tag.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -777,6 +791,7 @@ jobs:
 
   release-npm:
     needs: [release-preflight, release-pypi]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-pypi.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -807,17 +822,18 @@ jobs:
           sha512sum -- *.tgz | diff SHA512SUMS -
           packages=(./*.tgz)
           check_state="$GITHUB_WORKSPACE/.github/release/npm-state.sh"
-          state=$(bash "$check_state" "${packages[0]}")
+          state=$(GITHUB_REF_NAME="$RELEASE_TAG" bash "$check_state" "${packages[0]}")
           if [[ $state == missing ]]; then
             if ! npm publish "${packages[0]}" --ignore-scripts --access public --provenance; then
               # The registry may have accepted the upload before the connection failed.
-              state=$(bash "$check_state" "${packages[0]}")
+              state=$(GITHUB_REF_NAME="$RELEASE_TAG" bash "$check_state" "${packages[0]}")
               [[ $state == published ]]
             fi
           fi
 
   release-github:
     needs: [release-preflight, release-npm]
+    if: ${{ !cancelled() && needs.release-preflight.result == 'success' && needs.release-npm.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -831,19 +847,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')
+          remote_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '.sha')
           [[ $remote_commit == "$RELEASE_COMMIT" ]]
-          args=("$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY")
+          args=("$RELEASE_TAG" --repo "$GITHUB_REPOSITORY")
           if state=$(gh release view "${args[@]}" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
             if [[ $state == true ]]; then
               gh release edit "${args[@]}" --draft=false --prerelease=false
             fi
           else
-            gh release create "${args[@]}" --verify-tag --generate-notes --title "Bursar $GITHUB_REF_NAME"
+            gh release create "${args[@]}" --verify-tag --generate-notes --title "Bursar $RELEASE_TAG"
           fi
 
   refresh-context7:
     needs: release-github
+    if: ${{ !cancelled() && needs.release-github.result == 'success' }}
     uses: ./.github/workflows/context7-refresh.yml
     secrets:
       CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
