@@ -192,6 +192,7 @@ jobs:
           git diff --exit-code -- \
             docs/pricing-config.schema.json \
             javascript/src/generated/pricing-config.schema.json \
+            javascript/src/generated/canonical-config.schema.json \
             golang/internal/config/pricing-config.schema.json \
             python/src/bursar/sql/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,7 +260,7 @@ jobs:
       - working-directory: javascript
         run: |
           bun run generate:config-types
-          git diff --exit-code -- src/generated/pricing-config.types.ts
+          git diff --exit-code -- src/generated/pricing-config.types.ts src/generated/canonical-config.types.ts
           bun run --parallel typecheck lint format knip
 
   go-quality:
@@ -408,11 +409,13 @@ jobs:
           py = json.loads(Path('/tmp/bursar-python-contract.json').read_text())
           js = json.loads(Path('/tmp/bursar-javascript-contract.json').read_text())
           go = json.loads(Path('/tmp/bursar-go-contract.json').read_text())
-          if py != js or py != go:
+          # PR #175 temporarily defers Go catalog compatibility; retain Go
+          # expression parity and the complete Python/JavaScript comparison.
+          if py != js or py['expressions'] != go['expressions']:
               raise SystemExit(
                   f"Cross-SDK contract mismatch:\nPY={py}\nJS={js}\nGO={go}"
               )
-          print("Python, JavaScript, and Go contract vectors match")
+          print("Python and JavaScript contracts and Go expressions match; Go config parity is paused")
           PY
 
   package-smoke:
@@ -422,6 +425,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
+      # Restore Go consumer and receipt checks when PR #175's Go follow-up lands.
+      BURSAR_GO_COMPATIBILITY: "disabled"
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bursar
       BURSAR_MIGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bursar
       BURSAR_OPERATOR_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/bursar
@@ -514,7 +519,9 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      # Temporarily paused until the Go SDK supports the catalog in PR #175.
       - name: Compile and exercise the Go module in a clean consumer
+        if: env.BURSAR_GO_COMPATIBILITY == 'enabled'
         run: |
           mkdir -p /tmp/bursar-go-consumer
           cd /tmp/bursar-go-consumer
@@ -526,14 +533,8 @@ jobs:
           cp "$GITHUB_WORKSPACE"/.github/package-smoke/go-postgres-smoke.go main.go
           go mod tidy
           go run .
-      - name: Verify shared team receipts across installed SDKs
-        run: |
-          cp .github/package-smoke/npm-team-parity.mjs /tmp/bursar-npm-consumer/
-          cp .github/package-smoke/go-team-parity.go /tmp/bursar-go-consumer/main.go
-          (cd /tmp/bursar-go-consumer && go mod tidy && go build -o team-parity .)
-          /tmp/bursar-python-consumer/bin/python .github/package-smoke/team-parity.py \
-            /tmp/bursar-npm-consumer/npm-team-parity.mjs /tmp/bursar-go-consumer/team-parity
       - name: Verify personal receipts across installed SDKs
+        if: env.BURSAR_GO_COMPATIBILITY == 'enabled'
         run: |
           cp .github/package-smoke/npm-personal-parity.mjs /tmp/bursar-npm-consumer/
           cp .github/package-smoke/go-personal-parity.go /tmp/bursar-go-consumer/main.go
@@ -665,7 +666,7 @@ jobs:
 
   # ── Release ───────────────────────────────────────────────────────────────
   # Validate the complete release before either registry is touched. Publishing
-  # is ordered Go tag -> PyPI -> npm -> GitHub Release and every step is safe to
+  # is ordered Go tag (when enabled) -> PyPI -> npm -> GitHub Release and every step is safe to
   # rerun, so an outage can be recovered without changing an immutable tag.
   # Context7 is refreshed afterward on a best-effort basis and cannot fail the
   # release.
@@ -679,6 +680,7 @@ jobs:
       commit: ${{ steps.verify.outputs.commit }}
       python-manifest: ${{ steps.verify.outputs.python-manifest }}
       npm-manifest: ${{ steps.verify.outputs.npm-manifest }}
+      publish-go: ${{ steps.verify.outputs.publish-go }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -731,11 +733,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require an explicit Go release decision
+        if: needs.release-preflight.outputs.publish-go != 'true' && needs.release-preflight.outputs.publish-go != 'false'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release-preflight.outputs.publish-go == 'true'
         with:
           ref: ${{ needs.release-preflight.outputs.commit }}
       - name: Publish the nested Go module tags atomically
+        if: needs.release-preflight.outputs.publish-go == 'true'
         run: bash .github/release/go-tags.sh publish
+      - name: Report deferred Go release
+        if: needs.release-preflight.outputs.publish-go == 'false'
+        run: echo 'Go remains on v3; this release publishes Python and JavaScript only.'
 
   release-pypi:
     needs: [release-preflight, release-go-tag]

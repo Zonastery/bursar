@@ -65,8 +65,9 @@ range from 1 to 100. Invoice document links verify account and provider
 ownership using persisted invoice or payment records. Provider adapters receive
 an `InvoiceDocumentReference` with separately verified invoice and payment IDs.
 Billing callbacks run after event completion and are best effort; a crash or a
-callback failure can leave a notification undelivered. Use a durable outbox
-when delivery must be guaranteed.
+callback failure can leave a notification undelivered, and retries can repeat
+callbacks. Use a durable outbox and idempotent consumers when delivery must be
+guaranteed.
 
 Checkout retries bind the operation key to the account, offer, quantity,
 provider, URLs, email, region, and effective metadata. The original provider
@@ -88,7 +89,7 @@ must preserve, for every capability they expose:
 - **Stable cursor ordering** — every list view orders by
   `(created_at, entry_id)` so cursor pagination never skips or duplicates rows.
 
-Optional capabilities (usage analytics, team management, usage-charge lists,
+Optional capabilities (usage analytics, usage-charge lists,
 `get_ledger_entry`) raise `CapabilityNotSupportedError` by default on the ABC;
 override them if your backend supports them. Billing is a separate hierarchy
 (`BillingStore`/`PostgresBillingStore`) with its own repositories.

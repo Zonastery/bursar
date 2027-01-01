@@ -5,7 +5,6 @@ import {
   BursarError,
   CapabilityNotConfiguredError,
   CapabilityNotSupportedError,
-  CapReachedError,
   CheckoutCompletedError,
   CheckoutConflictError,
   CommerceError,
@@ -119,12 +118,6 @@ const ERROR_CASES: ErrorCase[] = [
     code: "STORE_CLOSED",
     category: "conflict",
     status: 409,
-  },
-  {
-    error: new CapReachedError("failure"),
-    code: "CAP_REACHED",
-    category: "rate_limited",
-    status: 429,
   },
   {
     error: new RefundError("failure"),

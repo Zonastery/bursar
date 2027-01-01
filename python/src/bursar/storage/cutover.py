@@ -21,7 +21,7 @@ from bursar.storage.ports import UsageChargeExport
 from bursar.storage.postgres_repository import PostgresStorageRepository
 
 _JSON_FIELDS = {"measures", "dimensions", "metadata", "pricing_snapshot"}
-_DECIMAL_FIELDS = {"requested", "charged", "allowance_requested", "allowance_covered"}
+_DECIMAL_FIELDS = {"requested", "charged", "allowance_covered"}
 _TIME_FIELDS = {"event_at", "created_at"}
 
 

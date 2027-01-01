@@ -19,14 +19,18 @@ from bursar.credits.service_types import (
 from bursar.engine import PricingEngine
 from bursar.errors import (
     CapabilityNotSupportedError,
-    CapReachedError,
     IdempotencyConflictError,
     InsufficientCreditsError,
     LeaseNotFoundError,
-    OperationNotAllowedError,
     StoreError,
 )
 from bursar.metrics import UsageMetrics
+
+
+def test_lazy_expiry_option_is_not_supported() -> None:
+    with pytest.raises(ValueError, match="lazy_expiry"):
+        CreditsServiceOptions.model_validate({"lazy_expiry": True})
+
 
 CONFIG = {
     "version": 1,
@@ -42,10 +46,7 @@ CONFIG = {
                 "operations": {
                     "completion": {
                         "rules": [],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {"type": "flat", "amount": "1"},
-                        },
+                        "charge": {"type": "flat", "amount": "1"},
                     }
                 }
             }
@@ -76,24 +77,14 @@ def test_reference_lookup_validates_scope_and_keeps_legacy_stores_usable() -> No
 
 
 def test_service_options_reject_unsafe_financial_and_concurrency_values() -> None:
-    with pytest.raises(ValueError, match="max_concurrent"):
-        CreditsServiceOptions(max_concurrent=0)
-    with pytest.raises(ValueError, match="overdraft_floor"):
-        CreditsServiceOptions(overdraft_floor=Decimal("Infinity"))
-    with pytest.raises(ValueError, match="overdraft_floor"):
-        CreditsServiceOptions(overdraft_floor=cast(Any, -0.1))
-    with pytest.raises(ValueError, match="overdraft_floor"):
-        CreditsServiceOptions(overdraft_floor=cast(Any, False))
     with pytest.raises(ValueError, match="thresholds"):
         LowBalanceConfig(thresholds=[Decimal("-0.01")])
     with pytest.raises(ValueError, match="threshold"):
         LowBalanceConfig(thresholds=cast(Any, [0.1]))
 
     options = CreditsServiceOptions(
-        overdraft_floor="-10.25",
         low_balance=LowBalanceConfig(thresholds=[10, "2.5"]),
     )
-    assert options.overdraft_floor == Decimal("-10.25")
     assert options.low_balance is not None
     assert options.low_balance.thresholds == [Decimal("10"), Decimal("2.5")]
 
@@ -250,82 +241,7 @@ def test_cycle_options_reject_implicit_plan_assignment() -> None:
         GrantSubscriptionCycleOptions.model_validate({"idempotency_key": "invoice-1", "plan_key": "pro"})
 
 
-def test_free_team_usage_reaches_store_with_canonical_exact_request() -> None:
-    from bursar.credits.types import CreditMetadata, TeamDeductionResult
-
-    config = __import__("copy").deepcopy(CONFIG)
-    config["pricing"]["operations"]["completion"]["dimensions"] = {
-        "flag": {"type": "boolean"},
-        "size": {"type": "number"},
-    }
-    config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"]["charge"]["amount"] = "0"
-    store = SimpleNamespace(
-        get_user_plan=MagicMock(return_value=SimpleNamespace(rate_card="standard", plan_id=None, catalog_version=None)),
-        deduct_team=MagicMock(
-            return_value=TeamDeductionResult(
-                entry_id=None,
-                team_id="team",
-                user_id="user",
-                amount=Decimal(0),
-                team_balance_after=Decimal("10"),
-                idempotent=False,
-            )
-        ),
-    )
-    service = CreditsService(store=cast(Any, store), engine=PricingEngine.from_dict(config))
-    service.deduct_team(
-        "team",
-        "user",
-        UsageMetrics(
-            operation="completion",
-            measures={"tokens": Decimal("9007199254740993.1200")},
-            dimensions={"flag": True, "size": Decimal("1.200")},
-        ),
-        idempotency_key="free",
-        metadata=CreditMetadata(breakdown_total="spoof"),
-    )
-    args = store.deduct_team.call_args.args
-    assert args[2] == 0
-    assert args[3].model_dump(by_alias=True, exclude_none=True) == {
-        "operation": "completion",
-        "measures": {"tokens": "9007199254740993.12"},
-        "dimensions": {"flag": True, "size": "1.2"},
-        "breakdownTotal": "0.000000",
-        "idempotency_key": "free",
-    }
-
-
-def test_team_pricing_retries_stale_quote_with_new_assignment() -> None:
-    from bursar.credits.types import TeamDeductionResult
-
-    plans = [SimpleNamespace(plan_id="old", rate_card="standard"), SimpleNamespace(plan_id="new", rate_card="standard")]
-    engine = PricingEngine.from_dict(CONFIG)
-    store = SimpleNamespace(
-        deduct_team=MagicMock(
-            side_effect=[
-                StoreError("stale", details={"sql_state": "PZ003"}),
-                TeamDeductionResult(
-                    entry_id="entry",
-                    team_id="team",
-                    user_id="user",
-                    amount=Decimal(1),
-                    team_balance_after=Decimal(9),
-                    idempotent=False,
-                ),
-            ]
-        ),
-    )
-    service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
-    service._pricing_snapshot = MagicMock(side_effect=[(plans[0], engine, 1), (plans[1], engine, 2)])  # type: ignore[method-assign]
-    service.deduct_team(
-        "team", "user", UsageMetrics(operation="completion", measures={"tokens": 1}), idempotency_key="key"
-    )
-    assert [call.kwargs["expected_plan_id"] for call in store.deduct_team.call_args_list] == ["old", "new"]
-    assert [call.kwargs["expected_revision_no"] for call in store.deduct_team.call_args_list] == [1, 2]
-
-
-def test_team_decimal_canonicalization_bounds_expansion_after_removing_insignificant_zeros() -> None:
+def test_decimal_canonicalization_bounds_expansion_after_removing_insignificant_zeros() -> None:
     from bursar.credits.service import _canonical_decimal
 
     assert _canonical_decimal(Decimal((0, (1,) + (0,) * 17000, -17000))) == "1"
@@ -340,9 +256,9 @@ def test_flat_job_rebuilds_measures_after_stale_quote() -> None:
     from bursar.credits.types import DeductionResult
 
     original = copy.deepcopy(CONFIG)
-    original["pricing"]["operations"]["completion"]["measures"] = {"jobs": {"unit": "job"}}
+    original["pricing"]["operations"]["completion"]["measures"] = {"jobs": {"unit": "job", "default": "1"}}
     updated = copy.deepcopy(CONFIG)
-    updated["pricing"]["operations"]["completion"]["measures"] = {}
+    updated["pricing"]["operations"]["completion"]["measures"] = {"jobs": {"unit": "job", "default": "2"}}
     first_engine = PricingEngine.from_dict(original)
     second_engine = PricingEngine.from_dict(updated)
     plans = [SimpleNamespace(plan_id="old", rate_card="standard"), SimpleNamespace(plan_id="new", rate_card="standard")]
@@ -363,13 +279,12 @@ def test_flat_job_rebuilds_measures_after_stale_quote() -> None:
         )
     )
     service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
     service._pricing_snapshot = MagicMock(side_effect=[(plans[0], first_engine, 1), (plans[1], second_engine, 2)])  # type: ignore[method-assign]
 
     service.deduct_flat_job("user", "completion", idempotency_key="job")
 
     calls = store.deduct_with_allowance.call_args_list
-    assert [call.kwargs["measures"] for call in calls] == [{"jobs": "1"}, {}]
+    assert [call.kwargs["measures"] for call in calls] == [{"jobs": "1"}, {"jobs": "2"}]
     assert [call.kwargs["expected_revision_no"] for call in calls] == [1, 2]
 
 
@@ -405,7 +320,6 @@ def test_personal_deduction_sends_canonical_rated_request() -> None:
     )
     store = SimpleNamespace(deduct_with_allowance=MagicMock(return_value=result))
     service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
     service._pricing_snapshot = MagicMock(
         return_value=(SimpleNamespace(plan_id=None, rate_card="standard"), PricingEngine.from_dict(config), 1)
     )  # type: ignore[method-assign]
@@ -427,7 +341,6 @@ def test_personal_deduction_sends_canonical_rated_request() -> None:
         "measures": {"tokens": "1.23"},
         "dimensions": {"flag": True, "size": "2"},
         "breakdownTotal": "1.000000",
-        "idempotency_key": "key",
     }
 
 
@@ -514,20 +427,11 @@ def test_low_balance_uses_actual_crossings_not_cached_user_state() -> None:
     assert [call.args[0].data["threshold"] for call in callback.call_args_list] == [Decimal(5), Decimal(10)]
 
 
-def test_team_and_revocation_crossings_skip_replays() -> None:
-    from bursar.credits.types import RevokeCreditsResult, TeamDeductionResult
+def test_revocation_crosses_low_balance_threshold() -> None:
+    from bursar.credits.types import RevokeCreditsResult
 
     callback = MagicMock()
-    team = TeamDeductionResult(
-        entry_id="entry",
-        team_id="team",
-        user_id="user",
-        amount=Decimal(3),
-        team_balance_after=Decimal(4),
-        idempotent=False,
-    )
     store = SimpleNamespace(
-        deduct_team=MagicMock(side_effect=[team, team.model_copy(update={"idempotent": True})]),
         revoke_credits_by_entry_type=MagicMock(
             return_value=RevokeCreditsResult(
                 user_id="user", entry_type="grant", revoked=Decimal(3), balance_after=Decimal(4)
@@ -538,20 +442,8 @@ def test_team_and_revocation_crossings_skip_replays() -> None:
         store=cast(Any, store),
         options=CreditsServiceOptions(low_balance=LowBalanceConfig(thresholds=[5], on_trigger=callback)),
     )
-    service._pricing_snapshot = MagicMock(
-        return_value=(  # type: ignore[method-assign]
-            SimpleNamespace(rate_card="standard", plan_id=None),
-            PricingEngine.from_dict(CONFIG),
-            None,
-        )
-    )
-    metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
-    service.deduct_team("team", "user", metrics, idempotency_key="team-key")
-    service.deduct_team("team", "user", metrics, idempotency_key="team-key")
     service.revoke_credits_by_entry_type("user", "grant")
-    assert len(callback.call_args_list) == 2
-    assert callback.call_args_list[0].args[0].data["team_id"] == "team"
-    assert "team_id" not in callback.call_args_list[1].args[0].data
+    assert len(callback.call_args_list) == 1
 
 
 def test_historical_catalog_cache_is_bounded() -> None:
@@ -585,48 +477,6 @@ def test_caller_engine_is_reused_with_custom_store_without_second_plan_read() ->
     store.get_active_catalog.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("code", "exception"),
-    [
-        ("member_spend_cap_exceeded", CapReachedError),
-        ("idempotency_conflict", IdempotencyConflictError),
-        ("not_team_member", OperationNotAllowedError),
-        ("insufficient_credits", InsufficientCreditsError),
-        ("insufficient_headroom", InsufficientCreditsError),
-        ("unexpected_failure", StoreError),
-    ],
-)
-def test_team_denials_raise_the_matching_public_error(code: str, exception: type[Exception]) -> None:
-
-    engine = PricingEngine.from_dict(CONFIG)
-    store = SimpleNamespace(deduct_team=MagicMock(return_value=SimpleNamespace(error=code)))
-    service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
-    service._pricing_snapshot = MagicMock(  # type: ignore[method-assign]
-        return_value=(SimpleNamespace(plan_id=None, rate_card="standard"), engine, 1)
-    )
-    with pytest.raises(exception):
-        service.deduct_team(
-            "team", "user", UsageMetrics(operation="completion", measures={"tokens": 1}), idempotency_key="denied"
-        )
-    store.deduct_team.assert_called_once()
-
-
-def test_team_success_without_committed_balance_is_rejected() -> None:
-
-    engine = PricingEngine.from_dict(CONFIG)
-    store = SimpleNamespace(deduct_team=MagicMock(return_value=SimpleNamespace(error=None, team_balance_after=None)))
-    service = _service(store)
-    service._maybe_lazy_expire = MagicMock()  # type: ignore[method-assign]
-    service._pricing_snapshot = MagicMock(  # type: ignore[method-assign]
-        return_value=(SimpleNamespace(plan_id=None, rate_card="standard"), engine, 1)
-    )
-    with pytest.raises(StoreError, match="committed balance"):
-        service.deduct_team(
-            "team", "user", UsageMetrics(operation="completion", measures={"tokens": 1}), idempotency_key="bad"
-        )
-
-
 def test_lease_pricing_uses_admission_revision_and_rate_card() -> None:
     from bursar.credits.types import LeasePricingContext
 
@@ -644,8 +494,11 @@ def test_lease_pricing_uses_admission_revision_and_rate_card() -> None:
     )
     service = _service(store)
     service.catalog._engine_for_version = MagicMock(return_value=pinned)  # type: ignore[method-assign]
-    amount, _ = service._settlement_cost("user", "lease", UsageMetrics(operation="completion", measures={"tokens": 1}))
+    amount, _, measures = service._settlement_cost(
+        "user", "lease", UsageMetrics(operation="completion", measures={"tokens": 1})
+    )
     assert amount == Decimal("1.000000")
+    assert measures == {"tokens": "1"}
     service.catalog._engine_for_version.assert_called_once_with(4)
 
 
@@ -740,26 +593,27 @@ def test_resume_requires_a_user_and_lease(user_id: str, lease_id: str) -> None:
 def test_affordability_and_admission_share_one_plan_read_each_and_the_loaded_revision() -> None:
     from bursar.credits.types import CatalogRevision
 
-    plan = SimpleNamespace(plan_id=None, catalog_version=2, rate_card="standard")
+    plan = SimpleNamespace(plan_id=None, catalog_version=2, rate_card="standard", credit_line=None)
     store = SimpleNamespace(
         get_active_catalog=MagicMock(return_value=CatalogRevision(id="two", version=2, config=CONFIG)),
         get_catalog_revision=MagicMock(side_effect=AssertionError("loaded revision should be cached")),
         get_user_plan=MagicMock(return_value=plan),
         get_available=MagicMock(return_value=SimpleNamespace(available=Decimal("1"))),
         check_allowance=MagicMock(return_value=None),
+        preview_operations=MagicMock(return_value=[{"request_index": 0, "error_code": None, "spendable": Decimal(1)}]),
         create_lease=MagicMock(return_value=SimpleNamespace(error="insufficient_credits")),
     )
     service = _service(store)
     service.catalog.load()
     metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
     check = service.can_afford("user", metrics)
-    assert check.affordable and check.worst_case == Decimal(1)
+    assert check.affordable and check.cost == Decimal(1)
     store.get_user_plan.assert_called_once_with("user")
     with pytest.raises(InsufficientCreditsError):
         service.reserve("user", metrics, ReserveOptions(idempotency_key="reserve:one"))
     assert store.get_user_plan.call_count == 2
     store.get_catalog_revision.assert_not_called()
-    assert store.create_lease.call_args.args[1] == check.worst_case
+    assert store.create_lease.call_args.args[1] == check.cost
     assert store.create_lease.call_args.args[3].expected_revision_no == 2
 
 
@@ -788,14 +642,27 @@ def test_renew_requires_a_positive_integer_ttl(ttl: Any) -> None:
 
 
 def test_settlement_conflict_does_not_retry_with_different_metadata() -> None:
-    store = SimpleNamespace(settle_lease=MagicMock(return_value=SimpleNamespace(error="settlement_conflict")))
-    with pytest.raises(StoreError, match="settlement_conflict"):
-        _service(store).settle("user", "lease", 1)
+    from bursar.credits.service_types import SettleOptions
+    from bursar.credits.types import CreditMetadata
+
+    store = SimpleNamespace(settle_lease=MagicMock(return_value=SimpleNamespace(error="idempotency_conflict")))
+    with pytest.raises(IdempotencyConflictError):
+        _service(store).settle(
+            "user",
+            "lease",
+            1,
+            SettleOptions(
+                metadata=CreditMetadata.model_validate({"idempotency_key": "forged", "idempotencyKey": "also-forged"})
+            ),
+        )
     store.settle_lease.assert_called_once()
-    assert store.settle_lease.call_args.args[3].metadata.idempotency_key == "lease:lease:settle"
+    options = store.settle_lease.call_args.args[3]
+    assert options.idempotency_key == "lease:lease:settle"
+    assert "idempotency_key" not in options.metadata.model_dump(exclude_none=True)
+    assert "idempotencyKey" not in options.metadata.model_dump(exclude_none=True)
 
 
-def test_reserve_monetary_minimum_preserves_metrics_and_pricing() -> None:
+def test_reserve_prices_metrics_without_a_separate_minimum() -> None:
     from bursar.credits.types import CatalogRevision
 
     plan = SimpleNamespace(plan_id=None, catalog_version=2, rate_card="standard")
@@ -807,11 +674,10 @@ def test_reserve_monetary_minimum_preserves_metrics_and_pricing() -> None:
     service = _service(store)
     service.catalog.load()
     metrics = UsageMetrics(operation="completion", measures={"tokens": 1})
-    for minimum, expected in (("5", Decimal(5)), ("0", Decimal(1))):
-        with pytest.raises(InsufficientCreditsError):
-            service.reserve("user", metrics, ReserveOptions(idempotency_key="key", estimated_amount=minimum))
-        args = store.create_lease.call_args.args
-        assert args[1] == expected
-        assert args[3].measures["tokens"] == "1"
-    with pytest.raises(ValueError, match="non-negative"):
-        ReserveOptions(idempotency_key="key", estimated_amount="-1")
+    with pytest.raises(InsufficientCreditsError):
+        service.reserve("user", metrics, ReserveOptions(idempotency_key="key"))
+    args = store.create_lease.call_args.args
+    assert args[1] == Decimal(1)
+    assert args[3].measures["tokens"] == "1"
+    with pytest.raises(ValueError, match="estimated_amount"):
+        ReserveOptions.model_validate({"idempotency_key": "key", "estimated_amount": "5"})

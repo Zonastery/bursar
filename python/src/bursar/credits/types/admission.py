@@ -9,13 +9,13 @@ from pydantic import BaseModel, model_validator
 
 
 class LeaseResult(BaseModel):
+    status: Literal["active", "settled"] = "active"
     lease_id: str | None
     user_id: str
     amount: Decimal | None
     available: Decimal
     reserved_total: Decimal
     minimum_balance: Decimal | None
-    billing_mode: Literal["strict", "overdraft"]
     expires_at: str | None
     error: str | None = None
 

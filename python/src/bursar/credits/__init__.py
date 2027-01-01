@@ -7,12 +7,12 @@ from bursar.credits.service import CreditsService
 from bursar.credits.service_types import (
     BeginBilledOperationOptions,
     CanAffordOptions,
+    CanAffordRequest,
     CreditsServiceOptions,
     ExactAmount,
     GrantSubscriptionCycleOptions,
     LowBalanceConfig,
     MetricsOrAmount,
-    PolicyPreset,
     PostDeductionContext,
     ReserveOptions,
     RunBilledAsyncOptions,
@@ -23,6 +23,7 @@ from bursar.credits.store import CreditStore
 
 __all__ = [
     "CanAffordOptions",
+    "CanAffordRequest",
     "BeginBilledOperationOptions",
     "CreditsService",
     "CreditsServiceOptions",
@@ -34,7 +35,6 @@ __all__ = [
     "GrantSubscriptionCycleOptions",
     "LowBalanceConfig",
     "MetricsOrAmount",
-    "PolicyPreset",
     "PostDeductionContext",
     "ReserveOptions",
     "RunBilledOptions",

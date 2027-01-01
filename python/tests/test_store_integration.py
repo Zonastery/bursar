@@ -20,16 +20,12 @@ from bursar.credits.service import CreditsService
 from bursar.credits.service_types import ReserveOptions, RunBilledOptions, SettleOptions
 from bursar.credits.store import CreateLeaseOptions, SettleLeaseOptions, StoreError
 from bursar.credits.types import CreditMetadata, DeductionResult, ExecuteGrantProgramRequest, LeaseResult
-from bursar.errors import LeaseExpiredError
 from bursar.metrics import UsageMetrics
 from tests.conftest import TEST_TENANT_ID
 
 pytestmark = [pytest.mark.integration]
 USER_ID = "00000000-0000-0000-0000-000000000901"
 REPLAY_USER_ID = "00000000-0000-0000-0000-000000000911"
-TEAM_REPLAY_OWNER_ID = "00000000-0000-0000-0000-000000000921"
-TEAM_CONCURRENT_OWNER_ID = "00000000-0000-0000-0000-000000000922"
-TEAM_CHANGED_OWNER_ID = "00000000-0000-0000-0000-000000000923"
 
 CONFIG = {
     "version": 1,
@@ -62,12 +58,9 @@ CONFIG = {
                                 },
                             }
                         ],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {
-                                "type": "expression",
-                                "formula": "input_tokens + output_tokens",
-                            },
+                        "charge": {
+                            "type": "expression",
+                            "formula": "input_tokens + output_tokens",
                         },
                     }
                 }
@@ -96,26 +89,20 @@ CONCURRENCY_CONFIG = {
     "catalog": {"default_plan": "max_two"},
     "pricing": deepcopy(CONFIG["pricing"]),
     "credits": deepcopy(CONFIG["credits"]),
-    "admission": {
-        "policies": {
-            "max_two": {"max_in_flight": 2},
-            "headroom": {"max_in_flight": 10},
-        }
-    },
     "plans": {
         "max_two": {
             "display_name": "Max two",
             "rank": 0,
             "rate_card": "standard",
             "allowed_operations": ["completion"],
-            "admission_policy": "max_two",
+            "concurrency": {"max_in_flight": 2},
         },
         "headroom": {
             "display_name": "Headroom",
             "rank": 1,
             "rate_card": "standard",
             "allowed_operations": ["completion"],
-            "admission_policy": "headroom",
+            "concurrency": {"max_in_flight": 10},
         },
     },
 }
@@ -190,7 +177,6 @@ def _financial_snapshot(
             FROM bursar.credit_accounts AS account
             WHERE account.tenant_id = %s
               AND account.subject_id = %s
-              AND account.account_kind = 'personal'
             """,
             [TEST_TENANT_ID, user_id],
         )
@@ -220,7 +206,6 @@ def _active_lease_snapshot(
               ON lease.account_id = account.id
             WHERE account.tenant_id = %s
               AND account.subject_id = %s
-              AND account.account_kind = 'personal'
             GROUP BY account.id, account.balance
             """,
             [TEST_TENANT_ID, user_id],
@@ -229,86 +214,6 @@ def _active_lease_snapshot(
     assert row is not None
     balance, active_count, reserved_total = row
     return balance, active_count, reserved_total
-
-
-def _team_creation_snapshot(
-    pg_database_url: str,
-    idempotency_key: str,
-) -> dict[str, object]:
-    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT
-                team.id::text AS team_id,
-                team.name,
-                account.id::text AS account_id,
-                account.balance,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_teams AS matching_team
-                    WHERE matching_team.tenant_id = %s
-                      AND matching_team.creation_idempotency_key = %s
-                ) AS team_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_team_members AS member
-                    WHERE member.team_id = team.id
-                ) AS member_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_ledger_entries AS entry
-                    WHERE entry.account_id = account.id
-                      AND entry.kind = 'grant'
-                      AND entry.operation = 'team_initial_grant'
-                ) AS initial_grant_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.subjects AS subject
-                    WHERE subject.tenant_id = %s
-                ) AS tenant_subject_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_teams AS tenant_team
-                    WHERE tenant_team.tenant_id = %s
-                ) AS tenant_team_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_team_members AS tenant_member
-                    WHERE tenant_member.tenant_id = %s
-                ) AS tenant_member_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_accounts AS tenant_account
-                    WHERE tenant_account.tenant_id = %s
-                ) AS tenant_account_count,
-                (
-                    SELECT count(*)::int
-                    FROM bursar.credit_ledger_entries AS tenant_entry
-                    WHERE tenant_entry.tenant_id = %s
-                ) AS tenant_ledger_count
-            FROM bursar.credit_teams AS team
-            JOIN bursar.credit_accounts AS account
-              ON account.subject_id = team.subject_id
-             AND account.account_kind = 'team'
-            WHERE team.tenant_id = %s
-              AND team.creation_idempotency_key = %s
-            """,
-            [
-                TEST_TENANT_ID,
-                idempotency_key,
-                TEST_TENANT_ID,
-                TEST_TENANT_ID,
-                TEST_TENANT_ID,
-                TEST_TENANT_ID,
-                TEST_TENANT_ID,
-                TEST_TENANT_ID,
-                idempotency_key,
-            ],
-        )
-        row = cursor.fetchone()
-        assert row is not None
-        assert cursor.description is not None
-        return dict(zip((column.name for column in cursor.description), row, strict=True))
 
 
 def test_catalog_shape_validator_rejects_removed_nested_fields(
@@ -339,7 +244,7 @@ def test_catalog_shape_validator_rejects_removed_nested_fields(
                     '$defs', schema.document->'$defs',
                     '$ref', '#/$defs/AutoRechargeLimits'
                 )::json,
-                '{"max_purchases":1,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"max_charge_minor":100,"cooldown":{"unit":"hour","count":1},"max_failures":3}'::jsonb
+                '{"max_purchases":1,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"cooldown":{"unit":"hour","count":1},"max_failures":3}'::jsonb
             )
             FROM schema
             """
@@ -489,6 +394,58 @@ def test_invalid_charge_receipt_rolls_back_mutation(store: PostgresStore, monkey
     assert store.get_operation_receipt(USER_ID, "rollback-charge", "charge") is None
 
 
+def test_organization_subject_uses_normal_account_and_policies(store: PostgresStore) -> None:
+    organization, other_subject = str(uuid4()), str(uuid4())
+    config = deepcopy(CONFIG)
+    plan = config["plans"]["pro"]
+    plan["allowed_operations"] = ["completion"]
+    plan["credit_allowance"] = {
+        "amount": "2",
+        "priority": 5,
+        "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
+    }
+    plan["quotas"] = {
+        "tokens": {
+            "operation": "completion",
+            "measure": "input_tokens",
+            "limit": "5",
+            "window": {"type": "calendar", "unit": "month", "count": 1, "timezone": "UTC"},
+            "enforcement": "block",
+        }
+    }
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(config)
+    for subject in (organization, other_subject):
+        service.set_user_plan(subject, "pro")
+        service.add_credits(subject, Decimal("5"), idempotency_key="fund")
+
+    charged = store.deduct_with_allowance(
+        organization, Decimal("1"), operation="completion", measures={"input_tokens": 1}, idempotency_key="charge"
+    )
+    assert charged.allowance_consumed == Decimal("1")
+    assert store.get_quota_state(organization)[0].consumed == Decimal("1")
+    assert service.get_balance(other_subject).balance == Decimal("5")
+    lease = store.create_lease(
+        organization,
+        Decimal("1"),
+        "completion",
+        CreateLeaseOptions(idempotency_key="hold", measures={"input_tokens": 1}),
+    )
+    assert lease.lease_id is not None
+    assert store.release_lease(organization, lease.lease_id).released
+
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+        cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
+        cursor.execute(
+            "SELECT count(*) FROM bursar.credit_accounts WHERE subject_id = ANY(%s::uuid[])",
+            ([organization, other_subject],),
+        )
+        assert cursor.fetchone() == (2,)
+        with pytest.raises(psycopg2.errors.UniqueViolation):
+            cursor.execute("INSERT INTO bursar.credit_accounts(subject_id) VALUES (%s)", (organization,))
+
+
 def test_quota_denial_commits_notification(store: PostgresStore) -> None:
     config = deepcopy(CONFIG)
     config["plans"]["pro"]["allowed_operations"] = ["completion"]
@@ -511,6 +468,67 @@ def test_quota_denial_commits_notification(store: PostgresStore) -> None:
     assert result.error == "quota_exceeded"
     assert any(event.event_type == "blocked" for event in store.list_quota_events(USER_ID))
     assert store.get_balance(USER_ID).balance == Decimal("5")
+
+
+def test_defaulted_measures_are_recorded_and_count_toward_quota(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    operation = config["pricing"]["operations"]["completion"]
+    operation["measures"]["input_tokens"]["default"] = "2"
+    operation["measures"]["output_tokens"]["default"] = "0"
+    plan = config["plans"]["pro"]
+    plan["allowed_operations"] = ["completion"]
+    plan["quotas"] = {
+        "tokens": {
+            "operation": "completion",
+            "measure": "input_tokens",
+            "limit": "10",
+            "window": {"type": "calendar", "unit": "month"},
+            "enforcement": "block",
+        }
+    }
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(config)
+    service.set_user_plan(USER_ID, "pro")
+    service.add_credits(USER_ID, Decimal("20"), idempotency_key="default-measure-funding")
+    metrics = UsageMetrics(operation="completion", dimensions={"model": "other"})
+
+    service.deduct(USER_ID, metrics, idempotency_key="default-measure-charge")
+    assert store.get_quota_state(USER_ID)[0].consumed == Decimal("2")
+    lease = service.reserve(USER_ID, metrics, ReserveOptions(idempotency_key="default-measure-reserve"))
+    assert lease.lease_id is not None
+    service.settle(USER_ID, lease.lease_id, metrics, SettleOptions(idempotency_key="default-measure-settle"))
+    assert store.get_quota_state(USER_ID)[0].consumed == Decimal("4")
+    service.record_usage(USER_ID, metrics, idempotency_key="default-measure-record")
+    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
+        cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
+        cursor.execute(
+            "SELECT payload.measures FROM bursar.usage_charge_payloads payload "
+            "JOIN bursar.credit_usage_charges charge ON charge.id = payload.charge_id "
+            "WHERE charge.idempotency_key = %s",
+            ("default-measure-record",),
+        )
+        assert cursor.fetchone() == ({"input_tokens": "2", "output_tokens": "0"},)
+
+
+def test_allowance_wins_a_priority_tie_with_a_bucket(store: PostgresStore) -> None:
+    config = deepcopy(CONFIG)
+    plan = config["plans"]["pro"]
+    plan["allowed_operations"] = ["completion"]
+    plan["credit_allowance"] = {"amount": "2", "priority": 10, "window": "month"}
+    service = CreditsService(store=store)
+    service.catalog.publish_and_activate(config)
+    service.set_user_plan(USER_ID, "pro")
+    service.add_credits(USER_ID, Decimal("5"), idempotency_key="tie-funding", bucket="grant")
+    result = service.deduct(
+        USER_ID,
+        UsageMetrics(
+            operation="completion", measures={"input_tokens": 1, "output_tokens": 0}, dimensions={"model": "other"}
+        ),
+        idempotency_key="tie-charge",
+    )
+    assert result.allowance_consumed == Decimal("1")
+    assert service.get_balance(USER_ID).balance == Decimal("5")
 
 
 def test_lease_reserves_the_assignment_quota_window_used_by_direct_charges(store: PostgresStore) -> None:
@@ -603,7 +621,7 @@ def test_direct_charge_reclaims_expired_fixed_quota_and_allowance(store: Postgre
     assert charge.allowance_consumed == 2 and charge.amount == 0
     quota = store.get_quota_state(USER_ID)[0]
     assert (quota.reserved, quota.consumed) == (0, 2)
-    assert store.expire_leases(25) == 0
+    assert store._client.callproc("bursar.expire_leases", [25])[0] == 0
 
 
 def test_rolling_windows_count_earlier_charges_in_the_same_transaction(store: PostgresStore) -> None:
@@ -768,6 +786,7 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
     headroom_user = "00000000-0000-0000-0000-000000000924"
     service = CreditsService(store=store)
     service.catalog.publish_and_activate(deepcopy(CONCURRENCY_CONFIG))
+    service.set_user_plan(max_concurrent_user, "max_two")
     service.add_credits(
         max_concurrent_user,
         Decimal("100"),
@@ -789,8 +808,6 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
             "completion",
             CreateLeaseOptions(
                 idempotency_key=f"concurrent-lease-limit:{worker_index}",
-                floor=Decimal("0"),
-                max_concurrent=2,
                 ttl_seconds=60,
             ),
         )
@@ -801,7 +818,7 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
     assert len(limited_successes) == 2
     assert len({result.lease_id for result in limited_successes}) == 2
     assert len(limited_failures) == 10
-    assert {result.error for result in limited_failures} == {"max_concurrent_reached"}
+    assert {result.error for result in limited_failures} == {"concurrency_limit"}
 
     def acquire_against_headroom(worker_store: PostgresStore, worker_index: int) -> LeaseResult:
         return worker_store.create_lease(
@@ -810,8 +827,6 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
             "completion",
             CreateLeaseOptions(
                 idempotency_key=f"concurrent-lease-headroom:{worker_index}",
-                floor=Decimal("0"),
-                max_concurrent=10,
                 ttl_seconds=60,
             ),
         )
@@ -822,7 +837,7 @@ def test_concurrent_lease_admission_enforces_max_concurrent_and_headroom(
     assert len(headroom_successes) == 2
     assert len({result.lease_id for result in headroom_successes}) == 2
     assert len(headroom_failures) == 10
-    assert {result.error for result in headroom_failures} == {"insufficient_headroom"}
+    assert {result.error for result in headroom_failures} == {"insufficient_credits"}
 
     assert _active_lease_snapshot(pg_database_url, max_concurrent_user) == (
         Decimal("100"),
@@ -938,7 +953,7 @@ def test_lease_settlement_replay_and_changed_payload_have_no_extra_accounting(
     assert receipt.usage_charge_id == first.usage_charge_id
     assert service.get_operation_receipt(USER_ID, "settlement-replay-reserve", "lease") is None
 
-    with pytest.raises(StoreError, match="settlement_conflict"):
+    with pytest.raises(IdempotencyConflictError):
         service.settle(
             user_id,
             lease.lease_id,
@@ -980,14 +995,14 @@ def test_raw_settlement_replays_only_an_identical_receipt(store: PostgresStore) 
     assert original.error is None
     replay = service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="final"))
     assert replay.idempotent and replay.entry_id == original.entry_id
-    with pytest.raises(StoreError, match="settlement_conflict"):
+    with pytest.raises(IdempotencyConflictError):
         service.settle(
             user_id,
             lease.lease_id,
             Decimal("2"),
             SettleOptions(idempotency_key="final", metadata=CreditMetadata.model_validate({"note": "changed"})),
         )
-    with pytest.raises(StoreError, match="settlement_conflict"):
+    with pytest.raises(IdempotencyConflictError):
         service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="other"))
     assert _financial_snapshot(store.database_url, user_id)[:2] == (Decimal("3"), Decimal("3"))
 
@@ -1022,7 +1037,7 @@ def _expire_lease(store: PostgresStore, lease_id: str) -> None:
         assert cursor.rowcount == 1
 
 
-def test_expired_lease_releases_reservation_and_cannot_settle(
+def test_expired_lease_releases_reservation_and_can_settle(
     store: PostgresStore,
 ) -> None:
     user_id = "00000000-0000-0000-0000-000000000926"
@@ -1040,36 +1055,31 @@ def test_expired_lease_releases_reservation_and_cannot_settle(
     assert store.get_available(user_id).reserved == Decimal("3")
 
     _expire_lease(store, lease.lease_id)
-    assert store.expire_leases(25) == 1
+    assert store._client.callproc("bursar.expire_leases", [25])[0] == 1
     assert store.get_available(user_id).available == Decimal("4")
     assert store.get_available(user_id).reserved == Decimal("0")
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = %s", [lease.lease_id])
         assert cursor.fetchone() == ("expired",)
 
-    with pytest.raises(LeaseExpiredError):
-        service.settle(
-            user_id,
-            lease.lease_id,
-            Decimal("2"),
-            SettleOptions(idempotency_key="lease-expiry-settle"),
-        )
+    result = service.settle(user_id, lease.lease_id, Decimal("2"), SettleOptions(idempotency_key="lease-expiry-settle"))
+    assert result.amount == Decimal("2")
 
     balance, ledger_total, usage_entries, usage_charges, _usage_keys = _financial_snapshot(
         store.database_url,
         user_id,
     )
-    assert balance == Decimal("4")
-    assert ledger_total == Decimal("4")
-    assert usage_entries == 0
-    assert usage_charges == 0
+    assert balance == Decimal("2")
+    assert ledger_total == Decimal("2")
+    assert usage_entries == 1
+    assert usage_charges == 1
 
     replacement = service.reserve(
         user_id,
-        Decimal("3"),
+        Decimal("2"),
         ReserveOptions(idempotency_key="lease-expiry-replacement", ttl=60),
     )
-    assert replacement.amount == Decimal("3")
+    assert replacement.amount == Decimal("2")
     assert replacement.lease_id is not None
     service.release(user_id, replacement.lease_id)
 
@@ -1082,8 +1092,7 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
     user_id = "00000000-0000-0000-0000-000000000927"
     config = deepcopy(CONFIG)
     config["plans"]["pro"]["allowed_operations"] = ["completion"]
-    config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
-    config["plans"]["pro"]["credit_policy"] = "line"
+    config["plans"]["pro"]["credit_line"] = "5"
     service = CreditsService(store=store)
     service.catalog.publish_and_activate(config)
     service.set_user_plan(user_id, "pro")
@@ -1098,11 +1107,10 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
         ),
     )
     assert lease.lease_id is not None
-    assert lease.billing_mode == "overdraft"
     assert lease.minimum_balance == Decimal("-5")
 
     if change_to_prepaid:
-        del config["plans"]["pro"]["credit_policy"]
+        del config["plans"]["pro"]["credit_line"]
         service.catalog.publish_and_activate(config)
         service.set_user_plan(user_id, "pro")
         with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
@@ -1112,12 +1120,12 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
                 """
                 SELECT error_code FROM bursar.post_credit(
                     %s, 'usage', -1, 'completion', 'outside-settlement',
-                    jsonb_build_object('lease_id', %s::uuid), p_minimum_balance => -5
+                    jsonb_build_object('lease_id', %s::uuid)
                 )
                 """,
                 (user_id, lease.lease_id),
             )
-            assert cursor.fetchone() == ("policy_mismatch",)
+            assert cursor.fetchone() == ("insufficient_credits",)
 
     settled = service.settle(
         user_id,
@@ -1154,8 +1162,7 @@ def test_lease_settles_actual_overdraft_above_estimate_within_admitted_credit_li
 def test_debt_is_reconstructible_from_ledger_and_lot_movements(store: PostgresStore) -> None:
     service = CreditsService(store=store)
     config = deepcopy(CONFIG)
-    config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "5"}}
-    config["plans"]["pro"].update({"allowed_operations": ["completion"], "credit_policy": "line"})
+    config["plans"]["pro"].update({"allowed_operations": ["completion"], "credit_line": "5"})
     service.catalog.publish_and_activate(config)
     service.set_user_plan(USER_ID, "pro")
     funding = service.add_credits(USER_ID, Decimal("2"), entry_type="purchase", idempotency_key="fund")
@@ -1194,8 +1201,8 @@ def test_debt_is_reconstructible_from_ledger_and_lot_movements(store: PostgresSt
                     ), 0)
                 ELSE
                     e.amount - COALESCE((
-                        SELECT s.amount FROM bursar.credit_lot_sources s
-                        WHERE s.tenant_id = e.tenant_id AND s.ledger_entry_id = e.id
+                        SELECT lot.granted FROM bursar.credit_lots lot
+                        WHERE lot.tenant_id = e.tenant_id AND lot.source_entry_id = e.id
                     ), 0) - COALESCE((
                         SELECT sum(r.amount) FROM bursar.credit_lot_restorations r
                         WHERE r.tenant_id = e.tenant_id AND r.refund_entry_id = e.id
@@ -1368,7 +1375,7 @@ def test_allowance_is_consumed_before_purchased_bucket_debit(
     assert usage_keys == 2
 
 
-def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(store: PostgresStore) -> None:
+def test_fixed_allowance_charges_share_period_and_replay_after_exhaustion(store: PostgresStore) -> None:
     config = deepcopy(CONFIG)
     config["plans"]["pro"]["allowed_operations"] = ["completion"]
     config["plans"]["pro"]["credit_allowance"] = {
@@ -1389,7 +1396,7 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
     store.set_user_plan(USER_ID, "plus")
     assert charge("plus", 1).allowance_consumed == 1
     store.set_user_plan(USER_ID, "pro")
-    assert charge("pro-rest", 3).allowance_consumed == 3
+    assert charge("pro-rest", 3).allowance_consumed == 2
     paid = charge("paid", 2)
     assert paid.amount == 2 and paid.allowance_consumed == 0
     free_replay = charge("pro", 2)
@@ -1398,7 +1405,7 @@ def test_fixed_allowance_charges_are_plan_scoped_and_replay_after_exhaustion(sto
     replay = charge("paid", 2)
     assert replay.idempotent and replay.usage_charge_id == paid.usage_charge_id
     assert charge("paid", 1).error == "idempotency_conflict"
-    assert store.get_balance(USER_ID).balance == 1
+    assert store.get_balance(USER_ID).balance == 0
 
 
 def test_add_credits_idempotent_replay_uses_one_ledger_entry(store: PostgresStore) -> None:
@@ -1430,7 +1437,7 @@ def test_public_config_round_trips_and_prices_generic_usage(store: PostgresStore
     }
     config["pricing"]["rate_cards"]["standard"]["operations"]["free_export"] = {
         "rules": [],
-        "unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "0"}},
+        "charge": {"type": "flat", "amount": "0"},
     }
     service.catalog.publish_and_activate(config)
     service.add_credits(
@@ -1517,7 +1524,6 @@ def test_record_usage_appends_external_usage_without_debiting(store: PostgresSto
     assert recorded[0].billing_disposition == "record_only"
     assert recorded[0].requested == Decimal("16")
     assert recorded[0].charged == Decimal("0")
-    assert recorded[0].allowance_requested == Decimal("0")
     assert recorded[0].allowance_covered == Decimal("0")
     assert recorded[0].metadata is not None
     assert recorded[0].metadata["providerRequestId"] == "request-1"
@@ -1632,9 +1638,9 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
     # A plan/catalog change after admission must not reprice work already in
     # flight. The lease's immutable revision and rate card own settlement.
     changed_config = deepcopy(config)
-    changed_config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"]["charge"][
-        "formula"
-    ] = "input_tokens * 100 + output_tokens * 100"
+    changed_config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["charge"]["formula"] = (
+        "input_tokens * 100 + output_tokens * 100"
+    )
     service.catalog.publish_and_activate(changed_config)
     service.set_user_plan(USER_ID, "pro")
 
@@ -1643,7 +1649,6 @@ def test_lease_settlement_and_refund_follow_revamped_rpc_contracts(store: Postgr
         lease.lease_id,
         actual,
         SettleOptions(
-            feature="tutor_chat",
             idempotency_key="lease-contract-settle",
             metadata=CreditMetadata.model_validate(
                 {
@@ -1875,140 +1880,26 @@ def test_expire_leases_respects_batch_limit(store: PostgresStore) -> None:
         )
         assert cursor.rowcount == 2
 
-    assert store.expire_leases(1) == 1
+    assert store._client.callproc("bursar.expire_leases", [1])[0] == 1
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = ANY(%s::uuid[])", [lease_ids])
         assert sorted(row[0] for row in cursor.fetchall()) == ["active", "expired"]
-    assert store.expire_leases(1) == 1
-    assert store.expire_leases(1) == 0
+    assert store._client.callproc("bursar.expire_leases", [1])[0] == 1
+    assert store._client.callproc("bursar.expire_leases", [1])[0] == 0
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT status FROM bursar.credit_leases WHERE id = ANY(%s::uuid[])", [lease_ids])
         assert [row[0] for row in cursor.fetchall()] == ["expired", "expired"]
 
 
-def test_remove_team_member_is_exposed_by_python_store(store: PostgresStore) -> None:
-    team = store.create_team(USER_ID, "SDK team", idempotency_key="team:create:sdk")
-    store.add_team_member(team.team_id, REPLAY_USER_ID)
-
-    assert store.remove_team_member(team.team_id, REPLAY_USER_ID) is True
-    assert store.remove_team_member(team.team_id, REPLAY_USER_ID) is False
-    assert store.remove_team_member(team.team_id, USER_ID) is False
-
-
-def test_team_creation_replay_posts_one_initial_grant(store: PostgresStore) -> None:
-    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
-    idempotency_key = "team:create:replay"
-
-    first = store.create_team(
-        TEAM_REPLAY_OWNER_ID,
-        "Replay-safe team",
-        Decimal("9.000"),
-        idempotency_key=idempotency_key,
-    )
-    before_replay = _team_creation_snapshot(store.database_url, idempotency_key)
-    replay = store.create_team(
-        TEAM_REPLAY_OWNER_ID,
-        "Replay-safe team",
-        Decimal("9"),
-        idempotency_key=idempotency_key,
-    )
-
-    assert first.idempotent is False
-    assert replay.model_copy(update={"idempotent": False}) == first
-    assert replay.idempotent is True
-    after_replay = _team_creation_snapshot(store.database_url, idempotency_key)
-    assert after_replay == before_replay
-    assert after_replay["team_id"] == first.team_id
-    assert after_replay["name"] == "Replay-safe team"
-    assert after_replay["balance"] == Decimal("9.000000")
-    assert after_replay["team_count"] == 1
-    assert after_replay["member_count"] == 1
-    assert after_replay["initial_grant_count"] == 1
-
-
-def test_team_creation_conflicts_have_no_persistent_side_effects(store: PostgresStore) -> None:
-    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
-    idempotency_key = "team:create:conflict"
-    store.create_team(
-        TEAM_REPLAY_OWNER_ID,
-        "Conflict-safe team",
-        Decimal("7"),
-        idempotency_key=idempotency_key,
-    )
-    before = _team_creation_snapshot(store.database_url, idempotency_key)
-
-    with pytest.raises(StoreError, match=r"^idempotency_conflict$"):
-        store.create_team(
-            TEAM_REPLAY_OWNER_ID,
-            "Changed team",
-            Decimal("7"),
-            idempotency_key=idempotency_key,
-        )
-    with pytest.raises(StoreError, match=r"^idempotency_conflict$"):
-        store.create_team(
-            TEAM_REPLAY_OWNER_ID,
-            "Conflict-safe team",
-            Decimal("8"),
-            idempotency_key=idempotency_key,
-        )
-    with pytest.raises(StoreError, match=r"^idempotency_conflict$"):
-        store.create_team(
-            TEAM_CHANGED_OWNER_ID,
-            "Conflict-safe team",
-            Decimal("7"),
-            idempotency_key=idempotency_key,
-        )
-
-    assert _team_creation_snapshot(store.database_url, idempotency_key) == before
-
-
-@pytest.mark.concurrency
-def test_concurrent_team_creation_returns_one_logical_team(store: PostgresStore) -> None:
-    CreditsService(store=store).catalog.publish_and_activate(CONFIG)
-    idempotency_key = "team:create:concurrent"
-    worker_count = 12
-
-    results = _run_with_concurrent_stores(
-        store.database_url,
-        worker_count,
-        lambda worker_store, _worker_index: worker_store.create_team(
-            TEAM_CONCURRENT_OWNER_ID,
-            "Concurrent team",
-            Decimal("5"),
-            idempotency_key=idempotency_key,
-        ),
-    )
-
-    assert len({result.team_id for result in results}) == 1
-    assert sum(not result.idempotent for result in results) == 1
-    assert sum(result.idempotent for result in results) == worker_count - 1
-    snapshot = _team_creation_snapshot(store.database_url, idempotency_key)
-    assert snapshot["team_id"] == results[0].team_id
-    assert snapshot["name"] == "Concurrent team"
-    assert snapshot["balance"] == Decimal("5.000000")
-    assert snapshot["team_count"] == 1
-    assert snapshot["member_count"] == 1
-    assert snapshot["initial_grant_count"] == 1
-
-
-def test_plan_policies_persist_as_typed_references(
+def test_plan_spending_configuration_persists(
     store: PostgresStore,
 ) -> None:
     config = deepcopy(CONFIG)
     config["pricing"]["operations"]["completion"]["measures"]["calls"] = {"unit": "call"}
-    config["credits"]["policies"] = {"line": {"type": "credit_line", "limit": "20"}}
-    config["admission"] = {
-        "policies": {
-            "pro": {
-                "max_in_flight": 2,
-                "operations": {"completion": {"max_in_flight": 1}},
-            }
-        }
-    }
     config["plans"]["pro"].update(
         {
-            "credit_policy": "line",
-            "admission_policy": "pro",
+            "credit_line": "20",
+            "concurrency": {"max_in_flight": 2, "operations": {"completion": 1}},
             "quotas": {
                 "completion_calls": {
                     "operation": "completion",
@@ -2029,7 +1920,7 @@ def test_plan_policies_persist_as_typed_references(
     with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
             """
-            SELECT credit_policy_key, admission_policy_key
+            SELECT credit_line, definition->'concurrency'
             FROM bursar.catalog_plans
             WHERE plan_key = 'pro'
               AND catalog_revision_id = (
@@ -2039,7 +1930,7 @@ def test_plan_policies_persist_as_typed_references(
               )
             """
         )
-        assert cursor.fetchone() == ("line", "pro")
+        assert cursor.fetchone() == (Decimal("20"), {"max_in_flight": 2, "operations": {"completion": 1}})
 
         cursor.execute(
             """
@@ -2070,24 +1961,6 @@ def test_credit_client_preserves_exact_json_numeric_values(store: PostgresStore)
     rows = store._client.query("SELECT '{\"amount\": 9007199254740993.123456}'::jsonb AS value")
     assert rows[0]["value"]["amount"] == Decimal("9007199254740993.123456")
     assert isinstance(rows[0]["value"]["amount"], Decimal)
-
-
-def test_team_rpc_rejects_tiny_negative_before_rounding(store: PostgresStore) -> None:
-    team = store.create_team(USER_ID, "Negative team", idempotency_key="team:negative:create")
-    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT bursar.bind_tenant_context(%s::uuid, 'test')", (TEST_TENANT_ID,))
-        cursor.execute(
-            "SELECT error_code FROM bursar.deduct_team(%s::uuid, %s::uuid, %s::numeric, %s, %s, %s::jsonb)",
-            (team.team_id, USER_ID, Decimal("-0.0000001"), "team:negative:charge", "completion", "{}"),
-        )
-        assert cursor.fetchone() == ("invalid_request",)
-        cursor.execute(
-            "SELECT count(*) FROM bursar.credit_team_usage_charges WHERE team_id = %s AND idempotency_key = %s",
-            (team.team_id, "team:negative:charge"),
-        )
-        assert cursor.fetchone() == (0,)
-    balance = store.get_team_balance(team.team_id)
-    assert balance is not None and balance.balance == Decimal("0")
 
 
 def test_reverse_usage_charge_sdk_replays_and_rejects_conflicts(store: PostgresStore) -> None:

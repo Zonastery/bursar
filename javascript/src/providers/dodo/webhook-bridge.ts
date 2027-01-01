@@ -10,7 +10,7 @@ export interface DodoWebhookBridgeOptions {
 }
 
 export interface DodoVerifiedWebhookHandler {
-  <TData>(payload: DodoWebhookEnvelope<TData>): Promise<WebhookResult>;
+  <TData>(payload: DodoWebhookEnvelope<TData>, webhookId?: string): Promise<WebhookResult>;
 }
 
 /**
@@ -31,7 +31,8 @@ export function createDodoWebhookBridge(
     eventSink: lazySink,
     logger: options.logger,
   });
-  return <TData>(payload: DodoWebhookEnvelope<TData>) => processor.handle<TData>(payload);
+  return <TData>(payload: DodoWebhookEnvelope<TData>, webhookId?: string) =>
+    processor.handle<TData>(payload, webhookId);
 }
 
 /** Ingest the complete verified payload, then notify the caller with the original SDK payload. */
@@ -40,8 +41,17 @@ export function createDodoPayloadHandler<TPayload extends DodoWebhookEnvelope<ob
   onProcessed?: (result: WebhookResult, payload: TPayload) => void | Promise<void>,
 ) {
   const processPayload = createDodoWebhookBridge(options);
-  return async (payload: TPayload, verifiedPayload?: TPayload) => {
-    const result = await processPayload(verifiedPayload ?? payload);
+  return async (
+    payload: TPayload,
+    verifiedPayload?: TPayload,
+    webhookId?: string,
+    verifiedTimestamp?: string,
+  ) => {
+    const source = verifiedPayload ?? payload;
+    const result = await processPayload(
+      { ...source, timestamp: verifiedTimestamp ?? source.timestamp },
+      webhookId,
+    );
     await onProcessed?.(result, payload);
   };
 }

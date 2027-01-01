@@ -1,8 +1,11 @@
 import type { Decimal } from "decimal.js";
 import type { BursarConfig as GeneratedBursarConfigData } from "../generated/pricing-config.types.js";
+import type { BursarConfig as GeneratedCanonicalBursarConfigData } from "../generated/canonical-config.types.js";
 
-/** Raw, snake_case configuration accepted by the canonical JSON Schema. */
+/** Raw, snake_case configuration accepted by the authoring JSON Schema. */
 export type BursarConfigData = GeneratedBursarConfigData;
+/** Fully expanded configuration stored in the catalog. */
+export type CanonicalBursarConfigData = GeneratedCanonicalBursarConfigData;
 export type FeatureValue = boolean | number | string;
 
 export interface Duration {
@@ -40,7 +43,7 @@ export type ExpiryPolicy =
 
 export interface MeasureDefinition {
   unit: string;
-  required: boolean;
+  default?: Decimal;
 }
 
 export interface DimensionDefinition {
@@ -81,7 +84,7 @@ export interface PriceRule {
 
 export interface OperationPricing {
   rules: PriceRule[];
-  unmatched: { action: "reject" } | { action: "charge"; charge: Charge };
+  charge?: Charge;
 }
 
 export interface OperationDefinition {
@@ -104,8 +107,6 @@ export interface BucketDefinition {
   expiry: ExpiryPolicy;
 }
 
-export type CreditPolicy = { type: "prepaid" } | { type: "credit_line"; limit: Decimal };
-
 export interface GrantProgram {
   trigger: "account_created" | "referral_completed" | "promo_code_redeemed" | "manual";
   awards: Array<{
@@ -123,7 +124,6 @@ export interface GrantProgram {
 export interface CreditsConfig {
   buckets: Record<string, BucketDefinition>;
   defaultBucket?: string;
-  policies: Record<string, CreditPolicy>;
   grantPrograms: Record<string, GrantProgram>;
   display?: {
     currency: string;
@@ -141,10 +141,9 @@ export interface EntitlementsConfig {
   features: Record<string, FeatureDefinition>;
 }
 
-export interface AdmissionPolicy {
-  deferredSettlement?: Record<string, string>;
+export interface PlanConcurrency {
   maxInFlight?: number;
-  operations: Record<string, { maxInFlight: number }>;
+  operations: Record<string, number>;
 }
 
 export interface CreditAllowance {
@@ -169,28 +168,18 @@ export interface PlanEvolution {
   defaultRollout: PlanRolloutStrategy;
 }
 
-export interface PlanRollout {
-  effective: PlanRolloutStrategy;
-  includePinned: boolean;
-}
-
-export interface CatalogRollout {
-  plans: Record<string, PlanRollout>;
-}
-
 export interface PlanDefinition {
   displayName: string;
   /** Explicit commercial ordering; never inferred from declaration order. */
   rank: number;
-  tier: number;
   description?: string;
   rateCard?: string;
   allowedOperations: "all" | "none" | string[];
   features: Record<string, FeatureValue>;
   creditAllowance?: CreditAllowance;
   quotas: Record<string, QuotaDefinition>;
-  creditPolicy?: string;
-  admissionPolicy?: string;
+  creditLine?: Decimal;
+  concurrency?: PlanConcurrency;
   evolution: PlanEvolution;
 }
 
@@ -248,7 +237,7 @@ export interface TopupOffer extends OfferCommon {
   quantity: { minimum: number; maximum: number; default: number };
   bucket: string;
   expiry?: ExpiryPolicy;
-  lotBehavior: "separate_lots" | "merge_and_refresh";
+  extendsPrevious: boolean;
 }
 
 export type CommerceOffer = SubscriptionOffer | TopupOffer;
@@ -256,15 +245,12 @@ export type CommerceOffer = SubscriptionOffer | TopupOffer;
 export interface AutoRechargeGuardrails {
   eligibleTopups: string[];
   balanceBelow: { minimum: Decimal; maximum: Decimal; default: Decimal };
-  rearmAbove: Decimal;
   quantity: { minimum: number; maximum: number; default: number };
   limits: {
     maxPurchases: number;
     window: Extract<Window, { type: "calendar" | "rolling" }>;
-    maxChargeMinor: number;
     cooldown: Duration;
     maxConsecutiveFailures: number;
-    failureAction: "pause";
   };
 }
 
@@ -289,11 +275,10 @@ export interface SubscriptionChangePolicy {
 
 export interface ParsedBursarConfig {
   version: 1;
-  catalog: { defaultPlan?: string; subscriptionEndPlan?: string };
+  catalog: { defaultPlan?: string; subscriptionEndPlan?: string; pastDueGrace?: Duration };
   pricing?: PricingConfig;
   credits: CreditsConfig;
   entitlements: EntitlementsConfig;
-  admission: { policies: Record<string, AdmissionPolicy> };
   plans: Record<string, PlanDefinition>;
   commerce: CommerceConfig;
 }

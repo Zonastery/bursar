@@ -1,137 +1,47 @@
-import { offerIsAvailable } from "../config/availability.js";
-import {
-  hasProviderBinding,
-  providerExternalId,
-  resolveProviderId,
-} from "../config/parse-commerce.js";
-import { Decimal } from "decimal.js";
-import { loadConfigFromDict } from "../config.js";
+import type { Decimal } from "decimal.js";
 import {
   AutoRechargeDisabledError,
   AutoRechargeNotConfiguredError,
+  AutoRechargeTermsOutOfRangeError,
   PaymentMethodRequiredError,
   ProviderCapabilityNotSupportedError,
+  StoreError,
 } from "../errors.js";
-import type { BillingAutoRechargeProfile, BillingAutoRechargeStatus } from "./types/index.js";
 import type {
   PaymentMethodInfo,
   PaymentProvider,
-  SavedPaymentChargeQuote,
   SavedPaymentChargeResult,
 } from "../providers/types.js";
-import type { BillingStore } from "./billing-store.js";
-import { resolveAutoRechargeWindow } from "./policy-window.js";
+import { SavedPaymentChargeRejectedError } from "../providers/types.js";
 import { persistedDiagnosticSummary } from "../shared/diagnostics.js";
+import type { BillingStore } from "./billing-store.js";
+import type { AutoRechargeDecision, BillingAutoRechargeStatus } from "./types/index.js";
 
 export type AutoRechargeOutcome =
-  | "not_configured"
-  | "disabled"
-  | "above_threshold"
-  | "already_processing"
-  | "limit_reached"
+  | AutoRechargeDecision
+  | "payment_method_required"
   | "submitted"
   | "action_required"
   | "failed";
-
 export interface AutoRechargeProcessResult {
   outcome: AutoRechargeOutcome;
   charge?: SavedPaymentChargeResult | null;
 }
-
-interface ResolvedAutoRechargePolicy {
-  enabled: true;
-  threshold: Decimal;
-  topupKey: string;
-  topupId: string;
-  quantity: number;
-  maxChargesPerWindow: number;
-  windowUnit: "second" | "minute" | "hour" | "day" | "week" | "month" | "year";
-  windowCount: number;
-  windowAnchor: "calendar" | "rolling";
-  windowTimezone: string;
-  windowStart: string;
-  windowEnd: string;
-  productId: string;
-}
-
-/** The recharge workflow only needs these store operations. */
 export type AutoRechargeStore = Pick<
   BillingStore,
-  | "providerEnvironment"
-  | "getActiveCatalogDocument"
-  | "resolveCreditTopup"
-  | "resolveCreditTopupByLookup"
-  | "getBillingCustomerByUserId"
-  | "getAutoRechargeProfile"
-  | "upsertAutoRechargeProfile"
-  | "resumeAutoRechargeProfile"
+  | "autoRechargeDecision"
+  | "getAutoRechargeStatus"
+  | "enableAutoRecharge"
+  | "disableAutoRecharge"
+  | "resumeAutoRecharge"
+  | "pauseAutoRecharge"
   | "claimAutoRechargeAttempt"
   | "updateAutoRechargeAttempt"
-  | "getAutoRechargeOperationalWindow"
+  | "getBillingCustomerByUserId"
 >;
 
 export class AutoRechargeService {
   constructor(private readonly store: AutoRechargeStore) {}
-
-  private async policy(
-    provider: PaymentProvider,
-    profile?: BillingAutoRechargeProfile | null,
-  ): Promise<ResolvedAutoRechargePolicy | null> {
-    const raw = await this.store.getActiveCatalogDocument();
-    if (!raw) return null;
-    const config = loadConfigFromDict(raw, this.store.providerEnvironment);
-    const auto = config.commerce.autoRecharge;
-    if (!auto) return null;
-
-    const topupKey = profile?.enabled ? profile.topupKey : auto.eligibleTopups[0];
-    if (!topupKey || !auto.eligibleTopups.includes(topupKey)) return null;
-    const quantity = profile?.enabled ? profile.quantity : auto.quantity.default;
-    if (quantity < auto.quantity.minimum || quantity > auto.quantity.maximum) return null;
-    const topup = config.commerce.offers[topupKey];
-    if (!topup || topup.type !== "topup" || !offerIsAvailable(topup.availability)) return null;
-    if (
-      profile?.enabled &&
-      (profile.threshold.lt(auto.balanceBelow.minimum) ||
-        profile.threshold.gt(auto.balanceBelow.maximum))
-    )
-      return null;
-    if (topup.price.amountMinor > auto.limits.maxChargeMinor / quantity) return null;
-    const reference = topup.providers[provider.provider];
-    if (!reference) return null;
-    const referenceId = providerExternalId(reference);
-    if (
-      typeof referenceId !== "string" &&
-      (!this.store.providerEnvironment ||
-        !hasProviderBinding(reference, this.store.providerEnvironment))
-    )
-      return null;
-
-    const productId = resolveProviderId(referenceId, this.store.providerEnvironment);
-    const resolvedTopup =
-      "priceId" in reference
-        ? await this.store.resolveCreditTopup(provider.provider, null, productId)
-        : reference.type === "dodo_product"
-          ? await this.store.resolveCreditTopup(provider.provider, productId, null)
-          : await this.store.resolveCreditTopupByLookup(provider.provider, productId);
-    if (!resolvedTopup) return null;
-
-    const period = resolveAutoRechargeWindow(auto.limits.window);
-    return {
-      enabled: true,
-      threshold: profile?.enabled ? profile.threshold : auto.balanceBelow.default,
-      topupKey,
-      topupId: resolvedTopup.topupId,
-      quantity,
-      maxChargesPerWindow: auto.limits.maxPurchases,
-      windowUnit: period.unit,
-      windowCount: period.count,
-      windowAnchor: period.anchor,
-      windowTimezone: period.timezone,
-      windowStart: period.start,
-      windowEnd: period.end,
-      productId,
-    };
-  }
 
   private async paymentMethod(
     userId: string,
@@ -139,9 +49,8 @@ export class AutoRechargeService {
   ): Promise<{ customerId: string; method: PaymentMethodInfo } | null> {
     const customer = await this.store.getBillingCustomerByUserId(userId, provider.provider);
     if (!customer) return null;
-    if (!provider.listPaymentMethods) {
+    if (!provider.listPaymentMethods)
       throw new ProviderCapabilityNotSupportedError(provider.provider, "listPaymentMethods");
-    }
     const methods = await provider.listPaymentMethods(customer.providerCustomerId);
     const method =
       methods.find((candidate) => candidate.isDefault) ??
@@ -149,175 +58,102 @@ export class AutoRechargeService {
     return method ? { customerId: customer.providerCustomerId, method } : null;
   }
 
-  private preview(
-    provider: PaymentProvider,
-    policy: ResolvedAutoRechargePolicy,
-    payment: { customerId: string; method: PaymentMethodInfo },
-  ): Promise<SavedPaymentChargeQuote> | null {
-    if (!provider.previewSavedPaymentCharge) return null;
-    return provider.previewSavedPaymentCharge({
-      customerId: payment.customerId,
-      paymentMethodId: payment.method.id,
-      productId: policy.productId,
-      quantity: policy.quantity,
-      metadata: {},
-      idempotencyKey: "auto-recharge-preview",
-    });
-  }
-
-  async quote(input: {
-    userId: string;
-    provider: PaymentProvider;
-  }): Promise<SavedPaymentChargeQuote | null> {
-    const policy = await this.policy(input.provider);
-    if (!policy) return null;
-    const payment = await this.paymentMethod(input.userId, input.provider);
-    if (!payment) return null;
-    return this.preview(input.provider, policy, payment);
-  }
-
-  async getStatus(input: {
+  getStatus(input: {
     userId: string;
     provider: PaymentProvider;
   }): Promise<BillingAutoRechargeStatus | null> {
-    const profile = await this.store.getAutoRechargeProfile(input.userId);
-    const policy = await this.policy(input.provider, profile);
-    if (!policy) return null;
-    const window = await this.store.getAutoRechargeOperationalWindow(input.userId);
-    if (!window) return null;
-    const payment = profile?.enabled
-      ? await this.paymentMethod(input.userId, input.provider)
-      : null;
-    const quote = payment ? await this.preview(input.provider, policy, payment) : null;
-    return {
-      enabled: Boolean(profile?.enabled),
-      state: profile?.enabled ? profile.state : "disabled",
-      thresholdCredits: policy.threshold,
-      topupKey: policy.topupKey,
-      quantity: policy.quantity,
-      maxRecharges: window.maxRecharges,
-      windowStart: window.windowStart,
-      windowEnd: window.windowEnd,
-      rechargesInWindow: window.count,
-      paymentMethodId: payment?.method.id ?? null,
-      paymentMethodLast4: payment?.method.last4 ?? null,
-      paymentMethodBrand: payment?.method.brand ?? null,
-      suspendedReason: profile?.state === "paused" ? "auto_recharge_paused" : null,
-      pendingAttemptId: null,
-      quoteAmountMinor: quote?.amountMinor ?? null,
-      quoteCurrency: quote?.currency ?? null,
-    };
+    return this.store.getAutoRechargeStatus(input.userId, input.provider.provider);
   }
 
   async enable(input: {
     userId: string;
     provider: PaymentProvider;
-    balance: Decimal;
+    topupKey?: string | null;
+    quantity?: number | null;
+    threshold?: Decimal | null;
     returnUrl?: string;
   }): Promise<BillingAutoRechargeStatus | null> {
-    const policy = await this.policy(input.provider);
-    if (!policy) throw new AutoRechargeNotConfiguredError();
-    const payment = await this.paymentMethod(input.userId, input.provider);
-    if (!payment) throw new PaymentMethodRequiredError();
-
-    const profile: BillingAutoRechargeProfile = {
-      userId: input.userId,
-      enabled: true,
-      state: "active",
-      armed: true,
-      provider: input.provider.provider,
-      topupId: policy.topupId,
-      topupKey: policy.topupKey,
-      quantity: policy.quantity,
-      threshold: policy.threshold,
-      maxChargesPerWindow: policy.maxChargesPerWindow,
-      windowUnit: policy.windowUnit,
-      windowCount: policy.windowCount,
-      windowAnchor: policy.windowAnchor,
-      windowTimezone: policy.windowTimezone,
-    };
-    await this.store.upsertAutoRechargeProfile(profile);
+    if (!input.provider.chargeSavedPaymentMethod)
+      throw new ProviderCapabilityNotSupportedError(
+        input.provider.provider,
+        "chargeSavedPaymentMethod",
+      );
+    if (!(await this.paymentMethod(input.userId, input.provider)))
+      throw new PaymentMethodRequiredError();
+    const outcome = await this.store.enableAutoRecharge(
+      input.userId,
+      input.provider.provider,
+      input.topupKey ?? null,
+      input.quantity ?? null,
+      input.threshold ?? null,
+    );
+    if (outcome === "not_configured") throw new AutoRechargeNotConfiguredError();
+    if (outcome === "out_of_range") throw new AutoRechargeTermsOutOfRangeError();
+    if (outcome !== "enabled")
+      throw new StoreError("auto-recharge enrollment returned an invalid outcome", {
+        indeterminate: true,
+      });
     await this.processIfNeeded(input);
     return this.getStatus(input);
   }
 
   async disable(userId: string): Promise<void> {
-    const profile = await this.store.getAutoRechargeProfile(userId);
-    if (!profile) return;
-    await this.store.upsertAutoRechargeProfile({
-      ...profile,
-      enabled: false,
-      state: "disabled",
-      armed: true,
-    });
+    await this.store.disableAutoRecharge(userId);
   }
 
   async retry(input: {
     userId: string;
     provider: PaymentProvider;
-    balance: Decimal;
     returnUrl?: string;
   }): Promise<AutoRechargeProcessResult> {
-    const profile = await this.store.getAutoRechargeProfile(input.userId);
-    if (!profile?.enabled) throw new AutoRechargeDisabledError();
-    const policy = await this.policy(input.provider, profile);
-    if (!policy || profile.provider !== input.provider.provider)
-      return { outcome: "not_configured" };
-    if (!(await this.store.resumeAutoRechargeProfile(profile)))
-      return { outcome: "not_configured" };
+    if ((await this.store.autoRechargeDecision(input.userId)) === "disabled")
+      throw new AutoRechargeDisabledError();
+    if (!(await this.store.resumeAutoRecharge(input.userId))) return { outcome: "terms_changed" };
     return this.processIfNeeded(input);
   }
 
   async processIfNeeded(input: {
     userId: string;
     provider: PaymentProvider;
-    balance: Decimal;
     returnUrl?: string;
   }): Promise<AutoRechargeProcessResult> {
-    const profile = await this.store.getAutoRechargeProfile(input.userId);
-    if (!profile?.enabled || profile.state !== "active") return { outcome: "disabled" };
-    const policy = await this.policy(input.provider, profile);
-    if (!policy) return { outcome: "not_configured" };
-    if (profile.provider !== input.provider.provider) return { outcome: "not_configured" };
-    if (input.balance.gte(policy.threshold)) {
-      return { outcome: "above_threshold" };
-    }
-
-    const payment = await this.paymentMethod(input.userId, input.provider);
-    if (!payment) return { outcome: "failed" };
-    if (!input.provider.chargeSavedPaymentMethod) {
+    const decision = await this.store.autoRechargeDecision(input.userId);
+    if (decision !== "due") return { outcome: decision };
+    if (!input.provider.chargeSavedPaymentMethod)
       throw new ProviderCapabilityNotSupportedError(
         input.provider.provider,
         "chargeSavedPaymentMethod",
       );
+    const status = await this.store.getAutoRechargeStatus(input.userId, input.provider.provider);
+    if (!status || status.provider !== input.provider.provider) return { outcome: "terms_changed" };
+    const payment = await this.paymentMethod(input.userId, input.provider);
+    if (!payment) {
+      await this.store.pauseAutoRecharge(input.userId, "payment_method_required");
+      return { outcome: "payment_method_required" };
     }
-    const idempotencyKey = `auto-recharge:${input.userId}:${globalThis.crypto.randomUUID()}`;
-    const attempt = await this.store.claimAutoRechargeAttempt({
-      userId: input.userId,
-      idempotencyKey,
-      expectedProductId: policy.productId,
-      expectedQuantity: policy.quantity,
-      expectedTopupKey: policy.topupKey,
-    });
-    if (!attempt) return { outcome: "limit_reached" };
-    // An existing attempt may have reached the provider. Its original request
-    // is not stored and provider idempotency keys can expire, so reconstructing
-    // and resending it could charge twice. If no payment ID was bound before
-    // the response was lost, an operator must verify and bind it before replaying
-    // the verified payment webhook.
-    if (attempt.idempotencyKey !== idempotencyKey) {
-      return { outcome: "already_processing" };
+    const attempt = await this.store.claimAutoRechargeAttempt(input.userId);
+    if (!attempt) return { outcome: await this.store.autoRechargeDecision(input.userId) };
+    if (attempt.provider !== input.provider.provider) {
+      await this.store.updateAutoRechargeAttempt({
+        userId: input.userId,
+        id: attempt.id,
+        state: "failed",
+        failureCode: "provider_changed",
+      });
+      return { outcome: "failed" };
     }
-
     let charge: SavedPaymentChargeResult;
     try {
       charge = await input.provider.chargeSavedPaymentMethod({
         customerId: payment.customerId,
         paymentMethodId: payment.method.id,
-        productId: policy.productId,
-        quantity: policy.quantity,
+        productId: attempt.providerProductId,
+        quantity: attempt.quantity,
+        expectedAmountMinor: attempt.quotedAmountMinor,
+        expectedCurrency: attempt.currency,
+        expectedTaxBehavior: attempt.taxBehavior,
         returnUrl: input.returnUrl,
-        idempotencyKey: attempt.idempotencyKey,
+        idempotencyKey: `auto-recharge:${attempt.id}`,
         metadata: {
           auto_recharge_attempt_id: attempt.id,
           purpose: "credit_topup",
@@ -325,7 +161,17 @@ export class AutoRechargeService {
         },
       });
     } catch (cause) {
+      if (cause instanceof SavedPaymentChargeRejectedError) {
+        await this.store.updateAutoRechargeAttempt({
+          userId: input.userId,
+          id: attempt.id,
+          state: "failed",
+          failureCode: "provider_terms_rejected",
+        });
+        return { outcome: "failed" };
+      }
       await this.store.updateAutoRechargeAttempt({
+        userId: input.userId,
         id: attempt.id,
         state: "unknown",
         failureCode: "provider_request_failed",
@@ -335,6 +181,7 @@ export class AutoRechargeService {
     }
     if (charge.status === "requires_customer_action") {
       await this.store.updateAutoRechargeAttempt({
+        userId: input.userId,
         id: attempt.id,
         state: "action_required",
         providerAttemptId: charge.providerPaymentId ?? null,
@@ -342,23 +189,26 @@ export class AutoRechargeService {
       return { outcome: "action_required", charge };
     }
     if (
-      charge.status === "succeeded" ||
-      charge.status === "processing" ||
-      charge.status === "requires_merchant_action" ||
-      charge.status === "requires_confirmation" ||
-      charge.status === "requires_capture" ||
-      charge.status === "partially_captured" ||
-      charge.status === "partially_captured_and_capturable"
+      [
+        "succeeded",
+        "processing",
+        "requires_merchant_action",
+        "requires_confirmation",
+        "requires_capture",
+        "partially_captured",
+        "partially_captured_and_capturable",
+      ].includes(charge.status)
     ) {
       await this.store.updateAutoRechargeAttempt({
+        userId: input.userId,
         id: attempt.id,
         state: "processing",
         providerAttemptId: charge.providerPaymentId ?? null,
       });
       return { outcome: "submitted", charge };
     }
-
     await this.store.updateAutoRechargeAttempt({
+      userId: input.userId,
       id: attempt.id,
       state: "failed",
       providerAttemptId: charge.providerPaymentId ?? null,

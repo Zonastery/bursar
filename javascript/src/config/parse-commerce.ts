@@ -61,7 +61,6 @@ function parseProviderId(value: JsonValue | undefined): ProviderId {
 const customObjectKindSchema = z.enum(["subscription", "one_time"]);
 const taxBehaviorSchema = z.enum(["inclusive", "exclusive", "unspecified"]);
 const renewalSchema = z.enum(["replace_previous", "accumulate"]);
-const lotBehaviorSchema = z.enum(["separate_lots", "merge_and_refresh"]);
 const changeEffectiveSchema = z.enum(["immediate", "renewal"]);
 const changeProrationSchema = z.enum(["none", "prorated"]);
 const changePaymentFailureSchema = z.enum(["prevent_change", "apply_change"]);
@@ -281,13 +280,21 @@ export function parseCommerce(
       ),
       quantity: parsedQuantity,
       bucket,
-      lotBehavior: lotBehaviorSchema.parse(offer.lot_behavior ?? "separate_lots"),
+      extendsPrevious: z.boolean().parse(offer.extends_previous ?? false),
     };
     if (parsedExpiry != null) topupOffer.expiry = parsedExpiry;
     offers[offerKey] = topupOffer;
   }
 
   const subscriptionChanges = parseSubscriptionChanges(raw.subscription_changes);
+  const paddle = Object.entries(providers).find(([, provider]) => provider.type === "paddle")?.[0];
+  if (paddle && subscriptionChanges)
+    for (const [key, policy] of Object.entries(subscriptionChanges)) {
+      if (policy.effective === "renewal")
+        semanticError(
+          `commerce.subscription_changes.${key} cannot use effective: renewal with Paddle provider '${paddle}'; use effective: immediate`,
+        );
+    }
   const autoRecharge =
     raw.auto_recharge == null ? undefined : parseAutoRecharge(raw.auto_recharge, offers);
   const result: CommerceConfig = {
@@ -374,17 +381,11 @@ function parseAutoRecharge(
     ) {
       semanticError(`commerce.auto_recharge.quantity must fit commerce.offers.${key}.quantity`);
     }
+    if (!Number.isSafeInteger(offer.price.amountMinor * parsedQuantity.maximum))
+      semanticError(`commerce.auto_recharge maximum charge exceeds safe integer for '${key}'`);
   }
   if (currencies.size !== 1) {
     semanticError("commerce.auto_recharge eligible top-ups must use one currency");
-  }
-  const parsedRearmAbove = storedCredit(
-    auto.rearm_above,
-    "commerce.auto_recharge.rearm_above",
-    true,
-  );
-  if (parsedRearmAbove.lte(parsedMaximum)) {
-    semanticError("commerce.auto_recharge.rearm_above must exceed balance_below.maximum");
   }
   const window = parseWindow(limits.window, "commerce.auto_recharge.limits.window");
   if (window.type !== "calendar" && window.type !== "rolling") {
@@ -408,15 +409,12 @@ function parseAutoRecharge(
       maximum: parsedMaximum,
       default: parsedDefault,
     },
-    rearmAbove: parsedRearmAbove,
     quantity: parsedQuantity,
     limits: {
       maxPurchases: asInteger(limits.max_purchases),
       window,
-      maxChargeMinor: asInteger(limits.max_charge_minor),
       cooldown,
       maxConsecutiveFailures: asInteger(limits.max_consecutive_failures ?? 3),
-      failureAction: "pause",
     },
   };
 }

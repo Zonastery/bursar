@@ -34,20 +34,11 @@ export type {
   WorkerRunSnapshot,
   WorkerState,
 } from "./storage/diagnostics.js";
-export { BursarMaintenance, BursarOperatorMaintenance } from "./storage/maintenance.js";
+export { BursarMaintenance } from "./storage/maintenance.js";
 export type {
-  MaintenanceRunOptions,
-  MaintenanceRunResult,
-  MaintenanceRunStatus,
-  MaintenanceOperations,
-  MaintenanceTaskResult,
-  MaintenanceTaskStatus,
-  OperatorMaintenanceRunOptions,
-  PartitionMaintenanceResult,
-  StorageMaintenanceCounts,
-  StorageMaintenanceResult,
-  StorageMaintenanceStatus,
-  StoragePartition,
+  MaintenanceCounts,
+  MaintenanceError,
+  MaintenanceResult,
 } from "./storage/maintenance.js";
 export { OutboxWorker } from "./storage/outbox-worker.js";
 export type {

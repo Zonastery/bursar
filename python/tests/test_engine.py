@@ -14,8 +14,8 @@ def base_config() -> dict:
             "operations": {
                 "completion": {
                     "measures": {
-                        "input_tokens": {"unit": "token", "required": False},
-                        "output_tokens": {"unit": "token", "required": False},
+                        "input_tokens": {"unit": "token", "default": "0"},
+                        "output_tokens": {"unit": "token", "default": "0"},
                     },
                     "dimensions": {"model": {"type": "string"}},
                 }
@@ -34,23 +34,20 @@ def base_config() -> dict:
                                     },
                                 }
                             ],
-                            "unmatched": {
-                                "action": "charge",
-                                "charge": {
-                                    "type": "sum",
-                                    "components": [
-                                        {
-                                            "type": "per_unit",
-                                            "measure": "input_tokens",
-                                            "rate": "1",
-                                        },
-                                        {
-                                            "type": "per_unit",
-                                            "measure": "output_tokens",
-                                            "rate": "1",
-                                        },
-                                    ],
-                                },
+                            "charge": {
+                                "type": "sum",
+                                "components": [
+                                    {
+                                        "type": "per_unit",
+                                        "measure": "input_tokens",
+                                        "rate": "1",
+                                    },
+                                    {
+                                        "type": "per_unit",
+                                        "measure": "output_tokens",
+                                        "rate": "1",
+                                    },
+                                ],
                             },
                         }
                     }
@@ -65,10 +62,7 @@ def test_per_unit_half_micro_rounds_up() -> None:
     config = base_config()
     price = config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]
     price["rules"] = []
-    price["unmatched"] = {
-        "action": "charge",
-        "charge": {"type": "per_unit", "measure": "input_tokens", "unit_size": "11", "rate": "0.0000165"},
-    }
+    price["charge"] = {"type": "per_unit", "measure": "input_tokens", "unit_size": "11", "rate": "0.0000165"}
     result = PricingEngine.from_dict(config).calculate(
         UsageMetrics(operation="completion", measures={"input_tokens": Decimal("5")}, dimensions={"model": "other"})
     )
@@ -92,7 +86,7 @@ def test_nearest_inherited_charge_preserves_requested_rate_card() -> None:
     cards = config["pricing"]["rate_cards"]
     cards["team"] = {
         "extends": "standard",
-        "operations": {"completion": {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "7"}}}},
+        "operations": {"completion": {"charge": {"type": "flat", "amount": "7"}}},
     }
     cards["trial"] = {"extends": "team", "operations": {}}
     engine = PricingEngine.from_dict(config)
@@ -116,9 +110,37 @@ def test_unmatched_charge_is_explicit() -> None:
     assert result.total == Decimal("3.000000")
 
 
+def test_undeclared_usage_is_recorded_but_not_priced() -> None:
+    engine = PricingEngine.from_dict(base_config())
+    result = engine.calculate(
+        UsageMetrics(
+            operation="completion",
+            measures={"input_tokens": 2, "output_tokens": 1, "extra_tokens": 999},
+            dimensions={"model": "other", "region": "north"},
+        )
+    )
+    assert result.total == Decimal("3.000000")
+    assert result.breakdown["measures"]["extra_tokens"] == "999"
+    assert result.breakdown["dimensions"]["region"] == "north"
+
+
+def test_declared_fields_remain_required_and_typed() -> None:
+    config = base_config()
+    definition = config["pricing"]["operations"]["completion"]
+    definition["measures"]["input_tokens"].pop("default")
+    definition["dimensions"]["model"]["required"] = True
+    engine = PricingEngine.from_dict(config)
+    with pytest.raises(ConfigError, match="requires dimension 'model'"):
+        engine.calculate(UsageMetrics(operation="completion", measures={"input_tokens": 1, "extra": 9}))
+    with pytest.raises(ConfigError, match="requires usage measure 'input_tokens'"):
+        engine.calculate(UsageMetrics(operation="completion", measures={"extra": 9}, dimensions={"model": "x"}))
+    with pytest.raises(ConfigError, match="dimension 'model' must be string"):
+        engine.calculate(UsageMetrics(operation="completion", measures={"input_tokens": 1}, dimensions={"model": True}))
+
+
 def test_unmatched_rejects_when_configured() -> None:
     config = base_config()
-    config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"] = {"action": "reject"}
+    del config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["charge"]
     engine = PricingEngine.from_dict(config)
     with pytest.raises(ConfigError, match="no price rule"):
         engine.calculate(
@@ -174,10 +196,7 @@ def test_unmatched_rejects_when_configured() -> None:
 def test_typed_charge_rules(charge: dict, measure: Decimal, expected: Decimal) -> None:
     config = base_config()
     config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["rules"] = []
-    config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"] = {
-        "action": "charge",
-        "charge": charge,
-    }
+    config["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["charge"] = charge
     engine = PricingEngine.from_dict(config)
     result = engine.calculate(
         UsageMetrics(

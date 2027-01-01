@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal, Protocol
 
@@ -20,13 +19,6 @@ from bursar.shared.numbers import NonNegativeSafeInteger, PositiveSafeInteger
 
 class _BillingContract(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class AutoRechargeOperationalWindow(_BillingContract):
-    max_recharges: PositiveSafeInteger
-    window_start: datetime
-    window_end: datetime
-    attempt_count: NonNegativeSafeInteger
 
 
 class CheckoutIntentCreate(_BillingContract):
@@ -129,27 +121,11 @@ class BillingDisputeUpsert(_BillingContract):
     provider_updated_at: str
 
 
-class AutoRechargeAttemptClaim(_BillingContract):
-    user_id: str
-    idempotency_key: str
-    expected_product_id: str
-    expected_quantity: int
-    expected_topup_key: str
-
-
 class AutoRechargeAttemptUpdate(_BillingContract):
+    user_id: str
     id: str
     state: BillingAutoRechargeAttemptState
     provider_attempt_id: str | None = None
-    failure_code: str | None = None
-    failure_message: str | None = None
-    metadata: dict[str, Any] | None = None
-
-
-class AutoRechargeProviderPaymentUpdate(_BillingContract):
-    provider: str
-    provider_payment_id: str
-    state: BillingAutoRechargeAttemptState
     failure_code: str | None = None
     failure_message: str | None = None
 
@@ -164,9 +140,7 @@ class BillingEventSink(Protocol):
 
 
 __all__ = [
-    "AutoRechargeAttemptClaim",
     "AutoRechargeAttemptUpdate",
-    "AutoRechargeProviderPaymentUpdate",
     "BillingCreditGrantCreate",
     "BillingDisputeUpsert",
     "BillingEventSink",

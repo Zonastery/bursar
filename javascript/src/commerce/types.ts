@@ -3,7 +3,6 @@ import type { Decimal } from "decimal.js";
 import type {
   BillingAutoRechargeStatus,
   BillingInvoiceRecord,
-  BillingPreferences,
   BillingSubscriptionChange,
   BillingSubscriptionState,
   BillingSubscriptionStatus,
@@ -18,11 +17,10 @@ import type {
   ChangePlanPreview,
   PaymentMethodInfo,
   PaymentProvider,
-  SavedPaymentChargeResult,
   WebhookResult,
 } from "../providers/types.js";
 import type { BillingEventSink } from "../billing/contracts.js";
-import type { AutoRechargeOutcome } from "../billing/auto-recharge-service.js";
+import type { AutoRechargeProcessResult } from "../billing/auto-recharge-service.js";
 import type { Logger } from "../shared/logger.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
 import type { CommerceOffer } from "../config/types.js";
@@ -37,14 +35,6 @@ export type CommerceProviderFactory = (
   context: CommerceProviderFactoryContext,
 ) => PaymentProvider | Promise<PaymentProvider>;
 
-export interface CommercePreferenceDefaults {
-  autoRecharge: boolean;
-  overageProtection: boolean;
-  emailNotifications: boolean;
-  usageAlerts: boolean;
-  invoiceReminders: boolean;
-}
-
 export interface CommerceOptions {
   tenantId?: string;
   /** Explicit financial namespace shared with billing persistence. */
@@ -58,7 +48,6 @@ export interface CommerceOptions {
     productId: string;
     offer: CommerceOffer;
   }) => Promise<void>;
-  preferenceDefaults?: Partial<CommercePreferenceDefaults>;
   logger?: Logger | null;
 }
 
@@ -94,14 +83,6 @@ export type CommerceCheckoutStatus = "pending" | "succeeded" | "failed" | "expir
 export interface CheckoutStatusResult {
   intentId: string;
   status: CommerceCheckoutStatus;
-}
-
-export interface PreferencePatch {
-  autoRecharge?: boolean;
-  overageProtection?: boolean;
-  emailNotifications?: boolean;
-  usageAlerts?: boolean;
-  invoiceReminders?: boolean;
 }
 
 export interface SubscriptionCommandResult {
@@ -281,7 +262,6 @@ export interface AccountCommerceOverview {
   subscriptionSummary: AccountSubscriptionSummary;
   subscription: BillingSubscriptionState | null;
   pendingChange: BillingSubscriptionChange | null;
-  preferences: BillingPreferences;
   paymentMethods: PaymentMethodInfo[];
   documents: BillingDocumentRef[];
   providerInvoices: BillingInvoiceRecord[];
@@ -309,13 +289,27 @@ export interface AutoRechargeInput {
   returnUrl?: string;
 }
 
+export interface AutoRechargeEnableInput extends AutoRechargeInput {
+  topupKey?: string | null;
+  quantity?: number | null;
+  threshold?: Decimal | null;
+}
+
+export interface AutoRechargeSweepResult {
+  processed: number;
+  outcomes: Record<string, number>;
+  errors: number;
+}
+
 export interface CommerceAutoRecharge {
   getStatus(input: Pick<AutoRechargeInput, "accountId">): Promise<BillingAutoRechargeStatus | null>;
-  enable(input: AutoRechargeInput): Promise<BillingAutoRechargeStatus | null>;
+  /** Enroll with optional catalog-bounded terms. Omitted terms use defaults; out-of-range terms throw AutoRechargeTermsOutOfRangeError. */
+  enable(input: AutoRechargeEnableInput): Promise<BillingAutoRechargeStatus | null>;
   disable(input: Pick<AutoRechargeInput, "accountId">): Promise<void>;
-  retry(input: AutoRechargeInput): Promise<BillingAutoRechargeStatus | null>;
-  processIfNeeded(input: AutoRechargeInput): Promise<{
-    outcome: AutoRechargeOutcome;
-    charge?: SavedPaymentChargeResult | null;
-  }>;
+  /** Resume an enrolled account and retry if a recharge is due. */
+  retry(input: AutoRechargeInput): Promise<AutoRechargeProcessResult>;
+  /** Process a recharge if the database determines one is due. */
+  processIfNeeded(input: AutoRechargeInput): Promise<AutoRechargeProcessResult>;
+  /** Sweep due accounts, including usage from other services; failed accounts wait for the next sweep. */
+  processDue(batchSize?: number): Promise<AutoRechargeSweepResult>;
 }

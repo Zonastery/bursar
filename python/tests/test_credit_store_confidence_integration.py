@@ -11,7 +11,6 @@ import psycopg2
 import pytest
 
 from bursar.bursar import Bursar
-from bursar.config.types import CatalogRollout, PlanRollout
 from bursar.credits.events import CreditEvent
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service import CreditsService
@@ -22,7 +21,6 @@ from bursar.credits.service_types import (
     PostDeductionContext,
 )
 from bursar.credits.types import CreditMetadata
-from bursar.errors import CapReachedError, InsufficientCreditsError
 from bursar.metrics import UsageMetrics
 from tests.conftest import TEST_TENANT_ID
 from tests.test_store_integration import CONFIG
@@ -30,9 +28,6 @@ from tests.test_store_integration import CONFIG
 pytestmark = [pytest.mark.integration]
 
 
-TEAM_OWNER_ID = "00000000-0000-0000-0000-000000000931"
-TEAM_MEMBER_ID = "00000000-0000-0000-0000-000000000932"
-TEAM_IDEMPOTENCY_KEY = "credit-confidence:team:create"
 LOW_BALANCE_USER_ID = "00000000-0000-0000-0000-000000000933"
 AFFORDABILITY_USER_ID = "00000000-0000-0000-0000-000000000934"
 LEDGER_USER_ID = "00000000-0000-0000-0000-000000000935"
@@ -87,58 +82,7 @@ def _plan_config() -> dict[str, object]:
     return config
 
 
-def test_team_deduction_replay_caps_and_insufficient_balance(pg_store: PostgresStore) -> None:
-    store = pg_store
-    service = CreditsService(store=store)
-    service.catalog.publish_and_activate(deepcopy(CONFIG))
-    team = store.create_team(
-        TEAM_OWNER_ID,
-        "Credit confidence team",
-        Decimal("5"),
-        idempotency_key=TEAM_IDEMPOTENCY_KEY,
-    )
-    store.add_team_member(team.team_id, TEAM_MEMBER_ID, spend_cap=Decimal("2"))
-
-    first = service.deduct_team(
-        team.team_id,
-        TEAM_MEMBER_ID,
-        _usage(2),
-        idempotency_key="credit-confidence:team:debit",
-    )
-    replay = service.deduct_team(
-        team.team_id,
-        TEAM_MEMBER_ID,
-        _usage(2),
-        idempotency_key="credit-confidence:team:debit",
-    )
-    assert first.amount == Decimal("2")
-    assert first.team_balance_after == Decimal("3")
-    assert replay.idempotent is True
-    assert replay.entry_id == first.entry_id
-
-    with pytest.raises(CapReachedError):
-        service.deduct_team(
-            team.team_id,
-            TEAM_MEMBER_ID,
-            _usage(2),
-            idempotency_key="credit-confidence:team:cap",
-        )
-    with pytest.raises(InsufficientCreditsError):
-        service.deduct_team(
-            team.team_id,
-            TEAM_OWNER_ID,
-            _usage(4),
-            idempotency_key="credit-confidence:team:insufficient",
-        )
-
-    balance = store.get_team_balance(team.team_id)
-    assert balance is not None
-    assert balance.balance == Decimal("3")
-    assert balance.member_count == 2
-    assert store.get_team_members(team.team_id)[1].total_spent == Decimal("2")
-
-
-def test_low_balance_rearms_callback_and_can_afford_reports_policy_outcomes(
+def test_low_balance_resets_callback_and_can_afford_reports_policy_outcomes(
     pg_store: PostgresStore,
 ) -> None:
     store = pg_store
@@ -177,7 +121,7 @@ def test_low_balance_rearms_callback_and_can_afford_reports_policy_outcomes(
         LOW_BALANCE_USER_ID,
         Decimal("5"),
         entry_type="purchase",
-        idempotency_key="credit-confidence:low-balance:rearm",
+        idempotency_key="credit-confidence:low-balance:reset",
     )
     service.deduct(
         LOW_BALANCE_USER_ID,
@@ -286,25 +230,8 @@ def test_catalog_plan_quota_and_migration_facade(pg_store: PostgresStore) -> Non
     assert service.catalog.is_loaded
     assert service.catalog.get_active() is not None
 
-    with psycopg2.connect(store.database_url) as connection, connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT plan.id
-            FROM bursar.catalog_plans AS plan
-            JOIN bursar.catalog_revisions AS revision
-              ON revision.id = plan.catalog_revision_id
-            WHERE revision.status = 'active' AND plan.plan_key = 'basic'
-            """
-        )
-        target_row = cursor.fetchone()
-    assert target_row is not None
-
-    source_plan_id = service.get_user_plan(PLAN_USER_ID).plan_id
-    assert source_plan_id is not None
-    migration = service.start_plan_migration(source_plan_id, str(target_row[0]))
-    batch = service.migrate_plan_batch(migration.migration_id, batch_size=10)
-    assert batch.migrated == 1
-    assert batch.done is True
+    assert service.move_plan_accounts("pro", "basic", limit=10) == 1
+    assert service.move_plan_accounts("pro", "basic", limit=10) == 0
     assert service.get_user_plan(PLAN_USER_ID).plan_key == "basic"
 
 
@@ -360,7 +287,7 @@ def test_bursar_facade_onboards_an_account_exactly_once(pg_store: PostgresStore)
     bursar.catalog.publish_and_activate(
         config,
         label="account-onboarding",
-        rollout=CatalogRollout(plans={"pro": PlanRollout(effective="immediate", include_pinned=True)}),
+        rollout={"pro": "immediate"},
     )
     signup_metadata = CreditMetadata(reference_type="signup")
 
@@ -409,7 +336,7 @@ def test_bursar_facade_onboards_an_account_exactly_once(pg_store: PostgresStore)
     bursar.catalog.refresh()
     bursar.catalog.load()
     assert bursar.catalog.get_config().plans["pro"].display_name == "Pro v2"
-    assert bursar.catalog.apply_due_changes(limit=5) == 0
+    assert pg_store._client.callproc("bursar.apply_due_plan_assignment_changes", [5])[0] == 0
 
 
 def test_dimension_routing_persists_exact_fallback_charges(pg_store: PostgresStore) -> None:
@@ -439,7 +366,7 @@ def test_dimension_routing_persists_exact_fallback_charges(pg_store: PostgresSto
                 "charge": {"type": "flat", "amount": "4"},
             },
         ],
-        "unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "1"}},
+        "charge": {"type": "flat", "amount": "1"},
     }
     config["pricing"]["rate_cards"]["enterprise"] = {  # type: ignore[index]
         "extends": "standard",

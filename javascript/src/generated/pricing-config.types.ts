@@ -7,18 +7,16 @@
 
 export type Version = 1;
 export type DefaultPlan = string | null;
+export type Unit = "second" | "minute" | "hour" | "day" | "week";
+export type Count = number;
 /**
- * Plan assigned when a subscription ends; omission clears the entitlement if it still comes from that subscription.
+ * Plan assigned when a subscription ends; defaults to the default plan.
  */
 export type SubscriptionEndPlan = string | null;
-export type Unit = string;
-/**
- * Require this usage measure; set false to treat omission as zero.
- */
+export type Unit1 = string;
+export type Default = string | null;
+export type Type = "string" | "number" | "boolean";
 export type Required = boolean;
-/**
- * Inline charge for root rate cards; cannot duplicate a root card operation. Null means omitted.
- */
 export type Charge =
   | (
       | FlatCharge
@@ -30,9 +28,9 @@ export type Charge =
       | SumCharge
     )
   | null;
-export type Type = "flat";
+export type Type1 = "flat";
 export type Amount = string;
-export type Type1 = "per_unit";
+export type Type2 = "per_unit";
 export type Measure = string;
 /**
  * Credits charged for each unit_size units of the selected measure.
@@ -42,12 +40,12 @@ export type Rate = string;
  * Number of measure units represented by one rate unit; use 1000000 for per-million-token rates.
  */
 export type UnitSize = string;
-export type Type2 = "package";
+export type Type3 = "package";
 export type Measure1 = string;
 export type Units = string;
 export type Amount1 = string;
 export type Rounding = "ceil" | "floor" | "nearest";
-export type Type3 = "graduated";
+export type Type4 = "graduated";
 export type Measure2 = string;
 /**
  * @minItems 1
@@ -55,53 +53,56 @@ export type Measure2 = string;
 export type Tiers = [GraduatedTier, ...GraduatedTier[]];
 export type UpTo = string | null;
 export type Rate1 = string;
-export type Type4 = "volume";
+export type Type5 = "volume";
 export type Measure3 = string;
 /**
  * @minItems 1
  */
 export type Tiers1 = [GraduatedTier, ...GraduatedTier[]];
-export type Type5 = "expression";
+export type Type6 = "expression";
 export type Formula = string;
-export type Type6 = "sum";
+export type Type7 = "sum";
 /**
  * @minItems 1
  */
 export type Components = [
   (
-    | FlatCharge
-    | PerUnitCharge
-    | PackageCharge
-    | GraduatedCharge
-    | VolumeCharge
-    | ExpressionCharge
-    | SumCharge
+    | (
+        | FlatCharge
+        | PerUnitCharge
+        | PackageCharge
+        | GraduatedCharge
+        | VolumeCharge
+        | ExpressionCharge
+        | SumCharge
+      )
+    | (string | number)
   ),
   ...(
-    | FlatCharge
-    | PerUnitCharge
-    | PackageCharge
-    | GraduatedCharge
-    | VolumeCharge
-    | ExpressionCharge
-    | SumCharge
+    | (
+        | FlatCharge
+        | PerUnitCharge
+        | PackageCharge
+        | GraduatedCharge
+        | VolumeCharge
+        | ExpressionCharge
+        | SumCharge
+      )
+    | (string | number)
   )[],
 ];
-export type Type7 = "string" | "number" | "boolean";
-export type Required1 = boolean;
-export type Extends = string | null;
 export type Op = "eq";
-export type Value = string | number | boolean;
+export type Value = string | boolean;
 export type Op1 = "in";
 /**
  * @minItems 1
  */
-export type Values = [string | number | boolean, ...(string | number | boolean)[]];
+export type Values = [(string | boolean) | number, ...((string | boolean) | number)[]];
 export type Op2 = "not_in";
 /**
  * @minItems 1
  */
-export type Values1 = [string | number | boolean, ...(string | number | boolean)[]];
+export type Values1 = [(string | boolean) | number, ...((string | boolean) | number)[]];
 export type Op3 = "prefix";
 export type Value1 = string;
 export type Op4 = "range";
@@ -118,21 +119,35 @@ export type Charge1 =
   | ExpressionCharge
   | SumCharge;
 export type Rules = PriceRule[];
-export type Unmatched = RejectUnmatched | ChargeUnmatched;
-export type Action = "reject";
-export type Action1 = "charge";
+export type Extends = string | null;
+export type OperationPricing = OperationPricing1 & OperationPricing2;
+export type OperationPricing1 =
+  | {
+      charge:
+        | {
+            [k: string]: unknown;
+          }
+        | (string | number);
+      [k: string]: unknown;
+    }
+  | {
+      rules: {
+        [k: string]: unknown;
+      };
+      [k: string]: unknown;
+    };
+export type Rules1 = PriceRule[];
 export type Charge2 =
-  | FlatCharge
-  | PerUnitCharge
-  | PackageCharge
-  | GraduatedCharge
-  | VolumeCharge
-  | ExpressionCharge
-  | SumCharge;
-/**
- * Grant this amount once per subject on account creation; null means omitted.
- */
-export type OnSignup = string | null;
+  | (
+      | FlatCharge
+      | PerUnitCharge
+      | PackageCharge
+      | GraduatedCharge
+      | VolumeCharge
+      | ExpressionCharge
+      | SumCharge
+    )
+  | null;
 export type Priority = number;
 export type Expiry =
   | NeverExpiry
@@ -142,14 +157,14 @@ export type Expiry =
   | SubscriptionEndExpiry;
 export type Type8 = "never";
 export type Type9 = "after_grant";
-export type Unit1 = "day" | "week" | "month" | "year";
-export type Count = number;
+export type Unit2 = "day" | "week" | "month" | "year";
+export type Count1 = number;
 export type Timezone = string;
 export type Type10 = "end_of_window";
 export type Window = CalendarWindow | PlanAssignmentWindow;
 export type Type11 = "calendar";
-export type Unit2 = "day" | "week" | "month" | "year";
-export type Count1 = number;
+export type Unit3 = "day" | "week" | "month" | "year";
+export type Count2 = number;
 export type Timezone1 = string;
 export type Type12 = "plan_assignment";
 export type Timezone2 = string;
@@ -157,9 +172,6 @@ export type Type13 = "fixed_at";
 export type At = string;
 export type Type14 = "subscription_end";
 export type DefaultBucket = string | null;
-export type Type15 = "prepaid";
-export type Type16 = "credit_line";
-export type Limit = string;
 export type Trigger = "account_created" | "referral_completed" | "promo_code_redeemed" | "manual";
 /**
  * @minItems 1
@@ -186,30 +198,21 @@ export type MaxAwardsPerSubject = number;
 export type IdempotencyScope = "subject" | "event";
 export type Currency = string;
 export type UnitsPerMajor = string;
-export type Type17 = "boolean";
-export type Default = boolean;
-export type Type18 = "enum";
+export type Type15 = "boolean";
+export type Default1 = boolean;
+export type Type16 = "enum";
 /**
  * @minItems 1
  */
 export type Values2 = [string, ...string[]];
-export type Default1 = string;
-export type Type19 = "integer";
-export type Default2 = number;
+export type Default2 = string;
+export type Type17 = "integer";
+export type Default3 = number;
 export type Minimum = number | null;
 export type Maximum = number | null;
-export type Type20 = "string";
-export type Default3 = string;
+export type Type18 = "string";
+export type Default4 = string;
 export type Pattern = string | null;
-export type DeferredSettlement = {
-  [k: string]: string;
-} | null;
-export type MaxInFlight = number | null;
-export type MaxInFlight1 = number;
-/**
- * Plan level for subscription changes, distinct from display rank.
- */
-export type Tier = number;
 export type DisplayName = string;
 /**
  * Public catalog ordering. Lower ranks appear first; ties are ordered by plan key.
@@ -227,25 +230,26 @@ export type Amount3 = string;
  */
 export type Priority1 = number;
 export type Window1 = CalendarWindow | RollingWindow | PlanAssignmentWindow;
-export type Type21 = "rolling";
-export type Unit3 = "second" | "minute" | "hour" | "day" | "week";
-export type Count2 = number;
+export type Type19 = "rolling";
 export type Operation = string;
 export type Measure4 = string;
-export type Limit1 = string;
+export type Limit = string;
 export type Window2 = CalendarWindow | RollingWindow | PlanAssignmentWindow;
 export type Enforcement = "block" | "allow";
 export type EmitAtPercent = number[];
-export type CreditPolicy = string | null;
-export type AdmissionPolicy1 = string | null;
+/**
+ * Maximum credits available below zero; omission requires prepaid spending.
+ */
+export type CreditLine = string | null;
+export type MaxInFlight = number | null;
 /**
  * Default adoption timing for existing assignments when a newer catalog revision changes this plan. A catalog activation may override it for one release.
  */
 export type DefaultRollout = "immediate" | "next_renewal" | "new_assignments_only";
-export type Type22 = "stripe";
-export type Type23 = "dodo";
-export type Type24 = "paddle";
-export type Type25 = "custom";
+export type Type20 = "stripe";
+export type Type21 = "dodo";
+export type Type22 = "paddle";
+export type Type23 = "custom";
 export type Adapter = string;
 export type DisplayName1 = string;
 export type Description1 = string | null;
@@ -253,7 +257,7 @@ export type SortOrder = number;
 export type AmountMinor = number;
 export type Currency1 = string;
 export type TaxBehavior = "inclusive" | "exclusive" | "unspecified";
-export type Type26 = "stripe_price";
+export type Type24 = "stripe_price";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
  */
@@ -262,7 +266,7 @@ export type PriceId =
   | {
       [k: string]: string;
     };
-export type Type27 = "dodo_product";
+export type Type25 = "dodo_product";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
  */
@@ -271,7 +275,7 @@ export type ProductId =
   | {
       [k: string]: string;
     };
-export type Type28 = "paddle_price";
+export type Type26 = "paddle_price";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
  */
@@ -280,7 +284,7 @@ export type PriceId1 =
   | {
       [k: string]: string;
     };
-export type Type29 = "custom_object";
+export type Type27 = "custom_object";
 export type ObjectKind = "subscription" | "one_time";
 /**
  * Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.
@@ -290,7 +294,7 @@ export type ExternalId =
   | {
       [k: string]: string;
     };
-export type Type30 = "subscription";
+export type Type28 = "subscription";
 export type Plan = string;
 export type Amount4 = string;
 export type Bucket1 = string;
@@ -304,16 +308,16 @@ export type Expiry2 =
 export type DisplayName2 = string;
 export type Description2 = string | null;
 export type SortOrder1 = number;
-export type Type31 = "topup";
+export type Type29 = "topup";
 export type CreditsPerUnit = string;
 export type Minimum1 = number;
 export type Maximum1 = number;
-export type Default4 = number;
+export type Default5 = number;
 export type Bucket2 = string;
 export type Expiry3 =
   | (NeverExpiry | AfterGrantExpiry | EndOfWindowExpiry | FixedExpiry | SubscriptionEndExpiry)
   | null;
-export type LotBehavior = "separate_lots" | "merge_and_refresh";
+export type ExtendsPrevious = boolean;
 export type Effective = "immediate" | "renewal";
 export type Proration = "prorated" | "none";
 export type PaymentFailure = "prevent_change" | "apply_change";
@@ -323,19 +327,13 @@ export type PaymentFailure = "prevent_change" | "apply_change";
 export type EligibleTopups = [string, ...string[]];
 export type Minimum2 = string;
 export type Maximum2 = string;
-export type Default5 = string;
-/**
- * Balance that rearms auto-recharge; it must exceed balance_below.maximum.
- */
-export type RearmAbove = string;
+export type Default6 = string;
 export type Minimum3 = number;
 export type Maximum3 = number;
-export type Default6 = number;
+export type Default7 = number;
 export type MaxPurchases = number;
 export type Window3 = CalendarWindow | RollingWindow;
-export type MaxChargeMinor = number;
 export type MaxConsecutiveFailures = number;
-export type FailureAction = "pause";
 
 export interface BursarConfig {
   version: Version;
@@ -346,7 +344,6 @@ export interface BursarConfig {
   pricing?: PricingConfig | null;
   credits?: CreditsConfig;
   entitlements?: EntitlementsConfig;
-  admission?: AdmissionConfig;
   plans?: Plans1;
   commerce?: CommerceConfig;
 }
@@ -355,7 +352,15 @@ export interface BursarConfig {
  */
 export interface CatalogConfig {
   default_plan?: DefaultPlan;
+  past_due_grace?: Duration | string;
   subscription_end_plan?: SubscriptionEndPlan;
+}
+/**
+ * How long a subscriber keeps the plan after a failed renewal.
+ */
+export interface Duration {
+  unit: Unit;
+  count: Count;
 }
 export interface PricingConfig {
   operations: Operations;
@@ -366,86 +371,82 @@ export interface Operations {
 }
 export interface OperationDefinition {
   measures?: Measures;
-  charge?: Charge;
   dimensions?: Dimensions;
+  charge?: Charge | (string | number);
+  rules?: Rules;
 }
 export interface Measures {
-  [k: string]: MeasureDefinition;
+  [k: string]: MeasureDefinition | string;
 }
 export interface MeasureDefinition {
-  unit: Unit;
+  unit: Unit1;
+  default?: Default | number;
+}
+export interface Dimensions {
+  [k: string]: DimensionDefinition | "string" | "number" | "boolean";
+}
+export interface DimensionDefinition {
+  type: Type;
   required?: Required;
 }
 export interface FlatCharge {
-  type: Type;
-  amount: Amount;
+  type: Type1;
+  amount: Amount | number;
 }
 export interface PerUnitCharge {
-  type: Type1;
+  type: Type2;
   measure: Measure;
-  rate: Rate;
-  unit_size?: UnitSize;
+  rate: Rate | number;
+  unit_size?: UnitSize | number;
 }
 export interface PackageCharge {
-  type: Type2;
+  type: Type3;
   measure: Measure1;
-  units: Units;
-  amount: Amount1;
+  units: Units | number;
+  amount: Amount1 | number;
   rounding?: Rounding;
 }
 export interface GraduatedCharge {
-  type: Type3;
+  type: Type4;
   measure: Measure2;
   tiers: Tiers;
 }
 export interface GraduatedTier {
-  up_to?: UpTo;
-  rate: Rate1;
+  up_to?: UpTo | number;
+  rate: Rate1 | number;
 }
 export interface VolumeCharge {
-  type: Type4;
+  type: Type5;
   measure: Measure3;
   tiers: Tiers1;
 }
 export interface ExpressionCharge {
-  type: Type5;
+  type: Type6;
   formula: Formula;
 }
 export interface SumCharge {
-  type: Type6;
-  components: Components;
-}
-export interface Dimensions {
-  [k: string]: DimensionDefinition;
-}
-export interface DimensionDefinition {
   type: Type7;
-  required?: Required1;
-}
-export interface RateCards {
-  [k: string]: RateCard;
-}
-export interface RateCard {
-  extends?: Extends;
-  operations?: Operations1;
-}
-export interface Operations1 {
-  [k: string]: OperationPricing;
-}
-export interface OperationPricing {
-  rules?: Rules;
-  unmatched: Unmatched;
+  components: Components;
 }
 export interface PriceRule {
   when: When;
-  charge: Charge1;
+  charge: (Charge1 | (string | number)) | (string | number);
 }
 export interface When {
-  [k: string]: EqualMatcher | InMatcher | NotInMatcher | PrefixMatcher | RangeMatcher;
+  [k: string]:
+    | EqualMatcher
+    | InMatcher
+    | NotInMatcher
+    | PrefixMatcher
+    | RangeMatcher
+    | string
+    | boolean
+    | number
+    | [string | boolean | number, ...(string | boolean | number)[]];
 }
 export interface EqualMatcher {
   op: Op;
-  value: Value;
+  value: Value | number;
 }
 export interface InMatcher {
   op: Op1;
@@ -457,65 +458,71 @@ export interface NotInMatcher {
 }
 export interface PrefixMatcher {
   op: Op3;
-  value: Value1;
+  value: Value1 | number;
 }
 export interface RangeMatcher {
   op: Op4;
-  gt?: Gt;
-  gte?: Gte;
-  lt?: Lt;
-  lte?: Lte;
+  gt?: Gt | number;
+  gte?: Gte | number;
+  lt?: Lt | number;
+  lte?: Lte | number;
 }
-export interface RejectUnmatched {
-  action: Action;
+export interface RateCards {
+  [k: string]: RateCard;
 }
-export interface ChargeUnmatched {
-  action: Action1;
-  charge: Charge2;
+export interface RateCard {
+  extends?: Extends;
+  operations?: Operations1;
+}
+export interface Operations1 {
+  [k: string]: OperationPricing;
+}
+export interface OperationPricing2 {
+  rules?: Rules1;
+  charge?: Charge2 | (string | number);
 }
 /**
- * Credit buckets, spending policies, grants, and optional display conversion.
+ * Credit buckets, grants, and optional display conversion.
  */
 export interface CreditsConfig {
-  on_signup?: OnSignup;
   buckets?: Buckets;
   default_bucket?: DefaultBucket;
-  policies?: Policies;
   grant_programs?: GrantPrograms;
   display?: CreditDisplay | null;
+  on_signup?: (string | null) | number;
 }
 export interface Buckets {
   [k: string]: BucketDefinition;
 }
 export interface BucketDefinition {
   priority: Priority;
-  expiry?: Expiry;
+  expiry?: Expiry | string;
 }
 export interface NeverExpiry {
   type: Type8;
 }
 export interface AfterGrantExpiry {
   type: Type9;
-  interval: BillingInterval;
+  interval: BillingInterval | string;
   timezone?: Timezone;
 }
 export interface BillingInterval {
-  unit: Unit1;
-  count?: Count;
+  unit: Unit2;
+  count?: Count1;
 }
 export interface EndOfWindowExpiry {
   type: Type10;
-  window: Window;
+  window: Window | string;
 }
 export interface CalendarWindow {
   type: Type11;
-  unit: Unit2;
-  count?: Count1;
+  unit: Unit3;
+  count?: Count2;
   timezone?: Timezone1;
 }
 export interface PlanAssignmentWindow {
   type: Type12;
-  interval: BillingInterval;
+  interval: BillingInterval | string;
   timezone?: Timezone2;
 }
 export interface FixedExpiry {
@@ -524,16 +531,6 @@ export interface FixedExpiry {
 }
 export interface SubscriptionEndExpiry {
   type: Type14;
-}
-export interface Policies {
-  [k: string]: PrepaidCreditPolicy | CreditLinePolicy;
-}
-export interface PrepaidCreditPolicy {
-  type: Type15;
-}
-export interface CreditLinePolicy {
-  type: Type16;
-  limit: Limit;
 }
 export interface GrantPrograms {
   [k: string]: GrantProgram;
@@ -548,9 +545,9 @@ export interface GrantProgram {
 }
 export interface GrantAward {
   recipient?: Recipient;
-  amount: Amount2;
+  amount: Amount2 | number;
   bucket: Bucket;
-  expiry?: Expiry1;
+  expiry?: Expiry1 | string;
 }
 export interface Availability {
   starts_at?: StartsAt;
@@ -563,7 +560,7 @@ export interface GrantEligibility {
 }
 export interface CreditDisplay {
   currency: Currency;
-  units_per_major: UnitsPerMajor;
+  units_per_major: UnitsPerMajor | number;
 }
 /**
  * Typed feature definitions referenced by plan feature values.
@@ -572,47 +569,34 @@ export interface EntitlementsConfig {
   features?: Features;
 }
 export interface Features {
-  [k: string]: BooleanFeature | EnumFeature | IntegerFeature | StringFeature;
+  [k: string]:
+    | BooleanFeature
+    | EnumFeature
+    | IntegerFeature
+    | StringFeature
+    | boolean
+    | number
+    | string;
 }
 export interface BooleanFeature {
-  type: Type17;
-  default: Default;
-}
-export interface EnumFeature {
-  type: Type18;
-  values: Values2;
+  type: Type15;
   default: Default1;
 }
-export interface IntegerFeature {
-  type: Type19;
+export interface EnumFeature {
+  type: Type16;
+  values: Values2;
   default: Default2;
+}
+export interface IntegerFeature {
+  type: Type17;
+  default: Default3;
   minimum?: Minimum;
   maximum?: Maximum;
 }
 export interface StringFeature {
-  type: Type20;
-  default: Default3;
+  type: Type18;
+  default: Default4;
   pattern?: Pattern;
-}
-/**
- * Reusable global and per-operation concurrency policies.
- */
-export interface AdmissionConfig {
-  policies?: Policies1;
-}
-export interface Policies1 {
-  [k: string]: AdmissionPolicy;
-}
-export interface AdmissionPolicy {
-  deferred_settlement?: DeferredSettlement;
-  max_in_flight?: MaxInFlight;
-  operations?: Operations2;
-}
-export interface Operations2 {
-  [k: string]: OperationAdmission;
-}
-export interface OperationAdmission {
-  max_in_flight: MaxInFlight1;
 }
 /**
  * Product plans keyed by stable snake_case identifiers.
@@ -621,7 +605,6 @@ export interface Plans1 {
   [k: string]: PlanDefinition;
 }
 export interface PlanDefinition {
-  tier?: Tier;
   display_name: DisplayName;
   rank?: Rank;
   description?: Description;
@@ -630,8 +613,11 @@ export interface PlanDefinition {
   features?: Features1;
   credit_allowance?: CreditAllowance | null;
   quotas?: Quotas;
-  credit_policy?: CreditPolicy;
-  admission_policy?: AdmissionPolicy1;
+  credit_line?: CreditLine | number;
+  /**
+   * Concurrent lease limits: operation-specific pools are separate from the shared pool.
+   */
+  concurrency?: PlanConcurrency | null;
   /**
    * Catalog evolution defaults. When omitted, subscription-backed plans use next_renewal and other plans use immediate; canonical output materializes the default.
    */
@@ -641,28 +627,35 @@ export interface Features1 {
   [k: string]: boolean | number | string;
 }
 export interface CreditAllowance {
-  amount: Amount3;
-  priority: Priority1;
-  window: Window1;
+  amount: Amount3 | number;
+  priority?: Priority1;
+  window: Window1 | string;
 }
 export interface RollingWindow {
-  type: Type21;
-  duration: Duration;
+  type: Type19;
+  duration: Duration1 | string;
 }
-export interface Duration {
-  unit: Unit3;
-  count: Count2;
+export interface Duration1 {
+  unit: Unit;
+  count: Count;
 }
 export interface Quotas {
   [k: string]: QuotaDefinition;
 }
 export interface QuotaDefinition {
-  operation: Operation;
-  measure: Measure4;
-  limit: Limit1;
-  window: Window2;
-  enforcement: Enforcement;
+  operation?: Operation;
+  measure?: Measure4;
+  limit: Limit | number;
+  window: Window2 | string;
+  enforcement?: Enforcement;
   emit_at_percent?: EmitAtPercent;
+}
+export interface PlanConcurrency {
+  max_in_flight?: MaxInFlight;
+  operations?: Operations2;
+}
+export interface Operations2 {
+  [k: string]: number;
 }
 export interface PlanEvolution {
   default_rollout: DefaultRollout;
@@ -673,6 +666,9 @@ export interface PlanEvolution {
 export interface CommerceConfig {
   providers?: Providers;
   offers?: Offers;
+  /**
+   * When a plan change takes effect. By default upgrades and changes between equal plans apply at once with proration, downgrades and new billing intervals at the renewal. Paddle cannot wait for the renewal, so there every change applies at once.
+   */
   subscription_changes?: SubscriptionChanges | null;
   auto_recharge?: AutoRechargeGuardrails | null;
 }
@@ -680,16 +676,16 @@ export interface Providers {
   [k: string]: StripeProvider | DodoProvider | PaddleProvider | CustomProvider;
 }
 export interface StripeProvider {
-  type: Type22;
+  type: Type20;
 }
 export interface DodoProvider {
-  type: Type23;
+  type: Type21;
 }
 export interface PaddleProvider {
-  type: Type24;
+  type: Type22;
 }
 export interface CustomProvider {
-  type: Type25;
+  type: Type23;
   adapter: Adapter;
 }
 export interface Offers {
@@ -702,10 +698,10 @@ export interface SubscriptionOffer {
   availability?: Availability | null;
   price: OfferPrice;
   providers: Providers1;
-  type: Type30;
+  type: Type28;
   plan: Plan;
-  billing_interval: BillingInterval;
-  trial?: BillingInterval | null;
+  billing_interval: BillingInterval | string;
+  trial?: (BillingInterval | null) | string;
   cycle_grant?: CycleGrant | null;
 }
 export interface OfferPrice {
@@ -721,27 +717,27 @@ export interface Providers1 {
     | CustomObjectReference;
 }
 export interface StripePriceReference {
-  type?: Type26;
+  type?: Type24;
   price_id: PriceId;
 }
 export interface DodoProductReference {
-  type?: Type27;
+  type?: Type25;
   product_id: ProductId;
 }
 export interface PaddlePriceReference {
-  type?: Type28;
+  type?: Type26;
   price_id: PriceId1;
 }
 export interface CustomObjectReference {
-  type: Type29;
+  type: Type27;
   object_kind: ObjectKind;
   external_id: ExternalId;
 }
 export interface CycleGrant {
-  amount: Amount4;
+  amount: Amount4 | number;
   bucket: Bucket1;
   renewal: Renewal;
-  expiry?: Expiry2;
+  expiry?: Expiry2 | string;
 }
 export interface TopupOffer {
   display_name: DisplayName2;
@@ -750,12 +746,12 @@ export interface TopupOffer {
   availability?: Availability | null;
   price: OfferPrice;
   providers: Providers2;
-  type: Type31;
-  credits_per_unit: CreditsPerUnit;
-  quantity?: QuantityBounds;
+  type: Type29;
+  credits_per_unit: CreditsPerUnit | number;
+  quantity?: QuantityBounds | number;
   bucket: Bucket2;
-  expiry?: Expiry3;
-  lot_behavior?: LotBehavior;
+  expiry?: Expiry3 | string;
+  extends_previous?: ExtendsPrevious;
 }
 export interface Providers2 {
   [k: string]:
@@ -767,7 +763,7 @@ export interface Providers2 {
 export interface QuantityBounds {
   minimum?: Minimum1;
   maximum?: Maximum1;
-  default?: Default4;
+  default?: Default5;
 }
 export interface SubscriptionChanges {
   upgrade?: SubscriptionChangePolicy | null;
@@ -782,26 +778,23 @@ export interface SubscriptionChangePolicy {
 }
 export interface AutoRechargeGuardrails {
   eligible_topups: EligibleTopups;
-  balance_below: DecimalRange;
-  rearm_above: RearmAbove;
-  quantity: IntegerRange;
+  balance_below: DecimalRange | (number | string);
+  quantity?: IntegerRange | number;
   limits: AutoRechargeLimits;
 }
 export interface DecimalRange {
-  minimum: Minimum2;
-  maximum: Maximum2;
-  default: Default5;
+  minimum: Minimum2 | number;
+  maximum: Maximum2 | number;
+  default: Default6 | number;
 }
 export interface IntegerRange {
-  minimum: Minimum3;
+  minimum?: Minimum3;
   maximum: Maximum3;
-  default: Default6;
+  default?: Default7;
 }
 export interface AutoRechargeLimits {
   max_purchases: MaxPurchases;
-  window: Window3;
-  max_charge_minor: MaxChargeMinor;
-  cooldown: Duration;
+  window: Window3 | string;
+  cooldown?: Duration1 | string;
   max_consecutive_failures?: MaxConsecutiveFailures;
-  failure_action?: FailureAction;
 }

@@ -8,6 +8,7 @@ import psycopg2
 import pytest
 from psycopg2.extras import Json
 
+from bursar.config import canonical_bursar_config_dict
 from tests.conftest import TEST_TENANT_ID
 from tests.test_store_integration import CONFIG
 
@@ -37,14 +38,15 @@ def test_mixed_funding_quota_partial_refund_and_replay(pg_database_url: str, adm
         cur.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
         cur.execute(
-            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'reverse-test')", (Json(config),)
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'reverse-test')",
+            (Json(canonical_bursar_config_dict(config)),),
         )
         revision = cur.fetchone()[0]
         cur.execute(
             "SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id = %s AND plan_key = 'pro'", (revision,)
         )
         plan = cur.fetchone()[0]
-        cur.execute("SELECT bursar.assign_plan(%s, %s, now(), NULL)", (subject, plan))
+        cur.execute("SELECT bursar.assign_plan(%s, %s, now())", (subject, plan))
         cur.execute("SELECT error_code FROM bursar.post_credit(%s, 'grant', 10, 'seed', 'seed')", (subject,))
         assert cur.fetchone() == (None,)
         cur.execute(
@@ -55,21 +57,13 @@ def test_mixed_funding_quota_partial_refund_and_replay(pg_database_url: str, adm
         )
         charge, ledger, allowance, error = cur.fetchone()
         assert error is None and allowance == 3 and ledger is not None
-        # Rollout changes plan/revision on cached windows but preserves their ids.
+        # A rollout leaves the account-period window and its identity intact.
         config["plans"]["pro"]["display_name"] = "Pro revised"
         cur.execute(
-            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'reverse-test-next')", (Json(config),)
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'reverse-test-next')",
+            (Json(canonical_bursar_config_dict(config)),),
         )
-        next_revision = cur.fetchone()[0]
-        cur.execute(
-            "SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id = %s AND plan_key = 'pro'", (next_revision,)
-        )
-        next_plan = cur.fetchone()[0]
-        cur.execute("SELECT id FROM bursar.credit_accounts WHERE subject_id = %s", (subject,))
-        account = cur.fetchone()[0]
-        cur.execute("SET LOCAL ROLE bursar_runtime")
-        cur.execute("SELECT bursar.carry_catalog_plan_revision_state(%s, %s, %s)", (account, plan, next_plan))
-        cur.execute("RESET ROLE")
+        cur.fetchone()
         cur.execute(
             "SELECT amount, error_code FROM bursar.refund_credit_by_entry(%s, %s, 'admin')",
             (ledger, admin_amount),
@@ -138,13 +132,16 @@ def test_rolling_allowance_only_restores_capacity(pg_database_url: str) -> None:
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cur:
         cur.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
-        cur.execute("SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'rolling')", (Json(config),))
+        cur.execute(
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'rolling')",
+            (Json(canonical_bursar_config_dict(config)),),
+        )
         revision = cur.fetchone()[0]
         cur.execute(
             "SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id = %s AND plan_key = 'pro'", (revision,)
         )
         plan_id = cur.fetchone()[0]
-        cur.execute("SELECT bursar.assign_plan(%s, %s, now(), NULL)", (subject, plan_id))
+        cur.execute("SELECT bursar.assign_plan(%s, %s, now())", (subject, plan_id))
         cur.execute(
             "SELECT charge_id, ledger_entry_id, allowance_covered, error_code "
             "FROM bursar.post_usage(%s, 'completion', 3, 'job', 'billable', "
@@ -210,13 +207,14 @@ def test_settled_lease_restores_original_window_and_receipts(pg_database_url: st
         cur.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
         cur.execute(
-            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'lease-reverse')", (Json(config),)
+            "SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s, 'lease-reverse')",
+            (Json(canonical_bursar_config_dict(config)),),
         )
         revision = cur.fetchone()[0]
         cur.execute(
             "SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id = %s AND plan_key = 'pro'", (revision,)
         )
-        cur.execute("SELECT bursar.assign_plan(%s, %s, now(), NULL)", (subject, cur.fetchone()[0]))
+        cur.execute("SELECT bursar.assign_plan(%s, %s, now())", (subject, cur.fetchone()[0]))
         cur.execute(
             "SELECT lease_id, error_code FROM bursar.create_lease_for_operation(%s, 'completion', 2, 'lease')",
             (subject,),

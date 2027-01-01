@@ -3,12 +3,11 @@ import { PricingDecimal } from "../src/pricing-decimal.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { CreditEventEmitter, type CreditEvent } from "../src/credits/events.js";
-import { raiseDeductError } from "../src/credits/service-errors.js";
+import { raiseOperationError } from "../src/credits/service-errors.js";
 import { CreditsService } from "../src/credits/service.js";
 import type { CreditStore } from "../src/credits/store.js";
 import type { PricingEngine } from "../src/engine.js";
 import {
-  CapReachedError,
   CapabilityNotSupportedError,
   StoreError,
   StoreUnavailableError,
@@ -30,12 +29,13 @@ describe("CreditsService mirror regressions", () => {
   it("only classifies transient store failures as retryable", () => {
     expect(isRetryableBursarError(new StoreUnavailableError("temporary"))).toBe(true);
     expect(isRetryableBursarError(new StoreError("unclassified"))).toBe(false);
-    expect(isRetryableBursarError(new CapReachedError("permanent"))).toBe(false);
     expect(isRetryableBursarError(new CapabilityNotSupportedError("permanent"))).toBe(false);
   });
 
   it("maps invalid deduction requests to a caller error", () => {
-    expect(() => raiseDeductError("invalid_request", "user-1", new Decimal(1))).toThrow(RangeError);
+    expect(() => raiseOperationError("invalid_request", "user-1", new Decimal(1))).toThrow(
+      RangeError,
+    );
   });
 
   it("retries only transient Bursar failures", async () => {
@@ -50,10 +50,10 @@ describe("CreditsService mirror regressions", () => {
 
     const permanent = vi
       .fn<() => Promise<string>>()
-      .mockRejectedValue(new CapReachedError("permanent"));
+      .mockRejectedValue(new CapabilityNotSupportedError("permanent"));
     await expect(
       retryBursarOperation(permanent, { maxAttempts: 3, baseDelayMs: 0 }),
-    ).rejects.toThrow(CapReachedError);
+    ).rejects.toThrow(CapabilityNotSupportedError);
     expect(permanent).toHaveBeenCalledOnce();
   });
 
@@ -65,7 +65,6 @@ describe("CreditsService mirror regressions", () => {
       available: new Decimal(90),
       reservedTotal: new Decimal(10),
       minimumBalance: new Decimal(0),
-      billingMode: "strict",
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
       error: null,
     });
@@ -84,7 +83,6 @@ describe("CreditsService mirror regressions", () => {
       getUserPlan: vi.fn().mockResolvedValue({
         userId: "user-1",
         planId: null,
-        billingMode: "strict",
       }),
       createLease,
       settleLease,
@@ -173,12 +171,12 @@ describe("CreditsService mirror regressions", () => {
 
 describe("flat job convenience", () => {
   it.each([false, true])(
-    "uses the pinned revision's declared jobs measure: %s",
+    "uses the pinned revision's default jobs measure: %s",
     async (declared) => {
       const { PricingEngine } = await import("../src/engine.js");
       const operation = declared
         ? {
-            measures: { jobs: { unit: "job" } },
+            measures: { jobs: { unit: "job", default: "1" } },
             charge: { type: "flat", amount: "2" },
           }
         : { charge: { type: "flat", amount: "2" } };
@@ -216,7 +214,7 @@ describe("flat job convenience", () => {
           pricing: {
             operations: {
               job: {
-                measures: { jobs: { unit: "job" } },
+                measures: { jobs: { unit: "job", default: "1" } },
                 charge: { type: "flat", amount: "2" },
               },
             },
@@ -227,15 +225,21 @@ describe("flat job convenience", () => {
       expect(deductWithAllowance).toHaveBeenCalledWith(
         "user-1",
         new PricingDecimal(2),
-        expect.objectContaining({ measures: declared ? { jobs: "1" } : {} }),
+        expect.objectContaining({ measures: { jobs: "1" } }),
       );
-      await expect(
-        credits.deduct(
-          "user-1",
-          { operation: "job", measures: { arbitrary: 1 } },
-          { idempotencyKey: "job-2" },
-        ),
-      ).rejects.toThrow(/undeclared measures/);
+      await credits.deduct(
+        "user-1",
+        { operation: "job", measures: { arbitrary: 1 }, dimensions: { receipt: "abc" } },
+        { idempotencyKey: "job-2" },
+      );
+      expect(deductWithAllowance).toHaveBeenLastCalledWith(
+        "user-1",
+        new PricingDecimal(2),
+        expect.objectContaining({
+          measures: { jobs: "1", arbitrary: "1" },
+          dimensions: { receipt: "abc" },
+        }),
+      );
     },
   );
 });

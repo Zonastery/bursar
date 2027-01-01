@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import DodoPayments, { NotFoundError } from "dodopayments";
-import type Stripe from "stripe";
+import Stripe from "stripe";
 import { z } from "zod";
 import { ProviderResponseError, StoreUnavailableError } from "../src/errors.js";
 import { callBillingEventSink } from "../src/providers/_shared.js";
@@ -9,6 +9,7 @@ import type { DodoClient } from "../src/providers/dodo/client-contract.js";
 import { DodoProvider } from "../src/providers/dodo/provider.js";
 import { MockPaymentProvider } from "../src/providers/mock/provider.js";
 import { StripeProvider } from "../src/providers/stripe/provider.js";
+import { SavedPaymentChargeRejectedError } from "../src/providers/types.js";
 import { isExternalObject, type ExternalObject, type ExternalValue } from "../src/shared/json.js";
 
 function testDodoClient<TClient>(client: TClient): DodoClient {
@@ -26,6 +27,209 @@ const sink = {
 } satisfies BillingEventSink;
 
 describe("payment provider adapter contracts", () => {
+  it.each([
+    { price: 500, currency: "USD", tax_inclusive: false, mode: null, accepted: true },
+    { price: 501, currency: "USD", tax_inclusive: false, mode: null, accepted: false },
+    { price: 500, currency: "EUR", tax_inclusive: false, mode: null, accepted: false },
+    { price: 500, currency: "USD", tax_inclusive: true, mode: null, accepted: false },
+    { price: 500, currency: "USD", tax_inclusive: false, mode: "by_currency", accepted: false },
+    { price: 500, currency: "USD", tax_inclusive: false, mode: "by_country", accepted: false },
+  ])("checks Dodo fixed base terms before charging", async ({ accepted, mode, ...price }) => {
+    const create = vi.fn().mockResolvedValue({ payment_id: "pay" });
+    const preview = vi.fn().mockResolvedValue({
+      currency: "USD",
+      current_breakup: { total_amount: 550, tax: 50 },
+    });
+    const client = testDodoClient({
+      products: {
+        retrieve: async () => ({ pricing_mode: mode, price: { type: "one_time_price", ...price } }),
+      },
+      checkoutSessions: { create, preview },
+      payments: {
+        retrieve: async () => ({
+          payment_id: "pay",
+          status: "succeeded",
+          total_amount: 550,
+          currency: "USD",
+        }),
+      },
+    });
+    const provider = new DodoProvider({
+      getClient: () => client,
+      webhookKey: "key",
+      eventSink: sink,
+    });
+    const params = {
+      customerId: "cus",
+      paymentMethodId: "pm",
+      productId: "prod",
+      quantity: 1,
+      expectedAmountMinor: 500,
+      expectedCurrency: "USD",
+      expectedTaxBehavior: "exclusive" as const,
+      metadata: {},
+      idempotencyKey: "key",
+    };
+    if (accepted) {
+      await expect(provider.previewSavedPaymentCharge(params)).resolves.toMatchObject({
+        taxMinor: 50,
+      });
+      expect(preview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          billing_currency: "USD",
+          feature_flags: { allow_currency_selection: false },
+        }),
+      );
+      const charge = provider.chargeSavedPaymentMethod(params);
+      await expect(charge).resolves.toMatchObject({ amountMinor: 550 });
+      expect(create).toHaveBeenCalledOnce();
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          billing_currency: "USD",
+          feature_flags: { allow_currency_selection: false },
+        }),
+        expect.anything(),
+      );
+    } else {
+      await expect(provider.chargeSavedPaymentMethod(params)).rejects.toBeInstanceOf(
+        SavedPaymentChargeRejectedError,
+      );
+      expect(create).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { actual: "exclusive", expected: "exclusive" as const, allowed: true },
+    { actual: "inclusive", expected: "exclusive" as const, allowed: false },
+    { actual: "unspecified", expected: "exclusive" as const, allowed: false },
+    { actual: "inclusive", expected: "unspecified" as const, allowed: true },
+  ])("checks Stripe tax mode before payment", async ({ actual, expected, allowed }) => {
+    const create = vi
+      .fn()
+      .mockResolvedValue({ id: "pi", status: "succeeded", amount: 500, currency: "usd" });
+    const client = testStripeClient({
+      prices: {
+        retrieve: async () => ({ unit_amount: 500, currency: "usd", tax_behavior: actual }),
+      },
+      paymentIntents: { create },
+    });
+    const provider = new StripeProvider({
+      getClient: () => client,
+      webhookSecret: "secret",
+      eventSink: sink,
+    });
+    const charge = provider.chargeSavedPaymentMethod({
+      customerId: "cus",
+      paymentMethodId: "pm",
+      productId: "price",
+      quantity: 1,
+      expectedAmountMinor: 500,
+      expectedCurrency: "USD",
+      expectedTaxBehavior: expected,
+      metadata: {},
+      idempotencyKey: "tax-mode",
+    });
+    if (allowed) await expect(charge).resolves.toMatchObject({ providerPaymentId: "pi" });
+    else await expect(charge).rejects.toBeInstanceOf(SavedPaymentChargeRejectedError);
+    expect(create).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  });
+
+  it.each([
+    { expectedAmountMinor: 499, expectedCurrency: "USD" },
+    { expectedAmountMinor: 500, expectedCurrency: "EUR" },
+  ])("rejects mismatched Stripe terms before payment", async (expected) => {
+    const create = vi.fn();
+    const client = testStripeClient({
+      prices: { retrieve: vi.fn().mockResolvedValue({ unit_amount: 500, currency: "usd" }) },
+      paymentIntents: { create },
+    });
+    const provider = new StripeProvider({
+      getClient: () => client,
+      webhookSecret: "secret",
+      eventSink: sink,
+    });
+    await expect(
+      provider.chargeSavedPaymentMethod({
+        customerId: "cus",
+        paymentMethodId: "pm",
+        productId: "price",
+        quantity: 1,
+        ...expected,
+        expectedTaxBehavior: "unspecified" as const,
+        metadata: {},
+        idempotencyKey: "mismatch",
+      }),
+    ).rejects.toBeInstanceOf(SavedPaymentChargeRejectedError);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("returns the declined Stripe payment intent while propagating other errors", async () => {
+    // SAFETY: The provider reads only these three fields from the embedded intent.
+    const intent = { id: "pi_declined", amount: 777, currency: "usd" } as Stripe.PaymentIntent;
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Stripe.errors.StripeCardError({ message: "declined", payment_intent: intent }),
+      )
+      .mockRejectedValueOnce(new Error("network"));
+    const client = testStripeClient({
+      prices: { retrieve: vi.fn().mockResolvedValue({ unit_amount: 500, currency: "usd" }) },
+      paymentIntents: { create },
+    });
+    const provider = new StripeProvider({
+      getClient: () => client,
+      webhookSecret: "secret",
+      eventSink: sink,
+    });
+    const params = {
+      customerId: "cus",
+      paymentMethodId: "pm",
+      productId: "price",
+      quantity: 1,
+      expectedAmountMinor: 500,
+      expectedCurrency: "USD",
+      expectedTaxBehavior: "unspecified" as const,
+      metadata: {},
+      idempotencyKey: "charge",
+    };
+    await expect(provider.chargeSavedPaymentMethod(params)).resolves.toEqual({
+      providerPaymentId: "pi_declined",
+      status: "requires_payment_method",
+      amountMinor: 777,
+      currency: "usd",
+    });
+    await expect(provider.chargeSavedPaymentMethod(params)).rejects.toThrow("network");
+  });
+
+  it("selects Dodo's most recently used recurring card as default", async () => {
+    const card = (id: string, last4: string, lastUsed: string) => ({
+      payment_method: "card",
+      payment_method_id: id,
+      recurring_enabled: true,
+      last_used_at: lastUsed,
+      card: { last4_digits: last4, card_network: "visa", expiry_month: 12, expiry_year: 2030 },
+    });
+    const client = testDodoClient({
+      customers: {
+        retrievePaymentMethods: vi.fn().mockResolvedValue({
+          items: [
+            card("old", "1111", "2026-01-01T00:00:00Z"),
+            card("new", "2222", "2026-02-01T00:00:00Z"),
+          ],
+        }),
+      },
+    });
+    const provider = new DodoProvider({
+      getClient: () => client,
+      webhookKey: "key",
+      eventSink: sink,
+    });
+    const methods = await provider.listPaymentMethods("cus");
+    expect(methods.map((method) => [method.id, method.isDefault ?? false])).toEqual([
+      ["new", true],
+      ["old", false],
+    ]);
+  });
   it("retries an in-flight duplicate before returning its result", async () => {
     vi.useFakeTimers();
     try {
@@ -56,7 +260,7 @@ describe("payment provider adapter contracts", () => {
     }
   });
 
-  it.each(["invalid_request", "idempotency_conflict", "max_retries_exceeded"])(
+  it.each(["invalid_request"])(
     "acknowledges the permanent billing claim outcome %s",
     async (error) => {
       const result = { handled: false, error };
@@ -75,33 +279,43 @@ describe("payment provider adapter contracts", () => {
     },
   );
 
-  it.each(["claim_failed_retry", "subscription_lifecycle_pending"])(
-    "keeps %s retryable",
-    async (error) => {
-      await expect(
-        callBillingEventSink(
-          {
-            ingestBillingEvent: vi.fn().mockResolvedValue({ handled: false, error }),
-          },
-          {
-            provider: "stripe",
-            eventId: "evt_claim_retry",
-            eventType: "invoice.paid",
-            occurredAt: "2026-07-29T12:00:00.000Z",
-          },
-        ),
-      ).rejects.toBeInstanceOf(StoreUnavailableError);
-    },
-  );
+  it.each(["subscription_lifecycle_pending"])("keeps %s retryable", async (error) => {
+    await expect(
+      callBillingEventSink(
+        {
+          ingestBillingEvent: vi.fn().mockResolvedValue({ handled: false, error }),
+        },
+        {
+          provider: "stripe",
+          eventId: "evt_claim_retry",
+          eventType: "invoice.paid",
+          occurredAt: "2026-07-29T12:00:00.000Z",
+        },
+      ),
+    ).rejects.toBeInstanceOf(StoreUnavailableError);
+  });
 
   it("maps Dodo requests, idempotency, and response DTOs", async () => {
     const calls: ExternalValue[][] = [];
     const invoicePaymentIds: string[] = [];
     const customerCreate = vi.fn(async () => ({ customer_id: "cus_1" }));
+    const changePlan = vi.fn(async () => {});
+    const previewChangePlan = vi.fn(async () => ({
+      immediate_charge: {
+        line_items: [],
+        summary: { total_amount: 12, settlement_amount: 10, settlement_currency: "USD" },
+        effective_at: "2026-01-01T00:00:00Z",
+      },
+    }));
     const updatePaymentMethod = vi.fn(async () => ({
       payment_link: "https://update-payment-method.test",
     }));
     const client = {
+      products: {
+        retrieve: async () => ({
+          price: { type: "one_time_price", price: 500, currency: "USD", tax_inclusive: false },
+        }),
+      },
       webhooks: {
         unwrap: () => ({ type: "payment.succeeded", data: {} }),
       },
@@ -170,18 +384,8 @@ describe("payment provider adapter contracts", () => {
       subscriptions: {
         update: async (...args: ExternalValue[]) => calls.push(args),
         updatePaymentMethod,
-        changePlan: async (...args: ExternalValue[]) => calls.push(args),
-        previewChangePlan: async () => ({
-          immediate_charge: {
-            line_items: [],
-            summary: {
-              total_amount: 12,
-              settlement_amount: 10,
-              settlement_currency: "USD",
-            },
-            effective_at: "2026-01-01T00:00:00Z",
-          },
-        }),
+        changePlan,
+        previewChangePlan,
       },
     };
     const typedClient = testDodoClient(client);
@@ -278,13 +482,14 @@ describe("payment provider adapter contracts", () => {
         paymentMethodId: "pm_1",
         productId: "prod_topup",
         quantity: 1,
+        expectedAmountMinor: 500,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "unspecified" as const,
         metadata: { purpose: "credit_topup" },
         idempotencyKey: "auto_1",
       }),
-    ).resolves.toMatchObject({
-      providerPaymentId: "pay_auto",
-      status: "succeeded",
-    });
+    ).resolves.toMatchObject({ providerPaymentId: "pay_auto", status: "succeeded" });
+    expect(calls).toHaveLength(3);
     await expect(
       provider.getInvoiceUrl({
         providerPaymentId: "pay_1",
@@ -316,9 +521,24 @@ describe("payment provider adapter contracts", () => {
       provider.previewChangePlan({
         providerSubscriptionId: "sub_1",
         productId: "prod_2",
-        prorationBillingMode: "prorated_immediately",
+        prorationBillingMode: "prorated_immediately_keep_cycle",
       }),
     ).resolves.toMatchObject({ totalAmount: 12, settlementAmount: 10 });
+    await provider.changePlan({
+      providerSubscriptionId: "sub_1",
+      productId: "prod_2",
+      prorationBillingMode: "prorated_immediately_keep_cycle",
+      idempotencyKey: "change_1",
+    });
+    expect(previewChangePlan).toHaveBeenCalledWith(
+      "sub_1",
+      expect.objectContaining({ proration_billing_mode: "prorated_immediately_keep_cycle" }),
+    );
+    expect(changePlan).toHaveBeenCalledWith(
+      "sub_1",
+      expect.objectContaining({ proration_billing_mode: "prorated_immediately_keep_cycle" }),
+      expect.anything(),
+    );
   });
 
   it("locks a submitted email in the hosted Dodo checkout", async () => {
@@ -389,6 +609,9 @@ describe("payment provider adapter contracts", () => {
     const cancelChangePlan = vi.fn(async () => undefined);
     const changePlan = vi.fn(async () => undefined);
     const client = {
+      products: {
+        retrieve: async () => ({ price: { type: "one_time_price", price: 499, currency: "USD" } }),
+      },
       checkoutSessions: { create: checkoutCreate },
       customers: { create: customerCreate },
       payments: {
@@ -427,14 +650,19 @@ describe("payment provider adapter contracts", () => {
     await provider.cancelSubscription("sub_1", "cancel:1");
     await provider.reactivateSubscription("sub_1", "reactivate:1");
     await provider.cancelScheduledPlanChange("sub_1", null, "cancel-change:1");
-    await provider.chargeSavedPaymentMethod({
-      customerId: "cus_1",
-      paymentMethodId: "pm_1",
-      productId: "prod_charge",
-      quantity: 1,
-      metadata: {},
-      idempotencyKey: "charge:1",
-    });
+    await expect(
+      provider.chargeSavedPaymentMethod({
+        customerId: "cus_1",
+        paymentMethodId: "pm_1",
+        productId: "prod_charge",
+        quantity: 1,
+        expectedAmountMinor: 500,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "unspecified" as const,
+        metadata: {},
+        idempotencyKey: "charge:1",
+      }),
+    ).rejects.toBeInstanceOf(SavedPaymentChargeRejectedError);
     await provider.createCustomer({
       email: "user@example.com",
       name: "User",
@@ -466,11 +694,7 @@ describe("payment provider adapter contracts", () => {
       requestOptions("reactivate:1"),
     );
     expect(cancelChangePlan).toHaveBeenCalledWith("sub_1", requestOptions("cancel-change:1"));
-    expect(checkoutCreate).toHaveBeenNthCalledWith(
-      2,
-      expect.any(Object),
-      requestOptions("charge:1"),
-    );
+    expect(checkoutCreate).toHaveBeenCalledTimes(1);
     expect(customerCreate).toHaveBeenCalledWith(expect.any(Object), requestOptions("customer:1"));
     expect(changePlan).toHaveBeenCalledWith("sub_1", expect.any(Object), {
       ...requestOptions("change-plan:1"),
@@ -676,6 +900,9 @@ describe("payment provider adapter contracts", () => {
         paymentMethodId: "pm_1",
         productId: "price_topup",
         quantity: 1,
+        expectedAmountMinor: 500,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "unspecified" as const,
         metadata: { purpose: "credit_topup" },
         idempotencyKey: "auto_1",
       }),
@@ -684,6 +911,8 @@ describe("payment provider adapter contracts", () => {
       status: "succeeded",
     });
     expect(paymentIntentCalls[0]?.[0]).toMatchObject({
+      amount: 500,
+      currency: "usd",
       metadata: { purpose: "credit_topup", price_id: "price_topup" },
     });
     await expect(provider.handleWebhook({ rawBody: "{}", headers: {} })).resolves.toEqual({
@@ -746,6 +975,9 @@ describe("payment provider adapter contracts", () => {
       paymentMethodId: "pm_1",
       productId: "price_1",
       quantity: 1,
+      expectedAmountMinor: 500,
+      expectedCurrency: "USD",
+      expectedTaxBehavior: "unspecified" as const,
       metadata: {},
       idempotencyKey: "charge_1",
     });
@@ -919,6 +1151,20 @@ describe("payment provider adapter contracts", () => {
       }),
       { idempotencyKey: "plan_2:subscription-update" },
     );
+    for (const mode of ["prorated_immediately", "prorated_immediately_keep_cycle"] as const) {
+      await provider.changePlan({
+        providerSubscriptionId: "sub_1",
+        productId: "price_now",
+        prorationBillingMode: mode,
+        effectiveAt: "immediately",
+        idempotencyKey: `plan-${mode}`,
+      });
+      expect(subscriptionUpdate).toHaveBeenLastCalledWith(
+        "sub_1",
+        expect.objectContaining({ proration_behavior: "always_invoice" }),
+        expect.anything(),
+      );
+    }
   });
 
   it("uses the Dodo SDK's typed not-found error", async () => {
@@ -1009,6 +1255,9 @@ describe("payment provider adapter contracts", () => {
         paymentMethodId: "pm_1",
         productId: "prod_1",
         quantity: 1,
+        expectedAmountMinor: 0,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "unspecified" as const,
         metadata: {},
         idempotencyKey: "preview_1",
       }),
@@ -1019,6 +1268,9 @@ describe("payment provider adapter contracts", () => {
         paymentMethodId: "pm_1",
         productId: "prod_1",
         quantity: 1,
+        expectedAmountMinor: 0,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "unspecified" as const,
         metadata: {},
         idempotencyKey: "topup_1",
       }),

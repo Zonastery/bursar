@@ -66,12 +66,10 @@ describe("DodoProvider webhook signature verification", () => {
           data,
           timestamp: "2026-09-01T00:00:00.123400123Z",
         }),
-        headers: {},
+        headers: { "webhook-id": "msg_precision" },
       });
-      expect(recordedEvent().eventId).toBe(
-        "dodo:subscription.active:sub_raw_precision:2026-09-01T00:00:00.123400123Z",
-      );
-      expect(recordedEvent().dodoIdentityVersion).toBe(2);
+      expect(recordedEvent().eventId).toBe("msg_precision");
+      expect(recordedEvent().occurredAt).toBe("2026-09-01T00:00:00.123400Z");
     },
   );
 
@@ -107,9 +105,11 @@ describe("DodoProvider webhook signature verification", () => {
       ).toBe(true);
     }
     expect(recordedEvent(0).eventId).not.toBe(recordedEvent(1).eventId);
-    expect(recordedEvent(0).dodoIdentityVersion).toBe(2);
-    expect(recordedEvent(1).dodoIdentityVersion).toBe(2);
-    expect(recordedEvent(2).dodoIdentityVersion).toBe(3);
+    expect([recordedEvent(0).eventId, recordedEvent(1).eventId, recordedEvent(2).eventId]).toEqual([
+      "msg_0",
+      "msg_1",
+      "msg_2",
+    ]);
   });
 
   it("returns received:true when the SDK unwrap succeeds", async () => {
@@ -132,6 +132,7 @@ describe("DodoProvider webhook signature verification", () => {
       headers: {
         "content-type": "application/json",
         "x-webhook-signature": "valid_signature_here",
+        "webhook-id": "msg_valid",
       },
     };
 
@@ -140,7 +141,7 @@ describe("DodoProvider webhook signature verification", () => {
       received: true,
       retryable: false,
       provider: "dodo",
-      eventId: dodoEventId("subscription.active", "sub_test_valid"),
+      eventId: "msg_valid",
       eventType: "subscription.active",
     });
     expect(unwrap).toHaveBeenCalledWith(req.rawBody, {
@@ -150,6 +151,20 @@ describe("DodoProvider webhook signature verification", () => {
     expect(ingestBillingEvent).toHaveBeenCalledWith(
       expect.objectContaining({ accountId: ACCOUNT_ID }),
     );
+  });
+
+  it("rejects a verified payload without webhook-id", async () => {
+    const provider = webhookProvider(
+      vi.fn().mockReturnValue({
+        type: "subscription.active",
+        timestamp: DODO_ISO_DATE,
+        data: { subscription_id: "sub_missing_header" },
+      }),
+    );
+    await expect(provider.handleWebhook({ rawBody: "{}", headers: {} })).rejects.toThrow(
+      /webhook-id/,
+    );
+    expect(ingestBillingEvent).not.toHaveBeenCalled();
   });
 
   it("treats the SDK-verified payload as authoritative", async () => {
@@ -172,7 +187,7 @@ describe("DodoProvider webhook signature verification", () => {
           product_cart: [{ product_id: "pdt_signed_extensions" }],
         },
       }),
-      headers: { "webhook-signature": "verified-by-unwrap" },
+      headers: { "webhook-signature": "verified-by-unwrap", "webhook-id": "msg_extensions" },
     });
 
     const event = recordedEvent();
@@ -271,14 +286,14 @@ describe("DodoProvider webhook signature verification", () => {
         type: "payment.failed",
         data: { payment_id: "pay_failed" },
       }),
-      headers: {},
+      headers: { "webhook-id": "msg_failed" },
     });
 
     expect(result).toEqual({
       received: true,
       retryable: false,
       provider: "dodo",
-      eventId: dodoEventId("payment.failed", "pay_failed"),
+      eventId: "msg_failed",
       eventType: "payment.failed",
     });
     const event = ingestBillingEvent.mock.calls[0]?.[0];

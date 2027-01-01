@@ -7,6 +7,11 @@ export interface BillingCustomerInfo {
   email?: string | null;
 }
 
+export interface BillingCustomerRecord {
+  provider: string;
+  providerCustomerId: string;
+}
+
 export interface BillingInvoiceInfo {
   providerInvoiceId: string;
   status: "draft" | "open" | "paid" | "void" | "uncollectible";

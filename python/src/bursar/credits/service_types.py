@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field, SkipValidation, field_validat
 
 from bursar.credits.events import CreditEvent
 from bursar.credits.types import (
-    BillingMode,
     CreditMetadata,
     DeductionResult,
     UsageAnalyticsStore,
@@ -26,7 +25,6 @@ from bursar.shared.idempotency import StableKey
 from bursar.shared.logger import Logger
 from bursar.telemetry import Instrumentation
 
-PolicyPreset = Literal["strict_prepaid", "overdraft"]
 PostDeductionSource = Literal["deduct", "settle", "raw"]
 ExactAmount = Decimal | int | str
 MetricsOrAmount = UsageMetrics | ExactAmount
@@ -41,15 +39,6 @@ def _parse_exact_amount(value: object, field_name: str) -> Decimal:
         return Decimal(value)
     except ArithmeticError as error:
         raise ValueError(f"{field_name} must be a valid decimal string") from error
-
-
-def _validate_estimated_amount(value: object) -> object:
-    if value is None:
-        return None
-    amount = _parse_exact_amount(value, "estimated_amount")
-    if not amount.is_finite() or amount < 0:
-        raise ValueError("estimated_amount must be finite and non-negative")
-    return amount
 
 
 class _CreditsServiceModel(BaseModel):
@@ -82,52 +71,33 @@ class CreditsServiceOptions(_CreditsServiceModel):
     instrumentation: SkipValidation[Instrumentation] | None = None
     analytics: UsageAnalyticsStore | None = None
     usage_store: UsageChargeStore | None = None
-    policy: PolicyPreset = "strict_prepaid"
-    overdraft_floor: ExactAmount | None = None
-    max_concurrent: int | None = Field(default=None, strict=True, ge=1)
     low_balance: LowBalanceConfig | None = None
     default_ttl_seconds: int = Field(default=600, strict=True, ge=1)
-    lazy_expiry: bool = Field(default=False, strict=True)
     catalog_cache_ttl_ms: int = Field(default=300_000, strict=True, ge=0)
     post_deduction: Callable[[PostDeductionContext], None | Awaitable[None]] | None = None
 
-    @field_validator("overdraft_floor", mode="before")
-    @classmethod
-    def validate_overdraft_floor(cls, value: object) -> object:
-        if value is None:
-            return None
-        normalized = _parse_exact_amount(value, "overdraft_floor")
-        if not normalized.is_finite() or normalized > 0:
-            raise ValueError("overdraft_floor must be finite and <= 0")
-        return normalized
-
 
 class ReserveOptions(_CreditsServiceModel):
-    estimated_amount: ExactAmount | None = None
-
-    @field_validator("estimated_amount", mode="before")
-    @classmethod
-    def validate_estimated_amount(cls, value: object) -> object:
-        return _validate_estimated_amount(value)
-
     idempotency_key: StableKey
     operation_type: str | None = None
-    billing_mode: BillingMode | None = None
     ttl: int | None = Field(default=None, strict=True, ge=1)
     metadata: CreditMetadata | None = None
     feature: str | None = None
-    model: str | None = None
 
 
 class SettleOptions(_CreditsServiceModel):
     idempotency_key: StableKey | None = None
     metadata: CreditMetadata | None = None
+
+
+class CanAffordRequest(_CreditsServiceModel):
+    estimate: MetricsOrAmount | None = None
+    operation_type: str | None = None
     feature: str | None = None
 
 
 class CanAffordOptions(_CreditsServiceModel):
     feature: str | None = None
-    billing_mode: BillingMode | None = None
     operation_type: str | None = None
 
 
@@ -139,17 +109,9 @@ class GrantSubscriptionCycleOptions(_CreditsServiceModel):
 
 
 class BeginBilledOperationOptions(_CreditsServiceModel):
-    estimated_amount: ExactAmount | None = None
-
-    @field_validator("estimated_amount", mode="before")
-    @classmethod
-    def validate_estimated_amount(cls, value: object) -> object:
-        return _validate_estimated_amount(value)
-
-    estimate: MetricsOrAmount
+    estimate: MetricsOrAmount | None = None
     operation_key: StableKey
     operation_type: str | None = None
-    billing_mode: BillingMode | None = None
     ttl: int | None = Field(default=None, strict=True, ge=1)
     feature: str | None = None
     metadata: CreditMetadata | None = None
@@ -157,7 +119,7 @@ class BeginBilledOperationOptions(_CreditsServiceModel):
     @field_validator("estimate", mode="before")
     @classmethod
     def validate_estimate(cls, value: object) -> object:
-        if isinstance(value, (UsageMetrics, dict)):
+        if value is None or isinstance(value, (UsageMetrics, dict)):
             return value
         amount = _parse_exact_amount(value, "estimate")
         if not amount.is_finite() or amount < 0:
@@ -177,13 +139,13 @@ class RunBilledAsyncOptions(BeginBilledOperationOptions):
 
 __all__ = [
     "CanAffordOptions",
+    "CanAffordRequest",
     "BeginBilledOperationOptions",
     "CreditsServiceOptions",
     "ExactAmount",
     "GrantSubscriptionCycleOptions",
     "LowBalanceConfig",
     "MetricsOrAmount",
-    "PolicyPreset",
     "PostDeductionContext",
     "PostDeductionSource",
     "ReserveOptions",

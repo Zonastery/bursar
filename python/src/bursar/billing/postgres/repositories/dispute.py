@@ -4,7 +4,8 @@ import json
 
 from bursar.billing.contracts import BillingDisputeUpsert
 from bursar.credits.postgres.repositories._types import DbQuery
-from bursar.credits.postgres.repositories._utils import require_identifier_result, validate_non_empty
+from bursar.credits.postgres.repositories._utils import require_mapping_row, validate_non_empty
+from bursar.errors import StoreError
 
 
 class BillingDisputeRepository:
@@ -16,12 +17,12 @@ class BillingDisputeRepository:
     def __init__(self, execute: DbQuery) -> None:
         self._execute = execute
 
-    def upsert(self, input: BillingDisputeUpsert, payment_id: str) -> None:
+    def upsert(self, input: BillingDisputeUpsert, payment_id: str) -> str:
         validate_non_empty(input.provider, "provider")
         validate_non_empty(input.provider_dispute_id, "provider_dispute_id")
         validate_non_empty(payment_id, "payment_id")
         rows = self._execute(
-            "SELECT bursar.upsert_billing_dispute(%s,%s,%s::uuid,%s,%s,%s::jsonb,%s) AS id",
+            "SELECT bursar.upsert_billing_dispute(%s,%s,%s::uuid,%s,%s,%s::jsonb,%s) AS outcome",
             [
                 input.provider,
                 input.provider_dispute_id,
@@ -32,4 +33,7 @@ class BillingDisputeRepository:
                 input.provider_updated_at,
             ],
         )
-        require_identifier_result(rows, "id", "BillingDisputeRepository.upsert")
+        outcome = require_mapping_row(rows, "BillingDisputeRepository.upsert").get("outcome")
+        if outcome not in {"dispute_recorded", "dispute_clawback", "dispute_restored", "dispute_grant_not_found"}:
+            raise StoreError("BillingDisputeRepository.upsert: unexpected outcome")
+        return str(outcome)

@@ -13,9 +13,10 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { canonicalBursarConfigDict, loadConfigFromDict } from "../src/config.js";
+import { loadConfigFromDict } from "../src/config.js";
 import { ConfigError } from "../src/errors.js";
 import { z } from "zod";
+import { loadConfigFile } from "../src/load-config-file.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturePath = resolve(__dirname, "../../tests/parity/config_validation_cases.json");
@@ -31,6 +32,12 @@ const fixture = z
   .parse(JSON.parse(readFileSync(fixturePath, "utf8")));
 
 describe("parity fixture — config_validation_cases", () => {
+  it("normalizes the shared shorthand fixture exactly", async () => {
+    const root = resolve(__dirname, "../../common/testdata");
+    expect(await loadConfigFile(resolve(root, "shorthand.yaml"))).toEqual(
+      JSON.parse(readFileSync(resolve(root, "shorthand.canonical.json"), "utf8")),
+    );
+  });
   for (const c of fixture.cases) {
     it(c.name, () => {
       if (c.expect === "accept") {
@@ -40,18 +47,4 @@ describe("parity fixture — config_validation_cases", () => {
       }
     });
   }
-});
-
-it("preserves deferred settlement in canonical output and omits absent defaults", () => {
-  const item = fixture.cases.find((entry) => entry.name === "deferred_settlement_valid")!;
-  const canonical = canonicalBursarConfigDict(item.config);
-  expect(canonical.admission?.policies?.interactive?.deferred_settlement).toEqual({
-    completion: "tutor_chat",
-  });
-  expect(canonicalBursarConfigDict(canonical)).toEqual(canonical);
-  const omitted = canonicalBursarConfigDict({
-    version: 1,
-    admission: { policies: { interactive: {} } },
-  });
-  expect(omitted.admission?.policies?.interactive).not.toHaveProperty("deferred_settlement");
 });

@@ -14,12 +14,13 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import permutations
 from threading import Barrier, Event
+from typing import Literal
 
 import psycopg2
 import psycopg2.pool
 import pytest
-from psycopg2.extras import Json
 
 from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import (
@@ -40,7 +41,6 @@ from bursar.billing.types import (
     BillingEventType,
     BillingInvoiceInfo,
     BillingPaymentInfo,
-    BillingPreferences,
     BillingRefundInfo,
     BillingSubscriptionChangeInput,
     BillingSubscriptionInfo,
@@ -86,13 +86,10 @@ PRICING_DICT = {
                 "operations": {
                     "inference": {
                         "rules": [],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {
-                                "type": "per_unit",
-                                "measure": "tokens",
-                                "rate": "1",
-                            },
+                        "charge": {
+                            "type": "per_unit",
+                            "measure": "tokens",
+                            "rate": "1",
                         },
                     }
                 }
@@ -245,6 +242,308 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+@pytest.mark.parametrize("removal", ["due", "swept", "revoked"])
+def test_refund_after_source_removal_never_debits_again(pg_database_url: str, pg_store: object, removal: str) -> None:
+    _store, credits, billing = _make_components(pg_database_url, pg_store)
+    payment = BillingEvent(
+        provider=PROVIDER,
+        event_id="expired-payment",
+        event_type=BillingEventType.payment_succeeded,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        payment=BillingPaymentInfo(
+            provider_payment_id="expired-payment",
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="credit_topup",
+            status="succeeded",
+            refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+        ),
+    )
+    assert billing.ingest_billing_event(payment).handled
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        if removal == "revoked":
+            cursor.execute(
+                "SELECT revoked FROM bursar.revoke_subject_credits_by_operation(%s, 'billing_grant')", (USER_ID,)
+            )
+            assert cursor.fetchone() == (Decimal(1000),)
+        else:
+            cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+            cursor.execute("UPDATE bursar.credit_lots SET expires_at = now() - interval '1 second'")
+            if removal == "swept":
+                cursor.execute("SELECT expired_amount FROM bursar.sweep_expired_lots()")
+                assert cursor.fetchone() == (Decimal(1000),)
+    refund = BillingEvent(
+        provider=PROVIDER,
+        event_id="expired-refund",
+        event_type=BillingEventType.refund_created,
+        occurred_at="2026-08-19T10:01:00Z",
+        account_id=USER_ID,
+        refund=BillingRefundInfo(
+            provider_refund_id="expired-refund",
+            provider_payment_id="expired-payment",
+            amount_minor=1000,
+            currency="USD",
+            status="succeeded",
+        ),
+    )
+    assert billing.ingest_billing_event(refund).action == "refund_recorded"
+    assert credits.get_balance(USER_ID).balance == 0
+
+
+def test_partial_refund_rounding_with_spending_and_expiry(pg_database_url: str, pg_store: object) -> None:
+    _store, credits, billing = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["commerce"]["offers"]["standard_topup"]["credits_per_unit"] = "1234.567891"
+    credits.catalog.publish_and_activate(config)
+    assert billing.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="rounding-payment",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id="rounding-payment",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT error_code FROM bursar.post_credit(%s, 'usage', -400, 'test', 'rounding-spend')", (USER_ID,)
+        )
+        assert cursor.fetchone() == (None,)
+
+    def refund(index: int, minor: int) -> str:
+        result = billing.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=f"rounding-event-{index}",
+                event_type=BillingEventType.refund_created,
+                occurred_at=f"2026-08-19T10:0{index}:00Z",
+                account_id=USER_ID,
+                refund=BillingRefundInfo(
+                    provider_refund_id=f"rounding-refund-{index}",
+                    provider_payment_id="rounding-payment",
+                    amount_minor=minor,
+                    currency="USD",
+                    status="succeeded",
+                ),
+            )
+        )
+        assert result.action is not None
+        return result.action
+
+    assert refund(1, 1) == "refund_clawback"
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute("UPDATE bursar.credit_lots SET expires_at = now() - interval '1 second'")
+    assert refund(2, 499) == "refund_clawback"
+    assert refund(3, 500) == "refund_recorded"
+    assert credits.get_balance(USER_ID).balance == Decimal(-400)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT sum(credit_amount), count(*) FROM bursar.billing_refund_grants")
+        assert cursor.fetchone() == (Decimal("401.234568"), 3)
+
+
+def test_won_dispute_repays_intervening_debt_before_restoring_lot(pg_database_url: str, pg_store: object) -> None:
+    _store, credits, billing = _make_components(pg_database_url, pg_store)
+    assert billing.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="debt-dispute-payment",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id="debt-dispute-payment",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+    lost = BillingEvent(
+        provider=PROVIDER,
+        event_id="debt-dispute-lost",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:01:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(
+            provider_dispute_id="debt-dispute", provider_payment_id="debt-dispute-payment", status="lost"
+        ),
+    )
+    assert billing.ingest_billing_event(lost).action == "dispute_clawback"
+    assert credits.get_balance(USER_ID).balance == 0
+    other = credits.add_credits(USER_ID, Decimal(300), entry_type="purchase", idempotency_key="intervening")
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT error_code FROM bursar.post_credit(%s, 'usage', -300, 'test', 'intervening-spend')", (USER_ID,)
+        )
+        assert cursor.fetchone() == (None,)
+        cursor.execute(
+            "SELECT error_code FROM bursar.clawback_credit_source(%s, 300, 'intervening-claw')", (other.entry_id,)
+        )
+        assert cursor.fetchone() == (None,)
+    assert credits.get_balance(USER_ID).balance == -300
+    assert lost.dispute is not None
+    won = lost.model_copy(
+        update={
+            "event_id": "debt-dispute-won",
+            "occurred_at": "2026-08-19T10:02:00Z",
+            "dispute": lost.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert billing.ingest_billing_event(won).action == "dispute_restored"
+    assert credits.get_balance(USER_ID).balance == 700
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("""
+            SELECT lot.source_entry_id = grant_entry.ledger_entry_id, restoration.amount
+            FROM bursar.credit_lot_restorations AS restoration
+            JOIN bursar.credit_lots AS lot ON lot.id = restoration.lot_id
+            JOIN bursar.billing_credit_grants AS grant_entry ON grant_entry.ledger_entry_id = lot.source_entry_id
+        """)
+        assert cursor.fetchall() == [(True, Decimal(700))]
+
+
+def test_refresh_extends_only_purchase_lots_across_revisions(pg_database_url: str, pg_store: object) -> None:
+    _store, credits, billing = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["credits"]["buckets"]["other"] = {"priority": 20, "expiry": {"type": "never"}}
+    config["credits"]["buckets"]["purchased"]["expiry"] = {
+        "type": "after_grant",
+        "interval": {"unit": "day", "count": 4},
+        "timezone": "UTC",
+    }
+    offer = config["commerce"]["offers"]["standard_topup"]
+    offer["extends_previous"] = True
+
+    def buy(index: int, days: int | None) -> str:
+        offer["expiry"] = (
+            {"type": "after_grant", "interval": {"unit": "day", "count": days}, "timezone": "UTC"}
+            if days is not None
+            else {"type": "never"}
+        )
+        credits.catalog.publish_and_activate(config)
+        result = billing.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=f"refresh-event-{index}",
+                event_type=BillingEventType.payment_succeeded,
+                occurred_at=_now(),
+                account_id=USER_ID,
+                payment=BillingPaymentInfo(
+                    provider_payment_id=f"refresh-payment-{index}",
+                    amount_minor=1000,
+                    tax_minor=0,
+                    currency="USD",
+                    purpose="credit_topup",
+                    status="succeeded",
+                    refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+                ),
+            )
+        )
+        assert result.handled
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                """SELECT grant_entry.ledger_entry_id FROM bursar.billing_credit_grants AS grant_entry
+                   JOIN bursar.billing_payments AS payment ON payment.id = grant_entry.payment_id
+                   WHERE payment.provider_payment_id = %s""",
+                (f"refresh-payment-{index}",),
+            )
+            row = cursor.fetchone()
+            assert row is not None
+            return str(row[0])
+
+    first = buy(1, 10)
+    offer["extends_previous"] = False
+    separate = buy(0, 40)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT source_entry_id, expires_at FROM bursar.credit_lots WHERE source_entry_id = ANY(%s::uuid[])",
+            ([first, separate],),
+        )
+        expiries = dict(cursor.fetchall())
+        assert expiries[first] < expiries[separate]
+    offer["extends_previous"] = True
+    grant = credits.add_credits(
+        USER_ID,
+        Decimal(5),
+        bucket="purchased",
+        idempotency_key="refresh-grant",
+        expires_at=datetime.now(UTC) + timedelta(days=2),
+    )
+    other = credits.add_credits(
+        USER_ID,
+        Decimal(5),
+        entry_type="purchase",
+        bucket="other",
+        idempotency_key="refresh-other",
+        expires_at=datetime.now(UTC) + timedelta(days=3),
+    )
+    second = buy(2, 20)
+    third = buy(3, 30)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT source_entry_id, expires_at FROM bursar.credit_lots WHERE source_entry_id = ANY(%s::uuid[])",
+            ([first, second, third, grant.entry_id, other.entry_id],),
+        )
+        expiries = dict(cursor.fetchall())
+        assert expiries[first] == expiries[second] == expiries[third]
+        grant_expiry, other_expiry = expiries[grant.entry_id], expiries[other.entry_id]
+        assert grant_expiry < expiries[first] and other_expiry < expiries[first]
+    fourth = buy(4, 5)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT source_entry_id, expires_at FROM bursar.credit_lots WHERE source_entry_id = ANY(%s::uuid[])",
+            ([first, fourth],),
+        )
+        expiries = dict(cursor.fetchall())
+        assert expiries[first] > expiries[fourth]
+    fifth = buy(5, None)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT source_entry_id, expires_at FROM bursar.credit_lots")
+        expiries = dict(cursor.fetchall())
+        assert all(expiries[source] is None for source in [first, separate, second, third, fourth, fifth])
+        assert expiries[grant.entry_id] == grant_expiry
+        assert expiries[other.entry_id] == other_expiry
+        cursor.execute(
+            "SELECT entry_id, error_code FROM bursar.clawback_credit_source(%s, 1000, 'refresh-refund')", (first,)
+        )
+        row = cursor.fetchone()
+        assert row is not None
+        clawback, error = row
+        assert error is None
+        cursor.execute(
+            """SELECT lot.source_entry_id, allocation.amount FROM bursar.credit_lot_allocations AS allocation
+                          JOIN bursar.credit_lots AS lot ON lot.id = allocation.lot_id
+                          WHERE allocation.debit_entry_id = %s""",
+            (clawback,),
+        )
+        assert cursor.fetchall() == [(first, Decimal(1000))]
+
+
 def test_invoice_pages_preserve_microsecond_boundaries_and_ownership(pg_database_url: str, pg_store: object) -> None:
     bs, _credits, service = _make_components(pg_database_url, pg_store)
     bs.upsert_billing_customer(PROVIDER, "cus_invoice_pages_python", USER_ID, None)
@@ -327,6 +626,1301 @@ def _make_components(
     return bs, cm, sink
 
 
+@pytest.mark.parametrize("order", list(permutations(("created", "paid", "updated"))))
+def test_same_second_checkout_orders(pg_database_url: str, pg_store: object, order: tuple[str, ...]) -> None:
+    store, credits, _service = _make_components(pg_database_url, pg_store)
+    callbacks: list[str] = []
+    service = BillingService(
+        store,
+        provisioning=credits,
+        options=BillingServiceOptions(
+            event_handlers={
+                BillingEventType.subscription_created: lambda event, _: callbacks.append(event.event_id),
+                BillingEventType.invoice_paid: lambda event, _: callbacks.append(event.event_id),
+            }
+        ),
+    )
+    intent = service.create_or_get_checkout_intent(
+        CheckoutIntentCreate(
+            subject_id=USER_ID,
+            provider=PROVIDER,
+            operation_key="same-second-checkout",
+            checkout_kind="subscription",
+            product_key="cycle_grant_monthly",
+            request_digest="34" * 32,
+            expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        )
+    )
+    subscription = BillingSubscriptionInfo(
+        provider_subscription_id="sub_same_second_checkout",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id="price_cycle_grant_5000"),
+        period_start="2026-08-19T10:00:00Z",
+        period_end="2026-09-19T10:00:00Z",
+    )
+    events = {
+        name: BillingEvent(
+            provider=PROVIDER,
+            event_id=f"evt_checkout_{name}",
+            event_type=kind,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            metadata={"checkout_intent_id": intent.id},
+            subscription=subscription.model_copy(
+                update={
+                    "status": BillingSubscriptionStatus.incomplete
+                    if name == "created"
+                    else BillingSubscriptionStatus.active
+                }
+            ),
+            invoice=BillingInvoiceInfo(
+                provider_invoice_id="in_checkout_same_second",
+                status="paid",
+                amount_due_minor=5000,
+                amount_paid_minor=5000,
+                currency="USD",
+                period_start="2026-08-19T10:00:00Z",
+                period_end="2026-09-19T10:00:00Z",
+            )
+            if name == "paid"
+            else None,
+        )
+        for name, kind in (
+            ("created", BillingEventType.subscription_created),
+            ("paid", BillingEventType.invoice_paid),
+            ("updated", BillingEventType.subscription_updated),
+        )
+    }
+    for name in order:
+        result = service.ingest_billing_event(events[name])
+        assert result.handled, (name, result)
+    saved = store.get_billing_subscription(PROVIDER, subscription.provider_subscription_id)
+    assert saved and saved.status == BillingSubscriptionStatus.active
+    assert credits.get_user_plan(USER_ID).plan_key == "pro"
+    assert credits.get_balance(USER_ID).balance == 5000
+    assert service.get_checkout_intent(intent.id, USER_ID).status == "completed"  # type: ignore[union-attr]
+    assert sorted(callbacks) == ["evt_checkout_created", "evt_checkout_paid"]
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT count(*) FROM bursar.billing_credit_grants")
+        assert cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_second_cancellation_wins(pg_database_url: str, pg_store: object, reverse: bool) -> None:
+    store, credits, service = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["catalog"]["subscription_end_plan"] = "free"
+    credits.catalog.publish_and_activate(config)
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_cancel_order_initial",
+            event_type=BillingEventType.subscription_created,
+            occurred_at="2026-08-19T09:00:00Z",
+            account_id=USER_ID,
+            subscription=BillingSubscriptionInfo(
+                provider_subscription_id="sub_cancel_order",
+                status=BillingSubscriptionStatus.active,
+                refs=ProviderRef(price_id=PRICE_ID),
+            ),
+        )
+    ).handled
+    events = [
+        BillingEvent(
+            provider=PROVIDER,
+            event_id=f"evt_cancel_order_{status}",
+            event_type=kind,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            subscription=BillingSubscriptionInfo(
+                provider_subscription_id="sub_cancel_order", status=status, refs=ProviderRef(price_id=PRICE_ID)
+            ),
+        )
+        for status, kind in (
+            (BillingSubscriptionStatus.active, BillingEventType.subscription_updated),
+            (BillingSubscriptionStatus.canceled, BillingEventType.subscription_canceled),
+        )
+    ]
+    for event in reversed(events) if reverse else events:
+        assert service.ingest_billing_event(event).handled
+    saved = store.get_billing_subscription(PROVIDER, "sub_cancel_order")
+    assert saved and saved.status == BillingSubscriptionStatus.canceled
+    assert credits.get_user_plan(USER_ID).plan_key == "free"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("same_invoice", [False, True])
+def test_same_second_paid_and_failed_invoices(
+    pg_database_url: str, pg_store: object, reverse: bool, same_invoice: bool
+) -> None:
+    store, _credits, service = _make_components(pg_database_url, pg_store)
+    sub = BillingSubscriptionInfo(
+        provider_subscription_id="sub_invoice_ties",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id=PRICE_ID),
+    )
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_invoice_ties_initial",
+            event_type=BillingEventType.subscription_created,
+            occurred_at="2026-08-19T09:00:00Z",
+            account_id=USER_ID,
+            subscription=sub,
+        )
+    ).handled
+    paid = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_invoice_ties_paid",
+        event_type=BillingEventType.invoice_paid,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        subscription=sub,
+        invoice=BillingInvoiceInfo(
+            provider_invoice_id="in_paid", status="paid", amount_due_minor=1000, amount_paid_minor=1000, currency="USD"
+        ),
+    )
+    failed = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_invoice_ties_failed",
+        event_type=BillingEventType.invoice_payment_failed,
+        occurred_at=paid.occurred_at,
+        account_id=USER_ID,
+        subscription=sub,
+        invoice=BillingInvoiceInfo(
+            provider_invoice_id="in_paid" if same_invoice else "in_failed",
+            status="open",
+            amount_due_minor=1000,
+            amount_paid_minor=0,
+            currency="USD",
+        ),
+    )
+    events = [paid, failed]
+    for event in reversed(events) if reverse else events:
+        assert service.ingest_billing_event(event).handled
+    saved = store.get_billing_subscription(PROVIDER, "sub_invoice_ties")
+    assert saved and saved.status == (
+        BillingSubscriptionStatus.active if same_invoice else BillingSubscriptionStatus.past_due
+    )
+    assert bool(saved.grace_ends_at) is not same_invoice
+
+
+@pytest.mark.parametrize("kind", [BillingEventType.subscription_created, BillingEventType.checkout_completed])
+@pytest.mark.parametrize(
+    "fact_status",
+    [BillingSubscriptionStatus.active, BillingSubscriptionStatus.trialing, BillingSubscriptionStatus.incomplete],
+)
+def test_late_creation_fact_completes_checkout_and_fires_callback(
+    pg_database_url: str, pg_store: object, kind: BillingEventType, fact_status: BillingSubscriptionStatus
+) -> None:
+    store, credits, service = _make_components(pg_database_url, pg_store)
+    callbacks: list[str] = []
+    service = BillingService(
+        store,
+        provisioning=credits,
+        options=BillingServiceOptions(
+            event_handlers={
+                kind: lambda event, _: callbacks.append(event.event_id),
+                BillingEventType.subscription_updated: lambda event, _: callbacks.append(event.event_id),
+            }
+        ),
+    )
+    intent = service.create_or_get_checkout_intent(
+        CheckoutIntentCreate(
+            subject_id=USER_ID,
+            provider=PROVIDER,
+            operation_key="late-fact",
+            checkout_kind="subscription",
+            product_key="pro_monthly",
+            request_digest="34" * 32,
+            expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        )
+    )
+    sub = BillingSubscriptionInfo(
+        provider_subscription_id="sub_late_fact",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id=PRICE_ID),
+    )
+    newer = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_late_new",
+        event_type=BillingEventType.subscription_updated,
+        occurred_at="2026-08-19T10:00:01Z",
+        account_id=USER_ID,
+        subscription=sub,
+    )
+    assert service.ingest_billing_event(newer).handled
+    fact = newer.model_copy(
+        update={
+            "event_id": "evt_late_fact",
+            "event_type": kind,
+            "occurred_at": "2026-08-19T10:00:00Z",
+            "metadata": {"checkout_intent_id": intent.id},
+            "subscription": sub.model_copy(update={"status": fact_status}),
+        }
+    )
+    assert service.ingest_billing_event(fact).action == "stale_subscription_event"
+    stale_update = newer.model_copy(update={"event_id": "evt_late_update", "occurred_at": fact.occurred_at})
+    assert service.ingest_billing_event(stale_update).action == "stale_subscription_event"
+    saved = service.get_checkout_intent(intent.id, USER_ID)
+    assert saved and saved.status == ("open" if fact_status == BillingSubscriptionStatus.incomplete else "completed")
+    assert callbacks == ["evt_late_new", "evt_late_fact"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("kind", ["refund", "dispute"])
+def test_same_second_financial_outcomes_claw_back_once(
+    pg_database_url: str, pg_store: object, reverse: bool, kind: str
+) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    payment_id = "payment_tied_outcome"
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_tied_payment",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T09:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id=payment_id,
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+    if kind == "refund":
+        events = [
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=f"evt_tied_refund_{status}",
+                event_type=BillingEventType.refund_updated,
+                occurred_at="2026-08-19T10:00:00Z",
+                account_id=USER_ID,
+                refund=BillingRefundInfo(
+                    provider_refund_id="refund_tied",
+                    provider_payment_id=payment_id,
+                    amount_minor=1000,
+                    currency="USD",
+                    status=status,
+                ),
+            )
+            for status in ("pending", "succeeded")
+        ]
+    else:
+        outcomes: tuple[tuple[Literal["needs_response", "lost"], BillingEventType], ...] = (
+            ("needs_response", BillingEventType.dispute_created),
+            ("lost", BillingEventType.dispute_closed),
+        )
+        events = [
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=f"evt_tied_dispute_{status}",
+                event_type=event_type,
+                occurred_at="2026-08-19T10:00:00Z",
+                account_id=USER_ID,
+                dispute=BillingDisputeInfo(
+                    provider_dispute_id="dispute_tied", provider_payment_id=payment_id, status=status
+                ),
+            )
+            for status, event_type in outcomes
+        ]
+    for event in reversed(events) if reverse else events:
+        result = service.ingest_billing_event(event)
+        assert result.handled, result
+    assert credits.get_balance(USER_ID).balance == 0
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        if kind == "refund":
+            cursor.execute("SELECT status FROM bursar.billing_refunds WHERE provider_refund_id = 'refund_tied'")
+            assert cursor.fetchone() == ("succeeded",)
+        else:
+            cursor.execute("SELECT status FROM bursar.billing_disputes WHERE provider_dispute_id = 'dispute_tied'")
+            assert cursor.fetchone() == ("lost",)
+        cursor.execute("SELECT count(*) FROM bursar.credit_ledger_entries WHERE kind = 'refund_clawback'")
+        assert cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_second_invoice_paid_wins_and_binds_subscription(
+    pg_database_url: str, pg_store: object, reverse: bool
+) -> None:
+    store, _credits, service = _make_components(pg_database_url, pg_store)
+    sub = BillingSubscriptionInfo(
+        provider_subscription_id="sub_invoice_binding",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id=PRICE_ID),
+    )
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_invoice_binding_sub",
+            event_type=BillingEventType.subscription_created,
+            occurred_at="2026-08-19T09:00:00Z",
+            account_id=USER_ID,
+            subscription=sub,
+        )
+    ).handled
+    invoice = BillingInvoiceUpsert(
+        provider=PROVIDER,
+        provider_invoice_id="invoice_tied_binding",
+        user_id=USER_ID,
+        status="open",
+        amount_due_minor=1000,
+        amount_paid_minor=0,
+        currency="USD",
+        provider_updated_at="2026-08-19T10:00:00Z",
+    )
+    paid = invoice.model_copy(update={"status": "paid", "amount_paid_minor": 1000})
+    for document in (paid, invoice) if reverse else (invoice, paid):
+        store.upsert_billing_invoice(document)
+    # A repeated paid observation must be allowed to fill in the missing subscription.
+    store.upsert_billing_invoice(paid.model_copy(update={"provider_subscription_id": sub.provider_subscription_id}))
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("""
+            SELECT invoice.status, subscription.provider_subscription_id
+            FROM bursar.billing_invoices AS invoice
+            LEFT JOIN bursar.billing_subscriptions AS subscription ON subscription.id = invoice.subscription_id
+            WHERE invoice.provider_invoice_id = 'invoice_tied_binding'
+        """)
+        assert cursor.fetchone() == ("paid", "sub_invoice_binding")
+
+
+def test_unsettled_payment_can_cancel_then_succeed(pg_database_url: str, pg_store: object) -> None:
+    store, _credits, _service = _make_components(pg_database_url, pg_store)
+    payment = BillingPaymentUpsert(
+        provider=PROVIDER,
+        provider_payment_id="payment_unsettled_transition",
+        user_id=USER_ID,
+        amount_minor=1000,
+        tax_minor=0,
+        currency="USD",
+        purpose="subscription",
+        status="failed",
+        provider_updated_at="2026-08-19T10:00:00Z",
+    )
+    store.upsert_billing_payment(payment)
+    store.upsert_billing_payment(
+        payment.model_copy(update={"status": "canceled", "provider_updated_at": "2026-08-19T10:00:01Z"})
+    )
+    canceled = store.get_billing_payment(PROVIDER, payment.provider_payment_id)
+    assert canceled and canceled.status == "canceled"
+    store.upsert_billing_payment(
+        payment.model_copy(update={"status": "succeeded", "provider_updated_at": "2026-08-19T10:00:02Z"})
+    )
+    succeeded = store.get_billing_payment(PROVIDER, payment.provider_payment_id)
+    assert succeeded and succeeded.status == "succeeded"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_second_payment_progresses_to_success(pg_database_url: str, pg_store: object, reverse: bool) -> None:
+    store, _credits, _service = _make_components(pg_database_url, pg_store)
+    payment = BillingPaymentUpsert(
+        provider=PROVIDER,
+        provider_payment_id="payment_tied_success",
+        user_id=USER_ID,
+        amount_minor=1000,
+        tax_minor=0,
+        currency="USD",
+        purpose="subscription",
+        status="canceled",
+        provider_updated_at="2026-08-19T10:00:00Z",
+    )
+    success = payment.model_copy(update={"status": "succeeded"})
+    for state in (success, payment) if reverse else (payment, success):
+        store.upsert_billing_payment(state)
+    saved = store.get_billing_payment(PROVIDER, payment.provider_payment_id)
+    assert saved and saved.status == "succeeded"
+
+
+def test_old_offer_price_resolves_current_terms_and_removed_offer_keeps_old_terms(
+    pg_database_url: str, pg_store: object
+) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    old = service.resolve_offer(PROVIDER, price_id=PRICE_ID)
+    assert old is not None
+    config = deepcopy(PRICING_DICT)
+    config["commerce"]["offers"]["pro_monthly"]["providers"][PROVIDER]["price_id"] = "replacement_price"
+    credits.catalog.publish_and_activate(config)
+    resolved = service.resolve_offer(PROVIDER, price_id=PRICE_ID)
+    assert resolved is not None
+    assert resolved.offer_key == old.offer_key
+    assert resolved.offer_id != old.offer_id
+    del config["commerce"]["offers"]["pro_monthly"]
+    credits.catalog.publish_and_activate(config)
+    removed = service.resolve_offer(PROVIDER, price_id=PRICE_ID)
+    assert removed is not None
+    assert removed.offer_id == old.offer_id
+
+
+def test_renewal_keeps_manual_assignment_but_switch_replaces_it(pg_database_url: str, pg_store: object) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    event = BillingEvent(
+        provider=PROVIDER,
+        event_id="manual_initial",
+        event_type=BillingEventType.subscription_created,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        subscription=BillingSubscriptionInfo(
+            provider_subscription_id="manual_subscription",
+            status=BillingSubscriptionStatus.active,
+            refs=ProviderRef(price_id=PRICE_ID),
+        ),
+    )
+    assert service.ingest_billing_event(event).handled
+    credits.set_user_plan(USER_ID, "free")
+    renewal = event.model_copy(
+        update={
+            "event_id": "manual_renewal",
+            "event_type": BillingEventType.subscription_updated,
+            "occurred_at": "2026-08-20T10:00:00Z",
+        }
+    )
+    assert service.ingest_billing_event(renewal).handled
+    assert credits.get_user_plan(USER_ID).plan_key == "free"
+    assert event.subscription is not None
+    switched = renewal.model_copy(
+        update={
+            "event_id": "manual_switch",
+            "event_type": BillingEventType.subscription_plan_changed,
+            "occurred_at": "2026-08-21T10:00:00Z",
+            "subscription": event.subscription.model_copy(update={"refs": ProviderRef(price_id="price_yearly_10000")}),
+        }
+    )
+    assert service.ingest_billing_event(switched).handled
+    assert credits.get_user_plan(USER_ID).plan_key == "enterprise"
+
+
+def test_same_second_price_update_applies_open_plan_change(pg_database_url: str, pg_store: object) -> None:
+    store, credits, service = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["commerce"]["providers"]["paddle"] = {"type": "paddle"}
+    config["commerce"]["offers"]["pro_monthly"]["providers"]["paddle"] = {
+        "type": "paddle_price",
+        "price_id": "paddle_pro",
+    }
+    config["commerce"]["offers"]["enterprise_yearly"]["providers"]["paddle"] = {
+        "type": "paddle_price",
+        "price_id": "paddle_enterprise",
+    }
+    credits.catalog.publish_and_activate(config)
+    store.upsert_billing_subscription(
+        BillingSubscriptionState(
+            user_id=USER_ID,
+            provider="paddle",
+            provider_subscription_id="paddle_tied_change",
+            offer_key="pro_monthly",
+            status=BillingSubscriptionStatus.active,
+            cancel_at_period_end=False,
+            provider_updated_at="2026-08-19T09:00:00Z",
+        )
+    )
+    update = BillingEvent(
+        provider="paddle",
+        event_id="evt_paddle_before_change",
+        event_type=BillingEventType.subscription_updated,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        subscription=BillingSubscriptionInfo(
+            provider_subscription_id="paddle_tied_change",
+            status=BillingSubscriptionStatus.active,
+            refs=ProviderRef(price_id="paddle_pro"),
+        ),
+    )
+    assert service.ingest_billing_event(update).action == "subscription_updated"
+    target = service.resolve_offer("paddle", price_id="paddle_enterprise")
+    assert target
+    change = service.create_billing_subscription_change(
+        BillingSubscriptionChangeInput(
+            provider="paddle",
+            provider_subscription_id="paddle_tied_change",
+            to_offer_id=target.offer_id,
+            effective_at="2026-09-01T00:00:00Z",
+            effective="renewal",
+            idempotency_key="tied-change",
+        )
+    )
+    assert update.subscription
+    changed = update.model_copy(
+        update={
+            "event_id": "evt_paddle_tied_change",
+            "subscription": update.subscription.model_copy(update={"refs": ProviderRef(price_id="paddle_enterprise")}),
+        }
+    )
+    assert service.ingest_billing_event(changed).action == "plan_changed"
+    assert service.get_open_billing_subscription_change("paddle", "paddle_tied_change") is None
+    assert credits.get_user_plan(USER_ID).plan_key == "enterprise"
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT state FROM bursar.billing_subscription_changes WHERE id = %s", (change.id,))
+        assert cursor.fetchone() == ("applied",)
+
+
+@pytest.mark.parametrize("spent,refunded", [(0, 0), (250, 0), (0, 250)])
+def test_dispute_topup_clawback_and_restoration(
+    pg_database_url: str, pg_store: object, spent: int, refunded: int
+) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    payment_id = "pay_dispute_topup"
+    payment = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_dispute_payment",
+        event_type=BillingEventType.payment_succeeded,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        payment=BillingPaymentInfo(
+            provider_payment_id=payment_id,
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="credit_topup",
+            status="succeeded",
+            refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+        ),
+    )
+    assert service.ingest_billing_event(payment).handled
+    if spent:
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                "SELECT error_code FROM bursar.post_credit(%s, 'usage', %s, 'inference', 'dispute-spend')",
+                (USER_ID, -spent),
+            )
+            assert cursor.fetchone() == (None,)
+    if refunded:
+        result = service.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id="evt_dispute_refund",
+                event_type=BillingEventType.refund_created,
+                occurred_at="2026-08-19T10:01:00Z",
+                account_id=USER_ID,
+                refund=BillingRefundInfo(
+                    provider_refund_id="refund_dispute",
+                    provider_payment_id=payment_id,
+                    amount_minor=refunded,
+                    currency="USD",
+                    status="succeeded",
+                ),
+            )
+        )
+        assert result.action == "refund_clawback"
+    dispute = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_dispute_lost",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:02:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(provider_dispute_id="dp_topup", provider_payment_id=payment_id, status="lost"),
+    )
+    assert service.ingest_billing_event(dispute).action == "dispute_clawback"
+    assert credits.get_balance(USER_ID).balance == -spent
+    assert service.ingest_billing_event(dispute).action == "duplicate"
+    replay = dispute.model_copy(update={"event_id": "evt_dispute_lost_replay"})
+    assert service.ingest_billing_event(replay).action == "dispute_recorded"
+    assert credits.get_balance(USER_ID).balance == -spent
+    assert dispute.dispute is not None
+    closed = dispute.model_copy(
+        update={
+            "event_id": "evt_dispute_closed",
+            "occurred_at": "2026-08-19T10:02:30Z",
+            "dispute": dispute.dispute.model_copy(update={"status": "closed"}),
+        }
+    )
+    assert service.ingest_billing_event(closed).action == "dispute_recorded"
+    assert service.ingest_billing_event(closed).action == "duplicate"
+    assert credits.get_balance(USER_ID).balance == -spent
+    won = dispute.model_copy(
+        update={
+            "event_id": "evt_dispute_won",
+            "occurred_at": "2026-08-19T10:03:00Z",
+            "dispute": dispute.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert service.ingest_billing_event(won).action == "dispute_restored"
+    assert credits.get_balance(USER_ID).balance == 1000 - spent - refunded
+    assert service.ingest_billing_event(won).action == "duplicate"
+    assert service.ingest_billing_event(won.model_copy(update={"event_id": "evt_dispute_won_replay"})).action == (
+        "dispute_recorded"
+    )
+    lost_again = dispute.model_copy(
+        update={"event_id": "evt_dispute_lost_again", "occurred_at": "2026-08-19T10:04:00Z"}
+    )
+    assert service.ingest_billing_event(lost_again).action == "dispute_clawback"
+    assert credits.get_balance(USER_ID).balance == -spent
+    assert service.ingest_billing_event(lost_again).action == "duplicate"
+    assert service.ingest_billing_event(
+        lost_again.model_copy(update={"event_id": "evt_dispute_lost_again_replay"})
+    ).action == ("dispute_recorded")
+    won_again = won.model_copy(update={"event_id": "evt_dispute_won_again", "occurred_at": "2026-08-19T10:05:00Z"})
+    assert service.ingest_billing_event(won_again).action == "dispute_restored"
+    assert service.ingest_billing_event(won_again).action == "duplicate"
+    assert service.ingest_billing_event(
+        won_again.model_copy(update={"event_id": "evt_dispute_won_again_replay"})
+    ).action == ("dispute_recorded")
+    assert credits.get_balance(USER_ID).balance == 1000 - spent - refunded
+    assert service.ingest_billing_event(dispute.model_copy(update={"event_id": "evt_dispute_lost_stale"})).action == (
+        "dispute_recorded"
+    )
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            """SELECT dispute.clawback_entry_id, count(clawback.id), count(refund.id)
+               FROM bursar.billing_disputes AS dispute
+               JOIN bursar.billing_credit_grants AS grant_entry ON grant_entry.payment_id = dispute.payment_id
+               JOIN bursar.credit_ledger_entries AS clawback
+                 ON clawback.reference_entry_id = grant_entry.ledger_entry_id AND clawback.kind = 'refund_clawback'
+                 AND clawback.metadata->>'dispute_id' = dispute.id::text
+               JOIN bursar.credit_ledger_entries AS refund
+                 ON refund.reference_entry_id = clawback.id AND refund.kind = 'refund'
+               GROUP BY dispute.clawback_entry_id"""
+        )
+        assert cursor.fetchone() == (None, 2, 2)
+
+
+def test_won_dispute_after_pseudonymization_is_recorded_without_restoring_credits(
+    pg_database_url: str, pg_store: object
+) -> None:
+    _store, _credits, service = _make_components(pg_database_url, pg_store)
+    payment_id = "pay_deleted_dispute"
+    payment = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_deleted_payment",
+        event_type=BillingEventType.payment_succeeded,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        payment=BillingPaymentInfo(
+            provider_payment_id=payment_id,
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="credit_topup",
+            status="succeeded",
+            refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+        ),
+    )
+    assert service.ingest_billing_event(payment).handled
+    lost = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_deleted_lost",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:01:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(provider_dispute_id="dp_deleted", provider_payment_id=payment_id, status="lost"),
+    )
+    assert service.ingest_billing_event(lost).action == "dispute_clawback"
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT clawback_entry_id FROM bursar.billing_disputes WHERE provider_dispute_id = 'dp_deleted'")
+        row = cursor.fetchone()
+        assert row is not None and row[0] is not None
+        clawback = row[0]
+
+    service.pseudonymize_financial_subject(USER_ID)
+    assert lost.dispute is not None
+    won = lost.model_copy(
+        update={
+            "event_id": "evt_deleted_won",
+            "occurred_at": "2026-08-19T10:02:00Z",
+            "dispute": lost.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert service.ingest_billing_event(won).action == "dispute_recorded"
+    assert service.ingest_billing_event(won).action == "duplicate"
+    assert service.ingest_billing_event(won.model_copy(update={"event_id": "evt_deleted_won_replay"})).action == (
+        "dispute_recorded"
+    )
+
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            """SELECT dispute.status, dispute.clawback_entry_id, account.balance,
+                      (SELECT count(*) FROM bursar.credit_ledger_entries AS refund
+                       WHERE refund.reference_entry_id = dispute.clawback_entry_id AND refund.kind = 'refund')
+               FROM bursar.billing_disputes AS dispute
+               JOIN bursar.credit_accounts AS account ON account.subject_id = dispute.subject_id
+               WHERE dispute.provider_dispute_id = 'dp_deleted'"""
+        )
+        assert cursor.fetchone() == ("won", clawback, Decimal(0), 0)
+
+
+def test_lost_dispute_then_refund_never_overclaws(pg_database_url: str, pg_store: object) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_loss_payment",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_loss",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+    assert (
+        service.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id="evt_loss",
+                event_type=BillingEventType.dispute_closed,
+                occurred_at="2026-08-19T10:01:00Z",
+                account_id=USER_ID,
+                dispute=BillingDisputeInfo(
+                    provider_dispute_id="dp_loss", provider_payment_id="pay_loss", status="lost"
+                ),
+            )
+        ).action
+        == "dispute_clawback"
+    )
+    result = service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_loss_refund",
+            event_type=BillingEventType.refund_created,
+            occurred_at="2026-08-19T10:02:00Z",
+            account_id=USER_ID,
+            refund=BillingRefundInfo(
+                provider_refund_id="refund_after_loss",
+                provider_payment_id="pay_loss",
+                amount_minor=1000,
+                currency="USD",
+                status="succeeded",
+            ),
+        )
+    )
+    assert result.action == "refund_recorded"
+    assert credits.get_balance(USER_ID).balance == 0
+
+
+@pytest.mark.parametrize(
+    "first_refund,last_refund,merged_topup,spent",
+    [(0, 4000, False, 0), (0, 1000, False, 0), (1000, 3000, False, 0), (0, 4000, True, 0), (0, 4000, False, 500)],
+)
+def test_refund_after_won_dispute_uses_net_clawback(
+    pg_database_url: str, pg_store: object, first_refund: int, last_refund: int, merged_topup: bool, spent: int
+) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    if merged_topup:
+        config = deepcopy(PRICING_DICT)
+        config["commerce"]["offers"]["standard_topup"]["extends_previous"] = True
+        credits.catalog.publish_and_activate(config)
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_net_payment",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_net",
+                amount_minor=4000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+
+    def refund(event_id: str, refund_id: str, amount: int, timestamp: str):
+        return service.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=event_id,
+                event_type=BillingEventType.refund_created,
+                occurred_at=timestamp,
+                account_id=USER_ID,
+                refund=BillingRefundInfo(
+                    provider_refund_id=refund_id,
+                    provider_payment_id="pay_net",
+                    amount_minor=amount,
+                    currency="USD",
+                    status="succeeded",
+                ),
+            )
+        )
+
+    if first_refund:
+        assert refund("evt_net_first", "refund_net_first", first_refund, "2026-08-19T10:01:00Z").action == (
+            "refund_clawback"
+        )
+    dispute = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_net_lost",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:02:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(provider_dispute_id="dp_net", provider_payment_id="pay_net", status="lost"),
+    )
+    assert service.ingest_billing_event(dispute).action == "dispute_clawback"
+    assert credits.get_balance(USER_ID).balance == 0
+    assert dispute.dispute is not None
+    won = dispute.model_copy(
+        update={
+            "event_id": "evt_net_won",
+            "occurred_at": "2026-08-19T10:03:00Z",
+            "dispute": dispute.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert service.ingest_billing_event(won).action == "dispute_restored"
+    assert credits.get_balance(USER_ID).balance == 4000 - first_refund
+    if merged_topup:
+        assert service.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id="evt_net_unrelated",
+                event_type=BillingEventType.payment_succeeded,
+                occurred_at="2026-08-19T10:03:30Z",
+                account_id=USER_ID,
+                payment=BillingPaymentInfo(
+                    provider_payment_id="pay_net_unrelated",
+                    amount_minor=1000,
+                    tax_minor=0,
+                    currency="USD",
+                    purpose="credit_topup",
+                    status="succeeded",
+                    refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+                ),
+            )
+        ).handled
+    if spent:
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                "SELECT error_code FROM bursar.post_credit(%s, 'usage', %s, 'inference', 'spend-restoration')",
+                (USER_ID, -spent),
+            )
+            assert cursor.fetchone() == (None,)
+    assert refund("evt_net_final", "refund_net_final", last_refund, "2026-08-19T10:04:00Z").action == (
+        "refund_clawback"
+    )
+    assert refund("evt_net_replay", "refund_net_final", last_refund, "2026-08-19T10:04:00Z").action == (
+        "refund_clawback"
+    )
+    expected = 4000 - first_refund - last_refund + (1000 if merged_topup else 0) - spent
+    assert credits.get_balance(USER_ID).balance == expected
+    buckets = {bucket.bucket_key: bucket.balance for bucket in credits.get_bucket_balances(USER_ID).buckets}
+    assert buckets.get("purchased", 0) == max(expected, 0)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            """SELECT bursar.credit_source_clawback_available(ledger_entry_id)
+               FROM bursar.billing_credit_grants WHERE payment_id = (
+                   SELECT id FROM bursar.billing_payments WHERE provider_payment_id = 'pay_net'
+               )"""
+        )
+        assert cursor.fetchone() == (Decimal(4000 - first_refund - last_refund),)
+        cursor.execute(
+            """SELECT error_code FROM bursar.clawback_credit_source(
+                   (SELECT ledger_entry_id FROM bursar.billing_credit_grants WHERE payment_id = (
+                       SELECT id FROM bursar.billing_payments WHERE provider_payment_id = 'pay_net'
+                   )), %s, 'exceeds-net-limit'
+               )""",
+            (4000 - first_refund - last_refund + 1,),
+        )
+        assert cursor.fetchone() == ("clawback_exceeds_credit_source",)
+
+    if first_refund == 0 and last_refund == 1000:
+        second = dispute.model_copy(
+            update={
+                "event_id": "evt_net_second_lost",
+                "occurred_at": "2026-08-19T10:05:00Z",
+                "dispute": dispute.dispute.model_copy(update={"provider_dispute_id": "dp_net_second"}),
+            }
+        )
+        assert service.ingest_billing_event(second).action == "dispute_clawback"
+        assert credits.get_balance(USER_ID).balance == 0
+        buckets = {bucket.bucket_key: bucket.balance for bucket in credits.get_bucket_balances(USER_ID).buckets}
+        assert buckets.get("purchased", 0) == 0
+        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+            _bind_tenant(cursor)
+            cursor.execute(
+                "SELECT bursar.credit_source_clawback_available(ledger_entry_id) FROM bursar.billing_credit_grants"
+            )
+            assert cursor.fetchone() == (Decimal(0),)
+
+
+@pytest.mark.parametrize("spent", [0, 250])
+def test_won_dispute_on_expired_credits_only_repays_debt(pg_database_url: str, pg_store: object, spent: int) -> None:
+    _store, credits, service = _make_components(pg_database_url, pg_store)
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_expiring_topup",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_expiring_topup",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+    ).handled
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        if spent:
+            cursor.execute(
+                "SELECT error_code FROM bursar.post_credit(%s, 'usage', %s, 'inference', 'expired-spend')",
+                (USER_ID, -spent),
+            )
+            assert cursor.fetchone() == (None,)
+    dispute = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_expired_loss",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:01:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(
+            provider_dispute_id="dp_expired", provider_payment_id="pay_expiring_topup", status="lost"
+        ),
+    )
+    assert service.ingest_billing_event(dispute).action == "dispute_clawback"
+    assert credits.get_balance(USER_ID).balance == -spent
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute("UPDATE bursar.credit_lots SET expires_at = now() - interval '1 minute'")
+    assert dispute.dispute is not None
+    won = dispute.model_copy(
+        update={
+            "event_id": "evt_expired_won",
+            "occurred_at": "2026-08-19T10:02:00Z",
+            "dispute": dispute.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert service.ingest_billing_event(won).action == "dispute_restored"
+    assert credits.get_balance(USER_ID).balance == 0
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT bursar.credit_source_clawback_available(ledger_entry_id) FROM bursar.billing_credit_grants"
+        )
+        assert cursor.fetchone() == (Decimal(spent),)
+
+
+def test_subscription_dispute_does_not_change_credits(pg_database_url: str, pg_store: object) -> None:
+    store, credits, service = _make_components(pg_database_url, pg_store)
+    store.upsert_billing_payment(
+        BillingPaymentUpsert(
+            provider=PROVIDER,
+            provider_payment_id="pay_sub_dispute",
+            user_id=USER_ID,
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="subscription",
+            status="succeeded",
+            provider_updated_at="2026-08-19T10:00:00Z",
+        )
+    )
+    result = service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_sub_dispute",
+            event_type=BillingEventType.dispute_closed,
+            occurred_at="2026-08-19T10:01:00Z",
+            account_id=USER_ID,
+            dispute=BillingDisputeInfo(
+                provider_dispute_id="dp_sub", provider_payment_id="pay_sub_dispute", status="lost"
+            ),
+        )
+    )
+    assert result.action == "dispute_recorded"
+    assert credits.get_balance(USER_ID).balance == 0
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT clawback_entry_id FROM bursar.billing_disputes")
+        assert cursor.fetchone() == (None,)
+
+
+def test_dispute_restoration_preserves_original_expiry(pg_database_url: str, pg_store: object) -> None:
+    _store, _credits, service = _make_components(pg_database_url, pg_store)
+    payment = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_lifetime_payment",
+        event_type=BillingEventType.payment_succeeded,
+        occurred_at="2026-08-19T10:00:00Z",
+        account_id=USER_ID,
+        payment=BillingPaymentInfo(
+            provider_payment_id="pay_lifetime",
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="credit_topup",
+            status="succeeded",
+            refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+        ),
+    )
+    assert service.ingest_billing_event(payment).handled
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute("UPDATE bursar.credit_lots SET expires_at = now() + interval '3 days' RETURNING id, expires_at")
+        original = cursor.fetchone()
+        assert original is not None
+    lost = BillingEvent(
+        provider=PROVIDER,
+        event_id="evt_lifetime_lost",
+        event_type=BillingEventType.dispute_closed,
+        occurred_at="2026-08-19T10:01:00Z",
+        account_id=USER_ID,
+        dispute=BillingDisputeInfo(
+            provider_dispute_id="dp_lifetime", provider_payment_id="pay_lifetime", status="lost"
+        ),
+    )
+    assert service.ingest_billing_event(lost).action == "dispute_clawback"
+    assert lost.dispute is not None
+    won = lost.model_copy(
+        update={
+            "event_id": "evt_lifetime_won",
+            "occurred_at": "2026-08-19T10:02:00Z",
+            "dispute": lost.dispute.model_copy(update={"status": "won"}),
+        }
+    )
+    assert service.ingest_billing_event(won).action == "dispute_restored"
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT id, expires_at, granted - consumed FROM bursar.credit_lots WHERE id = %s", (original[0],)
+        )
+        assert cursor.fetchone() == (original[0], original[1], Decimal(1000))
+
+
+def test_lost_dispute_waits_for_topup_grant(pg_database_url: str, pg_store: object) -> None:
+    store, _credits, service = _make_components(pg_database_url, pg_store)
+    store.upsert_billing_payment(
+        BillingPaymentUpsert(
+            provider=PROVIDER,
+            provider_payment_id="pay_no_grant",
+            user_id=USER_ID,
+            amount_minor=1000,
+            tax_minor=0,
+            currency="USD",
+            purpose="credit_topup",
+            status="succeeded",
+            provider_updated_at="2026-08-19T10:00:00Z",
+        )
+    )
+    result = service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_loss_no_grant",
+            event_type=BillingEventType.dispute_closed,
+            occurred_at="2026-08-19T10:01:00Z",
+            account_id=USER_ID,
+            dispute=BillingDisputeInfo(
+                provider_dispute_id="dp_no_grant", provider_payment_id="pay_no_grant", status="lost"
+            ),
+        )
+    )
+    assert not result.handled and result.error == "dispute_grant_not_found"
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute("SELECT count(*) FROM bursar.billing_disputes")
+        assert cursor.fetchone() == (0,)
+
+
+@pytest.mark.parametrize("kind", ["payment", "subscription"])
+@pytest.mark.parametrize("include_intent", [False, True])
+def test_declined_first_payment_does_not_block_another_checkout(
+    pg_database_url: str, pg_store: object, kind: str, include_intent: bool
+) -> None:
+    store, _credits, service = _make_components(pg_database_url, pg_store)
+
+    def create_intent(key: str):
+        return service.create_or_get_checkout_intent(
+            CheckoutIntentCreate(
+                subject_id=USER_ID,
+                provider=PROVIDER,
+                operation_key=key,
+                checkout_kind="subscription",
+                product_key="pro_monthly",
+                request_digest="34" * 32,
+                expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+            )
+        )
+
+    intent = create_intent("first-attempt") if include_intent else None
+    result = service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_first_declined",
+            occurred_at="2026-08-19T10:00:00Z",
+            event_type=BillingEventType.payment_failed if kind == "payment" else BillingEventType.subscription_updated,
+            account_id=USER_ID,
+            metadata={"checkout_intent_id": intent.id} if intent else {},
+            subscription=BillingSubscriptionInfo(
+                provider_subscription_id="sub_first_declined",
+                status=BillingSubscriptionStatus.incomplete_expired,
+            ),
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_first_declined",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="subscription",
+                status="failed",
+            )
+            if kind == "payment"
+            else None,
+        )
+    )
+    assert result.handled
+    assert store.get_billing_subscription(PROVIDER, "sub_first_declined") is None
+    if intent:
+        saved = service.get_checkout_intent(intent.id, USER_ID)
+        assert saved is not None and saved.status == "failed"
+    assert create_intent("second-attempt").status == "open"
+
+
+def _expire_grace_rpc(store: PostgresBillingStore, now: datetime) -> int:
+    rows = store._client.query(
+        "SELECT count(*) AS expired FROM bursar.list_expired_grace_subscriptions(%s, 100) s "
+        "WHERE bursar.expire_subscription_grace_period(s.subject_id, s.id, s.grace_ends_at, %s)",
+        [now, now],
+    )
+    return int(rows[0]["expired"])
+
+
+def test_status_grace_is_stable_and_restarts_after_recovery(pg_database_url: str, pg_store: object) -> None:
+    store, credits, service = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["catalog"]["past_due_grace"] = {"unit": "hour", "count": 12}
+    credits.catalog.publish_and_activate(config)
+    info = BillingSubscriptionInfo(
+        provider_subscription_id="sub_grace_status",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id=PRICE_ID),
+    )
+
+    def send(event_id: str, event_time: str, status: BillingSubscriptionStatus):
+        return service.ingest_billing_event(
+            BillingEvent(
+                provider=PROVIDER,
+                event_id=event_id,
+                event_type=BillingEventType.subscription_updated,
+                occurred_at=event_time,
+                account_id=USER_ID,
+                subscription=info.model_copy(update={"status": status}),
+            )
+        )
+
+    assert send("evt_grace_active", "2026-08-19T10:00:00Z", BillingSubscriptionStatus.active).handled
+    assert send("evt_grace_due", "2026-08-19T11:00:00Z", BillingSubscriptionStatus.past_due).handled
+    due = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert due and datetime.fromisoformat(due.grace_ends_at or "") == datetime(2026, 8, 19, 23, tzinfo=UTC)
+    assert send("evt_grace_again", "2026-08-19T12:00:00Z", BillingSubscriptionStatus.past_due).handled
+    repeated = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert repeated and repeated.grace_ends_at == due.grace_ends_at
+    assert _expire_grace_rpc(store, datetime(2026, 8, 20, tzinfo=UTC)) == 1
+    expired = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert expired and expired.grace_expired_at is not None
+    assert send("evt_grace_after_expiry", "2026-08-19T12:30:00Z", BillingSubscriptionStatus.past_due).handled
+    after_expiry = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert after_expiry and after_expiry.grace_expired_at == expired.grace_expired_at
+    assert after_expiry.grace_ends_at == due.grace_ends_at
+    assert send("evt_grace_recovered", "2026-08-19T13:00:00Z", BillingSubscriptionStatus.active).handled
+    recovered = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert recovered and recovered.grace_ends_at is None and recovered.grace_expired_at is None
+    assert send("evt_grace_new", "2026-08-19T14:00:00Z", BillingSubscriptionStatus.past_due).handled
+    again = store.get_billing_subscription(PROVIDER, "sub_grace_status")
+    assert again and datetime.fromisoformat(again.grace_ends_at or "") == datetime(2026, 8, 20, 2, tzinfo=UTC)
+
+
+def test_renewal_failure_preserves_completed_intent(pg_database_url: str, pg_store: object) -> None:
+    store, _credits, service = _make_components(pg_database_url, pg_store)
+    intent = service.create_or_get_checkout_intent(
+        CheckoutIntentCreate(
+            subject_id=USER_ID,
+            provider=PROVIDER,
+            operation_key="renewal-intent",
+            checkout_kind="subscription",
+            product_key="pro_monthly",
+            request_digest="56" * 32,
+            expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+        )
+    )
+    sub = BillingSubscriptionInfo(
+        provider_subscription_id="sub_renewal_intent",
+        status=BillingSubscriptionStatus.active,
+        refs=ProviderRef(price_id=PRICE_ID),
+    )
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_renewal_created",
+            event_type=BillingEventType.checkout_completed,
+            occurred_at="2026-08-19T10:00:00Z",
+            account_id=USER_ID,
+            subscription=sub,
+            metadata={"checkout_intent_id": intent.id},
+        )
+    ).handled
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_renewal_failed",
+            event_type=BillingEventType.payment_failed,
+            occurred_at="2026-08-19T11:00:00Z",
+            account_id=USER_ID,
+            subscription=sub,
+            metadata={"checkout_intent_id": intent.id},
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_renewal_failed",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="subscription",
+                status="failed",
+            ),
+        )
+    ).handled
+    saved = service.get_checkout_intent(intent.id, USER_ID)
+    due = store.get_billing_subscription(PROVIDER, "sub_renewal_intent")
+    assert saved and saved.status == "completed"
+    assert due and due.status == BillingSubscriptionStatus.past_due
+    assert datetime.fromisoformat(due.grace_ends_at or "") == datetime(2026, 8, 26, 11, tzinfo=UTC)
+    assert service.ingest_billing_event(
+        BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_renewal_failed_again",
+            event_type=BillingEventType.payment_failed,
+            occurred_at="2026-08-20T11:00:00Z",
+            account_id=USER_ID,
+            subscription=sub,
+            metadata={"checkout_intent_id": intent.id},
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_renewal_failed_again",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="subscription",
+                status="failed",
+            ),
+        )
+    ).handled
+    repeated = store.get_billing_subscription(PROVIDER, "sub_renewal_intent")
+    assert repeated and repeated.grace_ends_at == due.grace_ends_at
+
+
 # ── Sync + Resolve ─────────────────────────────────────────────────────
 
 
@@ -344,6 +1938,39 @@ class TestBillingSync:
         assert offer is not None
         assert offer.offer_key == "pro_monthly"
         assert offer.plan == "pro"
+
+    def test_next_event_resolves_published_offer_without_cache_invalidation(
+        self, pg_database_url: str, pg_store: object
+    ) -> None:
+        store, credits, service = _make_components(pg_database_url, pg_store)
+        subscription = BillingSubscriptionInfo(
+            provider_subscription_id="sub_offer_republish",
+            status=BillingSubscriptionStatus.active,
+            refs=ProviderRef(price_id=PRICE_ID),
+        )
+        for event_id, event_type, occurred_at in [
+            ("before_publish", BillingEventType.subscription_created, "2026-08-19T10:00:00Z"),
+            ("after_publish", BillingEventType.subscription_renewed, "2026-08-20T10:00:00Z"),
+        ]:
+            if event_id == "after_publish":
+                updated = deepcopy(PRICING_DICT)
+                updated["commerce"]["offers"]["pro_monthly"]["plan"] = "enterprise"
+                credits.catalog.publish_and_activate(updated)
+            result = service.ingest_billing_event(
+                BillingEvent(
+                    provider=PROVIDER,
+                    event_id=event_id,
+                    event_type=event_type,
+                    occurred_at=occurred_at,
+                    account_id=USER_ID,
+                    subscription=subscription,
+                )
+            )
+            assert result.handled
+            current = store.get_billing_subscription(PROVIDER, "sub_offer_republish")
+            assert current is not None
+            assert current.plan == ("pro" if event_id == "before_publish" else "enterprise")
+            assert credits.get_user_plan(USER_ID).plan_key == current.plan
 
     def test_topup_config_roundtrip(self, pg_database_url: str, pg_store: object) -> None:
         bs, _cm, _sink = _make_components(pg_database_url, pg_store)
@@ -585,7 +2212,6 @@ class TestAutoRechargeProfile:
                 "maximum": "5000",
                 "default": "1000",
             },
-            "rearm_above": "6000",
             "quantity": {"minimum": 1, "maximum": 3, "default": 1},
             "limits": {
                 "max_purchases": 3,
@@ -593,7 +2219,6 @@ class TestAutoRechargeProfile:
                     "type": "rolling",
                     "duration": {"unit": "day", "count": 30},
                 },
-                "max_charge_minor": 3000,
                 "cooldown": {"unit": "hour", "count": 1},
             },
         }
@@ -614,14 +2239,11 @@ class TestAutoRechargeProfile:
             topup_id = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
             cursor.execute(
                 """
-                SELECT bursar.upsert_auto_recharge_profile(
-                    %s::uuid, true, %s, %s::uuid, 1, 1000,
-                    3, 'day', 30, 'rolling', 'UTC'
-                )
+                SELECT bursar.enable_auto_recharge(%s::uuid, %s, 'standard_topup', 1, 1000)
                 """,
-                (USER_ID, PROVIDER, topup_id),
+                (USER_ID, PROVIDER),
             )
-            assert cursor.fetchone() == (True,)
+            assert cursor.fetchone() == ("enabled",)
             cursor.execute(
                 """
                 SELECT enabled, provider, topup_id
@@ -633,13 +2255,15 @@ class TestAutoRechargeProfile:
             assert cursor.fetchone() == (True, PROVIDER, topup_id)
             cursor.execute("SET LOCAL ROLE bursar_client")
             cursor.execute(
-                "SELECT id FROM bursar.claim_auto_recharge_attempt(%s, 'replay', %s, 1, 'standard_topup')",
-                (USER_ID, PRICE_ID_TOPUP),
+                "SELECT id FROM bursar.claim_auto_recharge_attempt(%s)",
+                (USER_ID,),
             )
             attempt_id = cursor.fetchone()[0]  # type: ignore[index]
 
         start = Barrier(2)
-        failure = AutoRechargeAttemptUpdate(id=attempt_id, state="failed", provider_attempt_id="pay_replay")
+        failure = AutoRechargeAttemptUpdate(
+            user_id=USER_ID, id=attempt_id, state="failed", provider_attempt_id="pay_replay"
+        )
 
         def report_failure() -> None:
             with PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as worker:
@@ -696,27 +2320,24 @@ class TestAutoRechargeProfile:
                     subject_id,
                     provider,
                     provider_environment,
-                    idempotency_key,
                     topup_id,
                     catalog_revision_id,
                     quantity,
-                    window_start,
-                    window_end,
                     quoted_amount_minor,
                     currency
                 )
                 VALUES
                     (
-                        %s::uuid, %s, 'live', 'live-user-1',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
+                        %s::uuid, %s, 'live',
+                        %s::uuid, %s::uuid, 1, 1000, 'USD'
                     ),
                     (
-                        %s::uuid, %s, 'live', 'live-user-2',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
+                        %s::uuid, %s, 'live',
+                        %s::uuid, %s::uuid, 1, 1000, 'USD'
                     ),
                     (
-                        %s::uuid, %s, 'test', 'test-user-1',
-                        %s::uuid, %s::uuid, 1, now(), now() + interval '1 day', 1000, 'USD'
+                        %s::uuid, %s, 'test',
+                        %s::uuid, %s::uuid, 1, 1000, 'USD'
                     )
                 """,
                 (
@@ -744,16 +2365,18 @@ class TestAutoRechargeProfile:
             )
             assert cursor.fetchall() == [("live", 2), ("test", 1)]
             cursor.execute("UPDATE bursar.billing_auto_recharge_attempts SET state = 'unknown'")
-            cursor.execute("SELECT id FROM bursar.billing_auto_recharge_attempts WHERE idempotency_key = 'live-user-1'")
+            cursor.execute(
+                "SELECT id FROM bursar.billing_auto_recharge_attempts "
+                "WHERE subject_id = %s AND provider_environment = 'live'",
+                (USER_ID,),
+            )
             live_id = cursor.fetchone()[0]  # type: ignore[index]
             # Read through the SDK role. The fixture owner bypasses RLS.
             cursor.execute("SET LOCAL ROLE bursar_client")
             cursor.execute("SELECT count(*) FROM bursar.billing_auto_recharge_attempts")
             assert cursor.fetchone() == (1,)
-            cursor.execute("SELECT bursar.count_auto_recharge_attempts(%s, now() - interval '1 day')", (USER_ID,))
-            assert cursor.fetchone() == (1,)
-            cursor.execute("SELECT bursar.advance_auto_recharge_attempt(%s, 'succeeded')", (live_id,))
-            assert cursor.fetchone() == ("not_found",)
+            cursor.execute("SELECT bursar.advance_auto_recharge_attempt(%s, %s, 'succeeded')", (USER_ID, live_id))
+            assert cursor.fetchone() == (False,)
 
     def test_entitlement_selection_is_isolated_by_environment(
         self,
@@ -826,13 +2449,12 @@ class TestAutoRechargeProfile:
                         provider_environment,
                         provider_event_id,
                         event_type,
-                        envelope_digest,
                         status,
                         completed_at
                     )
                     VALUES (
                         %s::uuid, %s, %s, %s, %s,
-                        decode(repeat('00', 32), 'hex'), 'completed', now()
+                        'completed', now()
                     )
                     RETURNING id
                     """,
@@ -1133,14 +2755,13 @@ class TestFinancialReadModels:
         persisted = store.get_billing_payment(PROVIDER, payment.provider_payment_id)
         assert persisted is not None and persisted.tax_minor == 100
 
-    def test_invoice_dispute_preferences_and_customer_views_share_one_persisted_account(
+    def test_invoice_dispute_and_customer_views_share_one_persisted_account(
         self,
         pg_database_url: str,
         pg_store: object,
     ) -> None:
         bs, _cm, service = _make_components(pg_database_url, pg_store)
         missing_user = "00000000-0000-0000-0000-000000000099"
-        assert service.get_user_preferences(missing_user) is None
         assert service.list_billing_invoices(missing_user).items == []
         assert service.get_customer_by_user_id(missing_user) is None
 
@@ -1224,16 +2845,6 @@ class TestFinancialReadModels:
                 provider_updated_at="2026-08-19T10:04:00Z",
             )
         )
-        preferences = BillingPreferences(
-            user_id=USER_ID,
-            auto_recharge=True,
-            overage_protection=True,
-            email_notifications=False,
-            usage_alerts=True,
-            invoice_reminders=False,
-        )
-        service.update_user_preferences(preferences)
-
         customer = service.get_customer_by_user_id(USER_ID, PROVIDER)
         assert customer is not None
         assert customer.provider_customer_id == "cus_financial_views"
@@ -1241,7 +2852,6 @@ class TestFinancialReadModels:
         assert [(invoice.provider_invoice_id, invoice.status) for invoice in invoices] == [
             ("in_financial_views", "paid")
         ]
-        assert service.get_user_preferences(USER_ID) == preferences
         catalog = service.get_active_catalog_document()
         assert catalog is not None
         assert catalog["version"] == 1
@@ -1268,7 +2878,7 @@ class TestFinancialReadModels:
         pg_store: object,
     ) -> None:
         bs, credits, _service = _make_components(pg_database_url, pg_store)
-        service = BillingService(bs, provisioning=credits, options=BillingServiceOptions(past_due_grace_period_ms=1000))
+        service = BillingService(bs, provisioning=credits)
         customer = BillingCustomerInfo(provider_customer_id="cus_recovery")
         subscription_id = "sub_recovery"
         refs = ProviderRef(product_id=PRODUCT_ID, price_id=PRICE_ID)
@@ -1332,10 +2942,10 @@ class TestFinancialReadModels:
         assert credits.get_user_plan(USER_ID5).plan_id is not None
         assert selected()
 
-        assert service.expire_past_due_grace_periods(datetime.fromisoformat("2026-08-19T10:02:00+00:00")) == 1
-        assert credits.get_user_plan(USER_ID5).plan_id is None
+        assert _expire_grace_rpc(bs, datetime.fromisoformat("2026-08-26T10:02:00+00:00")) == 1
+        assert credits.get_user_plan(USER_ID5).plan_key == "free"
         assert not selected()
-        assert service.expire_past_due_grace_periods(datetime.fromisoformat("2026-08-19T10:02:00+00:00")) == 0
+        assert _expire_grace_rpc(bs, datetime.fromisoformat("2026-08-26T10:02:00+00:00")) == 0
 
         paid = service.ingest_billing_event(
             BillingEvent(
@@ -1400,7 +3010,7 @@ class TestFinancialReadModels:
                         reason="won",
                     ),
                 ),
-                "dispute_closed",
+                "dispute_recorded",
             ),
         )
         for dispute_event, action in dispute_events:
@@ -1901,56 +3511,43 @@ class TestFinancialReadModels:
         saved_payment = store.get_billing_payment(PROVIDER, "pi_paid_invoice")
         assert saved_payment is not None and saved_payment.status == "succeeded"
 
-    def test_dodo_settled_payment_preserves_legacy_metadata(self, pg_database_url: str, pg_store: object) -> None:
+    def test_dodo_topup_payment_identity_is_immutable(self, pg_database_url: str, pg_store: object) -> None:
         store, credits, service = _make_components(pg_database_url, pg_store)
         config = deepcopy(PRICING_DICT)
         config["commerce"]["offers"]["standard_topup"]["providers"]["dodo"] = {
             "type": "dodo_product",
-            "product_id": "dodo_legacy_pack",
+            "product_id": "dodo_pack",
         }
         credits.catalog.publish_and_activate(config)
         event = BillingEvent(
             provider="dodo",
-            event_id="dodo_legacy_first",
+            event_id="dodo_first",
             event_type=BillingEventType.payment_succeeded,
             occurred_at="2026-08-19T12:00:00Z",
             account_id=USER_ID3,
-            metadata={"merchant_note": "original"},
             payment=BillingPaymentInfo(
-                provider_payment_id="pay_dodo_legacy",
+                provider_payment_id="pay_dodo",
                 amount_minor=1000,
                 tax_minor=0,
                 currency="USD",
                 purpose="credit_topup",
                 status="succeeded",
-                refs=ProviderRef(product_id="dodo_legacy_pack"),
+                refs=ProviderRef(product_id="dodo_pack"),
             ),
         )
         assert service.ingest_billing_event(event).handled
-        existing = store.get_billing_payment("dodo", "pay_dodo_legacy")
-        assert existing is not None
-        legacy = {**existing.metadata, "merchant_note": "original"}
-        legacy["credits_per_unit"] = str(legacy["credits_per_unit"]) + ".000"
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            _bind_tenant(cursor)
-            cursor.execute(
-                "UPDATE bursar.billing_payments SET metadata = %s WHERE id = %s", (Json(legacy), existing.id)
-            )
-        retry = event.model_copy(update={"event_id": "dodo_legacy_second"})
+        retry = event.model_copy(update={"event_id": "dodo_second"})
         assert service.ingest_billing_event(retry).handled
-        saved_payment = store.get_billing_payment("dodo", "pay_dodo_legacy")
-        assert saved_payment is not None and saved_payment.metadata == legacy
+        assert store.get_billing_payment("dodo", "pay_dodo") is not None
         assert credits.get_balance(USER_ID3).balance == Decimal("1000")
         assert event.payment is not None
         changed = event.model_copy(
             update={
-                "event_id": "dodo_legacy_changed",
+                "event_id": "dodo_changed",
                 "payment": event.payment.model_copy(update={"amount_minor": 2000}),
             }
         )
         assert not service.ingest_billing_event(changed).handled
-        conflicting = retry.model_copy(update={"metadata": {"merchant_note": "changed"}})
-        assert not service.ingest_billing_event(conflicting).handled
 
     def test_lookup_key_resolves_custom_subscription(self, pg_database_url: str, pg_store: object) -> None:
         store, credits, service = _make_components(pg_database_url, pg_store)
@@ -2552,332 +4149,87 @@ class TestFinancialReadModels:
 
 
 class TestEventIdempotency:
-    def test_dodo_precise_identity_aliases_claims_without_rewriting_archive(
-        self, pg_database_url: str, pg_store: object
+    def test_five_failures_then_changed_delivery_is_applied_once(
+        self, pg_database_url: str, pg_store: object, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        bs, _cm, _sink = _make_components(pg_database_url, pg_store)
-        prefix = "dodo:payment.succeeded:pay_alias:2026-12-01T00:00:00"
-        py_id, go_id = prefix + "+00:00", prefix + ".000Z"
+        store, credits, service = _make_components(pg_database_url, pg_store)
+        event = BillingEvent(
+            provider=PROVIDER,
+            event_id="evt_five_failures",
+            event_type=BillingEventType.payment_succeeded,
+            occurred_at=_now(),
+            account_id=USER_ID3,
+            payment=BillingPaymentInfo(
+                provider_payment_id="pay_five_failures",
+                amount_minor=1000,
+                tax_minor=0,
+                currency="USD",
+                purpose="credit_topup",
+                status="succeeded",
+                refs=ProviderRef(price_id=PRICE_ID_TOPUP),
+            ),
+        )
+        grant = store.grant_billing_credit
 
-        def envelope(event_id: str) -> dict:
-            return {
-                "provider": "dodo",
-                "eventId": event_id,
-                "eventType": "payment.succeeded",
-                "payment": {"providerPaymentId": "pay_alias", "amountMinor": 100},
-                "__bursarDodoIdentity": 3,
-            }
+        def fail_grant(_grant: BillingCreditGrantCreate) -> None:
+            raise StoreError("temporary grant failure")
 
-        first = bs.claim_billing_event("dodo", py_id, "payment.succeeded", envelope(py_id))
-        assert first.status == "claimed" and first.claim_token
-        assert bs.claim_billing_event("dodo", go_id, "payment.succeeded", envelope(go_id)).status == "busy"
-        assert bs.fail_billing_event("dodo", go_id, first.claim_token, "retry")
-        reclaimed = bs.claim_billing_event("dodo", go_id, "payment.succeeded", envelope(go_id))
-        assert reclaimed.status == "claimed" and reclaimed.claim_token
-        assert bs.complete_billing_event("dodo", py_id, reclaimed.claim_token)
-        assert bs.claim_billing_event("dodo", py_id, "payment.succeeded", envelope(py_id)).status == "duplicate"
-        exact_unmarked = envelope(py_id)
-        exact_unmarked.pop("__bursarDodoIdentity")
-        assert bs.claim_billing_event("dodo", py_id, "payment.succeeded", exact_unmarked).status == "duplicate"
-        changed = envelope(go_id)
-        changed["payment"]["amountMinor"] = 101
-        assert bs.claim_billing_event("dodo", go_id, "payment.succeeded", changed).status == "idempotency_conflict"
+        monkeypatch.setattr(store, "grant_billing_credit", fail_grant)
+        for _ in range(5):
+            assert not service.ingest_billing_event(event).handled
+        assert credits.get_balance(USER_ID3).balance == 0
+
+        monkeypatch.setattr(store, "grant_billing_credit", grant)
+        assert event.payment is not None
+        changed = event.model_copy(update={"payment": event.payment.model_copy(update={"amount_minor": 2000})})
+        assert service.ingest_billing_event(changed).handled
+        assert credits.get_balance(USER_ID3).balance == Decimal("2000")
+        later = event.model_copy(update={"payment": event.payment.model_copy(update={"amount_minor": 3000})})
+        assert service.ingest_billing_event(later).action == "duplicate"
+        assert credits.get_balance(USER_ID3).balance == Decimal("2000")
+        payment = store.get_billing_payment(PROVIDER, "pay_five_failures")
+        assert payment is not None and payment.amount_minor == 2000
+
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             _bind_tenant(cursor)
             cursor.execute(
-                "SELECT envelope FROM bursar.billing_event_payloads WHERE event_id = %s", (first.billing_event_id,)
+                """SELECT event.status, event.attempt_count, payload.envelope
+                   FROM bursar.billing_events AS event
+                   JOIN bursar.billing_event_payloads AS payload ON payload.event_id = event.id
+                   WHERE event.provider_event_id = %s""",
+                (event.event_id,),
             )
             row = cursor.fetchone()
             assert row is not None
-            archived = row[0]
-            assert archived["eventId"] == py_id and "__bursarDodoIdentity" not in archived
-            cursor.execute("DELETE FROM bursar.billing_event_payloads WHERE event_id = %s", (first.billing_event_id,))
-        assert bs.claim_billing_event("dodo", go_id, "payment.succeeded", envelope(go_id)).status == "duplicate"
-        assert bs.claim_billing_event("dodo", go_id, "payment.succeeded", changed).status == "idempotency_conflict"
-        distinct_id = prefix + ".000001Z"
+            assert row[0:2] == ("completed", 6)
+            assert row[2]["payment"]["amountMinor"] == 1000
+
+    def test_expired_claim_is_fenced_after_takeover(self, pg_database_url: str, pg_store: object) -> None:
+        store, _credits, _service = _make_components(pg_database_url, pg_store)
+        first = store.claim_billing_event(PROVIDER, "evt_expired_takeover", "first.event", {"version": 1})
+        assert first.status == "claimed" and first.claim_token and first.billing_event_id
+        changed_delivery = {"payment": {"providerPaymentId": "p" * 600}}
         assert (
-            bs.claim_billing_event("dodo", distinct_id, "payment.succeeded", envelope(distinct_id)).status == "claimed"
+            store.claim_billing_event(PROVIDER, "evt_expired_takeover", "payment.succeeded", changed_delivery).status
+            == "busy"
         )
-
-        concurrent_prefix = "dodo:payment.succeeded:pay_concurrent:2026-12-01T00:00:00.123"
-        concurrent_ids = (concurrent_prefix + "Z", concurrent_prefix + "000+00:00")
-        start = Barrier(2)
-
-        def concurrent_claim(event_id: str):
-            with PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as worker:
-                request = {
-                    "provider": "dodo",
-                    "eventId": event_id,
-                    "eventType": "payment.succeeded",
-                    "payment": {"providerPaymentId": "pay_concurrent", "amountMinor": 100},
-                    "__bursarDodoIdentity": 3,
-                }
-                start.wait(timeout=10)
-                return worker.claim_billing_event("dodo", event_id, "payment.succeeded", request)
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            results = list(executor.map(concurrent_claim, concurrent_ids))
-        assert sorted(result.status for result in results) == ["busy", "claimed"]
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             _bind_tenant(cursor)
             cursor.execute(
-                "SELECT count(*) FROM bursar.billing_events WHERE provider_event_id = ANY(%s)", (list(concurrent_ids),)
+                "UPDATE bursar.billing_events SET claim_expires_at = clock_timestamp() WHERE id = %s",
+                (first.billing_event_id,),
             )
-            assert cursor.fetchone() == (1,)
-
-        legacy_id = "dodo:payment.succeeded:pay_legacy:2026-12-01T00:00:00.123Z"
-        legacy_envelope = {
-            "provider": "dodo",
-            "eventId": legacy_id,
-            "eventType": "payment.succeeded",
-            "payment": {"providerPaymentId": "pay_legacy", "amountMinor": 100},
-        }
-        legacy = bs.claim_billing_event("dodo", legacy_id, "payment.succeeded", legacy_envelope)
-        assert legacy.status == "claimed" and legacy.claim_token
-        assert bs.complete_billing_event("dodo", legacy_id, legacy.claim_token)
-        assert bs.claim_billing_event("dodo", legacy_id, "payment.succeeded", legacy_envelope).status == "duplicate"
-        precise_id = "dodo:payment.succeeded:pay_legacy:2026-12-01T00:00:00.123400+00:00"
-        precise_envelope = {**legacy_envelope, "eventId": precise_id, "__bursarDodoIdentity": 3}
-        assert (
-            bs.claim_billing_event("dodo", precise_id, "payment.succeeded", precise_envelope).status
-            == "idempotency_conflict"
+        second = store.claim_billing_event(PROVIDER, "evt_expired_takeover", "changed.event", {"version": 2})
+        assert second.status == "claimed" and second.claim_token and second.claim_token != first.claim_token
+        assert not store.complete_billing_event(PROVIDER, "evt_expired_takeover", first.claim_token)
+        assert not store.fail_billing_event(PROVIDER, "evt_expired_takeover", first.claim_token)
+        assert store.complete_billing_event(PROVIDER, "evt_expired_takeover", second.claim_token)
+        assert store.claim_billing_event(PROVIDER, "evt_expired_takeover", "third.event", {"version": 3}).status == (
+            "duplicate"
         )
-        duplicate_prefix = "dodo:payment.succeeded:pay_twice:2026-12-01T00:00:00.456789"
-        first_id, old_id = duplicate_prefix + "Z", duplicate_prefix + "+00:00"
-        initial_envelope = {
-            "provider": "dodo",
-            "eventId": first_id,
-            "eventType": "payment.succeeded",
-            "payment": {"providerPaymentId": "pay_twice", "amountMinor": 100},
-        }
-        assert bs.claim_billing_event("dodo", first_id, "payment.succeeded", initial_envelope).status == "claimed"
-        old_envelope = {
-            **initial_envelope,
-            "eventId": old_id,
-            "payment": {"providerPaymentId": "pay_twice", "amountMinor": 101},
-        }
-        # Seed a second pre-existing receipt, which current claims now fence.
-        seed_id = old_id.replace("pay_twice", "pay_seed")
-        seed_envelope = {**old_envelope, "eventId": seed_id}
-        seed = bs.claim_billing_event("dodo", seed_id, "payment.succeeded", seed_envelope)
-        assert seed.status == "claimed"
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            _bind_tenant(cursor)
-            cursor.execute(
-                """UPDATE bursar.billing_events SET provider_event_id = %s,
-                   envelope_digest = pg_catalog.sha256(convert_to(
-                       bursar.canonical_billing_event_envelope(%s::jsonb)::text, 'UTF8'))
-                   WHERE id = %s""",
-                (old_id, Json(old_envelope), seed.billing_event_id),
-            )
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            _bind_tenant(cursor)
-            cursor.execute(
-                """UPDATE bursar.billing_events
-                   SET dodo_precise_identity = bursar.dodo_precise_identity(provider_event_id),
-                   dodo_identity_version = 1 WHERE provider_event_id = %s""",
-                (duplicate_prefix + "Z",),
-            )
-        marked = {**old_envelope, "__bursarDodoIdentity": 3}
-        assert bs.claim_billing_event("dodo", old_id, "payment.succeeded", marked).status == "busy"
-        mismatched = {**marked, "payment": {"providerPaymentId": "pay_twice", "amountMinor": 100}}
-        assert bs.claim_billing_event("dodo", old_id, "payment.succeeded", mismatched).status == "idempotency_conflict"
-
-        for resource, old_suffix, new_suffix in (
-            ("pay_old_z", "Z", "+00:00"),
-            ("pay_old_offset", "+00:00", "Z"),
-            ("pay_old_pruned", "Z", "+00:00"),
-        ):
-            old_id = f"dodo:payment.succeeded:{resource}:2026-12-01T00:00:00.123400{old_suffix}"
-            new_id = f"dodo:payment.succeeded:{resource}:2026-12-01T00:00:00.123400{new_suffix}"
-            old = {
-                "provider": "dodo",
-                "eventId": old_id,
-                "eventType": "payment.succeeded",
-                "payment": {"providerPaymentId": resource, "amountMinor": 100},
-            }
-            new = {**old, "eventId": new_id, "__bursarDodoIdentity": 3}
-            previous = bs.claim_billing_event("dodo", old_id, "payment.succeeded", old)
-            assert previous.status == "claimed" and previous.claim_token
-            assert bs.complete_billing_event("dodo", old_id, previous.claim_token)
-            if resource == "pay_old_pruned":
-                with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-                    _bind_tenant(cursor)
-                    cursor.execute(
-                        "DELETE FROM bursar.billing_event_payloads WHERE event_id = %s",
-                        (previous.billing_event_id,),
-                    )
-            assert bs.claim_billing_event("dodo", old_id, "payment.succeeded", old).status == "duplicate"
-            assert bs.claim_billing_event("dodo", new_id, "payment.succeeded", new).status == "idempotency_conflict"
-            changed = {**new, "payment": {"providerPaymentId": resource, "amountMinor": 101}}
-            assert bs.claim_billing_event("dodo", new_id, "payment.succeeded", changed).status == "idempotency_conflict"
-
-    def test_dodo_exact_submicrosecond_ids_keep_distinct_instants_and_fence_legacy(
-        self, pg_database_url: str, pg_store: object
-    ) -> None:
-        bs, _cm, _sink = _make_components(pg_database_url, pg_store)
-
-        def claim(resource: str, instant: str, *, version: int | None = 2, amount: int = 100):
-            key = f"dodo:payment.succeeded:{resource}:{instant}"
-            value = {
-                "provider": "dodo",
-                "eventId": key,
-                "eventType": "payment.succeeded",
-                "payment": {"providerPaymentId": resource, "amountMinor": amount},
-            }
-            if version is not None:
-                value["__bursarDodoIdentity"] = version
-            return bs.claim_billing_event("dodo", key, "payment.succeeded", value)
-
-        first = claim("same_micro", "2026-12-01T00:00:00.12345671Z")
-        second = claim("same_micro", "2026-12-01T00:00:00.12345672Z")
-        assert first.status == second.status == "claimed"
-        assert first.billing_event_id != second.billing_event_id
-        assert claim("same_micro", "2026-12-01T00:00:00.1234567100+00:00").status == "busy"
-        assert claim("same_micro", "2026-12-01T00:00:00.1234567100+00:00", amount=101).status == "idempotency_conflict"
-        assert claim("same_micro", "2026-12-01T00:00:00.123456Z", version=None).status == "idempotency_conflict"
-        assert claim("same_micro", "2026-12-01T00:00:00.123Z", version=None).status == "idempotency_conflict"
-        # A new, verified microsecond instant is distinct from both finer events.
-        assert claim("same_micro", "2026-12-01T00:00:00.123456Z", version=3).status == "claimed"
-        assert claim("rollover", "2026-12-01T00:00:00.9999999Z").status == "claimed"
-        assert claim("rollover", "2026-12-01T00:00:01.000Z", version=None).status == "idempotency_conflict"
-        assert claim("rollover", "2026-12-01T00:00:01.0000001Z").status == "claimed"
-        assert claim("midnight_v1", "2026-12-01T23:59:59.999999993Z").status == "claimed"
-        assert claim("midnight_v1", "2026-12-01T23:59:59.999999+00:00", version=1).status == "idempotency_conflict"
-        assert claim("midnight_v1", "2026-12-01T23:59:59.999999993Z").status == "busy"
-        assert claim("midnight_v1_reverse", "2026-12-01T23:59:59.999999+00:00", version=1).status == "claimed"
-        assert claim("midnight_v1_reverse", "2026-12-01T23:59:59.999999993Z").status == "idempotency_conflict"
-        assert claim("midnight_v1_reverse", "2026-12-01T23:59:59.999999+00:00", version=1).status == "busy"
-        assert claim("beyond_nanos", "2026-12-01T00:00:00.123456789123Z").status == "claimed"
-        assert claim("beyond_nanos", "2026-12-01T00:00:00.123456789124Z").status == "claimed"
-        assert claim("pay.with:colon", "2026-12-01T00:00:00.12345671Z").status == "claimed"
-        assert claim("pay.with:colon", "2026-12-01T00:00:00.123456710+00:00").status == "busy"
-
-        # Both a truncated Python ID and rounded Go/JS ID could describe the
-        # submicrosecond source; neither may be silently treated as new.
-        assert claim("legacy_floor", "2026-12-01T00:00:00.123456+00:00", version=None).status == "claimed"
-        assert claim("legacy_floor", "2026-12-01T00:00:00.12345671Z").status == "idempotency_conflict"
-        assert claim("legacy_ceil", "2026-12-01T00:00:00.123457Z", version=None).status == "claimed"
-        assert claim("legacy_ceil", "2026-12-01T00:00:00.12345671Z").status == "idempotency_conflict"
-        assert claim("legacy_carry", "2026-12-01T00:00:01.000Z", version=None).status == "claimed"
-        assert claim("legacy_carry", "2026-12-01T00:00:00.9999999Z").status == "idempotency_conflict"
-        # Old v1 markers may have been made after SDK timestamp truncation.
-        assert claim("legacy_marker", "2026-12-01T00:00:00.123456Z", version=1).status == "claimed"
-        assert claim("legacy_marker", "2026-12-01T00:00:00.12345671Z").status == "idempotency_conflict"
-        assert claim("old_to_old", "2026-12-01T00:00:00.123457Z", version=None).status == "claimed"
-        assert claim("old_to_old", "2026-12-01T00:00:00.123456+00:00", version=1).status == "idempotency_conflict"
-        assert claim("old_to_old", "2026-12-01T00:00:00.123457Z", version=None).status == "busy"
-        for resource, first_instant, second_instant in (
-            ("old_whole", "2026-12-31T23:59:59+00:00", "2026-12-31T23:59:59.000Z"),
-            ("old_carry", "2026-12-31T23:59:59.999Z", "2027-01-01T00:00:00.000Z"),
-            ("old_carry_reverse", "2027-01-01T00:00:00.000Z", "2026-12-31T23:59:59.999999+00:00"),
-        ):
-            assert claim(resource, first_instant, version=None).status == "claimed"
-            assert claim(resource, second_instant, version=None).status == "idempotency_conflict"
-            assert claim(resource, first_instant, version=None).status == "busy"
-        assert claim("different_milli", "2026-12-01T00:00:00.1231007Z").status == "claimed"
-        assert claim("different_milli", "2026-12-01T00:00:00.124Z", version=None).status == "claimed"
-
-        # Coexisting historical rows must not prevent an exact marked replay.
-        assert claim("exact_wins", "2026-12-01T00:00:00.12345671Z").status == "claimed"
-        old = claim("old_to_move", "2026-12-01T00:00:00.123456Z", version=None)
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            _bind_tenant(cursor)
-            cursor.execute(
-                "UPDATE bursar.billing_events SET provider_event_id = %s WHERE id = %s",
-                ("dodo:payment.succeeded:exact_wins:2026-12-01T00:00:00.123456Z", old.billing_event_id),
-            )
-        assert claim("exact_wins", "2026-12-01T00:00:00.12345671Z").status == "busy"
-        assert claim("exact_wins", "2026-12-01T00:00:00.12345671Z", amount=101).status == "idempotency_conflict"
-
-        start = Barrier(2)
-
-        def race_unmarked(marked: bool):
-            instant = "2026-12-01T00:00:00.9876547Z" if marked else "2026-12-01T00:00:00.987654Z"
-            key = f"dodo:payment.succeeded:race_old:{instant}"
-            value = {
-                "provider": "dodo",
-                "eventId": key,
-                "eventType": "payment.succeeded",
-                "payment": {"providerPaymentId": "race_old", "amountMinor": 100},
-            }
-            if marked:
-                value["__bursarDodoIdentity"] = 2
-            with PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as worker:
-                start.wait(timeout=10)
-                return worker.claim_billing_event("dodo", key, "payment.succeeded", value)
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            results = list(executor.map(race_unmarked, (False, True)))
-        assert sorted(result.status for result in results) == ["claimed", "idempotency_conflict"]
-
-    def test_claim_normalizes_typed_instants_and_preserves_archived_envelope(
-        self, pg_database_url: str, pg_store: object
-    ) -> None:
-        bs, _cm, _sink = _make_components(pg_database_url, pg_store)
-        original = {
-            "invoice": {"periodStart": "2026-12-01T00:00:00.123400+00:00", "amountDueMinor": 500},
-            "subscription": {"cancelAtPeriodEnd": False},
-            "metadata": {"when": "original"},
-        }
-        equivalent = deepcopy(original)
-        equivalent["invoice"]["periodStart"] = "2026-12-01T00:00:00.1234Z"
-        for event_key in ("canonical-instant", "legacy-instant"):
-            claim = bs.claim_billing_event(PROVIDER, event_key, "invoice.created", original)
-            assert claim.status == "claimed" and claim.claim_token
-            assert bs.complete_billing_event(PROVIDER, event_key, claim.claim_token)
-            with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-                _bind_tenant(cursor)
-                cursor.execute(
-                    "SELECT envelope FROM bursar.billing_event_payloads WHERE event_id = %s", (claim.billing_event_id,)
-                )
-                assert cursor.fetchone() == (original,)
-                if event_key == "legacy-instant":
-                    cursor.execute(
-                        """UPDATE bursar.billing_events SET envelope_digest = pg_catalog.sha256(
-                        convert_to(%s::jsonb::text, 'UTF8')) WHERE id = %s""",
-                        (Json(original), claim.billing_event_id),
-                    )
-            assert bs.claim_billing_event(PROVIDER, event_key, "invoice.created", equivalent).status == "duplicate"
-            changed = deepcopy(equivalent)
-            changed["invoice"]["amountDueMinor"] = 501
-            assert (
-                bs.claim_billing_event(PROVIDER, event_key, "invoice.created", changed).status == "idempotency_conflict"
-            )
-            changed = deepcopy(equivalent)
-            changed["invoice"]["periodStart"] = "2026-12-01T00:00:01.1234Z"
-            assert (
-                bs.claim_billing_event(PROVIDER, event_key, "invoice.created", changed).status == "idempotency_conflict"
-            )
-            changed = deepcopy(equivalent)
-            changed["subscription"].pop("cancelAtPeriodEnd")
-            assert bs.claim_billing_event(PROVIDER, event_key, "invoice.created", changed).status == (
-                "duplicate" if event_key == "legacy-instant" else "idempotency_conflict"
-            )
-            changed = deepcopy(equivalent)
-            changed["metadata"]["when"] = "changed"
-            assert (
-                bs.claim_billing_event(PROVIDER, event_key, "invoice.created", changed).status == "idempotency_conflict"
-            )
-            if event_key == "legacy-instant":
-                with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-                    _bind_tenant(cursor)
-                    cursor.execute(
-                        "DELETE FROM bursar.billing_event_payloads WHERE event_id = %s", (claim.billing_event_id,)
-                    )
-                assert bs.claim_billing_event(PROVIDER, event_key, "invoice.created", original).status == "duplicate"
-                assert (
-                    bs.claim_billing_event(PROVIDER, event_key, "invoice.created", equivalent).status
-                    == "idempotency_conflict"
-                )
-        lifecycle = {"subscription": {"providerSubscriptionId": "sub-1", "cancelAtPeriodEnd": False}}
-        claim = bs.claim_billing_event(PROVIDER, "lifecycle-flag", "subscription.updated", lifecycle)
-        assert claim.status == "claimed" and claim.claim_token
-        assert bs.complete_billing_event(PROVIDER, "lifecycle-flag", claim.claim_token)
-        omitted = {"subscription": {"providerSubscriptionId": "sub-1"}}
         assert (
-            bs.claim_billing_event(PROVIDER, "lifecycle-flag", "subscription.updated", omitted).status
-            == "idempotency_conflict"
+            store.claim_billing_event(PROVIDER, "evt_expired_takeover", "payment.succeeded", changed_delivery).status
+            == "duplicate"
         )
 
     def test_event_idempotency(self, pg_database_url: str, pg_store: object) -> None:
@@ -2941,88 +4293,6 @@ class TestEventIdempotency:
                 (TEST_TENANT_ID, PROVIDER, "evt_invalid_claim"),
             )
             assert cursor.fetchone() == (0,)
-
-    def test_idempotency_conflict_preserves_the_original_event_and_payload(
-        self,
-        pg_database_url: str,
-        pg_store: object,
-    ) -> None:
-        bs, _cm, _sink = _make_components(pg_database_url, pg_store)
-        event_id = "evt_claim_conflict"
-        first = bs.claim_billing_event(PROVIDER, event_id, "test.event", {"amount": 100})
-        assert first.status == "claimed"
-        assert first.claim_token is not None
-        assert first.billing_event_id is not None
-        assert bs.complete_billing_event(PROVIDER, event_id, first.claim_token) is True
-
-        conflict = bs.claim_billing_event(PROVIDER, event_id, "test.event", {"amount": 200})
-
-        assert conflict.status == "idempotency_conflict"
-        assert conflict.billing_event_id == first.billing_event_id
-        assert conflict.claim_token is None
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT event.id,
-                       event.status,
-                       event.attempt_count,
-                       (SELECT count(*)::integer
-                        FROM bursar.billing_event_payloads AS payload
-                        WHERE payload.event_id = event.id) AS payload_count
-                FROM bursar.billing_events AS event
-                WHERE event.tenant_id = %s::uuid
-                  AND event.provider = %s
-                  AND event.provider_environment = 'test'
-                  AND event.provider_event_id = %s
-                """,
-                (TEST_TENANT_ID, PROVIDER, event_id),
-            )
-            assert cursor.fetchall() == [(first.billing_event_id, "completed", 1, 1)]
-
-    def test_retry_exhaustion_preserves_the_terminal_event_claim(
-        self,
-        pg_database_url: str,
-        pg_store: object,
-    ) -> None:
-        bs, _cm, _sink = _make_components(pg_database_url, pg_store)
-        event_id = "evt_claim_exhausted"
-        first = bs.claim_billing_event(PROVIDER, event_id, "test.event")
-        assert first.status == "claimed"
-        assert first.claim_token is not None
-        assert first.billing_event_id is not None
-        assert bs.fail_billing_event(PROVIDER, event_id, first.claim_token, "attempt 1") is True
-
-        for attempt in range(2, 4):
-            retry = bs.claim_billing_event(PROVIDER, event_id, "test.event")
-            assert retry.status == "claimed"
-            assert retry.claim_token is not None
-            assert retry.billing_event_id == first.billing_event_id
-            assert bs.claim_billing_event(PROVIDER, event_id, "test.event").status == "busy"
-            assert bs.fail_billing_event(PROVIDER, event_id, retry.claim_token, f"attempt {attempt}") is True
-
-        exhausted = bs.claim_billing_event(PROVIDER, event_id, "test.event")
-
-        assert exhausted.status == "max_retries_exceeded"
-        assert exhausted.billing_event_id == first.billing_event_id
-        assert exhausted.claim_token is None
-        with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT event.id,
-                       event.status,
-                       event.attempt_count,
-                       (SELECT count(*)::integer
-                        FROM bursar.billing_event_payloads AS payload
-                        WHERE payload.event_id = event.id) AS payload_count
-                FROM bursar.billing_events AS event
-                WHERE event.tenant_id = %s::uuid
-                  AND event.provider = %s
-                  AND event.provider_environment = 'test'
-                  AND event.provider_event_id = %s
-                """,
-                (TEST_TENANT_ID, PROVIDER, event_id),
-            )
-            assert cursor.fetchall() == [(first.billing_event_id, "failed", 3, 1)]
 
     @pytest.mark.concurrency
     def test_concurrent_event_claims_admit_one_worker(self, pg_database_url: str, pg_store: object) -> None:
@@ -3149,7 +4419,7 @@ class TestTopup:
 
 
 class TestBillingServiceLifecycle:
-    def test_customer_deletion_revokes_entitlement_and_isolates_callback_failure(
+    def test_customer_update_preserves_entitlement_and_isolates_callback_failure(
         self, pg_database_url: str, pg_store: object
     ) -> None:
         bs, cm, _sink = _make_components(pg_database_url, pg_store)
@@ -3162,7 +4432,7 @@ class TestBillingServiceLifecycle:
         sink = BillingService(
             bs,
             provisioning=cm,
-            options=BillingServiceOptions(event_handlers={BillingEventType.customer_deleted: failing_callback}),
+            options=BillingServiceOptions(event_handlers={BillingEventType.customer_updated: failing_callback}),
         )
         sink.ingest_billing_event(
             BillingEvent(
@@ -3195,21 +4465,21 @@ class TestBillingServiceLifecycle:
             BillingEvent(
                 provider=PROVIDER,
                 event_id="evt_customer_delete",
-                event_type=BillingEventType.customer_deleted,
+                event_type=BillingEventType.customer_updated,
                 occurred_at=_now(),
                 customer=BillingCustomerInfo(provider_customer_id=CUSTOMER_ID),
             )
         )
         assert deleted.handled is True
-        assert deleted.action == "customer_deleted"
-        assert callback_events == [f"customer.deleted:{USER_ID}"]
-        assert cm.get_user_plan(USER_ID).plan_id is None
+        assert deleted.action == "customer_updated"
+        assert callback_events == [f"customer.updated:{USER_ID}"]
+        assert cm.get_user_plan(USER_ID).plan_key == "pro"
 
         replay = sink.ingest_billing_event(
             BillingEvent(
                 provider=PROVIDER,
                 event_id="evt_customer_delete",
-                event_type=BillingEventType.customer_deleted,
+                event_type=BillingEventType.customer_updated,
                 occurred_at=_now(),
                 customer=BillingCustomerInfo(provider_customer_id=CUSTOMER_ID),
             )
@@ -3320,7 +4590,7 @@ class TestBillingServiceLifecycle:
         canceled_state = bs.get_billing_subscription(PROVIDER, SUB_ID2)
         assert canceled_state is not None
         assert canceled_state.status == BillingSubscriptionStatus.canceled
-        assert cm.get_user_plan(USER_ID2).plan_id is None
+        assert cm.get_user_plan(USER_ID2).plan_key == "free"
 
     def test_subscription_lifecycle_full(self, pg_database_url: str, pg_store: object) -> None:
         bs, cm, sink = _make_components(pg_database_url, pg_store)
@@ -3387,7 +4657,7 @@ class TestBillingServiceLifecycle:
         assert cancel_result.action == "subscription_canceled"
 
         plan2 = cm.get_user_plan(USER_ID)
-        assert plan2.plan_id is None
+        assert plan2.plan_key == "free"
 
     def test_stale_subscription_events_cannot_revoke_or_resurrect_access(
         self,
@@ -3449,7 +4719,7 @@ class TestBillingServiceLifecycle:
             )
         )
         assert canceled.action == "subscription_canceled"
-        assert cm.get_user_plan(USER_ID4).plan_id is None
+        assert cm.get_user_plan(USER_ID4).plan_key == "free"
 
         stale_resume = sink.ingest_billing_event(
             BillingEvent(
@@ -3466,12 +4736,12 @@ class TestBillingServiceLifecycle:
             )
         )
         assert stale_resume.action == "stale_subscription_event"
-        assert cm.get_user_plan(USER_ID4).plan_id is None
+        assert cm.get_user_plan(USER_ID4).plan_key == "free"
         stored = bs.get_billing_subscription(PROVIDER, subscription_id)
         assert stored is not None
         assert stored.status == BillingSubscriptionStatus.canceled
 
-    def test_equal_timestamp_distinct_event_is_fenced_but_same_event_replays(
+    def test_equal_timestamp_distinct_event_applies_and_same_event_replays(
         self,
         pg_database_url: str,
         pg_store: object,
@@ -3508,8 +4778,8 @@ class TestBillingServiceLifecycle:
         second = sink.ingest_billing_event(renewal("evt_equal_timestamp_second"))
 
         assert first.action == "subscription_renewed"
-        assert second.action == "stale_subscription_event"
-        assert callbacks == ["evt_equal_timestamp_first"]
+        assert second.action == "subscription_renewed"
+        assert callbacks == ["evt_equal_timestamp_first", "evt_equal_timestamp_second"]
 
         subscription = bs.get_billing_subscription(PROVIDER, subscription_id)
         assert subscription is not None
@@ -3524,7 +4794,7 @@ class TestBillingServiceLifecycle:
                   AND provider_environment = 'test'
                   AND provider_event_id = %s
                 """,
-                (PROVIDER, "evt_equal_timestamp_first"),
+                (PROVIDER, "evt_equal_timestamp_second"),
             )
             billing_event_id = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
         assert (
@@ -3600,13 +4870,12 @@ class TestBillingServiceLifecycle:
             _bind_tenant(cursor)
             cursor.execute(
                 """
-                SELECT subscription.status, assignment.source_type,
+                SELECT subscription.status, assignment.subscription_id,
                        subscription.entitlement_selected_at IS NOT NULL
                        AND subscription.entitlement_deselected_at IS NULL
                 FROM bursar.billing_subscriptions AS subscription
                 LEFT JOIN bursar.credit_accounts AS account
                   ON account.subject_id = subscription.subject_id
-                 AND account.account_kind = 'personal'
                 LEFT JOIN bursar.account_plan_assignments AS assignment
                   ON assignment.account_id = account.id
                 WHERE subscription.provider = %s
@@ -3616,9 +4885,9 @@ class TestBillingServiceLifecycle:
             )
             row = cursor.fetchone()
             assert row is not None
-            status, source_type, selected = row
+            status, subscription_id, selected = row
             assert status == "canceled"
-            assert source_type is None
+            assert subscription_id is None
             assert selected is False
 
     def test_topup_credit_grant(self, pg_database_url: str, pg_store: object) -> None:
@@ -3657,12 +4926,12 @@ class TestBillingServiceLifecycle:
         balance = cm.get_balance(USER_ID2)
         assert balance.balance == Decimal("2000")
 
-    def test_partial_usage_refund_restores_last_spent_source_of_merged_lot(
+    def test_partial_usage_refund_restores_last_spent_lot_after_refresh(
         self, pg_database_url: str, pg_store: object
     ) -> None:
         _store, credits, billing = _make_components(pg_database_url, pg_store)
         config = deepcopy(PRICING_DICT)
-        config["commerce"]["offers"]["standard_topup"]["lot_behavior"] = "merge_and_refresh"
+        config["commerce"]["offers"]["standard_topup"]["extends_previous"] = True
         credits.catalog.publish_and_activate(config)
         credits.add_credits(USER_ID, Decimal("3"), bucket="purchased", idempotency_key="first-source")
         billing.ingest_billing_event(
@@ -3693,21 +4962,20 @@ class TestBillingServiceLifecycle:
             debit_id, error = cursor.fetchone()  # type: ignore[reportGeneralTypeIssues]
             assert error is None
             cursor.execute("SELECT count(*) FROM bursar.credit_lot_allocations WHERE debit_entry_id = %s", (debit_id,))
-            assert cursor.fetchone() == (1,)
+            assert cursor.fetchone() == (2,)
         refund = credits.refund_credits(debit_id, amount=Decimal("2"), idempotency_key="partial-refund")
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT source.source_type, restored.amount
-                FROM bursar.credit_lot_restorations AS lot
-                JOIN bursar.credit_lot_source_restorations AS restored ON restored.lot_restoration_id = lot.id
-                JOIN bursar.credit_lot_source_allocations AS allocation ON allocation.id = restored.source_allocation_id
-                JOIN bursar.credit_lot_sources AS source ON source.id = allocation.lot_source_id
-                WHERE lot.refund_entry_id = %s
+                SELECT source.kind, restored.amount
+                FROM bursar.credit_lot_restorations AS restored
+                JOIN bursar.credit_lots AS lot ON lot.id = restored.lot_id
+                JOIN bursar.credit_ledger_entries AS source ON source.id = lot.source_entry_id
+                WHERE restored.refund_entry_id = %s
                 """,
                 (refund.refund_entry_id,),
             )
-            assert cursor.fetchall() == [("topup", Decimal("2"))]
+            assert cursor.fetchall() == [("purchase", Decimal("2"))]
 
     def test_refund_clawback_deducts_credits(self, pg_database_url: str, pg_store: object) -> None:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
@@ -4294,7 +5562,7 @@ class TestBillingServiceLifecycle:
                 ),
             )
         )
-        assert cm.get_user_plan(USER_ID2).plan_id is None
+        assert cm.get_user_plan(USER_ID2).plan_key == "free"
 
         sink.ingest_billing_event(
             BillingEvent(
@@ -4517,7 +5785,7 @@ class TestBillingServiceLifecycle:
         _bs, cm, sink = _make_components(pg_database_url, pg_store)
         if with_topup:
             config = deepcopy(PRICING_DICT)
-            config["commerce"]["offers"]["standard_topup"]["lot_behavior"] = "merge_and_refresh"
+            config["commerce"]["offers"]["standard_topup"]["extends_previous"] = True
             cm.catalog.publish_and_activate(config)
 
         sink.ingest_billing_event(
@@ -4676,7 +5944,7 @@ class TestDodoBillingIntegration:
                 SELECT count(*)
                 FROM bursar.account_plan_assignments AS assignment
                 JOIN bursar.credit_accounts AS account ON account.id = assignment.account_id
-                WHERE account.subject_id = %s AND account.account_kind = 'personal'
+                WHERE account.subject_id = %s
                 """,
                 (USER_ID5,),
             )
@@ -4727,6 +5995,64 @@ class TestDodoBillingIntegration:
                 (dodo_event_id("subscription.renewed", subscription_id), "subscription.renewed", subscription_id),
                 (dodo_event_id("subscription.updated", subscription_id), "subscription.updated", subscription_id),
             }
+
+
+def test_signed_dodo_webhook_ids_and_payment_deduplicate_credits(pg_database_url: str, pg_store: object) -> None:
+    import json
+
+    from dodopayments import AsyncDodoPayments
+    from standardwebhooks import Webhook
+
+    from bursar.providers.dodo.provider import DodoProvider
+    from bursar.providers.types import WebhookRequest
+
+    _store, credits, sink = _make_components(pg_database_url, pg_store)
+    config = deepcopy(PRICING_DICT)
+    config["commerce"]["offers"]["standard_topup"]["providers"]["dodo"] = {
+        "type": "dodo_product",
+        "product_id": "signed_topup",
+    }
+    credits.catalog.publish_and_activate(config)
+    key = "whsec_c2VjcmV0Cg=="
+    now = datetime.now(UTC)
+    body = json.dumps(
+        {
+            "business_id": "bus_test",
+            "type": "payment.succeeded",
+            "timestamp": now.isoformat(),
+            "data": {
+                "payment_id": "signed_topup_payment",
+                "product_id": "signed_topup",
+                "total_amount": 1000,
+                "currency": "USD",
+                "metadata": {"bursar_account_id": USER_ID3},
+            },
+        }
+    )
+
+    async def deliver() -> None:
+        client = AsyncDodoPayments(bearer_token="test", webhook_key=key, environment="test_mode")
+        try:
+            provider = DodoProvider(get_client=lambda: client, webhook_key=key, event_sink=sink)
+            for event_id in ("signed-topup-1", "signed-topup-1", "signed-topup-2"):
+                headers = {
+                    "Webhook-ID": event_id,
+                    "Webhook-Timestamp": str(int(now.timestamp())),
+                    "Webhook-Signature": Webhook(key).sign(event_id, now, body),
+                }
+                result = await provider.handle_webhook(WebhookRequest(raw_body=body, headers=headers))
+                assert result.received and result.event_id == event_id
+                assert credits.get_balance(USER_ID3).balance == Decimal("1000")
+        finally:
+            await client.close()
+
+    asyncio.run(deliver())
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        _bind_tenant(cursor)
+        cursor.execute(
+            "SELECT provider_event_id FROM bursar.billing_events WHERE provider = 'dodo' ORDER BY provider_event_id"
+        )
+        assert cursor.fetchall() == [("signed-topup-1",), ("signed-topup-2",)]
 
 
 def test_signed_dodo_failed_renewal_persists_past_due(pg_database_url: str, pg_store: object) -> None:

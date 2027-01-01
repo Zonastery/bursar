@@ -21,7 +21,7 @@ import TabItem from "@theme/TabItem";
 - Database-level isolation through PostgreSQL row-level security, column privileges, and composite keys.
 
 Bursar uses one PostgreSQL schema with shared tables. Every catalog, credit,
-usage, quota, team, and billing row carries a mandatory `tenant_id`.
+usage, quota, and billing row carries a mandatory `tenant_id`.
 Tenant-prefixed unique constraints let different tenants reuse subject,
 provider, and idempotency identifiers. Composite foreign keys prevent a row
 from referencing another tenant's rows. Forced row-level security checks
@@ -70,7 +70,7 @@ CLI.
 :::
 
 Use a login with SET-only membership in `bursar_client` for the application.
-The Python, JavaScript, and Go runtimes can verify an optional slug against
+The Python and JavaScript runtimes can verify an optional slug against
 the bound tenant UUID at startup using just this login. If you also configure
 an operator connection, startup checks the slug on both connections.
 Keep the operator credentials in a separate worker when possible.
@@ -145,8 +145,9 @@ transaction-local, so pooled connections cannot carry it to the next caller.
 Use the same checked-out connection for the binding and every query.
 The server SDKs use `bursar_client`, which can read selected columns
 across **all subjects in the bound tenant**. These include balances,
-ledger entries, team membership, customer emails and invoices. Check each
-user's access in your server before passing a subject or team ID to an SDK.
+ledger entries, customer emails and invoices. Check each user's access in your
+server before passing a subject ID to an SDK; organization membership is owned
+by the host.
 Keep the database login and arbitrary SQL execution away from end users.
 
 The database checks the tenant's active status and provider environment.

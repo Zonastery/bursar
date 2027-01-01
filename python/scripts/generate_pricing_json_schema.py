@@ -7,13 +7,15 @@ import json
 import sys
 from pathlib import Path
 
-from bursar.config.types import public_config_json_schema
+from bursar.config.authoring import authoring_json_schema
+from bursar.config.types import canonical_json_schema
 
 _ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _ROOT.parent
 _SQL_DIR = _ROOT / "src" / "bursar" / "sql"
 OUTPUT = _REPO_ROOT / "docs" / "pricing-config.schema.json"
 JAVASCRIPT_OUTPUT = _REPO_ROOT / "javascript" / "src" / "generated" / "pricing-config.schema.json"
+JAVASCRIPT_CANONICAL_OUTPUT = _REPO_ROOT / "javascript" / "src" / "generated" / "canonical-config.schema.json"
 GO_OUTPUT = _REPO_ROOT / "golang" / "internal" / "config" / "pricing-config.schema.json"
 SQL_SCHEMA_BEGIN = "-- BEGIN GENERATED CATALOG SHAPE SCHEMA"
 SQL_SCHEMA_END = "-- END GENERATED CATALOG SHAPE SCHEMA"
@@ -28,6 +30,7 @@ _SHAPE_KEYS = {
     "if",
     "then",
     "minProperties",
+    "minItems",
     "oneOf",
     "propertyNames",
     "required",
@@ -71,14 +74,16 @@ $function$;
 
 
 def main() -> None:
-    schema = public_config_json_schema()
+    schema = canonical_json_schema()
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(schema, indent=2) + "\n"
+    rendered = json.dumps(authoring_json_schema(), indent=2) + "\n"
     OUTPUT.write_text(rendered, encoding="utf-8")
     JAVASCRIPT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     JAVASCRIPT_OUTPUT.write_text(rendered, encoding="utf-8")
     GO_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    GO_OUTPUT.write_text(rendered, encoding="utf-8")
+    canonical = json.dumps(schema, indent=2) + "\n"
+    GO_OUTPUT.write_text(canonical, encoding="utf-8")
+    JAVASCRIPT_CANONICAL_OUTPUT.write_text(canonical, encoding="utf-8")
 
     # The initial migration owns the generated catalog shape contract.
     migration = _SQL_DIR / "001_schema_and_types.sql"

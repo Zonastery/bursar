@@ -16,8 +16,12 @@ const secret = Buffer.from("local-test-secret");
 const webhookKey = `whsec_${secret.toString("base64")}`;
 const require = createRequire(import.meta.url);
 
-function delivery(chargeType: string, account: string, update = false): NextRequest {
-  const now = new Date().toISOString();
+function delivery(
+  chargeType: string,
+  account: string,
+  update = false,
+  now = new Date().toISOString(),
+): NextRequest {
   const body = JSON.stringify({
     business_id: "bus_test",
     type: "payment.failed",
@@ -98,6 +102,11 @@ describe("signed Dodo Next.js ingress", () => {
     ]);
     expect(responses.map((r) => r.status)).toEqual([200, 200, 200]);
     expect(officialResponses.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(events.map((event) => event.eventId).sort()).toEqual([
+      "whmsg_tenant_a",
+      "whmsg_tenant_b",
+      "whmsg_tenant_c",
+    ]);
     expect(
       Object.fromEntries(events.map((e) => [e.accountId, e.subscription?.cyclePayment])),
     ).toEqual({ tenant_a: true, tenant_b: false, tenant_c: false });
@@ -126,6 +135,24 @@ describe("signed Dodo Next.js ingress", () => {
     expect(deliveries).toHaveLength(2);
     expect(deliveries[0]).toBe(deliveries[1]);
     expect(seen.size).toBe(1);
+  });
+
+  it("preserves signed microsecond timestamps", async () => {
+    const events: BillingEvent[] = [];
+    const handler = createDodoNextWebhookHandler({
+      webhookKey,
+      getEventSink: () => ({
+        ingestBillingEvent: async (event) => {
+          events.push(event);
+          return { handled: true };
+        },
+      }),
+    });
+    expect(
+      (await handler(delivery("renewal", "precision", false, "2026-07-18T05:15:24.123456Z")))
+        .status,
+    ).toBe(200);
+    expect(events[0]?.occurredAt).toBe("2026-07-18T05:15:24.123456Z");
   });
 
   it("rejects an invalid signature without ingesting any event", async () => {
@@ -171,6 +198,11 @@ describe("signed Dodo Better Auth ingress", () => {
       send(delivery("renewal", "tenant_c", true)),
     ]);
     expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
+    expect(events.map((event) => event.eventId).sort()).toEqual([
+      "whmsg_tenant_a",
+      "whmsg_tenant_b",
+      "whmsg_tenant_c",
+    ]);
     expect(
       Object.fromEntries(
         events.map((event) => [event.accountId, event.subscription?.cyclePayment]),
@@ -181,5 +213,9 @@ describe("signed Dodo Better Auth ingress", () => {
     invalid.headers.set("webhook-signature", "v1,invalid");
     expect((await send(invalid)).status).toBe(400);
     expect(events).toHaveLength(3);
+    expect(
+      (await send(delivery("renewal", "precision", false, "2026-07-18T05:15:24.123456Z"))).status,
+    ).toBe(200);
+    expect(events[3]?.occurredAt).toBe("2026-07-18T05:15:24.123456Z");
   });
 });

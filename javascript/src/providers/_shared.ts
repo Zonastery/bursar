@@ -14,8 +14,6 @@ const ACKNOWLEDGED_BILLING_EVENT_ERRORS = new Set([
   "unhandled_event_type",
   "account_not_found",
   "invalid_request",
-  "idempotency_conflict",
-  "max_retries_exceeded",
 ]);
 
 type ProviderValue = ExternalValue;
@@ -101,7 +99,7 @@ export async function callBillingEventSink(
     throw cause;
   }
 
-  if (result.error === "claim_failed_retry" || result.error === "subscription_lifecycle_pending") {
+  if (result.error === "subscription_lifecycle_pending") {
     throw new StoreUnavailableError("Billing event is waiting for a prerequisite", {
       details: { reason: result.error },
     });

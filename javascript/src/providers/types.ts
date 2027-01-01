@@ -104,11 +104,18 @@ export type SavedPaymentChargeStatus =
   | "partially_captured"
   | "partially_captured_and_capturable";
 
+/** A charge was rejected before any payment request was sent. */
+export class SavedPaymentChargeRejectedError extends Error {}
+
+/** Charge only the claimed base amount and currency; reject a mismatch before payment. */
 export interface SavedPaymentChargeParams {
   customerId: string;
   paymentMethodId: string;
   productId: string;
   quantity: number;
+  expectedAmountMinor: number;
+  expectedCurrency: string;
+  expectedTaxBehavior: "inclusive" | "exclusive" | "unspecified";
   metadata: Record<string, string>;
   idempotencyKey: string;
   returnUrl?: string;
@@ -156,11 +163,7 @@ export type CheckoutPaymentStatus = SavedPaymentChargeStatus | null;
 export interface ChangePlanParams {
   providerSubscriptionId: string;
   productId: string;
-  prorationBillingMode:
-    | "prorated_immediately"
-    | "full_immediately"
-    | "difference_immediately"
-    | "do_not_bill";
+  prorationBillingMode: "prorated_immediately" | "prorated_immediately_keep_cycle" | "do_not_bill";
   effectiveAt?: "immediately" | "next_billing_date";
   onPaymentFailure?: "prevent_change" | "apply_change";
   quantity?: number;

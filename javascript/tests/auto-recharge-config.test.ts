@@ -31,7 +31,6 @@ it("parses opt-in auto-recharge guardrails", () => {
           maximum: "5000.000000",
           default: "1000.000000",
         },
-        rearm_above: "6000.000000",
         quantity: { minimum: 1, maximum: 3, default: 1 },
         limits: {
           max_purchases: 3,
@@ -39,7 +38,6 @@ it("parses opt-in auto-recharge guardrails", () => {
             type: "rolling",
             duration: { unit: "day", count: 30 },
           },
-          max_charge_minor: 1500,
           cooldown: { unit: "hour", count: 1 },
         },
       },
@@ -48,7 +46,7 @@ it("parses opt-in auto-recharge guardrails", () => {
   expect(config.commerce.autoRecharge?.balanceBelow.default.toString()).toBe("1000");
 });
 
-it("cross-validates auto-recharge rearm and quantity ranges", () => {
+it("cross-validates auto-recharge quantity ranges", () => {
   const config = {
     version: 1,
     credits: {
@@ -77,7 +75,6 @@ it("cross-validates auto-recharge rearm and quantity ranges", () => {
           maximum: "5000",
           default: "1000",
         },
-        rearm_above: "500",
         quantity: { minimum: 1, maximum: 3, default: 1 },
         limits: {
           max_purchases: 3,
@@ -85,15 +82,12 @@ it("cross-validates auto-recharge rearm and quantity ranges", () => {
             type: "rolling",
             duration: { unit: "day", count: 30 },
           },
-          max_charge_minor: 1500,
           cooldown: { unit: "hour", count: 1 },
         },
       },
     },
   };
 
-  expect(() => loadConfigFromDict(config)).toThrow(/rearm_above/);
-  config.commerce.auto_recharge.rearm_above = "6000";
   config.commerce.auto_recharge.quantity.maximum = 4;
   expect(() => loadConfigFromDict(config)).toThrow(/quantity must fit/);
 });

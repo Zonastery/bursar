@@ -1,15 +1,14 @@
 import type { Decimal } from "decimal.js";
-import type { BillingMode } from "./account.js";
 
 interface LeaseResultBase {
   userId: string;
   available: Decimal;
   reservedTotal: Decimal;
-  billingMode: BillingMode;
 }
 
 export interface LeaseSuccess extends LeaseResultBase {
   error: null;
+  status: "active" | "settled";
   leaseId: string;
   amount: Decimal;
   minimumBalance: Decimal;
@@ -45,8 +44,8 @@ export interface ReleaseResult {
 export interface CanAffordResult {
   affordable: boolean;
   spendable: Decimal;
-  worstCase: Decimal;
-  reason?: string | null;
+  cost: Decimal | null;
+  reason: string | null;
 }
 
 export interface AvailableResult {

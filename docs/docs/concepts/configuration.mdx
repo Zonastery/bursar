@@ -13,11 +13,11 @@ import Diagram from "@site/src/components/Diagram";
 
 # Configuration and catalog revisions
 
-`BursarConfig` brings the pricing, credit, access, and commerce models together in one strict versioned document. The Python, TypeScript and Go SDKs share one configuration schema.
+`BursarConfig` brings the pricing, credit, access, and commerce models together in one strict versioned document. The Python and TypeScript SDKs share the configuration contract.
 
 ## Start with a configuration file
 
-Run `bursar config init bursar.yaml` or `npx bursar-config init bursar.yaml` to generate the packaged starter. The same version 1 schema defines configuration and stored catalogs. Plans deny operations by default: explicitly list allowed operations, use `all`, or use `none`. Explicitly declared measures are required by default; set `required: false` to treat an omitted measure as zero. A flat charge requires no caller-supplied measures. Rate cards hold reusable pricing rules; rates determine a quote while the ledger records actual grants and charges. The `on_signup` grant is distinct from a recurring plan allowance and a subscription cycle grant.
+Run `bursar config init bursar.yaml` or `npx bursar-config init bursar.yaml` to generate the packaged starter. Authoring configuration is normalized into the canonical stored catalog schema. Plans deny operations by default: explicitly list allowed operations, use `all`, or use `none`. Declared measures without a `default` are required. A flat charge requires no caller-supplied measures. Rate cards hold reusable pricing rules; rates determine a quote while the ledger records actual grants and charges. The `on_signup` grant is distinct from a recurring plan allowance and a subscription cycle grant.
 
 Provider object IDs may have `test`, `live`, and `sandbox` bindings. A tenant has one active policy catalog containing all authored bindings; each provider operation selects the ID for its store’s financial environment. A missing binding makes that offer unavailable in that environment. Use `loadConfigFile(path, environment)` from `@zonastery/bursar/node` for a validated publishable document, or `loadRawConfigFile` to parse without validation. A bare provider ID is scoped to the explicit environment at load or publication. Publishing a catalog with only one environment binding replaces the active catalog and leaves the other environments without that offer. Credentials belong in runtime adapters, not the file.
 
@@ -28,10 +28,9 @@ Each top-level section owns one part of the product model:
 | Section        | Responsibility                                                        |
 | -------------- | --------------------------------------------------------------------- |
 | `pricing`      | Metered operations, measures, dimensions, and reusable rate cards     |
-| `credits`      | Credit buckets, spending policies, grants, and display conversion     |
+| `credits`      | Credit buckets, grants, and display conversion                        |
 | `entitlements` | Typed product features                                                |
-| `admission`    | Reusable concurrency policies                                         |
-| `plans`        | Product access, allowances, quotas, and policy references             |
+| `plans`        | Product access, allowances, quotas, credit lines, and concurrency     |
 | `commerce`     | Payment providers, offers, plan changes, and auto-recharge guardrails |
 | `catalog`      | Catalog-wide settings, including the default signup plan              |
 
@@ -39,17 +38,16 @@ Keeping these domains in one document lets validation reject broken cross-refere
 
 ## Validation is shared across SDKs
 
-Pydantic defines the Python contract and generates the published JSON Schema. TypeScript validates the schema with Ajv. Go embeds it and validates with `jsonschema/v6`. Unknown fields and legacy shapes are rejected instead of being ignored.
+Pydantic defines the Python contract and generates the published JSON Schema. TypeScript validates the schema with Ajv. Unknown fields and unsupported shapes are rejected instead of being ignored.
 
 The validation boundary also enforces these accounting rules:
 
-- Exact decimal values use strings instead of binary floating-point numbers
+- Exact decimal values accept whole numbers or decimal strings; use strings for fractions
 - Every integer stays within JavaScript's exact safe-integer range
 - Offer prices use integer minor units with an explicit currency
 - Matcher operators agree with their declared dimension types
 - Expressions reference only measures declared by their operation
-- Credit buckets and allowance priorities share one collision-free ordering namespace
-- Subscription-backed plans declare when catalog revisions take effect
+- Credit buckets and allowances share an ordering namespace; allowance wins ties
 
 The packaged starter is a small document:
 
@@ -93,7 +91,12 @@ commerce:
           price_id: { sandbox: pri_sandbox, live: pri_live }
 ```
 
-A single rate card is selected automatically regardless of its name. When multiple cards exist, plans that allow operations must choose a `rate_card`. An operation's inline `charge` supplies the base price for each root card. Do not also define that operation on a root card: the two prices conflict and validation rejects the configuration. Inherited cards may override the base price. Null `on_signup` or `charge` has the same effect as omission.
+The `standard` rate card is selected by default when present; otherwise a sole
+card is selected. With multiple cards and no `standard`, specify a card.
+Inline operation prices populate the `standard` card. An explicit price for
+the same operation on `standard` takes precedence; other root cards inherit
+from `standard` and may override it. Null `on_signup` or `charge` has the same
+effect as omission.
 
 ## Catalog revisions are immutable
 
@@ -113,17 +116,29 @@ The catalog exposes three lifecycle operations:
 
 Use the [CLI reference](../cli.mdx) for exact `config validate`, `set`, `get`, `list`, `activate`, `diff`, and `schema` commands. Use the generated SDK reference for programmatic catalog signatures.
 
+Plan and offer keys are stable identity across revisions. A removed plan leaves
+assigned accounts on their historical terms until explicitly moved; historical
+provider references can still resolve removed offers and previous top-up
+terms for billing reconciliation. Review the impact with `bursar config plan`
+and use `bursar config move-plan` to move unpinned accounts in bounded batches.
+
 ## Revision policy controls rollout
 
-Plans define when an activated revision reaches assigned accounts. `immediate` applies the new revision at activation, `next_renewal` waits for the next subscription renewal, and `new_assignments_only` leaves existing assignments on their current revision until an explicit migration.
+Plans define when an activated revision reaches assigned accounts. `immediate` applies the new revision at activation; `next_renewal` waits for a future owning-subscription period end and otherwise applies immediately; `new_assignments_only` leaves existing assignments on their current revision until an explicit migration. Pinned assignments are excluded.
 
 Subscription-backed plans default to `next_renewal`; other plans default to `immediate`. Declare the policy explicitly when a rollout delay changes customer-visible pricing or access.
+
+An override is a flat mapping such as `{"pro": "immediate"}`, or the CLI
+flag `--rollout pro=immediate`. It does not unpin accounts. Pending changes
+are applied by maintenance. An ordinary renewal preserves a manual plan
+decision; first activation, a provider plan switch, or a return after a lapse
+reconciles the subscription's plan again.
 
 ## Public projections exclude private configuration
 
 The active configuration remains the internal policy document. Catalog projection methods expose only the product fields needed by a client application and keep provider identifiers, internal policies, and private configuration out of public responses.
 
-The catalog public view (`publicView`, `public_view`, or `PublicView`) scopes storefront offers to the runtime provider environment and registered commerce providers when configured. An offer needs a binding for at least one provider in that scope. Plans remain visible even when no eligible subscription offer is available; top-ups are filtered by the same provider binding rule. The public view also applies offer availability at the current time: start is inclusive, end is exclusive, and region-restricted offers are hidden unless a matching trusted region is supplied. Pass `{ region, at }` to `publicView` (Python: `region=`, `at=`; Go: `PublicCatalogOptions`) for a trusted region or an explicit evaluation time. Checkout independently enforces the same rules. Use `getConfig` / `get_config` / `GetConfig` for unscoped administrative inspection.
+The catalog public view (`publicView` / `public_view`) scopes storefront offers to the runtime provider environment and registered commerce providers when configured. An offer needs a binding for at least one provider in that scope. Plans remain visible even when no eligible subscription offer is available; top-ups are filtered by the same provider binding rule. The public view also applies offer availability at the current time: start is inclusive, end is exclusive, and region-restricted offers are hidden unless a matching trusted region is supplied. Pass `{ region, at }` to `publicView` (Python: `region=`, `at=`) for a trusted region or an explicit evaluation time. Checkout independently enforces the same rules. Use `getConfig` / `get_config` for unscoped administrative inspection.
 
 For offline inspection of every configured offer, call the standalone projection without a scope:
 

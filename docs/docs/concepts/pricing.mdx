@@ -43,19 +43,21 @@ pricing:
 ```
 
 Dimensions keep provider-specific attributes (model names, region, batch
-flags) out of the schema. Declared measures and dimensions are required by default. Set `required: false` on a measure to treat an omitted value as zero. Measures must be non-negative.
+flags) out of the schema. Measures without a `default` and dimensions marked
+required must be supplied. Additional observations are retained. Measures must
+be non-negative; command metadata belongs in options, not `UsageMetrics`.
 
 ## Rate cards
 
-When exactly one rate card is configured, omitting a plan’s `rate_card` or setting it to `null` selects that card. With multiple cards, specify the card explicitly when the plan needs usage pricing.
+The `standard` card is selected by default when present; otherwise a sole card
+is selected. Specify a card when several exist without `standard`.
 
 A **rate card** is a named pricing table keyed by operation. Cards can inherit
 unpriced operations from a parent card via `extends`, and each plan references
 exactly one card (`plan.rate_card`). When a plan selects the card, callers
-never need to name one; a standalone engine requires `rate_card` only when
-more than one card exists.
+never need to name one; a standalone engine uses the same default selection.
 
-## Price rules and unmatched policies
+## Price rules and fallback charges
 
 Each operation on a card lists ordered `rules`. A rule's `when` block matches
 dimensions with typed operators, and the **first matching rule wins**:
@@ -67,11 +69,8 @@ dimensions with typed operators, and the **first matching rule wins**:
 | `prefix`        | string         | String prefix                      |
 | `range`         | number         | Bounds `gt` / `gte` / `lt` / `lte` |
 
-When no rule matches, the `unmatched` policy decides: `action: reject`
-refuses the event, or `action: charge` applies a fallback charge. The
-canonical config uses both — gpt-4o and gpt-4o-mini get per-million-token
-rates, anything else falls back to an expression; `execution` only prices
-gpt-4o and rejects the rest:
+When no rule matches, the operation price's `charge` supplies a fallback.
+Without a fallback, the engine rejects the event:
 
 ```yaml
 rate_cards:
@@ -101,18 +100,15 @@ rate_cards:
                     rate: "0.00125",
                     unit_size: "1000000",
                   }
-        unmatched:
-          action: charge
-          charge:
-            {
-              type: expression,
-              formula: (input_tokens * 0.005 + output_tokens * 0.015) / 1000000,
-            }
+        charge:
+          {
+            type: expression,
+            formula: (input_tokens * 0.005 + output_tokens * 0.015) / 1000000,
+          }
       execution:
         rules:
           - when: { model: { op: eq, value: gpt-4o } }
             charge: { type: per_unit, measure: jobs, rate: "0.04" }
-        unmatched: { action: reject }
 ```
 
 ## Charge types
@@ -184,10 +180,10 @@ const cost = engine.calculate(
 
 The engine:
 
-- validates measures and dimensions against the operation definition —
-  undeclared names, missing required inputs, and wrong dimension types
+- validates declared measures and dimensions against the operation definition —
+  missing required inputs and wrong dimension types
   raise `ConfigError`;
-- selects the first matching rule, or the unmatched policy, or rejects;
+- selects the first matching rule, or the fallback charge, or rejects;
 - evaluates every charge in exact decimal and quantizes the result to six
   decimal places with `ROUND_HALF_UP`;
 - rejects negative or non-finite costs. A positive total below `0.0000005` credits rounds to zero.
@@ -216,7 +212,7 @@ against the `standard` card:
 
 The engine charges exactly `0.000008` credits — the unquantized sum
 `0.00000775` rounded half-up at six decimal places. The same config returns
-the same number in Python, TypeScript, and Go.
+the same number in Python and TypeScript.
 
 ## Related
 

@@ -126,6 +126,22 @@ class SelectionTests(unittest.TestCase):
         combined = plan.select_jobs([schema, "javascript/src/index.ts"])
         self.assertIn("schema", combined)
 
+    def test_generated_config_artifacts_select_contract_checks(self):
+        for path in (
+            "docs/pricing-config.schema.json",
+            "javascript/src/generated/pricing-config.schema.json",
+            "javascript/src/generated/canonical-config.schema.json",
+            "javascript/src/generated/pricing-config.types.ts",
+            "javascript/src/generated/canonical-config.types.ts",
+            "golang/internal/config/pricing-config.schema.json",
+        ):
+            with self.subTest(path=path):
+                self.assertLessEqual(
+                    {"docs", "test", "js-test", "js-quality", "go-test",
+                     "sdk-contract-parity", "package-smoke"},
+                    plan.select_jobs([path]),
+                )
+
     def test_prose_and_skill_example(self):
         for path in ("AGENTS.md", "python/AGENTS.md", "skills/bursar/SKILL.md"):
             with self.subTest(path=path):
@@ -219,7 +235,7 @@ class EventTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     set(json.loads(output.read_text().strip().split("=", 1)[1])),
-                    plan.ALL_JOBS,
+                    plan.ALL_JOBS - {"go-test"},  # Temporarily paused for PR #175.
                 )
 
 

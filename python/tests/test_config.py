@@ -7,11 +7,57 @@ from bursar.config import (
     ConfigError,
     EqualMatcher,
     canonical_bursar_config_dict,
-    load_catalog_rollout,
     load_config_from_dict,
     validate_catalog_rollout,
 )
-from bursar.config.types import CreditLinePolicy
+
+
+@pytest.mark.parametrize("policy", ["upgrade", "downgrade", "lateral", "cadence_change"])
+def test_paddle_rejects_renewal_change_policies_with_actionable_message(policy):
+    config = {
+        "version": 1,
+        "commerce": {
+            "providers": {"merchant": {"type": "paddle"}},
+            "subscription_changes": {policy: {"effective": "renewal", "proration": "none"}},
+        },
+    }
+    with pytest.raises(ConfigError, match=rf"{policy}.*Paddle provider 'merchant'.*effective: immediate"):
+        load_config_from_dict(config)
+    config["commerce"]["subscription_changes"][policy]["effective"] = "immediate"
+    load_config_from_dict(config)
+    config["commerce"]["providers"]["merchant"]["type"] = "stripe"
+    config["commerce"]["subscription_changes"][policy]["effective"] = "renewal"
+    load_config_from_dict(config)
+
+
+@pytest.mark.parametrize(("provider", "deferred"), [("stripe", True), ("dodo", True), ("paddle", False)])
+def test_default_change_policies_fit_the_provider(provider, deferred):
+    changes = canonical_bursar_config_dict(
+        {
+            "version": 1,
+            "catalog": {"default_plan": "pro"},
+            "plans": {"pro": {"display_name": "Pro"}},
+            "commerce": {
+                "providers": {"merchant": {"type": provider}},
+                "offers": {
+                    "monthly": {
+                        "type": "subscription",
+                        "display_name": "Monthly",
+                        "plan": "pro",
+                        "billing_interval": "month",
+                        "price": {"amount_minor": 1000, "currency": "USD"},
+                        "providers": {
+                            "merchant": {"product_id" if provider == "dodo" else "price_id": "monthly_reference"}
+                        },
+                    }
+                },
+            },
+        }
+    )["commerce"]["subscription_changes"]
+    at_once = {"effective": "immediate", "proration": "prorated", "payment_failure": "prevent_change"}
+    at_renewal = {"effective": "renewal", "proration": "none", "payment_failure": "prevent_change"}
+    assert changes["upgrade"] == changes["lateral"] == at_once
+    assert changes["downgrade"] == changes["cadence_change"] == (at_renewal if deferred else at_once)
 
 
 def base_config() -> dict:
@@ -46,23 +92,20 @@ def base_config() -> dict:
                                     },
                                 }
                             ],
-                            "unmatched": {
-                                "action": "charge",
-                                "charge": {
-                                    "type": "sum",
-                                    "components": [
-                                        {
-                                            "type": "per_unit",
-                                            "measure": "input_tokens",
-                                            "rate": "1.000000",
-                                        },
-                                        {
-                                            "type": "per_unit",
-                                            "measure": "output_tokens",
-                                            "rate": "1.000000",
-                                        },
-                                    ],
-                                },
+                            "charge": {
+                                "type": "sum",
+                                "components": [
+                                    {
+                                        "type": "per_unit",
+                                        "measure": "input_tokens",
+                                        "rate": "1.000000",
+                                    },
+                                    {
+                                        "type": "per_unit",
+                                        "measure": "output_tokens",
+                                        "rate": "1.000000",
+                                    },
+                                ],
                             },
                         }
                     }
@@ -82,10 +125,6 @@ def base_config() -> dict:
                 "purchased": {"priority": 20},
             },
             "default_bucket": "purchased",
-            "policies": {
-                "prepaid": {"type": "prepaid"},
-                "invoice": {"type": "credit_line", "limit": "500.000000"},
-            },
         },
         "entitlements": {
             "features": {
@@ -95,14 +134,6 @@ def base_config() -> dict:
                     "values": ["basic", "full"],
                     "default": "basic",
                 },
-            }
-        },
-        "admission": {
-            "policies": {
-                "interactive": {
-                    "max_in_flight": 5,
-                    "operations": {"completion": {"max_in_flight": 2}},
-                }
             }
         },
         "plans": {
@@ -134,8 +165,8 @@ def base_config() -> dict:
                         "emit_at_percent": [80, 100],
                     }
                 },
-                "credit_policy": "invoice",
-                "admission_policy": "interactive",
+                "credit_line": "500.000000",
+                "concurrency": {"max_in_flight": 5, "operations": {"completion": 2}},
             }
         },
     }
@@ -211,8 +242,18 @@ def test_fixed_expiry_requires_an_offset_timestamp(at: object) -> None:
 
 def test_canonicalizes_credit_decimals_without_losing_precision() -> None:
     canonical = canonical_bursar_config_dict(base_config())
-    assert canonical["credits"]["policies"]["invoice"]["limit"] == "500"
+    assert canonical["plans"]["pro"]["credit_line"] == "500"
     assert canonical["plans"]["pro"]["credit_allowance"]["amount"] == "10"
+
+
+def test_past_due_grace_has_positive_canonical_default() -> None:
+    config = base_config()
+    assert canonical_bursar_config_dict(config)["catalog"]["past_due_grace"] == {"unit": "day", "count": 7}
+    config["catalog"]["past_due_grace"] = {"unit": "hour", "count": 3}
+    assert canonical_bursar_config_dict(config)["catalog"]["past_due_grace"] == {"unit": "hour", "count": 3}
+    config["catalog"]["past_due_grace"]["count"] = 0
+    with pytest.raises(ConfigError):
+        load_config_from_dict(config)
 
 
 def test_canonicalizer_accepts_an_already_validated_config() -> None:
@@ -236,7 +277,7 @@ def test_enabled_operation_requires_pricing() -> None:
 
 def test_charge_measure_must_exist() -> None:
     data = base_config()
-    data["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["unmatched"]["charge"] = {
+    data["pricing"]["rate_cards"]["standard"]["operations"]["completion"]["charge"] = {
         "type": "per_unit",
         "measure": "typo_tokens",
         "rate": "1.000000",
@@ -298,9 +339,7 @@ def test_quota_references_declared_operation_measure() -> None:
 
 def test_credit_line_does_not_require_overdraft_bucket() -> None:
     config = load_config_from_dict(base_config())
-    policy = config.credits.policies["invoice"]
-    assert isinstance(policy, CreditLinePolicy)
-    assert policy.limit == Decimal("500")
+    assert config.plans["pro"].credit_line == Decimal("500")
 
 
 def test_duplicate_bucket_priorities_are_rejected() -> None:
@@ -310,18 +349,18 @@ def test_duplicate_bucket_priorities_are_rejected() -> None:
         load_config_from_dict(data)
 
 
-def test_allowance_priority_must_not_conflict_with_a_bucket() -> None:
+def test_allowance_priority_may_equal_a_bucket() -> None:
     data = base_config()
     data["plans"]["pro"]["credit_allowance"]["priority"] = 10
-    with pytest.raises(ConfigError, match=r"credit_allowance\.priority conflicts"):
-        load_config_from_dict(data)
+    allowance = load_config_from_dict(data).plans["pro"].credit_allowance
+    assert allowance is not None and allowance.priority == 10
 
 
-def test_allowance_priority_is_required() -> None:
+def test_allowance_priority_defaults_to_zero() -> None:
     data = base_config()
     del data["plans"]["pro"]["credit_allowance"]["priority"]
-    with pytest.raises(ConfigError, match="priority"):
-        load_config_from_dict(data)
+    allowance = load_config_from_dict(data).plans["pro"].credit_allowance
+    assert allowance is not None and allowance.priority == 0
 
 
 def test_default_bucket_and_plan_policy_references_are_validated() -> None:
@@ -436,35 +475,19 @@ def test_plan_evolution_accepts_new_assignments_only() -> None:
     assert config.plans["pro"].evolution.default_rollout == "new_assignments_only"
 
 
-def test_next_renewal_evolution_requires_subscription_offer() -> None:
+def test_next_renewal_evolution_allows_free_plan() -> None:
     data = base_config()
     data["plans"]["pro"]["evolution"] = {"default_rollout": "next_renewal"}
-
-    with pytest.raises(ConfigError, match="requires a subscription offer"):
-        load_config_from_dict(data)
+    assert load_config_from_dict(data).plans["pro"].evolution.default_rollout == "next_renewal"
 
 
 def test_catalog_rollout_is_strict_and_validated_against_target_config() -> None:
     config = load_config_from_dict(base_config())
-    rollout = load_catalog_rollout(
-        {
-            "plans": {
-                "pro": {
-                    "effective": "immediate",
-                    "include_pinned": True,
-                }
-            }
-        }
-    )
-
-    assert validate_catalog_rollout(config, rollout) is rollout
-    assert rollout.plans["pro"].include_pinned is True
-
+    assert validate_catalog_rollout(config, {"pro": "next_renewal"}) == {"pro": "next_renewal"}
     with pytest.raises(ConfigError, match="unknown plan"):
-        validate_catalog_rollout(
-            config,
-            load_catalog_rollout({"plans": {"enterprise": {"effective": "immediate"}}}),
-        )
+        validate_catalog_rollout(config, {"enterprise": "immediate"})
+    with pytest.raises(ConfigError, match="unknown strategy"):
+        validate_catalog_rollout(config, {"pro": "invalid"})
 
 
 def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
@@ -472,7 +495,7 @@ def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
     data["catalog"] = {"default_plan": "pro"}
     data["credits"]["display"] = {"currency": "USD", "units_per_major": "1000"}
     data["entitlements"]["features"]["support"] = {"type": "boolean", "default": True}
-    data["plans"]["pro"]["tier"] = 3
+    data["plans"]["pro"]["rank"] = 3
     data["commerce"] = {
         "providers": {"stripe": {"type": "stripe"}},
         "offers": {
@@ -505,7 +528,7 @@ def test_public_catalog_preserves_prices_without_provider_identifiers() -> None:
     allowance = public["plans"][0].get("allowance")
     assert allowance is not None
     assert allowance["priority"] == 15
-    assert public["plans"][0]["tier"] == 3
+    assert public["plans"][0]["rank"] == 3
     assert public["plans"][0]["features"]["support"] is True
     offer = public["plans"][0]["offers"][0]
     assert offer["price"]["amount_minor"] == 1200
@@ -529,7 +552,7 @@ def test_null_rate_card_matches_omitted_default() -> None:
     omitted = canonical_bursar_config_dict(base)
     explicit = canonical_bursar_config_dict({**base, "plans": {"free": {"display_name": "Free", "rate_card": None}}})
     assert omitted == explicit
-    assert omitted["plans"]["free"]["rate_card"] == "custom"
+    assert omitted["plans"]["free"]["rate_card"] == "standard"
 
 
 @pytest.mark.parametrize("scope,maximum", [("event", 1), ("subject", 2)])
@@ -548,13 +571,24 @@ def test_account_created_grants_are_once_per_subject(scope: str, maximum: int) -
     load_config_from_dict(data)
 
 
-def test_deferred_settlement_canonical_round_trip_and_absence() -> None:
+def test_concurrency_shorthand_canonical_round_trip() -> None:
     config = base_config()
-    config["admission"]["policies"]["interactive"]["deferred_settlement"] = {"completion": "chat"}
-    config["entitlements"]["features"]["chat"] = {"type": "boolean", "default": False}
+    config["plans"]["pro"]["concurrency"] = 6
     canonical = canonical_bursar_config_dict(config)
-    assert canonical["admission"]["policies"]["interactive"]["deferred_settlement"] == {"completion": "chat"}
+    assert canonical["plans"]["pro"]["concurrency"] == {"max_in_flight": 6, "operations": {}}
     assert canonical_bursar_config_dict(canonical) == canonical
-    assert (
-        "deferred_settlement" not in canonical_bursar_config_dict(base_config())["admission"]["policies"]["interactive"]
-    )
+
+
+def test_concurrency_references_known_operation() -> None:
+    config = base_config()
+    config["plans"]["pro"]["concurrency"]["operations"]["missing"] = 1
+    with pytest.raises(ConfigError, match=r"plans\.pro.*missing"):
+        load_config_from_dict(config)
+
+
+@pytest.mark.parametrize("value", [0, -1, 2147483648, True])
+def test_concurrency_limits_are_int4_positive(value: object) -> None:
+    config = base_config()
+    config["plans"]["pro"]["concurrency"] = {"operations": {"completion": value}}
+    with pytest.raises(ConfigError):
+        load_config_from_dict(config)

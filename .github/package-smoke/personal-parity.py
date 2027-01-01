@@ -7,8 +7,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import psycopg2
-from bursar.credits.postgres.store import PostgresStore
-from bursar.credits.service import CreditsService
+
+from bursar import Bursar, PostgresStore
 
 if len(sys.argv) != 3:
     raise SystemExit("usage: personal-parity.py <javascript-script> <go-executable>")
@@ -18,7 +18,7 @@ with PostgresStore(
     tenant_id=os.environ["BURSAR_TENANT_ID"],
     provider_environment="test",
 ) as store:
-    service = CreditsService(store=store)
+    service = Bursar(credit_store=store).credits
     commands = {
         "python": [
             sys.executable,

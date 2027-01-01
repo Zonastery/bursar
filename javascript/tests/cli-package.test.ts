@@ -48,7 +48,7 @@ describe("npm package config executable", () => {
     expect(run("init").status).toBe(0);
     const starter = readFileSync(join(temporary, "bursar.yaml"), "utf8");
     expect(starter).toBe(readFileSync(resolve(root, "../python/src/bursar/starter.yaml"), "utf8"));
-    expect(starter).toContain('on_signup: "20"');
+    expect(starter).toContain("on_signup: 20");
     expect(JSON.parse(run("validate", "bursar.yaml").stdout)).toEqual({
       valid: true,
       errors: [],

@@ -74,8 +74,8 @@ class MockPaymentProvider:
         return SavedPaymentChargeResult(
             provider_payment_id=f"mock_pay_{params.idempotency_key}",
             status="succeeded",
-            amount_minor=0,
-            currency="USD",
+            amount_minor=params.expected_amount_minor,
+            currency=params.expected_currency,
         )
 
     async def preview_saved_payment_charge(self, params: SavedPaymentChargeParams) -> SavedPaymentChargeQuote:

@@ -29,13 +29,10 @@ def config() -> dict:
                     "operations": {
                         "completion": {
                             "rules": [],
-                            "unmatched": {
-                                "action": "charge",
-                                "charge": {
-                                    "type": "per_unit",
-                                    "measure": "tokens",
-                                    "rate": "1",
-                                },
+                            "charge": {
+                                "type": "per_unit",
+                                "measure": "tokens",
+                                "rate": "1",
                             },
                         }
                     }
@@ -45,13 +42,10 @@ def config() -> dict:
                     "operations": {
                         "completion": {
                             "rules": [],
-                            "unmatched": {
-                                "action": "charge",
-                                "charge": {
-                                    "type": "per_unit",
-                                    "measure": "tokens",
-                                    "rate": "0.5",
-                                },
+                            "charge": {
+                                "type": "per_unit",
+                                "measure": "tokens",
+                                "rate": "0.5",
                             },
                         }
                     },
@@ -116,6 +110,12 @@ def test_catalog_config_is_the_canonical_public_document() -> None:
 def test_usage_metrics_require_an_operation() -> None:
     with pytest.raises(TypeError, match="required keyword-only argument: 'operation'"):
         UsageMetrics()  # type: ignore[call-arg]
+
+
+def test_usage_metrics_reject_metadata() -> None:
+    unsupported_fields = {"metadata": {}}
+    with pytest.raises(TypeError, match="metadata"):
+        UsageMetrics(operation="completion", **unsupported_fields)  # type: ignore[arg-type]
 
 
 def test_typed_rate_card_is_used_by_the_pricing_engine() -> None:

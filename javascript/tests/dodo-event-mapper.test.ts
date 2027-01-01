@@ -66,11 +66,11 @@ describe("normalizeDate", () => {
     expect(normalizeDate("2026-07-18T02:00:00+0200")).toBe("2026-07-18T00:00:00.000Z");
   });
 
-  it("rounds nanosecond RFC 3339 timestamps to PostgreSQL microseconds", () => {
-    expect(normalizeDate("2026-09-01T00:00:00.123456789Z")).toBe("2026-09-01T00:00:00.123457Z");
-    expect(normalizeDate("2026-09-01T02:00:00.9999999+02:00")).toBe("2026-09-01T00:00:01.000Z");
+  it("preserves PostgreSQL microseconds in RFC 3339 timestamps", () => {
+    expect(normalizeDate("2026-09-01T00:00:00.123456789Z")).toBe("2026-09-01T00:00:00.123456Z");
+    expect(normalizeDate("2026-09-01T02:00:00.9999999+02:00")).toBe("2026-09-01T00:00:00.999999Z");
     expect(normalizeDate("2026-09-01T00:00:00.1234565Z")).toBe("2026-09-01T00:00:00.123456Z");
-    expect(normalizeDate("2026-09-01T00:00:00.1234555Z")).toBe("2026-09-01T00:00:00.123456Z");
+    expect(normalizeDate("2026-09-01T00:00:00.1234555Z")).toBe("2026-09-01T00:00:00.123455Z");
     expect(normalizeDate("2026-09-01T00:00:00")).toBeNull();
     expect(normalizeDate("2026-09-01T00:00Z")).toBe("2026-09-01T00:00:00.000Z");
   });
@@ -97,10 +97,41 @@ describe("normalizeDate", () => {
   });
 });
 
+describe("Dodo trial and subscription lifecycle mapping", () => {
+  it("derives an active trial from creation and billing dates", async () => {
+    const sink = makeSink();
+    await mapDodoEvent(
+      "subscription.active",
+      {
+        ...DODO_SUBSCRIPTION_ACTIVE,
+        created_at: "2026-07-17T00:00:00Z",
+        trial_period_days: 14,
+        next_billing_date: "2026-07-31T00:00:00Z",
+        status: "active",
+      },
+      null,
+      {},
+      sink,
+    );
+    expect(recordedEvent(sink).subscription).toMatchObject({
+      status: "trialing",
+      trialEnd: "2026-07-31T00:00:00.000Z",
+    });
+  });
+  it.each([
+    ["subscription.past_due", "subscription.updated", "past_due"],
+    ["subscription.unpaused", "subscription.resumed", "active"],
+  ] as const)("maps %s", async (type, eventType, status) => {
+    const sink = makeSink();
+    await mapDodoEvent(type, DODO_SUBSCRIPTION_ACTIVE, null, {}, sink);
+    expect(recordedEvent(sink)).toMatchObject({ eventType, subscription: { status } });
+  });
+});
+
 // ── Canonical event IDs ─────────────────────────────────────────────
 
 describe("canonical event IDs", () => {
-  it("keeps legacy millisecond IDs while distinguishing sub-millisecond events", async () => {
+  it("uses supplied webhook IDs and preserves microseconds", async () => {
     const data = DODO_SUBSCRIPTION_ACTIVE;
     const envelope = { type: "subscription.active", data, timestamp: "2026-09-01T00:00:00.123Z" };
     const legacy = "dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123Z";
@@ -110,29 +141,20 @@ describe("canonical event IDs", () => {
     );
     const precise = { ...envelope, timestamp: "2026-09-01T00:00:00.123400123Z" };
     expect(dodoBillingEventId(precise)).toBe(
-      "dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123400123Z",
+      "dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123400Z",
     );
-    expect(
-      dodoBillingEventId({ ...precise, timestamp: "2026-09-01T02:00:00.1234001240+02:00" }),
-    ).toBe("dodo:subscription.active:sub_dodo_active_001:2026-09-01T00:00:00.123400124Z");
     const sink = makeSink();
-    await handleDodoBillingEvent(precise, "user_1", {}, sink, undefined, true);
+    await handleDodoBillingEvent(precise, "user_1", {}, sink, "msg_1");
     expect(recordedEvent(sink).occurredAt).toBe("2026-09-01T00:00:00.123400Z");
-    expect(recordedEvent(sink).dodoIdentityVersion).toBe(2);
+    expect(recordedEvent(sink).eventId).toBe("msg_1");
     await handleDodoBillingEvent(
       { ...envelope, timestamp: new Date(envelope.timestamp) },
       "user_1",
       {},
       sink,
+      "msg_2",
     );
-    expect(recordedEvent(sink, 1).dodoIdentityVersion).toBeUndefined();
-    const longer = { ...envelope, timestamp: "2026-09-01T00:00:00.123400123456Z" };
-    expect(dodoBillingEventId(longer)).toContain(".123400123456Z");
-    await handleDodoBillingEvent(longer, "user_1", {}, sink, undefined, true);
-    expect(recordedEvent(sink, 2).dodoIdentityVersion).toBe(2);
-    expect(() =>
-      dodoBillingEventId({ ...envelope, timestamp: `2026-09-01T00:00:00.${"1".repeat(230)}Z` }),
-    ).toThrow(/255/);
+    expect(recordedEvent(sink, 1).eventId).toBe("msg_2");
   });
   it.each([
     [{}, undefined],
@@ -369,13 +391,16 @@ describe("event type routing", () => {
     );
   });
 
-  it("subscription.failed → subscription.updated with past_due status", async () => {
+  it("subscription.failed → subscription.updated with incomplete_expired status", async () => {
     const sink = makeSink();
     await mapDodoEvent("subscription.failed", DODO_SUBSCRIPTION_FAILED, null, {}, sink);
     expect(sink.ingestBillingEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         eventType: "subscription.updated",
-        subscription: { providerSubscriptionId: "sub_dodo_failed_001", status: "past_due" },
+        subscription: {
+          providerSubscriptionId: "sub_dodo_failed_001",
+          status: "incomplete_expired",
+        },
       }),
     );
   });

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -23,7 +22,6 @@ class UsageMetrics(BaseModel):
     operation: str
     measures: dict[str, Decimal] = Field(default_factory=dict)
     dimensions: dict[str, str | Decimal | bool] = Field(default_factory=dict)
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
     def __init__(
         self,
@@ -31,7 +29,6 @@ class UsageMetrics(BaseModel):
         operation: str,
         measures: Mapping[str, Decimal | int | float | str] | None = None,
         dimensions: Mapping[str, str | Decimal | int | float | bool] | None = None,
-        metadata: Mapping[str, Any] | None = None,
     ) -> None:
         """Create normalized metrics from ordinary Python numeric inputs.
 
@@ -44,7 +41,6 @@ class UsageMetrics(BaseModel):
             operation=operation,
             measures=dict(measures or {}),
             dimensions=dict(dimensions or {}),
-            metadata=dict(metadata or {}),
         )
 
     @field_validator("operation")

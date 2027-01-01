@@ -4,7 +4,7 @@ import pytest
 
 from bursar import (
     BursarRetryOptions,
-    CapReachedError,
+    OperationNotAllowedError,
     StoreUnavailableError,
     is_retryable_bursar_error,
     retry_bursar_operation,
@@ -23,7 +23,7 @@ def test_retry_taxonomy_and_executor() -> None:
         return "ok"
 
     assert is_retryable_bursar_error(StoreUnavailableError("temporary")) is True
-    assert is_retryable_bursar_error(CapReachedError("permanent")) is False
+    assert is_retryable_bursar_error(OperationNotAllowedError("permanent")) is False
     assert (
         retry_bursar_operation(
             transient,
@@ -38,9 +38,9 @@ def test_retry_taxonomy_and_executor() -> None:
     def permanent() -> None:
         nonlocal permanent_attempts
         permanent_attempts += 1
-        raise CapReachedError("permanent")
+        raise OperationNotAllowedError("permanent")
 
-    with pytest.raises(CapReachedError):
+    with pytest.raises(OperationNotAllowedError):
         retry_bursar_operation(
             permanent,
             retry_options=BursarRetryOptions(max_attempts=3, base_delay_seconds=0),

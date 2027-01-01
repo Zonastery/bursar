@@ -4,10 +4,12 @@ import type { BillingEventHandler, BillingEventType } from "./types/index.js";
 
 export interface BillingServiceOptions {
   provisioning?: BillingProvisioningPort | null;
+  /**
+   * Receives subscription.created and checkout.completed even when stale.
+   * Other events marked stale do not reach their callbacks.
+   */
   eventHandlers?: Partial<Record<BillingEventType, BillingEventHandler>>;
   autoSelectEntitlementSource?: boolean;
-  /** Access grace after a failed subscription payment. Defaults to seven days. */
-  pastDueGracePeriodMs?: number;
   logger?: Logger | null;
 }
 

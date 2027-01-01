@@ -33,7 +33,6 @@ export interface PublicCatalogPlan {
   displayName: string;
   description?: string;
   rank: number;
-  tier: number;
   features: Record<string, FeatureValue>;
   allowance?: {
     amount: string;
@@ -146,7 +145,6 @@ export function projectPublicCatalog(
         key,
         displayName: plan.displayName,
         rank: plan.rank,
-        tier: plan.tier,
         features: {
           ...Object.fromEntries(
             Object.entries(config.entitlements.features).map(([featureKey, definition]) => [

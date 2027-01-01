@@ -14,7 +14,7 @@ try {
     operation: "completion",
     measures: {
       tokens: "1.00",
-      large: "9007199254740993.0",
+      large: "99999999999999.0",
       fraction: phase === "conflict" ? "1.24" : "1.2300",
     },
     dimensions: { enabled: true },

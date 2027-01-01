@@ -113,9 +113,42 @@ class ReleaseTests(unittest.TestCase):
             wheel.writestr(f"bursar-{version}.dist-info/METADATA", metadata)
         self.archive("bursar.tar.gz", f"bursar-{version}/PKG-INFO", metadata)
         script = SCRIPTS / "check-metadata.py"
+        output = self.directory / "output"
+        self.env["GITHUB_OUTPUT"] = str(output)
         self.command(sys.executable, script, ".")
+        self.assertEqual(output.read_text(), "publish-go=true\n")
         self.archive("bursar.tar.gz", f"bursar-{version}/PKG-INFO", metadata.replace(version, "1.0.0"))
         self.command(sys.executable, script, ".", success=False)
+
+        # Python and JavaScript v4 may ship while both Go modules remain on v3.
+        self.env["GITHUB_REF_NAME"] = "v4.0.0"
+        (self.directory / "python/pyproject.toml").write_text('[project]\nname="bursar"\nversion="4.0.0"\n')
+        (self.directory / "javascript/package.json").write_text(
+            json.dumps({"name": "@zonastery/bursar", "version": "4.0.0"})
+        )
+        (self.directory / "golang/integrations/googleadk/go.mod").write_text(
+            f"module {adapter}\nrequire {core} v3.1.7\n"
+        )
+        metadata = "Metadata-Version: 2.4\nName: bursar\nVersion: 4.0.0\n"
+        with zipfile.ZipFile(self.directory / "bursar.whl", "w") as wheel:
+            wheel.writestr("bursar-4.0.0.dist-info/METADATA", metadata)
+        self.archive("bursar.tar.gz", "bursar-4.0.0/PKG-INFO", metadata)
+        output.write_text("")
+        self.command(sys.executable, script, ".")
+        self.assertEqual(output.read_text(), "publish-go=false\n")
+        (self.directory / "golang/integrations/googleadk/go.mod").write_text(
+            f"module {adapter}\nrequire {core} v3.1.6\n"
+        )
+        self.command(sys.executable, script, ".", success=False)
+        core_v4 = core.replace("/v3", "/v4")
+        adapter_v4 = adapter.replace("/v3", "/v4")
+        (self.directory / "golang/go.mod").write_text(f"module {core_v4}\n")
+        (self.directory / "golang/integrations/googleadk/go.mod").write_text(
+            f"module {adapter_v4}\nrequire {core_v4} v4.0.0\n"
+        )
+        output.write_text("")
+        self.command(sys.executable, script, ".")
+        self.assertEqual(output.read_text(), "publish-go=true\n")
 
 
 if __name__ == "__main__":

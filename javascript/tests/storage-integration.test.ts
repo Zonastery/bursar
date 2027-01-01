@@ -45,8 +45,8 @@ async function seedUsageOnly(
         INSERT INTO bursar.subjects DEFAULT VALUES
         RETURNING id
       ), account AS (
-        INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-        SELECT id, 'personal' FROM subject
+        INSERT INTO bursar.credit_accounts(subject_id)
+        SELECT id FROM subject
         RETURNING id, subject_id
       )
       SELECT id, subject_id FROM account
@@ -146,7 +146,6 @@ function usageOutboxPayload(event: UsageChargeExport): JsonObject {
     metadata: event.metadata,
     requested: event.requested,
     charged: event.charged,
-    allowance_requested: event.allowanceRequested,
     allowance_covered: event.allowanceCovered,
     billing_disposition: event.billingDisposition,
     catalog_revision_id: event.catalogRevisionId,
@@ -631,6 +630,10 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     try {
       await runtime.start({ loadCatalog: false });
       expect(runtime.state().started).toBe(true);
+      await expect(runtime.maintenance.runOnce()).resolves.toMatchObject({
+        status: "completed",
+        counts: { expiredLeases: expect.any(Number) },
+      });
     } finally {
       await runtime.close();
     }
@@ -659,73 +662,11 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
         outbox: { status: "ok" },
       });
 
-      await expect(
-        runtime.maintenance.runOnce({
-          limit: 1,
-          now: new Date("2026-08-19T00:00:00.000Z"),
-        }),
-      ).resolves.toMatchObject({ status: "completed", count: expect.any(Number) });
-
-      const forced = await runtime.operatorMaintenance.runOnce({
-        mode: "force",
-        now: new Date("2026-08-19T00:00:00.000Z"),
+      await expect(runtime.maintenance.runOnce(1)).resolves.toMatchObject({
+        status: "completed",
+        hasMore: expect.any(Boolean),
+        counts: { expiredLeases: expect.any(Number) },
       });
-      expect(forced).toMatchObject({ status: "completed", hasMore: expect.any(Boolean) });
-      expect(forced.count).toBeGreaterThanOrEqual(0);
-
-      const maintenanceLock = await pool.connect();
-      try {
-        await maintenanceLock.query("BEGIN");
-        await maintenanceLock.query(
-          "SELECT pg_advisory_xact_lock(hashtextextended('bursar.storage.maintenance', 0))",
-        );
-        await expect(runtime.operatorMaintenance.runOnce({ mode: "force" })).resolves.toMatchObject(
-          {
-            status: "busy",
-            count: 0,
-            hasMore: true,
-          },
-        );
-      } finally {
-        await maintenanceLock.query("ROLLBACK");
-        maintenanceLock.release();
-      }
-
-      const partitionLock = await pool.connect();
-      try {
-        await partitionLock.query("BEGIN");
-        await partitionLock.query(
-          "SELECT pg_advisory_xact_lock(hashtextextended('bursar.storage.partition.usage_charge_payloads', 0))",
-        );
-        await expect(
-          runtime.operatorMaintenance.runPartitionOnce("usage_charge_payloads"),
-        ).resolves.toMatchObject({
-          status: "busy",
-          parentTable: "usage_charge_payloads",
-          count: 0,
-          hasMore: true,
-        });
-      } finally {
-        await partitionLock.query("ROLLBACK");
-        partitionLock.release();
-      }
-
-      const notDue = await runtime.operatorMaintenance.runOnce({
-        mode: "ifDue",
-        now: new Date("2026-08-19T00:00:01.000Z"),
-      });
-      expect(notDue).toMatchObject({ status: "not_due", count: 0, hasMore: false });
-
-      for (const parentTable of ["usage_charge_payloads", "billing_event_payloads"] as const) {
-        await expect(
-          runtime.operatorMaintenance.runPartitionOnce(parentTable),
-        ).resolves.toMatchObject({
-          status: "completed",
-          parentTable,
-          count: expect.any(Number),
-          defaultPartitionHasRows: expect.any(Boolean),
-        });
-      }
     } finally {
       await runtime.close();
     }
@@ -984,17 +925,7 @@ describe.runIf(DATABASE_URL)("PostgresStorageRepository integration", () => {
     });
     await failedOperatorPool.end();
     try {
-      await expect(runtime.operatorMaintenance.runOnce({ mode: "force" })).resolves.toMatchObject({
-        status: "failed",
-        hasMore: true,
-      });
-      await expect(
-        runtime.operatorMaintenance.runPartitionOnce("usage_charge_payloads"),
-      ).resolves.toMatchObject({
-        status: "failed",
-        parentTable: "usage_charge_payloads",
-        hasMore: true,
-      });
+      await expect(runtime.maintenance.runOnce()).rejects.toThrow();
       await expect(runtime.flush()).rejects.toThrow();
       expect(runtime.state().worker.lastRun).toMatchObject({ status: "failed", result: null });
 

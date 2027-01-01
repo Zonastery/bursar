@@ -79,7 +79,6 @@ const EXPECTED_SCHEMA_COLUMNS = {
   metadata: ["String"],
   requested: ["Decimal(20,6)"],
   charged: ["Decimal(20,6)"],
-  allowance_requested: ["Decimal(20,6)"],
   allowance_covered: ["Decimal(20,6)"],
   billing_disposition: ["String", "LowCardinality(String)"],
   catalog_revision_id: ["Nullable(UUID)"],
@@ -410,7 +409,6 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
          operation,
          toString(requested) AS requested,
          toString(charged) AS charged,
-         toString(allowance_requested) AS allowance_requested,
          toString(allowance_covered) AS allowance_covered,
          billing_disposition,
          feature,
@@ -433,7 +431,6 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
       operation: row.operation,
       requested: new PricingDecimal(row.requested),
       charged: new PricingDecimal(row.charged),
-      allowanceRequested: new PricingDecimal(row.allowance_requested),
       allowanceCovered: new PricingDecimal(row.allowance_covered),
       billingDisposition: row.billing_disposition === "record_only" ? "record_only" : "billable",
       feature: row.feature ?? null,
@@ -473,7 +470,6 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
         metadata String,
         requested Decimal(20, 6),
         charged Decimal(20, 6),
-        allowance_requested Decimal(20, 6),
         allowance_covered Decimal(20, 6),
         billing_disposition LowCardinality(String) DEFAULT 'billable',
         catalog_revision_id Nullable(UUID),
@@ -513,7 +509,6 @@ export class ClickHouseUsageStore implements UsageEventSink, UsageAnalyticsStore
       metadata: event.rawJson?.metadata ?? JSON.stringify(event.metadata),
       requested: event.requested,
       charged: event.charged,
-      allowance_requested: event.allowanceRequested,
       allowance_covered: event.allowanceCovered,
       billing_disposition: event.billingDisposition,
       catalog_revision_id: event.catalogRevisionId,
@@ -578,7 +573,6 @@ interface UsageRow {
   operation: string;
   requested: string | number;
   charged: string | number;
-  allowance_requested: string | number;
   allowance_covered: string | number;
   billing_disposition: string;
   feature: string | null;

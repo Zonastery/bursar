@@ -242,9 +242,7 @@ it("normalizes the shared YAML cases without losing decimal precision", async ()
           standard: {
             operations: {
               export_report: {
-                unmatched: {
-                  charge: { [testCase.field ?? "amount"]: testCase.amount },
-                },
+                charge: { [testCase.field ?? "amount"]: testCase.amount },
               },
             },
           },

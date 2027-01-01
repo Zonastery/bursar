@@ -18,10 +18,10 @@ def test_starter_compiles_to_durable_catalog_without_mutating_input() -> None:
     result = canonical_bursar_config_dict(source)
     assert source == STARTER
     assert result["version"] == 1
-    assert result["pricing"]["operations"]["export_report"]["measures"] == {}
+    assert result["pricing"]["operations"]["export_report"]["measures"] == {"jobs": {"unit": "job", "default": "1"}}
     assert result["credits"]["grant_programs"]["signup"]["idempotency_scope"] == "subject"
     assert result["plans"]["free"]["allowed_operations"] == ["export_report"]
-    assert result["plans"]["free"]["tier"] == 0
+    assert result["plans"]["free"]["rank"] == 0
 
 
 @pytest.mark.parametrize("access", [[], None, "unexpected"])
@@ -41,7 +41,7 @@ def test_default_access_is_none_and_conflict_is_rejected() -> None:
         canonical_bursar_config_dict(source)
 
 
-def test_v2_metered_measure_defaults_required_but_can_be_optional() -> None:
+def test_metered_measure_requires_value_unless_defaulted() -> None:
     from decimal import Decimal
 
     from bursar.engine import PricingEngine
@@ -56,7 +56,7 @@ def test_v2_metered_measure_defaults_required_but_can_be_optional() -> None:
     with pytest.raises(ConfigError, match="requires usage measure"):
         engine.calculate(UsageMetrics(operation="export_report"))
     assert engine.calculate(UsageMetrics(operation="export_report", measures={"items": Decimal(0)})).total == 0
-    source["pricing"]["operations"]["export_report"]["measures"]["items"]["required"] = False
+    source["pricing"]["operations"]["export_report"]["measures"]["items"]["default"] = "0"
     engine = PricingEngine.from_dict(source)
     assert engine.calculate(UsageMetrics(operation="export_report")).total == 0
 
@@ -77,7 +77,7 @@ def test_provider_bindings_are_lossless_and_resolved_at_use() -> None:
 def test_model_and_mapping_follow_same_public_contract() -> None:
     from bursar.config import BursarConfig
 
-    parsed = BursarConfig.model_validate(deepcopy(STARTER))
     expected = canonical_bursar_config_dict(STARTER)
+    parsed = BursarConfig.model_validate(expected)
     assert canonical_bursar_config_dict(parsed) == expected
     assert canonical_bursar_config_dict(expected) == expected

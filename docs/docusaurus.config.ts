@@ -8,7 +8,7 @@ const docsVersion = "3.x";
 const siteTitle = "Bursar AI Credits";
 const corpusTitle = "Bursar — Open-source AI credits and usage billing";
 const siteDescription =
-  "PostgreSQL-native usage metering, prepaid credits, plans, and reserve-settle billing for AI SaaS, available as Python, TypeScript, and Go SDKs.";
+  "PostgreSQL-native usage metering, prepaid credits, plans, and reserve-settle billing for AI SaaS, available as Python and TypeScript SDKs.";
 
 const structuredData = {
   "@context": "https://schema.org",
@@ -214,7 +214,7 @@ const config: Config = {
       {
         name: "keywords",
         content:
-          "AI SaaS billing, AI credits, usage-based billing, usage metering, prepaid credits, credit ledger, LLM billing, PostgreSQL, Python SDK, TypeScript SDK, Go SDK",
+          "AI SaaS billing, AI credits, usage-based billing, usage metering, prepaid credits, credit ledger, LLM billing, PostgreSQL, Python SDK, TypeScript SDK",
       },
       { name: "twitter:card", content: "summary_large_image" },
       { property: "og:type", content: "website" },

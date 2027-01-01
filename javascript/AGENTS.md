@@ -19,4 +19,4 @@ Use `credits.deduct` for measured usage and `credits.runBilled` for uncertain co
 
 Run `bun ci`, `bun run typecheck`, `bun run lint` and `bun run test:unit` here. `bun run test` includes real PostgreSQL tests through testcontainers. An external `DATABASE_URL` requires `BURSAR_ALLOW_DATABASE_RESET=1` and a disposable database. See `tests/global-setup.ts`.
 
-Keep pricing, six-place half-up rounding, and accounting behavior consistent with Python and Go. Use `../tests/parity/` for shared cases. Concurrent requests can overlap at the database. Assert committed outcomes independently of completion order.
+Keep pricing, six-place half-up rounding, and accounting behavior consistent with Python. The standalone Go SDK is incompatible with the current shared schema and is outside this rewrite. Use `../tests/parity/` for applicable shared cases. Concurrent requests can overlap at the database. Assert committed outcomes independently of completion order.

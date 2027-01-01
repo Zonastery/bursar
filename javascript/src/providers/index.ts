@@ -31,4 +31,4 @@ export type {
 export { PROVIDER_ENVIRONMENTS } from "./environment.js";
 export type { ProviderEnvironment } from "./environment.js";
 
-export { noopLogger } from "./types.js";
+export { noopLogger, SavedPaymentChargeRejectedError } from "./types.js";

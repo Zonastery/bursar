@@ -135,9 +135,8 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: "category",
-          label: "Go API",
-          description:
-            "Use the Go SDK to integrate pricing and credit operations.",
+          label: "Go SDK status",
+          description: "Status of the historical standalone Go SDK.",
           link: { type: "doc", id: "go-api/index" },
           items: [],
         },

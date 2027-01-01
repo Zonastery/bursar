@@ -47,6 +47,26 @@ export class CatalogRepository {
     private readonly query: QueryFn,
   ) {}
 
+  async previewCatalogRollout(config: JsonObject, rollout: JsonObject) {
+    const rows = await this.callproc("preview_catalog_rollout", [config, rollout]);
+    return (rows ?? []).map((row) =>
+      safeParse(
+        z
+          .object({
+            plan_key: z.string().min(1),
+            change: z.enum(["new", "changed", "unchanged", "removed"]),
+            accounts: z.coerce.number().int().nonnegative().safe(),
+            affected: z.coerce.number().int().nonnegative().safe(),
+            pinned: z.coerce.number().int().nonnegative().safe(),
+            rollout: z.enum(["immediate", "next_renewal", "new_assignments_only"]).nullable(),
+          })
+          .strict(),
+        row,
+        "CatalogRepository.previewCatalogRollout",
+      ),
+    );
+  }
+
   private parseRevision(row: PostgresRow, context: string): CatalogRevisionRow {
     return safeParse(
       CatalogRevisionRowSchema,
@@ -71,14 +91,14 @@ export class CatalogRepository {
   }
 
   async publishCatalogDraft(config: JsonObject, label: string | null): Promise<string> {
-    return this.publishRevision(config, label, false, { plans: {} });
+    return this.publishRevision(config, label, false, {});
   }
 
   private async publishRevision(
     config: JsonObject,
     label: string | null,
     activate = false,
-    rollout: JsonObject = { plans: {} },
+    rollout: JsonObject = {},
   ): Promise<string> {
     const published = safeParse(
       PublishedRevisionSchema,

@@ -6,7 +6,7 @@ description: Look up the safe expression language for pricing formulas, includin
 
 # Expression reference
 
-Python, TypeScript and Go evaluate pricing formulas with decimal arithmetic.
+Python and TypeScript evaluate pricing formulas with decimal arithmetic.
 For example, `input_tokens * 0.1 + output_tokens * 0.2` with both measures
 equal to `1` evaluates to `0.3`. The engine rounds the final cost half-up to
 six decimal places. A cost below `0.0000005` credits rounds to zero.
@@ -136,11 +136,9 @@ pricing:
     standard:
       operations:
         completion:
-          unmatched:
-            action: charge
-            charge:
-              type: expression
-              formula: input_tokens * 0.01 + output_tokens * 0.03
+          charge:
+            type: expression
+            formula: input_tokens * 0.01 + output_tokens * 0.03
 ```
 
 Dimensions such as `model` are selected through rate-card rules and are not
@@ -151,7 +149,7 @@ when the configuration is loaded.
 
 Each SDK validates expressions against the allowed syntax, functions and
 declared measures. Python validates the syntax tree before evaluating it
-with a restricted namespace. TypeScript and Go interpret the expression
+with a restricted namespace. TypeScript interprets the expression
 tree. Use the [pricing rules](./pricing.mdx) for dimensions and a `flat`
 charge for constant prices.
 

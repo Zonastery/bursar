@@ -299,32 +299,6 @@ const paddleFactory: CommerceProviderFactory = (context) =>
 ```
 
   </TabItem>
-  <TabItem value="go" label="Go">
-
-Import `github.com/Zonastery/bursar/golang/v3/providers/paddle`. Supply the registry to `CommerceOptions.Providers` and set `DefaultProvider` to `"paddle"`.
-
-```go
-registry, err := bursar.NewProviderRegistry(
-    bursar.ProviderFactoryContext{
-        TenantID: tenantID,
-        ProviderEnvironment: bursar.ProviderEnvironmentSandbox,
-    },
-    map[string]bursar.ProviderFactory{
-        "paddle": func(_ context.Context, scope bursar.ProviderFactoryContext) (bursar.PaymentProvider, error) {
-            return paddle.New(paddle.Options{
-                APIKey: os.Getenv("PADDLE_API_KEY"),
-                WebhookSecret: os.Getenv("PADDLE_WEBHOOK_SECRET"),
-                Environment: scope.ProviderEnvironment,
-            })
-        },
-    },
-)
-if err != nil {
-    return err
-}
-```
-
-  </TabItem>
 </Tabs>
 
 Use the commerce checkout flow below. It creates one automatically collected transaction and returns Paddle's checkout URL with the `_ptxn` query parameter. Configure success and close behavior on the Paddle.js page. A redirect alone cannot grant credits. Use a single recurring price for a subscription. Any free trial in the catalog must match the day or week interval and count configured on that price.
@@ -361,25 +335,19 @@ const portal = await commerce.createPortalSession({
 });
 ```
 
-```go
-portal, err := commerce.CreatePortalSession(ctx, bursar.PortalSessionInput{
-    AccountID: accountID, ReturnURL: returnURL, Purpose: bursar.PortalPurposeSubscription,
-})
-```
-
 Authorize the signed-in user for the account before creating the link. Redirect the account holder to the returned URL; do not store or log this temporary authenticated link. Publish matching Bursar offers for every price selectable in the portal.
 
 Paddle schedules decreases in recurring total for the end of the billing period. Bursar retains the current plan until a subsequent subscription webhook reports the changed price. Configure the portal for a single recurring price per subscription; Bursar does not support subscriptions with add-ons or multiple recurring items. A programmatic deferred plan switch remains unsupported. Paddle's `prorated_next_billing_period` and `full_next_billing_period` proration modes defer collection while changing subscription items immediately. [Paddle subscription update reference](https://developer.paddle.com/api-reference/subscriptions/update-subscription/).
 
 Standalone card setup is unsupported. Paddle saves payment methods with customer consent during checkout, and supports updating the payment method for an existing subscription through the payment-method portal flow. [Paddle saved payment methods](https://developer.paddle.com/api-reference/payment-methods/).
 
-Off-session auto-recharge is unsupported. Paddle's one-time subscription charge API charges a subscription's payment method and returns the subscription rather than the resulting transaction; it does not fulfill Bursar's selected-card and safely correlated charge contract. Paddle also does not support arbitrary client-supplied idempotency keys. Its native usage-based billing does not currently support threshold-triggered automatic top-ups. [Paddle subscription charges](https://developer.paddle.com/api-reference/subscriptions/create-subscription-charge/), [SDK idempotency](https://developer.paddle.com/sdks/libraries/), [usage billing limitations](https://developer.paddle.com/build/usage-based-billing/#early-access-beta-limitations).
+Off-session auto-recharge is unsupported. Paddle's one-time subscription charge API charges a subscription's payment method and returns the subscription rather than the resulting transaction; it does not fulfill Bursar's safely correlated charge contract. Paddle also does not support arbitrary client-supplied idempotency keys. Its native usage-based billing does not currently support threshold-triggered automatic top-ups. [Paddle subscription charges](https://developer.paddle.com/api-reference/subscriptions/create-subscription-charge/), [SDK idempotency](https://developer.paddle.com/sdks/libraries/), [usage billing limitations](https://developer.paddle.com/build/usage-based-billing/#early-access-beta-limitations).
 
 ## 2. Create checkout from authenticated server code
 
 `subject_id`/`subjectId` is the authenticated member or actor authorizing the
 checkout. `account_id`/`accountId` is the financial subject receiving the
-subscription or credits, so it may identify that member's team. The two values
+subscription or credits, so it may identify an organization subject. The two values
 may be equal for a personal account, but they are not aliases. Derive the actor
 from the verified server session or token, resolve and authorize the account
 through your trusted application mapping, and do not trust either identifier
@@ -518,13 +486,15 @@ covering multiple subscriptions, and subscription charges or payment-method
 updates with no identifiable subscription, are rejected. Custom adapters can
 mark a noncycle financial event with `subscription.cyclePayment` set to `false`.
 
-## Auto-recharge after deduction
+## Auto-recharge
 
-When commerce is configured, every deduction runs the configured auto-recharge
-check. Users opt in through `commerce.auto_recharge` in Python or
-`commerce.autoRecharge` in TypeScript. The active config controls eligible
-top-ups, thresholds, cooldowns, limits, and failure behavior; the verified
-successful-payment webhook posts the resulting credits.
+Users enroll with a top-up, quantity and threshold through
+`commerce.auto_recharge` in Python or `commerce.autoRecharge` in TypeScript.
+The decision uses spendable allowance plus credits. Run the provider-aware
+`process_due` / `processDue` sweep to catch work recorded by other services
+and retry after downtime; inspect its processed, outcome and error counts.
+The verified successful-payment webhook posts the resulting credits. See
+[auto-recharge](../concepts/billing.mdx#auto-recharge).
 
 ## Plan changes
 

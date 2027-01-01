@@ -75,7 +75,6 @@ export interface UsageCharge {
   operation: string;
   requested: Decimal;
   charged: Decimal;
-  allowanceRequested: Decimal;
   allowanceCovered: Decimal;
   billingDisposition: "billable" | "record_only";
   feature: string | null;

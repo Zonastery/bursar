@@ -148,7 +148,7 @@ END
 $$;
 
 -- Notify PostgreSQL-payload consumers only when a webhook first reaches a
--- successful/ignored terminal state; tenant idempotency suppresses duplicate updates.
+-- successful terminal state; tenant idempotency suppresses duplicate updates.
 CREATE FUNCTION bursar.enqueue_completed_billing_event()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -190,27 +190,7 @@ $$;
 
 -- 2. Time, billing lifecycle, and mutation guards
 
--- Rearm active personal-account recharge only after an upward balance movement
--- crosses rearm_above, preserving hysteresis around the charge threshold.
-CREATE FUNCTION bursar.rearm_auto_recharge_profile()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-BEGIN
-    UPDATE bursar.billing_auto_recharge_profiles
-    SET armed = true
-    WHERE tenant_id = NEW.tenant_id
-      AND subject_id = NEW.subject_id
-      AND NOT armed
-      AND state = 'active'
-      AND NEW.balance >= rearm_above;
-
-    RETURN NEW;
-END
-$$;
-
--- Permit any provider outcome from pending/requires-action states, then constrain
+-- Permit any provider outcome from unsettled states, then constrain
 -- later changes to the supported refund and reversible-dispute progressions.
 CREATE FUNCTION bursar.validate_billing_payment_transition()
 RETURNS trigger
@@ -238,8 +218,7 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    IF OLD.status IN ('pending', 'requires_action')
-       OR (OLD.status = 'failed' AND NEW.status = 'succeeded')
+    IF OLD.status IN ('pending', 'requires_action', 'failed', 'canceled')
        OR (
            OLD.status = 'succeeded'
            AND NEW.status IN (
@@ -411,51 +390,6 @@ BEGIN
 END
 $$;
 
--- Bind every additional lot source to a positive same-account ledger entry and
--- cap the source amount at the entry's exact value.
-CREATE FUNCTION bursar.check_credit_lot_source()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_entry_account uuid;
-    v_entry_amount numeric;
-    v_lot_account uuid;
-    v_lot_granted numeric;
-    v_existing_sources numeric;
-BEGIN
-    SELECT account_id, amount
-    INTO v_entry_account, v_entry_amount
-    FROM bursar.credit_ledger_entries
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.ledger_entry_id
-    FOR UPDATE;
-
-    SELECT account_id, granted
-    INTO v_lot_account, v_lot_granted
-    FROM bursar.credit_lots
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_id
-    FOR UPDATE;
-
-    SELECT COALESCE(sum(amount), 0)
-    INTO v_existing_sources
-    FROM bursar.credit_lot_sources
-    WHERE tenant_id = NEW.tenant_id AND lot_id = NEW.lot_id;
-
-    IF v_entry_account IS NULL
-       OR v_entry_account <> v_lot_account
-       OR v_entry_amount <= 0
-       OR NEW.amount > v_entry_amount
-       OR v_existing_sources + NEW.amount > v_lot_granted
-    THEN
-        RAISE EXCEPTION 'credit lot source invariant violated'
-            USING ERRCODE = '23514';
-    END IF;
-
-    RETURN NEW;
-END
-$$;
-
 -- Serialize against the debit and lot, enforce same-account provenance, and
 -- prevent cumulative lot allocations from exceeding the negative entry.
 CREATE FUNCTION bursar.check_lot_allocation()
@@ -493,68 +427,6 @@ BEGIN
 
     IF v_total + NEW.amount > -v_debit THEN
         RAISE EXCEPTION 'lot allocations exceed debit'
-            USING ERRCODE = '23514';
-    END IF;
-
-    RETURN NEW;
-END
-$$;
-
--- Keep source splits within one lot and cap both the allocation total and each
--- source's net consumed amount after restorations.
-CREATE FUNCTION bursar.check_lot_source_allocation()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_allocation_lot uuid;
-    v_allocation_amount numeric;
-    v_source_lot uuid;
-    v_source_amount numeric;
-    v_allocation_total numeric;
-    v_source_consumed numeric;
-BEGIN
-    SELECT lot_id, amount
-    INTO v_allocation_lot, v_allocation_amount
-    FROM bursar.credit_lot_allocations
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_allocation_id
-    FOR UPDATE;
-
-    SELECT lot_id, amount
-    INTO v_source_lot, v_source_amount
-    FROM bursar.credit_lot_sources
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_source_id
-    FOR UPDATE;
-
-    SELECT COALESCE(sum(amount), 0)
-    INTO v_allocation_total
-    FROM bursar.credit_lot_source_allocations
-    WHERE tenant_id = NEW.tenant_id AND lot_allocation_id = NEW.lot_allocation_id;
-
-    SELECT
-        COALESCE((
-            SELECT sum(source_allocation.amount)
-            FROM bursar.credit_lot_source_allocations AS source_allocation
-            WHERE source_allocation.tenant_id = NEW.tenant_id AND source_allocation.lot_source_id = NEW.lot_source_id
-        ), 0)
-        - COALESCE((
-            SELECT sum(restored.amount)
-            FROM bursar.credit_lot_source_restorations AS restored
-            JOIN bursar.credit_lot_source_allocations AS source_allocation
-              ON source_allocation.tenant_id = restored.tenant_id
-             AND source_allocation.id = restored.source_allocation_id
-            WHERE source_allocation.tenant_id = NEW.tenant_id AND source_allocation.lot_source_id = NEW.lot_source_id
-        ), 0)
-    INTO v_source_consumed;
-
-    IF v_allocation_lot IS NULL
-       OR v_source_lot IS NULL
-       OR v_allocation_lot <> v_source_lot
-       OR v_allocation_total + NEW.amount > v_allocation_amount
-       OR v_source_consumed + NEW.amount > v_source_amount
-    THEN
-        RAISE EXCEPTION 'invalid lot source allocation'
             USING ERRCODE = '23514';
     END IF;
 
@@ -621,57 +493,6 @@ BEGIN
        OR v_refund_restored + NEW.amount > v_refund_amount
     THEN
         RAISE EXCEPTION 'lot restoration exceeds source'
-            USING ERRCODE = '23514';
-    END IF;
-
-    RETURN NEW;
-END
-$$;
-
--- Mirror lot restoration at source granularity without exceeding either the
--- restoration total or the original source allocation.
-CREATE FUNCTION bursar.check_lot_source_restoration()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-DECLARE
-    v_original_allocation bigint;
-    v_restoration_amount numeric;
-    v_source_allocation_id bigint;
-    v_source_allocation_amount numeric;
-    v_restoration_total numeric;
-    v_source_restored numeric;
-BEGIN
-    SELECT original_allocation_id, amount
-    INTO v_original_allocation, v_restoration_amount
-    FROM bursar.credit_lot_restorations
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.lot_restoration_id
-    FOR UPDATE;
-
-    SELECT lot_allocation_id, amount
-    INTO v_source_allocation_id, v_source_allocation_amount
-    FROM bursar.credit_lot_source_allocations
-    WHERE tenant_id = NEW.tenant_id AND id = NEW.source_allocation_id
-    FOR UPDATE;
-
-    SELECT COALESCE(sum(amount), 0)
-    INTO v_restoration_total
-    FROM bursar.credit_lot_source_restorations
-    WHERE tenant_id = NEW.tenant_id AND lot_restoration_id = NEW.lot_restoration_id;
-
-    SELECT COALESCE(sum(amount), 0)
-    INTO v_source_restored
-    FROM bursar.credit_lot_source_restorations
-    WHERE tenant_id = NEW.tenant_id AND source_allocation_id = NEW.source_allocation_id;
-
-    IF v_original_allocation IS NULL
-       OR v_source_allocation_id IS NULL
-       OR v_original_allocation <> v_source_allocation_id
-       OR v_restoration_total + NEW.amount > v_restoration_amount
-       OR v_source_restored + NEW.amount > v_source_allocation_amount
-    THEN
-        RAISE EXCEPTION 'invalid lot source restoration'
             USING ERRCODE = '23514';
     END IF;
 
@@ -792,18 +613,14 @@ BEGIN
            NEW.plan_id,
            NEW.catalog_revision_id,
            NEW.plan_key,
-           NEW.source_type,
-           NEW.source_id,
-           NEW.starts_at,
-           NEW.ends_at
+           NEW.subscription_id,
+           NEW.starts_at
        ) IS NOT DISTINCT FROM ROW(
            OLD.plan_id,
            OLD.catalog_revision_id,
            OLD.plan_key,
-           OLD.source_type,
-           OLD.source_id,
-           OLD.starts_at,
-           OLD.ends_at
+           OLD.subscription_id,
+           OLD.starts_at
        )
     THEN
         RETURN NEW;
@@ -812,11 +629,8 @@ BEGIN
     v_end := CASE
         WHEN TG_OP = 'UPDATE'
              AND NEW.starts_at > OLD.starts_at
-            THEN LEAST(
-                COALESCE(OLD.ends_at, NEW.starts_at),
-                NEW.starts_at
-            )
-        ELSE LEAST(COALESCE(OLD.ends_at, now()), now())
+             THEN NEW.starts_at
+        ELSE now()
     END;
 
     IF OLD.starts_at < v_end THEN
@@ -828,8 +642,7 @@ BEGIN
             catalog_revision_id,
             plan_key,
             catalog_revision_pinned,
-            source_type,
-            source_id,
+            subscription_id,
             starts_at,
             ends_at,
             replacement_reason
@@ -842,8 +655,7 @@ BEGIN
             OLD.catalog_revision_id,
             OLD.plan_key,
             OLD.catalog_revision_pinned,
-            OLD.source_type,
-            OLD.source_id,
+            OLD.subscription_id,
             OLD.starts_at,
             v_end,
             COALESCE(
@@ -857,13 +669,13 @@ BEGIN
         ON CONFLICT (assignment_id, ends_at) DO NOTHING;
     END IF;
 
-    IF TG_OP = 'DELETE' THEN
-        -- Unassignment revokes only changes scheduled from this exact plan.
-        -- Reassigning it later must not resurrect the old entitlement.
+    IF TG_OP = 'DELETE' OR NEW.plan_key IS DISTINCT FROM OLD.plan_key THEN
         UPDATE bursar.plan_assignment_changes
         SET state = 'canceled', error_message = NULL
         WHERE tenant_id = OLD.tenant_id AND account_id = OLD.account_id
-          AND from_plan_id = OLD.plan_id AND state = 'scheduled';
+          AND state = 'scheduled';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
         RETURN OLD;
     END IF;
 
@@ -945,6 +757,16 @@ BEGIN
                 ) THEN
                     RAISE EXCEPTION 'plan references an unknown allowed operation' USING ERRCODE = '23503';
                 END IF;
+                IF EXISTS (
+                    SELECT 1 FROM inserted AS plan
+                    CROSS JOIN LATERAL jsonb_object_keys(
+                        COALESCE(plan.definition #> '{concurrency,operations}', '{}'::jsonb)
+                    ) AS op(key)
+                    WHERE plan.tenant_id = v_revision.tenant_id AND plan.catalog_revision_id = v_revision.id
+                      AND NOT v_operations ? op.key
+                ) THEN
+                    RAISE EXCEPTION 'plan concurrency references an unknown operation' USING ERRCODE = '23503';
+                END IF;
             WHEN 'catalog_plan_quotas' THEN
                 IF EXISTS (
                     SELECT 1 FROM inserted AS quota
@@ -952,31 +774,6 @@ BEGIN
                       AND (v_operations->quota.operation_key->'measures' ? quota.measure_key) IS NOT TRUE
                 ) THEN
                     RAISE EXCEPTION 'quota references an unknown operation measure' USING ERRCODE = '23503';
-                END IF;
-            WHEN 'catalog_admission_policies' THEN
-                IF EXISTS (
-                    SELECT 1 FROM inserted AS policy
-                    CROSS JOIN LATERAL jsonb_object_keys(policy.definition->'operations') AS op(key)
-                    WHERE policy.tenant_id = v_revision.tenant_id AND policy.catalog_revision_id = v_revision.id
-                      AND NOT v_operations ? op.key
-                ) THEN
-                    RAISE EXCEPTION 'admission policy references an unknown operation' USING ERRCODE = '23503';
-                END IF;
-                IF EXISTS (
-                    SELECT 1 FROM inserted AS policy
-                    JOIN bursar.catalog_revisions AS revision
-                      ON revision.tenant_id = policy.tenant_id AND revision.id = policy.catalog_revision_id
-                    CROSS JOIN LATERAL jsonb_each_text(
-                        CASE WHEN jsonb_typeof(policy.definition->'deferred_settlement') = 'object'
-                            THEN policy.definition->'deferred_settlement' ELSE '{}'::jsonb END
-                    ) AS mapping(operation, feature)
-                    WHERE policy.tenant_id = v_revision.tenant_id AND policy.catalog_revision_id = v_revision.id
-                      AND (NOT v_operations ? mapping.operation
-                           OR (revision.source_document #>> ARRAY['entitlements', 'features', mapping.feature, 'type'])
-                              IS DISTINCT FROM 'boolean')
-                ) THEN
-                    RAISE EXCEPTION 'deferred settlement references an unknown operation or non-boolean feature'
-                        USING ERRCODE = '23503';
                 END IF;
         END CASE;
     END LOOP;
@@ -1056,7 +853,8 @@ DECLARE
     v_quantities_valid boolean;
 BEGIN
     SELECT count(*), count(DISTINCT currency),
-           bool_and(NEW.quantity_min >= min_quantity AND NEW.quantity_max <= max_quantity)
+           bool_and(NEW.quantity_min >= min_quantity AND NEW.quantity_max <= max_quantity
+               AND amount_minor::numeric * NEW.quantity_max <= 9007199254740991)
     INTO v_count, v_currencies, v_quantities_valid
     FROM bursar.catalog_topups
     WHERE tenant_id = NEW.tenant_id
@@ -1084,9 +882,9 @@ RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
+DECLARE v_existing_key text;
 BEGIN
-    IF EXISTS (
-        SELECT 1
+    SELECT existing.object_key INTO v_existing_key
         FROM bursar.catalog_provider_refs AS existing
         WHERE existing.tenant_id = NEW.tenant_id
           AND existing.provider = NEW.provider
@@ -1100,10 +898,11 @@ BEGIN
               NEW.object_type,
               NEW.object_key
           )
-    )
-    THEN
+        LIMIT 1;
+    IF FOUND THEN
         RAISE EXCEPTION
-            'provider lookup identity cannot be reassigned across catalogs'
+            'provider product % belongs to key %, not %; keep the key or create a new product at the provider',
+            NEW.lookup_value, v_existing_key, NEW.object_key
             USING ERRCODE = '23505';
     END IF;
 
@@ -1273,6 +1072,7 @@ DECLARE
     v_grant_credits numeric;
     v_allocated_minor numeric;
     v_clawed_back numeric;
+    v_source_entry uuid;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         IF ROW(NEW.tenant_id, NEW.refund_id, NEW.grant_id, NEW.credit_amount)
@@ -1285,8 +1085,8 @@ BEGIN
     END IF;
 
     SELECT payment.amount_minor + payment.tax_minor, refund.amount_minor,
-           credit_grant.configured_credits * credit_grant.quantity
-    INTO v_original, v_refund_amount, v_grant_credits
+           credit_grant.configured_credits * credit_grant.quantity, credit_grant.ledger_entry_id
+    INTO v_original, v_refund_amount, v_grant_credits, v_source_entry
     FROM bursar.billing_refunds AS refund
     JOIN bursar.billing_payments AS payment
       ON payment.tenant_id = refund.tenant_id AND payment.id = refund.payment_id
@@ -1309,6 +1109,7 @@ BEGIN
     NEW.credit_amount := round(
         (v_allocated_minor + v_refund_amount) * v_grant_credits / v_original, 6
     ) - v_clawed_back;
+    NEW.credit_amount := LEAST(NEW.credit_amount, bursar.credit_source_clawback_available(v_source_entry));
     IF v_clawed_back + NEW.credit_amount > v_grant_credits THEN
         RAISE EXCEPTION 'refund grant exceeds original grant' USING ERRCODE = '23514';
     END IF;

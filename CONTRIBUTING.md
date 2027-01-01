@@ -239,17 +239,18 @@ verifies the tag, SDK versions, package identities, digests and existing registr
 versions. The following jobs use the `release` GitHub environment in order.
 
 - `release-go-tag` — creates or verifies the core and optional Google ADK Go
-module tags at the release commit.
+module tags when the Go SDK is included in the release.
 - `release-pypi` — publishes the source distribution and the wheel built from it, retained and checksum-verified after package smoke, to PyPI via OIDC.
 - `release-npm` — publishes the exact npm tarball built and exercised by package smoke, via npm OIDC with provenance.
 - `release-github` — publishes the GitHub Release after both registries succeed.
 
 The Go SDK lives in `golang/` as the nested module
-`github.com/Zonastery/bursar/golang/v3`. Its `/v3` semantic import suffix is
-verified against the shared release version before anything is published. Once
-the complete release preflight passes, `release-go-tag` creates
-`golang/v3.0.0` and `golang/integrations/googleadk/v3.0.0` at the exact commit
-referenced by `v3.0.0`. A rerun accepts an existing nested tag only when it
+`github.com/Zonastery/bursar/golang/v3`. During the Go v4 follow-up, Python and
+JavaScript v4 releases leave Go at v3.1.7 and do not create Go module tags.
+For releases that include Go, preflight checks its semantic import suffix and
+adapter dependency against the shared release version. After preflight,
+`release-go-tag` creates the corresponding core and adapter tags at the root
+tag's exact commit. A rerun accepts an existing nested tag only when it
 resolves to that same commit; a conflicting tag fails the release. Maintainers
 create and push only the shared root tag—the workflow owns both nested tags. No
 separate Go registry or release CLI is needed.

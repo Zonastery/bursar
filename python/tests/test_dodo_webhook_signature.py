@@ -12,11 +12,10 @@ import pytest
 from dodopayments import AsyncDodoPayments, NotFoundError
 from standardwebhooks import Webhook
 
-from bursar.billing.billing_service import _billing_event_claim_envelope
 from bursar.billing.types import BillingEvent, BillingEventResult
 from bursar.providers.dodo.provider import DodoProvider
 from bursar.providers.types import WebhookRequest
-from tests.dodo_fixtures import DODO_ISO_DATE, dodo_event_id
+from tests.dodo_fixtures import DODO_ISO_DATE
 
 
 class FakeSink:
@@ -103,35 +102,39 @@ async def test_returns_received_true_when_unwrap_succeeds(sink: FakeSink, logger
     )
     req = WebhookRequest(
         raw_body=(f'{{"type":"subscription.active","data":{{"metadata":{{"bursar_account_id":"{ACCOUNT_ID}"}}}}}}}}'),
-        headers={"content-type": "application/json", "x-webhook-signature": "valid_signature"},
+        headers={
+            "content-type": "application/json",
+            "x-webhook-signature": "valid_signature",
+            "Webhook-ID": "wire-test",
+        },
     )
     result = await provider.handle_webhook(req)
     assert result.received is True
     assert result.retryable is False
     assert result.provider == "dodo"
-    assert result.event_id == dodo_event_id("subscription.active", "sub_test_valid")
+    assert result.event_id == "wire-test"
     assert result.event_type == "subscription.active"
     assert sink.event is not None
     assert sink.event.account_id == ACCOUNT_ID
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("timestamp", "expected_id", "occurred_at", "marker"),
-    [
-        ("2026-09-01T00:00:00.9999999999Z", "2026-09-01T00:00:00.9999999999Z", "2026-09-01T00:00:01+00:00", 2),
-        (
-            "2026-09-01T02:00:00.1234567001+02:00",
-            "2026-09-01T00:00:00.1234567001Z",
-            "2026-09-01T00:00:00.123457+00:00",
-            2,
-        ),
-        ("2026-09-01T00:00:00.123000Z", "2026-09-01T00:00:00.123000+00:00", "2026-09-01T00:00:00.123000+00:00", 3),
-    ],
-)
-async def test_signed_wire_preserves_digits_lost_by_sdk_datetime(
-    sink: FakeSink, logger: FakeLogger, timestamp: str, expected_id: str, occurred_at: str, marker: int
+@pytest.mark.parametrize("event_id", [None, "", "  "])
+async def test_rejects_missing_webhook_id_after_verification(
+    sink: FakeSink, logger: FakeLogger, event_id: str | None
 ) -> None:
+    client = FakeClient(unwrap_result=SimpleNamespace())
+    provider = DodoProvider(
+        get_client=lambda: cast(AsyncDodoPayments, client), webhook_key="test_key", event_sink=sink, logger=logger
+    )
+    headers = {} if event_id is None else {"Webhook-ID": event_id}
+    result = await provider.handle_webhook(WebhookRequest(raw_body="{}", headers=headers))
+    assert not result.received and not result.retryable
+    assert not sink.called
+
+
+@pytest.mark.asyncio
+async def test_signed_webhook_preserves_payload_dates(sink: FakeSink, logger: FakeLogger) -> None:
     key = "whsec_c2VjcmV0Cg=="
     client = AsyncDodoPayments(bearer_token="test", webhook_key=key, environment="test_mode")
     provider = DodoProvider(get_client=lambda: client, webhook_key=key, event_sink=sink, logger=logger)
@@ -139,32 +142,31 @@ async def test_signed_wire_preserves_digits_lost_by_sdk_datetime(
         {
             "business_id": "bus_test",
             "type": "subscription.updated",
-            "timestamp": timestamp,
+            "timestamp": "2026-09-01T00:00:00.123456789Z",
             "data": {
                 "subscription_id": "sub_wire",
                 "status": "active",
                 "previous_billing_date": "2026-09-01T00:00:00.123456789Z",
-                "next_billing_date": "2026-09-01T00:00:00.9999999999Z",
+                "next_billing_date": "2026-09-01T00:00:00.999999999Z",
             },
         }
     )
     now = datetime.now(UTC)
     headers = {
-        "webhook-id": "wire-test",
-        "webhook-timestamp": str(int(now.timestamp())),
-        "webhook-signature": Webhook(key).sign("wire-test", now, body),
+        "Webhook-ID": "wire-test",
+        "Webhook-Timestamp": str(int(now.timestamp())),
+        "Webhook-Signature": Webhook(key).sign("wire-test", now, body),
     }
     try:
         result = await provider.handle_webhook(WebhookRequest(raw_body=body, headers=headers))
     finally:
         await client.close()
-    assert result.event_id == f"dodo:subscription.updated:sub_wire:{expected_id}"
-    assert sink.event is not None
-    assert _billing_event_claim_envelope(sink.event)["__bursarDodoIdentity"] == marker
-    assert sink.event.occurred_at == occurred_at
-    assert sink.event.subscription is not None
-    assert sink.event.subscription.period_start == "2026-09-01T00:00:00.123457+00:00"
-    assert sink.event.subscription.period_end == "2026-09-01T00:00:01+00:00"
+    assert result.received and result.event_id == "wire-test"
+    assert sink.event is not None and sink.event.subscription is not None
+    assert sink.event.event_id == "wire-test"
+    assert sink.event.occurred_at == "2026-09-01T00:00:00.123456+00:00"
+    assert sink.event.subscription.period_start == "2026-09-01T00:00:00.123456+00:00"
+    assert sink.event.subscription.period_end == "2026-09-01T00:00:00.999999+00:00"
 
 
 @pytest.mark.asyncio
@@ -232,12 +234,12 @@ async def test_leaves_metadata_free_payment_failure_for_persisted_reference_reso
     )
     req = WebhookRequest(
         raw_body='{"type":"payment.failed","data":{"payment_id":"pay_failed","customer":{"customer_id":"cus_failed","email":"guest@example.com"}}}',
-        headers={},
+        headers={"webhook-id": "wire-failed"},
     )
     result = await provider.handle_webhook(req)
     assert result.received is True
     assert result.provider == "dodo"
-    assert result.event_id == dodo_event_id("payment.failed", "pay_failed")
+    assert result.event_id == "wire-failed"
     assert result.event_type == "payment.failed"
     assert sink.called
     assert sink.event is not None
@@ -325,3 +327,32 @@ async def test_signed_failed_payment_preserves_cycle_classification(
     assert result.received
     assert sink.event is not None and sink.event.subscription is not None
     assert sink.event.subscription.cycle_payment is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["payment.succeeded", "payment.failed"])
+async def test_signed_payment_preserves_recharge_metadata(sink: FakeSink, logger: FakeLogger, event_type: str) -> None:
+    key = "whsec_c2VjcmV0Cg=="
+    client = AsyncDodoPayments(bearer_token="test", webhook_key=key, environment="test_mode")
+    provider = DodoProvider(get_client=lambda: client, webhook_key=key, event_sink=sink, logger=logger)
+    metadata = {"bursar_account_id": ACCOUNT_ID, "auto_recharge_attempt_id": "attempt-123"}
+    body = json.dumps(
+        {
+            "business_id": "bus_test",
+            "type": event_type,
+            "timestamp": DODO_ISO_DATE,
+            "data": {"payment_id": "pay-wire", "total_amount": 500, "currency": "USD", "metadata": metadata},
+        }
+    )
+    now = datetime.now(UTC)
+    headers = {
+        "webhook-id": "wire-recharge",
+        "webhook-timestamp": str(int(now.timestamp())),
+        "webhook-signature": Webhook(key).sign("wire-recharge", now, body),
+    }
+    try:
+        result = await provider.handle_webhook(WebhookRequest(raw_body=body, headers=headers))
+    finally:
+        await client.close()
+    assert result.received
+    assert sink.event is not None and sink.event.metadata == metadata

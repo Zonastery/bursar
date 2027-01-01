@@ -41,7 +41,7 @@ SECTIONS = {
         "label": "Credits and controls",
         "position": 2,
         "title": "Operate credits and account controls",
-        "description": "Work with balances, allowances, quotas, expiry, leases, teams, analytics, and lifecycle events.",
+        "description": "Work with balances, allowances, quotas, expiry, leases, analytics, and lifecycle events.",
     },
     "billing-and-operations": {
         "label": "Billing and operations",

@@ -12,11 +12,11 @@
           },
           "large": {
             "unit": "token",
-            "required": false
+            "default": "0"
           },
           "fraction": {
             "unit": "token",
-            "required": false
+            "default": "0"
           }
         },
         "dimensions": {
@@ -33,11 +33,11 @@
           },
           "large": {
             "unit": "token",
-            "required": false
+            "default": "0"
           },
           "fraction": {
             "unit": "token",
-            "required": false
+            "default": "0"
           }
         },
         "dimensions": {
@@ -53,24 +53,18 @@
         "operations": {
           "completion": {
             "rules": [],
-            "unmatched": {
-              "action": "charge",
-              "charge": {
-                "type": "per_unit",
-                "measure": "tokens",
-                "rate": "1"
-              }
+            "charge": {
+              "type": "per_unit",
+              "measure": "tokens",
+              "rate": "1"
             }
           },
           "completion_alternate": {
             "rules": [],
-            "unmatched": {
-              "action": "charge",
-              "charge": {
-                "type": "per_unit",
-                "measure": "tokens",
-                "rate": "1"
-              }
+            "charge": {
+              "type": "per_unit",
+              "measure": "tokens",
+              "rate": "1"
             }
           }
         }

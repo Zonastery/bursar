@@ -8,26 +8,25 @@ interface to back Bursar with their own storage.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from bursar.config import CatalogRollout
+from bursar.config import PlanRolloutStrategy
 from bursar.credits.types import (
     AddCreditsResult,
-    AddTeamMemberResult,
     AggregateStats,
     AllowanceResult,
     AvailableResult,
     BalanceResult,
-    BillingMode,
     BucketBalancesResult,
     CatalogRevision,
     CatalogRevisionSummary,
+    CatalogRolloutPreview,
     CheckFeatureResult,
-    CreateTeamResult,
     CreditMetadata,
     DailySpendRow,
     DeductionResult,
@@ -41,8 +40,6 @@ from bursar.credits.types import (
     LedgerPage,
     ListQuotaEventsOptions,
     OperationReceipt,
-    PlanMigrationBatchResult,
-    PlanMigrationStartResult,
     QuotaEvent,
     QuotaState,
     RefundResult,
@@ -52,10 +49,6 @@ from bursar.credits.types import (
     SpendByModelRow,
     SpendByUserRow,
     SweepResult,
-    TeamBalanceResult,
-    TeamDeductionResult,
-    TeamMember,
-    TeamRole,
     TopUserRow,
     UnsetUserPlanResult,
     UsageChargeCursor,
@@ -65,9 +58,6 @@ from bursar.credits.types import (
 )
 from bursar.errors import (
     CapabilityNotSupportedError,
-)
-from bursar.errors import (
-    CapReachedError as CapReachedError,
 )
 from bursar.errors import (
     RefundError as RefundError,
@@ -101,17 +91,22 @@ class OperationUsageOptions(_CreditStoreOptions):
     dimensions: dict[str, Any] | None = None
 
 
-class CreateLeaseOptions(OperationUsageOptions):
+class CreateLeaseOptions(_CreditStoreOptions):
+    expected_plan_id: str | None = None
+    expected_revision_no: int | None = None
+    feature: str | None = None
+    measures: dict[str, Any] | None = None
+    dimensions: dict[str, Any] | None = None
     idempotency_key: StableKey
-    billing_mode: BillingMode = "strict"
-    floor: Decimal = Decimal(0)
-    max_concurrent: int | None = None
-    overdraft_floor: Decimal | None = None
     ttl_seconds: int = Field(default=600, ge=1)
     metadata: CreditMetadata | None = None
 
 
-class SettleLeaseOptions(OperationUsageOptions):
+class SettleLeaseOptions(_CreditStoreOptions):
+    model: str | None = None
+    region: str | None = None
+    measures: dict[str, Any] | None = None
+    dimensions: dict[str, Any] | None = None
     idempotency_key: StableKey | None = None
     metadata: CreditMetadata | None = None
 
@@ -132,9 +127,6 @@ class CreditStore(ABC):
         metadata: CreditMetadata | None = None,
     ) -> UsageChargeReversal:
         raise CapabilityNotSupportedError("reverse_usage_charge not supported by this store")
-
-    def cancel_missing_charge(self, user_id: str, key: str) -> str:
-        raise CapabilityNotSupportedError("cancel_missing_charge not supported by this store")
 
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         raise CapabilityNotSupportedError("get_operation_receipt not supported by this store")
@@ -185,8 +177,7 @@ class CreditStore(ABC):
                 returns the original entry's result rather than
                 granting a second time — no double-mutation, no second
                 ledger row. Follows the same replay idiom already used by
-                :meth:`deduct_with_allowance`/:meth:`settle_lease`/
-                :meth:`deduct_team`.
+                :meth:`deduct_with_allowance` and :meth:`settle_lease`.
         """
         ...
 
@@ -219,7 +210,7 @@ class CreditStore(ABC):
             not the current balance.
         3. Consumes free allowance first (``allowance_consumed`` on the result),
             charging only the net remainder to the balance.
-        4. Enforces the canonical plan credit policy and quotas server-side.
+        4. Enforces the plan credit line and quotas server-side.
         5. Debits the balance and inserts one ``usage`` transaction.
 
         All-or-nothing: any failure rolls back allowance consumption and the
@@ -249,31 +240,23 @@ class CreditStore(ABC):
     #
     # The lease is the canonical admission primitive.
     # ``reserve``/``settle``/``release``/``renew`` on the manager map onto these.
-    # Leases reuse the credit_reservations table/records extended with a status
-    # (active → settled | released | expired), a billing mode, and an overdraft
-    # floor. ``available = balance − Σ(amount WHERE status='active' AND unexpired)``.
+    # Leases record a status (active → settled | released | expired) and the
+    # admission floor.
+    # ``available = balance − Σ(amount WHERE status='active' AND unexpired)``.
 
     @abstractmethod
     def create_lease(
         self,
         user_id: str,
-        amount: Decimal,
+        amount: Decimal | None,
         operation_type: str,
         options: CreateLeaseOptions,
     ) -> LeaseResult:
         """Atomically acquire a lease (hold) — the only authoritative admission control.
 
-        Under one lock the store: (1) ensures the balance row exists; (2) enforces
-        ``max_concurrent`` by **counting active leases** for ``(user_id,
-        operation_type)``; (3) enforces canonical entitlements and quotas;
-        (4) computes ``available = balance − Σ active holds`` and rejects with
-        ``error="insufficient_credits"`` if ``available − amount < floor``; (5)
-        inserts an ``active`` lease expiring after ``ttl_seconds``.
-
-        ``floor`` is the resolved admission floor (``>= 0`` for strict; the negative
-        ``overdraft_floor`` for overdraft). ``billing_mode``/``overdraft_floor`` are
-        persisted on the lease for settle-time/observability. Business failures are
-        returned via ``LeaseResult.error``; the store never raises domain exceptions.
+        Under the account lock the store applies the assigned plan's credit line,
+        concurrency pools, entitlements and quotas before creating the hold.
+        Business failures are returned via ``LeaseResult.error``.
         """
         ...
 
@@ -282,24 +265,30 @@ class CreditStore(ABC):
         self,
         user_id: str,
         lease_id: str,
-        amount: Decimal,
+        amount: Decimal | None,
         options: SettleLeaseOptions | None = None,
     ) -> DeductionResult:
         """Charge the actual cost against a lease, then mark it settled.
 
-        De-clamped: charges ``amount`` even if it exceeds the lease hold (overdraft),
-        never clamps to the lease amount.
+        Charges the full ``amount`` even if it exceeds the hold or available
+        credit.
         Pipeline: idempotency replay → allowance consumption → quota accounting →
-        debit (the balance may go negative in overdraft) → ledger row → mark the
-        lease ``settled``. ``amount == 0`` releases the lease without charging.
+        debit (the balance may go negative) → ledger row → mark the
+        lease ``settled``. A zero amount settles without charging.
 
-        Lease-state failures are returned via ``DeductionResult.error``:
-        ``lease_not_found`` (missing / other user / released) or ``lease_expired``
-        (the lease TTL elapsed). A replayed settle
-        (same idempotency key, or a re-settle of an already-settled lease) returns
-        the original result with ``idempotent=True``.
+        Expired leases may settle. None charges the held amount.
         """
         ...
+
+    def preview_operations(
+        self,
+        user_id: str,
+        requests: list[dict[str, Any]],
+        expected_plan_id: str | None,
+        expected_revision_no: int | None,
+    ) -> list[dict[str, Any]]:
+        """Preview independent admissions without persisting any changes."""
+        raise CapabilityNotSupportedError("preview_operations not supported by this store")
 
     @abstractmethod
     def get_lease_pricing_context(self, user_id: str, lease_id: str) -> LeasePricingContext | None:
@@ -325,10 +314,6 @@ class CreditStore(ABC):
     def renew_lease(self, user_id: str, lease_id: str, ttl_seconds: int) -> LeaseResult:
         """Extend an active lease without changing its captured policy."""
         ...
-
-    def expire_leases(self, limit: int = 100) -> int:
-        """Expire a bounded batch of abandoned leases and release reservations."""
-        raise CapabilityNotSupportedError("expire_leases is not supported by this store")
 
     @abstractmethod
     def get_available(self, user_id: str) -> AvailableResult:
@@ -363,6 +348,11 @@ class CreditStore(ABC):
 
     # ── Catalog configuration ──────────────────────────────────────────
 
+    def preview_catalog_rollout(
+        self, config: dict[str, Any], rollout: Mapping[str, PlanRolloutStrategy] | None = None
+    ) -> list[CatalogRolloutPreview]:
+        raise CapabilityNotSupportedError("preview_catalog_rollout is not supported by this store")
+
     @abstractmethod
     def get_active_catalog(self) -> CatalogRevision | None:
         """Fetch the active catalog revision from the store."""
@@ -373,7 +363,7 @@ class CreditStore(ABC):
         self,
         config: dict[str, Any],
         label: str | None = None,
-        rollout: CatalogRollout | dict[str, Any] | None = None,
+        rollout: Mapping[str, PlanRolloutStrategy] | None = None,
     ) -> str:
         """Publish and activate a catalog revision.
 
@@ -396,7 +386,7 @@ class CreditStore(ABC):
     def activate_catalog_revision(
         self,
         version: int,
-        rollout: CatalogRollout | dict[str, Any] | None = None,
+        rollout: Mapping[str, PlanRolloutStrategy] | None = None,
     ) -> str:
         """Activate a catalog revision (deactivates all others).
 
@@ -479,26 +469,8 @@ class CreditStore(ABC):
         ...
 
     @abstractmethod
-    def apply_due_plan_changes(self, limit: int = 100) -> int:
-        """Apply a bounded batch of scheduled plan changes that are now due."""
-        ...
-
-    @abstractmethod
-    def start_plan_migration(
-        self,
-        from_plan_id: str | None,
-        to_plan_id: str,
-    ) -> PlanMigrationStartResult:
-        """Create a resumable migration from one catalog plan to another."""
-        ...
-
-    @abstractmethod
-    def migrate_plan_batch(
-        self,
-        migration_id: str,
-        batch_size: int = 100,
-    ) -> PlanMigrationBatchResult:
-        """Advance a plan migration by one bounded batch."""
+    def move_plan_accounts(self, from_plan: str, to_plan: str, *, limit: int = 1000) -> int:
+        """Move a bounded batch of unpinned assignments by plan key."""
         ...
 
     @abstractmethod
@@ -703,100 +675,3 @@ class CreditStore(ABC):
     def get_ledger_entry(self, user_id: str, entry_id: str) -> LedgerEntry | None:
         """Return one ledger entry when it belongs to the user account."""
         raise CapabilityNotSupportedError("get_ledger_entry not supported by this store")
-
-    # ── Team/shared balance pools (optional capability) ───────────────────
-
-    def create_team(
-        self,
-        owner_subject_id: str,
-        name: str,
-        initial_balance: Decimal = Decimal(0),
-        *,
-        idempotency_key: str,
-    ) -> CreateTeamResult:
-        """Create a team with a shared credit balance pool.
-
-        Args:
-            owner_subject_id: Subject that owns the team.
-            name: Human-readable team name.
-            initial_balance: Starting credit balance.
-            idempotency_key: Caller-owned replay key for this creation request.
-
-        Returns:
-            ``CreateTeamResult`` with the new team id.
-        """
-        raise CapabilityNotSupportedError("create_team is not supported by this store")
-
-    def get_team_balance(self, team_id: str) -> TeamBalanceResult | None:
-        """Fetch team balance and member count.
-
-        Args:
-            team_id: The team's UUID.
-
-        Returns:
-            ``TeamBalanceResult`` with balance and member count, or ``None``
-            when the team does not exist.
-        """
-        raise CapabilityNotSupportedError("get_team_balance is not supported by this store")
-
-    def add_team_member(
-        self,
-        team_id: str,
-        user_id: str,
-        role: TeamRole = "member",
-        spend_cap: Decimal | None = None,
-    ) -> AddTeamMemberResult:
-        """Add a user to a team.
-
-        Args:
-            team_id: The team's UUID.
-            user_id: The user's UUID.
-            role: Member role (e.g. "member", "admin").
-            spend_cap: Optional per-user spend cap.
-
-        Returns:
-            ``AddTeamMemberResult`` confirming membership.
-        """
-        raise CapabilityNotSupportedError("add_team_member is not supported by this store")
-
-    def get_team_members(self, team_id: str) -> list[TeamMember]:
-        """List all members of a team.
-
-        Args:
-            team_id: The team's UUID.
-
-        Returns:
-            List of ``TeamMember``.
-        """
-        raise CapabilityNotSupportedError("get_team_members is not supported by this store")
-
-    def remove_team_member(self, team_id: str, user_id: str) -> bool:
-        """Remove a team member unless they are the final owner."""
-        raise CapabilityNotSupportedError("remove_team_member is not supported by this store")
-
-    def deduct_team(
-        self,
-        team_id: str,
-        user_id: str,
-        amount: Decimal,
-        metadata: CreditMetadata | None = None,
-        *,
-        idempotency_key: str,
-        expected_plan_id: str | None = None,
-        expected_revision_no: int | None = None,
-    ) -> TeamDeductionResult:
-        """Deduct credits from a team pool, attributed to a user.
-
-        Args:
-            team_id: The team's UUID.
-            user_id: The user to attribute the deduction to.
-            amount: Credits to deduct (``Decimal``).
-            metadata: Extra metadata.
-            idempotency_key: Required replay key. A retried team deduction with
-                the same key returns the original result rather than charging
-                the shared pool again.
-
-        Returns:
-            ``TeamDeductionResult`` with ledger entry details.
-        """
-        raise CapabilityNotSupportedError("deduct_team is not supported by this store")

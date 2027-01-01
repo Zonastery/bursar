@@ -31,10 +31,7 @@ function catalogConfig(displayName: string): BursarConfigData {
           operations: {
             completion: {
               rules: [],
-              unmatched: {
-                action: "charge",
-                charge: { type: "expression", formula: "tokens" },
-              },
+              charge: { type: "expression", formula: "tokens" },
             },
           },
         },

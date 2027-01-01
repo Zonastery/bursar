@@ -30,10 +30,8 @@ function catalog() {
     credits: {
       buckets: { general: { priority: 10 } },
       default_bucket: "general",
-      policies: { prepaid: { type: "prepaid" } },
     },
     entitlements: { features: {} },
-    admission: { policies: {} },
     plans: {
       basic: {
         display_name: "Basic",
@@ -41,7 +39,6 @@ function catalog() {
         allowed_operations: "none",
         features: {},
         quotas: {},
-        credit_policy: "prepaid",
       },
       peer: {
         display_name: "Peer",
@@ -49,16 +46,13 @@ function catalog() {
         allowed_operations: "none",
         features: {},
         quotas: {},
-        credit_policy: "prepaid",
       },
       pro: {
         display_name: "Pro",
         rank: 1,
-        tier: 1,
         allowed_operations: "none",
         features: {},
         quotas: {},
-        credit_policy: "prepaid",
       },
     },
     commerce: {
@@ -264,8 +258,6 @@ function harness(input?: {
     findCheckoutIntent: vi.fn(async () => null),
     upsertCustomer: vi.fn(async () => undefined),
     ingestBillingEvent: vi.fn(async () => ({ processed: true })),
-    getUserPreferences: vi.fn(async () => null),
-    updateUserPreferences: vi.fn(async () => undefined),
     listBillingInvoices: vi.fn(async () => ({ items: [], nextCursor: null })),
     hasBillingInvoice: vi.fn(async () => false),
     getOwnedBillingPaymentDocument: vi.fn(async () => null),
@@ -307,7 +299,9 @@ function harness(input?: {
       offerId: `persisted-${lookupKey}`,
       offerKey: lookupKey.replace(/^alpha-/, "").replaceAll("-", "_"),
     })),
-    getAutoRechargeProfile: vi.fn(async () => null),
+    autoRechargeDecision: vi.fn(async () => "disabled"),
+    getAutoRechargeStatus: vi.fn(async () => null),
+    listDueAutoRecharges: vi.fn(async () => []),
   };
   const billing = testBillingCapability(billingFixture);
   const creditsFixture = {
@@ -379,6 +373,7 @@ function activeSubscription(
     providerSubscriptionId: "subscription-1",
     providerCustomerId: "customer-1",
     plan: "basic",
+    planRank: 0,
     offerKey: "basic_month",
     interval: "month",
     status: "active" as const,
@@ -491,7 +486,7 @@ describe("CommerceService", () => {
     );
   });
 
-  it("validates the active subscription plan when entitlements lag billing state", async () => {
+  it("summarizes removed subscription plans when entitlements lag billing state", async () => {
     const { service, billing, credits } = harness();
     billing.getUserSubscription.mockResolvedValue(activeSubscription());
     const currentPlan = await credits.getUserPlan("user-1");
@@ -504,9 +499,10 @@ describe("CommerceService", () => {
     });
 
     billing.getUserSubscription.mockResolvedValue(activeSubscription({ plan: "missing" }));
-    await expect(service.getAccountSubscriptionSummary("user-1")).rejects.toBeInstanceOf(
-      CoreBillingDataUnavailableError,
-    );
+    await expect(service.getAccountSubscriptionSummary("user-1")).resolves.toMatchObject({
+      planKey: "missing",
+      isCurrent: true,
+    });
   });
 
   it("lazily selects the provider referenced by an offer without an implicit default", async () => {
@@ -861,8 +857,8 @@ describe("CommerceService", () => {
   });
 
   it.each([
-    ["pro_month", "upgrade", "immediately", "prorated_immediately"],
-    ["peer_month", "lateral", "immediately", "prorated_immediately"],
+    ["pro_month", "upgrade", "immediately", "prorated_immediately_keep_cycle"],
+    ["peer_month", "lateral", "immediately", "prorated_immediately_keep_cycle"],
     ["basic_year", "cadence_change", "next_billing_date", "do_not_bill"],
   ] as const)(
     "classifies %s as %s from explicit rank and cadence",
@@ -1026,6 +1022,43 @@ describe("CommerceService", () => {
       }),
     );
   });
+
+  it.each([
+    ["month", "basic_month", "pro_month", "prorated_immediately_keep_cycle"],
+    ["year", "basic_year", "pro_month", "prorated_immediately"],
+    ["month", "basic_month", "basic_year", "prorated_immediately_keep_cycle"],
+  ] as const)(
+    "uses the same proration for %s to %s preview and change",
+    async (interval, currentOffer, targetOffer, mode) => {
+      const config = catalog();
+      Object.assign(config.commerce.subscription_changes.cadence_change, {
+        effective: "immediate",
+        proration: "prorated",
+      });
+      const { service, billing, alpha } = harness();
+      billing.getActiveCatalogDocument.mockResolvedValue(config);
+      billing.getActiveSubscription.mockResolvedValue(
+        activeSubscription({ interval, offerKey: currentOffer }),
+      );
+      const preview = await service.previewPlanChange({
+        accountId: "user-1",
+        offerKey: targetOffer,
+      });
+      if (preview.unchanged) throw new Error("Expected a plan-change quote");
+      await service.confirmPlanChange({
+        accountId: "user-1",
+        offerKey: targetOffer,
+        quoteFingerprint: preview.quoteFingerprint,
+        operationKey: `mode-${interval}-${targetOffer}`,
+      });
+      expect(alpha.previewChangePlan).toHaveBeenLastCalledWith(
+        expect.objectContaining({ effectiveAt: "immediately", prorationBillingMode: mode }),
+      );
+      expect(alpha.changePlan).toHaveBeenCalledWith(
+        expect.objectContaining({ effectiveAt: "immediately", prorationBillingMode: mode }),
+      );
+    },
+  );
 
   it("refreshes a quote and rejects financially changed confirmation", async () => {
     const alpha = provider("alpha");
@@ -1554,34 +1587,6 @@ describe("CommerceService", () => {
     });
   });
 
-  it("merges application defaults, persisted preferences, and patches", async () => {
-    const { service, billing } = harness({
-      options: { preferenceDefaults: { invoiceReminders: true } },
-    });
-    billing.getUserPreferences.mockResolvedValue({
-      userId: "user-1",
-      autoRecharge: true,
-      overageProtection: true,
-      emailNotifications: false,
-      usageAlerts: true,
-      invoiceReminders: true,
-    });
-
-    const result = await service.updatePreferences({
-      accountId: "user-1",
-      patch: { usageAlerts: false },
-    });
-
-    expect(result).toMatchObject({
-      userId: "user-1",
-      autoRecharge: true,
-      emailNotifications: false,
-      usageAlerts: false,
-      invoiceReminders: true,
-    });
-    expect(billing.updateUserPreferences).toHaveBeenCalledWith(result);
-  });
-
   it("returns document references and section-level availability for optional failures", async () => {
     const { service, billing, credits } = harness();
     billing.listBillingInvoices.mockResolvedValue({
@@ -1938,25 +1943,28 @@ describe("CommerceService", () => {
 
   it("uses the persisted auto-recharge provider and avoids provider work when disabled", async () => {
     const { service, billing, alphaFactory } = harness();
+    billing.autoRechargeDecision.mockResolvedValue("disabled");
     await expect(service.autoRecharge.processIfNeeded({ accountId: "user-1" })).resolves.toEqual({
       outcome: "disabled",
     });
     expect(alphaFactory).not.toHaveBeenCalled();
 
-    billing.getAutoRechargeProfile.mockResolvedValue({
-      userId: "user-1",
+    billing.autoRechargeDecision.mockResolvedValue("due");
+    billing.getAutoRechargeStatus.mockResolvedValue({
       enabled: true,
       state: "active",
-      armed: true,
+      decision: "due",
       provider: "alpha",
-      topupId: "topup-1",
+      providerProductId: "price",
+      topupKey: "topup",
       quantity: 1,
-      threshold: new Decimal(10),
-      maxChargesPerWindow: 2,
-      windowUnit: "month",
-      windowCount: 1,
-      windowAnchor: "calendar",
-      windowTimezone: "UTC",
+      thresholdCredits: new Decimal(10),
+      maxRecharges: 2,
+      windowStart: "2026-01-01T00:00:00Z",
+      windowEnd: "2026-02-01T00:00:00Z",
+      rechargesInWindow: 0,
+      suspendedReason: null,
+      pendingAttemptId: null,
     });
     await service.autoRecharge.processIfNeeded({ accountId: "user-1" });
     expect(alphaFactory).toHaveBeenCalledOnce();

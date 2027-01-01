@@ -13,7 +13,8 @@ Bursar records monetary state in one tenant-isolated PostgreSQL schema. This pag
 ## Accounts
 
 Each tenant can have at most one `credit_accounts` row per subject and
-account kind. A team has its own subject. Each account carries a locked
+account kind. An organization can be an ordinary subject UUID; the host owns
+membership and access control. Each account carries a locked
 balance and a `version` so posting a charge can update the balance without
 replaying the ledger.
 
@@ -26,19 +27,19 @@ debits credits associated with a refunded payment.
 
 ## Lots and allocations
 
-A grant or purchase can repay debt and fund a new or existing lot.
-`credit_lot_sources` tracks contributions, including credits merged into
-one lot. Debits consume available lots in priority order, with the lowest
+A grant or purchase can repay debt and fund a lot. Top-up `extends_previous`
+extends the expiry of previous purchase lots; it does not merge accounting
+lots. Debits consume available lots in priority order, with the lowest
 priority number first. `credit_lot_allocations` records the split.
 Refunds restore allocations in reverse spend order. Expiry and revocation
 post debits for the affected remaining value.
 
 ## Leases
 
-For long-running work, `reserve` checks entitlement, quota and
-`max_in_flight` in the same transaction that creates a `credit_leases` row.
-The lease records a worst-case hold, a policy snapshot and the minimum
-balance. Use `settle` to charge the actual cost or `release` to return the hold.
+For long-running work, `reserve` applies plan credit-line and concurrency
+limits atomically when creating a `credit_leases` row. Use `settle` to charge
+the actual cost or `release` to return the hold. Unknown cost is represented
+by `None` or `null`, not zero.
 
 Settlement links the lease to a usage receipt for the same tenant and
 account. That receipt supplies the final cost and any ledger entry on retry.
@@ -49,6 +50,10 @@ Plans are non-monetary. `account_plan_assignments` records which plan an
 account holds against which catalog revision; `allowance_windows` and
 `quota_windows` track usage windows and consumption keyed by account. A plan
 allowance offsets qualifying charges without increasing the account balance.
+Allowance windows belong to the account and period across plan changes, so
+changing plans does not grant a fresh window. A subscription `cycle_grant`,
+unlike an allowance, creates credit lots that can roll over according to their
+expiry policy.
 
 ## Usage charges
 
@@ -71,7 +76,7 @@ from the receipt. Daily reports aggregate charges by UTC day, account and model.
 
 | Table                      | Purpose                                                              |
 | -------------------------- | -------------------------------------------------------------------- |
-| `credit_accounts`          | One locked balance and version per account (personal or team)        |
+| `credit_accounts`          | One locked balance and version per account                           |
 | `credit_ledger_entries`    | Append-only money history with `balance_after` per entry             |
 | `credit_lots`              | Each positive entry as a spendable lot with bucket, priority, expiry |
 | `credit_lot_allocations`   | Which lots a debit consumed, in priority order                       |
@@ -99,7 +104,7 @@ Every monetary mutation runs in one store transaction that locks the account bef
 
 The account balance is the canonical posted value. Availability subtracts active lease holds, and bucket balances divide spendable credits by priority and expiry policy. Availability reads are suitable for display, but only an atomic deduction or reservation can authorize work under concurrency.
 
-Use the [credit lifecycle guide](../guides/credit-lifecycle.mdx) for balance and ledger procedures. Use the [Python](../python-api/credit-manager.mdx), [TypeScript](../javascript-api/credit-manager.mdx), or [Go](../go-api/index.mdx) API reference for exact query signatures.
+Use the [credit lifecycle guide](../guides/credit-lifecycle.mdx) for balance and ledger procedures. Use the [Python](../python-api/credit-manager.mdx) or [TypeScript](../javascript-api/credit-manager.mdx) API reference for exact query signatures.
 
 ## Related
 

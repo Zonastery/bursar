@@ -45,9 +45,9 @@ describe("configuration shortcuts", () => {
     );
   });
 
-  it("infers the sole named card and treats null signup as omitted", () => {
+  it("prefers standard and treats null signup as omitted", () => {
     const config = canonicalBursarConfigDict(starter);
-    expect(config.plans?.free?.rate_card).toBe("custom");
+    expect(config.plans?.free?.rate_card).toBe("standard");
     expect(
       canonicalBursarConfigDict({
         ...starter,
@@ -57,8 +57,8 @@ describe("configuration shortcuts", () => {
     expect(config.credits?.grant_programs).toEqual({});
     expect(canonicalBursarConfigDict(config)).toEqual(config);
   });
-  it("requires card selection with multiple cards and respects explicit inherited prices", () => {
-    const priced = { unmatched: { action: "charge", charge: { type: "flat", amount: "3" } } };
+  it("defaults to standard and respects explicit inherited prices", () => {
+    const priced = { charge: { type: "flat", amount: "3" } };
     const source = {
       ...starter,
       pricing: {
@@ -70,7 +70,7 @@ describe("configuration shortcuts", () => {
         },
       },
     };
-    expect(() => canonicalBursarConfigDict(source)).toThrow();
+    expect(canonicalBursarConfigDict(source).plans?.free?.rate_card).toBe("standard");
     const config = canonicalBursarConfigDict({
       ...source,
       plans: { free: { ...starter.plans.free, rate_card: "premium" } },
@@ -83,17 +83,17 @@ describe("configuration shortcuts", () => {
       "2",
     );
   });
-  it("rejects an inline charge that conflicts with a root card", () => {
+  it("lets explicit standard prices override an inline charge", () => {
     const conflict = {
       ...starter,
       pricing: {
         ...starter.pricing,
-        rate_cards: { custom: { operations: { report: { unmatched: { action: "reject" } } } } },
+        rate_cards: { standard: { operations: { report: { charge: "3" } } } },
       },
     };
-    expect(() => canonicalBursarConfigDict(conflict)).toThrow(
-      "pricing.operations.report.charge conflicts with pricing.rate_cards.custom.operations.report",
-    );
+    expect(
+      PricingEngine.fromDict(conflict).calculate({ operation: "report" }).total.toString(),
+    ).toBe("3");
   });
 
   it("infers Stripe references and rejects irrelevant fields", () => {
@@ -161,7 +161,7 @@ describe("configuration shortcuts", () => {
     expect(() => normalizeConfig({}, "staging")).toThrow("invalid provider environment");
 
     const missingDefaultBucket: JsonObject = {
-      credits: { buckets: { bonus: { priority: 1 } }, on_signup: "10" },
+      credits: { buckets: { bonus: { priority: 1 }, other: { priority: 2 } }, on_signup: "10" },
     };
     expect(() => normalizeConfig(missingDefaultBucket)).toThrow(
       "credits.on_signup requires credits.default_bucket",
@@ -184,8 +184,6 @@ describe("configuration shortcuts", () => {
         rate_cards: { standard: { operations: "invalid" } },
       },
     };
-    expect(() => normalizeConfig(invalidRateCard)).toThrow(
-      "pricing.rate_cards.standard.operations must be an object",
-    );
+    expect(() => canonicalBursarConfigDict(invalidRateCard)).toThrow(ConfigError);
   });
 });

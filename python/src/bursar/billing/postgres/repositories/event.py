@@ -52,10 +52,7 @@ class BillingEventRepository:
             status=result.status,
             claim_token=str(result.claim_token) if result.claim_token is not None else None,
             billing_event_id=(
-                str(result.event_id)
-                if result.event_id is not None
-                and result.status in {"claimed", "idempotency_conflict", "max_retries_exceeded"}
-                else None
+                str(result.event_id) if result.event_id is not None and result.status == "claimed" else None
             ),
         )
 

@@ -106,7 +106,7 @@ the sweep in step 5. TypeScript amounts are `decimal.js` `Decimal` values.
 
 Call `deduct` when the final usage measurement is known. The SDK prices the usage against the account's rate card. PostgreSQL checks the quoted price against the current pricing context and posts the charge under the applicable plan policy.
 
-If a priced `deduct` or `reserve` call times out, first look up its receipt using the account ID, original idempotency key, and operation kind (`charge` or `lease`). Use `credits.getOperationReceipt` in JavaScript, `credits.get_operation_receipt` in Python, or `Credits.GetOperationReceipt` in Go. A retry prices the request again and can return a conflict if the plan or catalog has changed. The receipt gives you the recorded amount and status. Its allowance amount is consumed by a charge or settled lease, and reserved by a lease before settlement. For an active lease, check the expiry time before using it.
+If a priced `deduct` or `reserve` call times out, first look up its receipt using the account ID, original idempotency key, and operation kind (`charge` or `lease`). Use `credits.getOperationReceipt` in JavaScript or `credits.get_operation_receipt` in Python. A retry prices the request again and can return a conflict if the plan or catalog has changed. The receipt gives you the recorded amount and status. Its allowance amount is consumed by a charge or settled lease, and reserved by a lease before settlement. For an active lease, check the expiry time before using it.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -174,20 +174,6 @@ if (receipt?.usageChargeId) {
       reason: "job failed",
     },
   );
-}
-```
-
-  </TabItem>
-  <TabItem value="go" label="Go">
-
-```go
-receipt, err := sdk.Credits.GetOperationReceipt(ctx, userID, "export:42", bursar.OperationReceiptCharge)
-if err != nil { return err }
-if receipt != nil && receipt.UsageChargeID != "" {
-    _, err = sdk.Credits.ReverseUsageCharge(ctx, userID, receipt.UsageChargeID, bursar.ReverseUsageChargeOptions{
-        IdempotencyKey: "export:42:reverse", Reason: "job failed",
-    })
-    if err != nil { return err }
 }
 ```
 
@@ -327,28 +313,14 @@ while (true) {
 
 `list_usage_charges` is the same loop against metered usage — each row shows
 the operation, the `requested` and `charged` amounts, and how much the
-allowance covered (`allowance_requested`, `allowance_covered`). Filter by
+allowance covered (`allowance_covered`). Filter by
 date range in either call. Only the ledger view supports an entry-type filter. Usage pages use a separate cursor ordered by `event_at` and `usage_id`.
 
 After these operations, `get_balance` and the ledger must agree: the balance equals the sum of its entries.
 
 ## Recover an undelivered fixed job
 
-The host must first establish that a result was not delivered and fence any
-late publication. Only then can it reconcile the original operation key with
-Bursar. In Python, call `credits.recover_fixed_job(user_id, operation_key,
-expected_operations)`. It validates any existing charge against the permitted
-operations and reverses an unreversed receipt with the deterministic
-`fixed-job:{charge_id}:refund` key. An already reversed receipt is safe to
-replay. The host retains responsibility for durable work ownership, delivery
-proof, and retry scheduling.
-
-If the debit is missing, Bursar locks the account and permanently cancels the
-charge key before returning `cancelled`. A concurrent posting either commits
-first and is recovered by its receipt, or sees the fence and fails with
-`operation_cancelled` (`OperationCancelledError` in Python). This fence is
-scoped to the tenant and account and does not cancel lease settlement.
-`credits.cancel_missing_charge` exposes the atomic decision directly;
-`credits.refund_fixed_job` reverses a known failed charge with the shared key.
-Use stable reasons and metadata on retries. Unknown or transient failures must
-remain recoverable rather than being treated as proof of cancellation.
+Reserve durable work with `hold_job` / `holdJob`, then settle in the same host
+transaction that records delivery or release on confirmed failure. The host
+owns work deduplication, delivery proof, and retry scheduling. See
+[durable job settlement](./financial-safety.mdx#handle-work-and-settlement-failures-separately).

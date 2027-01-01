@@ -5,7 +5,7 @@ import type { CostBreakdown } from "./breakdown.js";
 import {
   canonicalParsedBursarConfigDict,
   loadConfigFromDict,
-  type BursarConfigData,
+  type CanonicalBursarConfigData,
   type Charge,
   type DimensionMatcher,
   type MatcherScalar,
@@ -27,6 +27,7 @@ const bigintDimension = z.bigint();
 
 function resolveRateCard(pricing: PricingConfig, requested?: string): string {
   if (requested) return requested;
+  if (Object.hasOwn(pricing.rateCards, "standard")) return "standard";
   const keys = Object.keys(pricing.rateCards);
   if (keys.length === 1 && keys[0] !== undefined) return keys[0];
   throw new ConfigError("rateCard is required when more than one rate card is configured");
@@ -60,13 +61,8 @@ export class PricingEngine {
     return new PricingEngine(loadConfigFromDict(data, environment));
   }
 
-  get pricingSchema(): BursarConfigData {
+  get pricingSchema(): CanonicalBursarConfigData {
     return canonicalParsedBursarConfigDict(this.config);
-  }
-
-  /** Whether the operation declares a named usage measure. */
-  hasMeasure(operation: string, measure: string): boolean {
-    return Object.hasOwn(this.config.pricing?.operations[operation]?.measures ?? {}, measure);
   }
 
   calculate(
@@ -81,21 +77,6 @@ export class PricingEngine {
     if (!operation) throw new ConfigError(`unknown usage operation '${metrics.operation}'`);
     const measuresInput = metrics.measures ?? {};
     const dimensionsInput = metrics.dimensions ?? {};
-    const unknownMeasures = Object.keys(measuresInput).filter(
-      (key) => !Object.hasOwn(operation.measures, key),
-    );
-    const unknownDimensions = Object.keys(dimensionsInput).filter(
-      (key) => !Object.hasOwn(operation.dimensions, key),
-    );
-    if (unknownMeasures.length)
-      throw new ConfigError(
-        `operation '${metrics.operation}' received undeclared measures ${unknownMeasures.join(", ")}`,
-      );
-    if (unknownDimensions.length)
-      throw new ConfigError(
-        `operation '${metrics.operation}' received undeclared dimensions ${unknownDimensions.join(", ")}`,
-      );
-
     const dimensions: Record<string, MatcherScalar> = {};
     for (const [name, definition] of Object.entries(operation.dimensions)) {
       const input = Object.hasOwn(dimensionsInput, name) ? dimensionsInput[name] : undefined;
@@ -127,11 +108,20 @@ export class PricingEngine {
     }
 
     const measures: Record<string, Decimal> = {};
+    for (const [name, input] of Object.entries(measuresInput)) {
+      const value = usageDecimal(input, `usage measure '${name}' must be a number`);
+      if (!value.isFinite() || value.lt(0))
+        throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
+      measures[name] = value;
+    }
     for (const [name, definition] of Object.entries(operation.measures)) {
       const input = Object.hasOwn(measuresInput, name) ? measuresInput[name] : undefined;
-      if (definition.required && input == null)
+      if (input == null && definition.default == null)
         throw new ConfigError(`operation '${metrics.operation}' requires usage measure '${name}'`);
-      const value = usageDecimal(input ?? 0, `usage measure '${name}' must be a number`);
+      const value = usageDecimal(
+        input ?? definition.default!,
+        `usage measure '${name}' must be a number`,
+      );
       if (!value.isFinite() || value.lt(0))
         throw new ConfigError(`usage measure '${name}' must be finite and non-negative`);
       measures[name] = value;
@@ -143,9 +133,7 @@ export class PricingEngine {
         `rate card '${cardKey}' has no price for operation '${metrics.operation}'`,
       );
     const matched = operationPrice.rules.find((rule) => this.matches(rule, dimensions));
-    const selected =
-      matched?.charge ??
-      (operationPrice.unmatched.action === "charge" ? operationPrice.unmatched.charge : undefined);
+    const selected = matched?.charge ?? operationPrice.charge;
     if (!selected)
       throw new ConfigError(
         `no price rule matched operation '${metrics.operation}' in rate card '${cardKey}'`,

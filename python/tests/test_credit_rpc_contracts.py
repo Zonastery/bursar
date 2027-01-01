@@ -28,7 +28,6 @@ from bursar.credits.postgres.repositories.schemas import (
     DeductParams,
     SettleLeaseParams,
 )
-from bursar.credits.postgres.repositories.team import TeamRepository
 from bursar.credits.postgres.store import PostgresStore
 from bursar.credits.service import CreditsService
 from bursar.metrics import UsageMetrics
@@ -37,7 +36,6 @@ USER_ID = "00000000-0000-0000-0000-000000000901"
 LEASE_ID = "00000000-0000-0000-0000-000000000902"
 ENTRY_ID = "00000000-0000-0000-0000-000000000903"
 USAGE_ID = "00000000-0000-0000-0000-000000000904"
-TEAM_ID = "00000000-0000-0000-0000-000000000905"
 
 
 def test_operation_receipt_maps_durable_row_and_missing_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,8 +69,8 @@ def test_usage_metadata_preserves_typed_dimensions() -> None:
             dimensions={"provider": "linkup", "max_results": 12, "cached": False},
         ),
         Decimal("0"),
-        "search-1",
         None,
+        measures={"queries": "1"},
     )
 
     assert metadata.dimensions == {
@@ -136,7 +134,6 @@ def test_analytics_repository_mirrors_canonical_rpc_shapes() -> None:
                     "operation": "completion",
                     "requested": "10",
                     "charged": "8.5",
-                    "allowance_requested": "10",
                     "allowance_covered": "1.5",
                     "billing_disposition": "billable",
                     "feature": "chat",
@@ -253,8 +250,6 @@ def test_lease_repository_reads_create_and_settle_results_from_the_mutations() -
             feature="tutor_chat",
             measures='{"input_tokens":"10"}',
             dimensions='{"model":"test-model"}',
-            minimum_balance="0",
-            max_concurrent=1,
         )
     )
     settled = repository.settle_lease(
@@ -263,7 +258,6 @@ def test_lease_repository_reads_create_and_settle_results_from_the_mutations() -
             lease_id=LEASE_ID,
             amount="8",
             idempotency_key="chat:settle",
-            feature="tutor_chat",
             model="test-model",
             measures='{"input_tokens":"6"}',
             dimensions='{"model":"test-model"}',
@@ -283,8 +277,6 @@ def test_lease_repository_reads_create_and_settle_results_from_the_mutations() -
             "tutor_chat",
             '{"input_tokens":"10"}',
             '{"model":"test-model"}',
-            "0",
-            1,
         ],
     )
     assert len(calls) == 2
@@ -295,7 +287,6 @@ def test_lease_repository_reads_create_and_settle_results_from_the_mutations() -
             LEASE_ID,
             "8",
             "chat:settle",
-            "tutor_chat",
             "test-model",
             None,
             '{"input_tokens":"6"}',
@@ -339,7 +330,6 @@ def test_credit_repository_postconditions_use_canonical_six_place_amounts() -> N
             lease_id=LEASE_ID,
             amount="8.1234565",
             idempotency_key="chat:canonical-settle",
-            feature=None,
             model=None,
             measures="{}",
             dimensions="{}",
@@ -347,31 +337,7 @@ def test_credit_repository_postconditions_use_canonical_six_place_amounts() -> N
         )
     )
 
-    def team_callproc(name: str, _params: list[object]) -> list[object]:
-        assert name == "deduct_team"
-        return [
-            {
-                "entry_id": ENTRY_ID,
-                "team_id": TEAM_ID,
-                "subject_id": USER_ID,
-                "amount": "1.000001",
-                "balance_after": "98.999999",
-                "replayed": False,
-                "error_code": None,
-            }
-        ]
-
-    team_charge = TeamRepository(team_callproc).deduct_team(
-        TEAM_ID,
-        USER_ID,
-        "1.0000005",
-        "team:canonical-charge",
-        "team_usage",
-        "{}",
-    )
-
     assert Decimal(str(settled.amount)) == Decimal("8.123457")
-    assert Decimal(str(team_charge.amount)) == Decimal("1.000001")
 
 
 def test_balance_repository_reads_committed_snapshot_in_one_call() -> None:
@@ -527,9 +493,7 @@ def test_plan_repository_uses_public_subject_plan_projection() -> None:
                 "plan_key": "pro",
                 "plan_label": "Pro",
                 "plan_assigned_at": datetime(2026, 1, 1, tzinfo=UTC),
-                "plan_assignment_ends_at": None,
-                "assignment_source_type": "manual",
-                "assignment_source_id": None,
+                "subscription_id": None,
                 "catalog_revision_pinned": False,
                 "rate_card": "standard",
                 "allowed_operations": ["completion"],
@@ -540,11 +504,8 @@ def test_plan_repository_uses_public_subject_plan_projection() -> None:
                 "credit_allowance_reset_count": 1,
                 "credit_allowance_reset_anchor": "calendar",
                 "credit_allowance_reset_timezone": "UTC",
-                "credit_policy_type": "credit_line",
-                "credit_limit": "20",
-                "admission_max_in_flight": 3,
-                "operation_admission": {"completion": {"max_in_flight": 1}},
-                "deferred_settlement": {"completion": "assist"},
+                "credit_line": "20",
+                "concurrency": {"max_in_flight": 3, "operations": {"completion": 1}},
                 "catalog_revision_no": 4,
                 "entitlements": {"tutor_chat": {"value": True}},
             }
@@ -558,9 +519,8 @@ def test_plan_repository_uses_public_subject_plan_projection() -> None:
     assert plan.plan_key == "pro"
     assert plan.operation_access == "listed"
     assert plan.catalog_revision_no == 4
-    assert plan.credit_policy_type == "credit_line"
-    assert plan.credit_limit == "20"
-    assert plan.operation_admission["completion"].max_in_flight == 1
+    assert plan.credit_line == "20"
+    assert plan.concurrency == {"max_in_flight": 3, "operations": {"completion": 1}}
 
     store = object.__new__(PostgresStore)
     vars(store)["_plan_repo"] = repository
@@ -570,11 +530,9 @@ def test_plan_repository_uses_public_subject_plan_projection() -> None:
     assert public_plan.operation_access == "listed"
     assert public_plan.allowance is not None
     assert public_plan.allowance.priority == 15
-    assert public_plan.credit_policy is not None
-    assert public_plan.credit_policy.type == "credit_line"
-    assert public_plan.credit_policy.credit_limit == Decimal("20")
-    assert public_plan.admission is not None
-    assert public_plan.admission.operations["completion"].max_in_flight == 1
+    assert public_plan.credit_line == Decimal("20")
+    assert public_plan.concurrency is not None
+    assert public_plan.concurrency.operations["completion"] == 1
 
 
 def test_refund_repository_uses_entry_scoped_idempotent_rpc() -> None:
@@ -770,11 +728,11 @@ def test_deduction_repository_records_child_usage_without_a_ledger_debit() -> No
 @pytest.mark.parametrize(
     ("error", "exception"),
     [
-        ("max_concurrent_reached", ConcurrencyLimitError),
+        ("concurrency_limit", ConcurrencyLimitError),
         ("quota_exceeded", QuotaExceededError),
         ("feature_not_entitled", FeatureNotEntitledError),
         ("operation_not_allowed", OperationNotAllowedError),
-        ("insufficient_headroom", InsufficientCreditsError),
+        ("insufficient_credits", InsufficientCreditsError),
         ("expired_lease", LeaseExpiredError),
         ("missing_lease", LeaseNotFoundError),
         ("released_lease", LeaseNotFoundError),
@@ -787,7 +745,7 @@ def test_revamped_lease_error_codes_map_to_public_domain_errors(
     service = object.__new__(CreditsService)
 
     with pytest.raises(exception):
-        service._raise_lease_error(error, USER_ID, Decimal("1"))
+        service._raise_operation_error(error, USER_ID, Decimal("1"))
 
 
 @pytest.mark.parametrize(
@@ -796,7 +754,7 @@ def test_revamped_lease_error_codes_map_to_public_domain_errors(
         ("feature_not_entitled", FeatureNotEntitledError),
         ("operation_not_allowed", OperationNotAllowedError),
         ("missing_quota_measure", ConfigError),
-        ("insufficient_headroom", InsufficientCreditsError),
+        ("insufficient_credits", InsufficientCreditsError),
         ("idempotency_conflict", IdempotencyConflictError),
     ],
 )
@@ -844,8 +802,8 @@ def test_terminal_lease_replay_cannot_authorize_work() -> None:
             expected_revision_no=42,
         )
     )
-    assert result.lease_id is None
-    assert result.error == "settled_lease"
+    assert str(result.lease_id) == LEASE_ID
+    assert result.status == "settled" and result.error is None
 
 
 def test_lease_renewal_returns_expiry_and_floor_without_another_read() -> None:
@@ -876,7 +834,6 @@ def test_lease_renewal_returns_expiry_and_floor_without_another_read() -> None:
     client.callproc.assert_called_once()
     assert result.expires_at == expires_at.isoformat()
     assert result.minimum_balance == Decimal("-0.000001")
-    assert result.billing_mode == "overdraft"
     assert result.available == Decimal("8.000001")
     assert result.reserved_total == Decimal("3")
 
@@ -953,25 +910,6 @@ def test_incomplete_lease_receipt_is_rejected_before_commit() -> None:
     assert not caught.value.indeterminate
 
 
-def test_team_repository_rejects_mismatched_committed_amount() -> None:
-    def callproc(name: str, params: list[object]) -> list[object]:
-        return [
-            {
-                "entry_id": ENTRY_ID,
-                "team_id": TEAM_ID,
-                "subject_id": USER_ID,
-                "amount": "2",
-                "balance_after": "8",
-                "replayed": False,
-                "error_code": None,
-            }
-        ]
-
-    with pytest.raises(StoreError) as caught:
-        TeamRepository(callproc).deduct_team(TEAM_ID, USER_ID, "1", "key", "completion", "{}")
-    assert caught.value.indeterminate
-
-
 def test_settlement_rejects_mismatched_amount_before_commit() -> None:
     def callproc(name: str, params: list[object]) -> list[object]:
         return [
@@ -1000,25 +938,6 @@ def test_settlement_rejects_mismatched_amount_before_commit() -> None:
             )
         )
     assert not caught.value.indeterminate
-
-
-def test_malformed_team_success_is_indeterminate() -> None:
-    def callproc(name: str, params: list[object]) -> list[object]:
-        return [
-            {
-                "entry_id": ENTRY_ID,
-                "team_id": TEAM_ID,
-                "subject_id": USER_ID,
-                "amount": "1",
-                "balance_after": None,
-                "replayed": False,
-                "error_code": None,
-            }
-        ]
-
-    with pytest.raises(StoreError) as caught:
-        TeamRepository(callproc).deduct_team(TEAM_ID, USER_ID, "1", "key", "completion", "{}")
-    assert caught.value.indeterminate
 
 
 @pytest.mark.parametrize("covered", [None, "NaN", "1.000001", "-0.000001", 0.1])
@@ -1069,8 +988,6 @@ def test_lease_repository_rejects_invalid_control_results() -> None:
     repository = LeaseRepository(lambda name, params: [{"status": "released", "error_code": "invalid_request"}])
     with pytest.raises(StoreError, match="invalid lease status"):
         repository.release_lease(USER_ID, LEASE_ID)
-    with pytest.raises(StoreError, match="non-negative integer"):
-        repository.expire_leases(1)
     with pytest.raises(ValueError, match="positive integer"):
         repository.renew_lease(USER_ID, LEASE_ID, 0)
     assert LeaseRepository(lambda name, params: []).get_pricing_context(USER_ID, LEASE_ID) is None
@@ -1087,26 +1004,10 @@ def test_lease_renewal_propagates_database_denial() -> None:
                 "minimum_balance": None,
                 "available": None,
                 "reserved_total": None,
-                "error_code": "lease_expired",
+                "error_code": "expired_lease",
             }
         ]
     )
     result = repository.renew_lease(USER_ID, LEASE_ID, 60)
     assert result.lease_id is None
-    assert result.error == "lease_expired"
-
-
-def test_team_removal_rejects_non_boolean_database_result() -> None:
-    with pytest.raises(StoreError, match="boolean"):
-        TeamRepository(lambda name, params: ["false"]).remove_team_member(TEAM_ID, USER_ID)
-
-
-@pytest.mark.parametrize("response", [False, "true"])
-def test_team_member_addition_rejects_unsuccessful_database_response(response: object) -> None:
-    with pytest.raises(StoreError) as caught:
-        TeamRepository(lambda name, params: [response]).add_team_member(TEAM_ID, USER_ID, "member", None)
-    assert caught.value.indeterminate is (response == "true")
-
-
-def test_missing_team_balance_returns_none() -> None:
-    assert TeamRepository(lambda name, params: []).get_team_balance(TEAM_ID) is None
+    assert result.error == "expired_lease"

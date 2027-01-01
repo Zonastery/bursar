@@ -105,16 +105,15 @@ const config = await loadConfigFile("bursar.yaml", "test");
 await bursar.catalog.publishAndActivate(config);
 ```
 
-Both `publishAndActivate` and `activate` return the committed revision ID and
-invalidate local pricing. The next active quote loads the new revision, even
-with `catalogCacheTtlMs: 0`. Call `await bursar.catalog.load()` to warm the
-cache explicitly. Use `getHistory()` for revision summaries and
-`getRevision(version)` to inspect a particular configuration.
+Both `publishAndActivate` and `activate` return the committed revision ID.
+Use `previewCatalogRollout` to inspect impact beforehand and `getHistory()`
+or `getRevision(version)` to inspect revisions. Rollout overrides are flat
+plan-key-to-strategy maps.
 
 Low-balance notifications are emitted when a committed debit crosses a configured
 threshold from above. They use the balance change for that operation, including
 the net debit after allowance, and need no process-local rearming after grants or
-refunds. Team deductions include `teamId` in the notification data. These are
+refunds. These are
 in-process notifications, so durable delivery requires an application-owned
 mechanism.
 
@@ -126,7 +125,7 @@ covered by allowance separately. An allowance-only charge has an `amount` of zer
 
 Register the provider on the server. Use matching sandbox credentials, webhook
 secret and catalog price IDs. Set the provider type to `paddle` and bind each
-offer with `type: paddle_price` and `price_id`. A free trial configured in
+offer with `price_id`. A free trial configured in
 days or weeks must match the trial on the Paddle price.
 
 ```ts
@@ -164,7 +163,7 @@ export async function paddleWebhook(request: Request) {
     rawBody: await request.text(),
     headers: { "paddle-signature": request.headers.get("paddle-signature") ?? "" },
   });
-  return new Response(null, { status: result.received ? 200 : 400 });
+  return new Response(null, { status: result.received ? 200 : result.retryable ? 503 : 400 });
 }
 ```
 

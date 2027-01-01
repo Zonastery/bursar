@@ -21,21 +21,22 @@ function normalizeInterval(
 export interface ClassifiedSubscriptionChange {
   classification: PlanChangeClassification;
   targetInterval: "day" | "week" | "month" | "year";
+  shorterInterval: boolean;
   policy?: SubscriptionChangePolicy;
 }
 
-/** Classify a subscription transition from explicit tier and cadence. */
+/** Classify a subscription transition from explicit rank and cadence. */
 export function classifySubscriptionChange(
   config: ParsedBursarConfig,
   currentPlan: string,
+  currentRank: number,
   currentIntervalValue: string | null | undefined,
   targetOffer: SubscriptionOffer,
   currentIntervalCount: number | null | undefined = 1,
   sameOffer = true,
 ): ClassifiedSubscriptionChange {
-  const currentDefinition = config.plans[currentPlan];
   const targetDefinition = config.plans[targetOffer.plan];
-  if (!currentDefinition || !targetDefinition) {
+  if (!targetDefinition) {
     throw new CommerceResourceNotFoundError("Subscription plan is absent from the catalog");
   }
   const currentInterval = normalizeInterval(currentIntervalValue);
@@ -51,9 +52,9 @@ export function classifySubscriptionChange(
     targetOffer.billingInterval.count === (currentIntervalCount ?? 1)
   ) {
     classification = sameOffer ? "unchanged" : "lateral";
-  } else if (targetDefinition.tier > currentDefinition.tier) {
+  } else if (targetDefinition.rank > currentRank) {
     classification = "upgrade";
-  } else if (targetDefinition.tier < currentDefinition.tier) {
+  } else if (targetDefinition.rank < currentRank) {
     classification = "downgrade";
   } else if (targetOffer.plan !== currentPlan) {
     classification = "lateral";
@@ -67,5 +68,9 @@ export function classifySubscriptionChange(
   if (classification !== "unchanged" && !policy) {
     throw new MissingPlanChangePolicyError(classification);
   }
-  return { classification, targetInterval, policy };
+  const days = { day: 1, week: 7, month: 30.4375, year: 365.25 };
+  const shorterInterval =
+    days[targetInterval] * targetOffer.billingInterval.count <
+    days[currentInterval] * (currentIntervalCount ?? 1);
+  return { classification, targetInterval, policy, shorterInterval };
 }

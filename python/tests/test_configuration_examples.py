@@ -56,13 +56,10 @@ def test_generic_operation_example_validates() -> None:
                                     },
                                 }
                             ],
-                            "unmatched": {
-                                "action": "charge",
-                                "charge": {
-                                    "type": "per_unit",
-                                    "measure": "images",
-                                    "rate": "10",
-                                },
+                            "charge": {
+                                "type": "per_unit",
+                                "measure": "images",
+                                "rate": "10",
                             },
                         }
                     }

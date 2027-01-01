@@ -17,10 +17,7 @@ from uuid import UUID
 
 from bursar.billing.billing_store import BillingRefundAction, BillingStore
 from bursar.billing.contracts import (
-    AutoRechargeAttemptClaim,
     AutoRechargeAttemptUpdate,
-    AutoRechargeOperationalWindow,
-    AutoRechargeProviderPaymentUpdate,
     BillingCreditGrantCreate,
     BillingDisputeUpsert,
     BillingInvoiceUpsert,
@@ -38,7 +35,6 @@ from bursar.billing.postgres.repositories.event import BillingEventRepository
 from bursar.billing.postgres.repositories.invoice import BillingInvoiceRepository
 from bursar.billing.postgres.repositories.offer import BillingOfferRepository
 from bursar.billing.postgres.repositories.payment import BillingPaymentRepository
-from bursar.billing.postgres.repositories.preferences import BillingPreferencesRepository
 from bursar.billing.postgres.repositories.schemas import (
     BillingTopupRow,
     SubscriptionRow,
@@ -49,8 +45,9 @@ from bursar.billing.postgres.repositories.subscription import (
 from bursar.billing.postgres.repositories.subscription_change import BillingSubscriptionChangeRepository
 from bursar.billing.postgres.repositories.topup import BillingTopupRepository
 from bursar.billing.types import (
+    AutoRechargeDecision,
     BillingAutoRechargeAttempt,
-    BillingAutoRechargeProfile,
+    BillingAutoRechargeStatus,
     BillingCreditPostingResult,
     BillingCustomerRecord,
     BillingEventClaim,
@@ -58,7 +55,6 @@ from bursar.billing.types import (
     BillingInvoicePage,
     BillingOfferResult,
     BillingPaymentRecord,
-    BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
     BillingSubscriptionState,
@@ -207,10 +203,6 @@ class PostgresBillingStore(BillingStore):
         return BillingDisputeRepository(self._execute)
 
     @cached_property
-    def _preferences_repo(self) -> BillingPreferencesRepository:
-        return BillingPreferencesRepository(self._execute)
-
-    @cached_property
     def _auto_recharge_repo(self) -> BillingAutoRechargeRepository:
         return BillingAutoRechargeRepository(self._execute)
 
@@ -233,6 +225,7 @@ class PostgresBillingStore(BillingStore):
             offer_key=r.offer_key,
             plan_id=str(r.plan_id),
             plan=r.plan_key,
+            plan_rank=r.plan_rank,
             status=r.status,
             current_period_start=_to_utc_iso(r.current_period_start),
             current_period_end=_to_utc_iso(r.current_period_end),
@@ -667,7 +660,7 @@ class PostgresBillingStore(BillingStore):
     def has_billing_invoice(self, user_id: str, provider: str, invoice_id: str) -> bool:
         return self._invoice_repo.has_for_user(user_id, provider, invoice_id)
 
-    def upsert_billing_dispute(self, input: BillingDisputeUpsert) -> None:
+    def upsert_billing_dispute(self, input: BillingDisputeUpsert) -> str:
         """Attach a dispute to its persisted payment."""
         payment = self._payment_repo.get_for_refund(
             input.provider,
@@ -683,7 +676,7 @@ class PostgresBillingStore(BillingStore):
                     "provider_payment_id": input.provider_payment_id,
                 },
             )
-        self._dispute_repo.upsert(input, str(payment.id))
+        return self._dispute_repo.upsert(input, str(payment.id))
 
     def grant_billing_credit(self, input: BillingCreditGrantCreate) -> BillingCreditPostingResult:
         rows = self._execute(
@@ -747,42 +740,40 @@ class PostgresBillingStore(BillingStore):
         rows = self._subscription_repo.get_user_subscriptions(user_id)
         return [self._row_to_subscription_state(row) for row in rows]
 
-    def get_billing_preferences(self, user_id: str) -> BillingPreferences | None:
-        """Get billing preferences for a user.
+    def auto_recharge_decision(self, user_id: str) -> AutoRechargeDecision:
+        return self._auto_recharge_repo.decision(user_id)
 
-        Args:
-            user_id: The user ID.
+    def get_auto_recharge_status(self, user_id: str, provider: str | None) -> BillingAutoRechargeStatus | None:
+        return self._auto_recharge_repo.status(user_id, provider)
 
-        Returns:
-            BillingPreferences if found, None otherwise.
-        """
-        return self._preferences_repo.get(user_id)
+    def enable_auto_recharge(
+        self, user_id: str, provider: str, topup_key: str | None, quantity: int | None, threshold: Decimal | None
+    ) -> str:
+        return self._auto_recharge_repo.enable(user_id, provider, topup_key, quantity, threshold)
 
-    def upsert_billing_preferences(self, prefs: BillingPreferences) -> None:
-        """Insert or update billing preferences for a user.
+    def disable_auto_recharge(self, user_id: str) -> bool:
+        return self._auto_recharge_repo.disable(user_id)
 
-        Args:
-            prefs: The billing preferences to persist.
-        """
-        self._preferences_repo.upsert(prefs)
+    def pause_auto_recharge(self, user_id: str, reason: str) -> bool:
+        return self._auto_recharge_repo.pause(user_id, reason)
 
-    def get_auto_recharge_profile(self, user_id: str) -> BillingAutoRechargeProfile | None:
-        return self._auto_recharge_repo.get_profile(user_id)
+    def resume_auto_recharge(self, user_id: str) -> bool:
+        return self._auto_recharge_repo.resume(user_id)
 
-    def upsert_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> None:
-        self._auto_recharge_repo.upsert_profile(profile)
+    def list_due_auto_recharges(self, after: str | None, limit: int) -> list[str]:
+        return self._auto_recharge_repo.list_due(after, limit)
 
     def claim_auto_recharge_attempt(
         self,
-        input: AutoRechargeAttemptClaim,
+        user_id: str,
     ) -> BillingAutoRechargeAttempt | None:
-        return self._auto_recharge_repo.claim_attempt(input)
+        return self._auto_recharge_repo.claim_attempt(user_id)
 
     def update_auto_recharge_attempt(
         self,
         input: AutoRechargeAttemptUpdate,
-    ) -> None:
-        self._auto_recharge_repo.update_attempt(input)
+    ) -> bool:
+        return self._auto_recharge_repo.update_attempt(input)
 
     def get_billing_customer_by_user_id(
         self,
@@ -853,14 +844,6 @@ class PostgresBillingStore(BillingStore):
                 cause=exc,
                 details={"checkout_intent_id": row.get("id")},
             ) from exc
-
-    def list_expired_grace_subscriptions(
-        self,
-        now: datetime,
-        limit: int = 100,
-    ) -> list[BillingSubscriptionState]:
-        rows = self._subscription_repo.list_expired_grace_subscriptions(now, limit)
-        return [self._row_to_subscription_state(row) for row in rows]
 
     def reconcile_subscription_entitlement(
         self,
@@ -940,23 +923,3 @@ class PostgresBillingStore(BillingStore):
             "pseudonymized",
             "PostgresBillingStore.pseudonymize_financial_subject",
         )
-
-    def update_auto_recharge_attempt_by_provider_payment(
-        self,
-        input: AutoRechargeProviderPaymentUpdate,
-    ) -> None:
-        self._auto_recharge_repo.update_attempt(input)
-
-    def resume_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> bool:
-        return self._auto_recharge_repo.resume_profile(profile)
-
-    def get_auto_recharge_operational_window(self, user_id: str) -> AutoRechargeOperationalWindow | None:
-        rows = self._execute("SELECT * FROM bursar.get_auto_recharge_operational_window(%s::uuid)", [user_id])
-        return AutoRechargeOperationalWindow.model_validate(rows[0]) if rows else None
-
-    def count_auto_recharge_attempts(
-        self,
-        user_id: str,
-        since: str | datetime,
-    ) -> int:
-        return self._auto_recharge_repo.count_attempts(user_id, since)

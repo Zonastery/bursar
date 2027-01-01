@@ -1,6 +1,6 @@
 # Bursar agent skill
 
-The portable [`bursar` skill](bursar/SKILL.md) helps coding agents integrate and review metering, credit operations, leases, and provider billing across the Python, TypeScript, and Go SDKs. It points agents to the installed release and its exact APIs before making changes.
+The portable [`bursar` skill](bursar/SKILL.md) helps coding agents integrate and review metering, credit operations, leases, and provider billing across the Python and TypeScript SDKs. The standalone Go SDK is historical and incompatible with the current shared SQL schema.
 
 ## Install and use
 

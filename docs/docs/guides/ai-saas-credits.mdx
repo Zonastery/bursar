@@ -20,8 +20,8 @@ request's final token, model, tool, or compute cost. A production credit system
 must therefore do more than subtract a number from a balance: it must admit work
 atomically, measure the result, survive retries, and leave an auditable history.
 
-Bursar provides that boundary as an embedded, open-source SDK for Python, TypeScript,
-and Go backed by PostgreSQL.
+Bursar provides that boundary as an embedded, open-source SDK for Python and
+TypeScript backed by PostgreSQL.
 
 ## Outcome
 
@@ -32,7 +32,7 @@ This architecture gives an AI SaaS application:
 - Atomic enforcement of balance floors, quotas, entitlements, allowances, and concurrency
 - Reservations for work whose final cost is not known at admission
 - Idempotent charges, refunds, provider events, and job retries
-- One tenant-isolated, append-only PostgreSQL ledger shared by Python, TypeScript, and Go services
+- One tenant-isolated, append-only PostgreSQL ledger shared by Python and TypeScript services
 
 ## Put accounting behind one boundary
 
@@ -45,7 +45,7 @@ that changes financial state through one tenant-bound Bursar facade.
 | ------------------------------------------- | -------------------------------------------------------------- |
 | Authentication and durable account identity | Credit accounts, lots, balances, and ledger entries            |
 | AI request execution and usage measurement  | Pricing and atomic admission policy                            |
-| Product user interface                      | Plans, allowances, entitlements, quotas, and spend caps        |
+| Product user interface                      | Plans, allowances, entitlements, and quotas                    |
 | Payment-provider catalog and tax            | Verified-event projection, subscriptions, top-ups, and refunds |
 
 ## Avoid balance-check-then-deduct
@@ -57,11 +57,11 @@ worker and can also serialize unrelated tenants.
 
 Use one of Bursar's transactional admission paths instead:
 
-| Workload                                      | Admission path                        | Why                                                                             |
-| --------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------- |
-| Final measurement is already known            | `deduct`                              | Prices, checks policy, and posts the charge atomically                          |
-| Final cost is unknown or work is long-running | `reserve`, then `settle` or `release` | Holds worst-case capacity before work starts and charges actual usage afterward |
-| A callback can own the complete lifecycle     | `run_billed` / `runBilled`            | Wraps reservation, work, settlement retries, and release-on-failure             |
+| Workload                                      | Admission path                        | Why                                                                  |
+| --------------------------------------------- | ------------------------------------- | -------------------------------------------------------------------- |
+| Final measurement is already known            | `deduct`                              | Prices, checks policy, and posts the charge atomically               |
+| Final cost is unknown or work is long-running | `reserve`, then `settle` or `release` | Holds capacity before work starts and charges actual usage afterward |
+| A callback can own the complete lifecycle     | `run_billed` / `runBilled`            | Wraps reservation, work, settlement retries, and release-on-failure  |
 
 The PostgreSQL transaction locks only the relevant tenant account while it
 checks policy and posts accounting entries. It does not take one global ledger
@@ -97,7 +97,8 @@ Treat these as release-blocking requirements:
 - The account balance equals the sum of its relevant ledger entries.
 - Every replayable monetary mutation has a stable idempotency key.
 - The same key cannot represent two different requests.
-- A strict-prepaid account never crosses its configured minimum balance.
+- Admission respects the plan's credit floor; settlement records actual usage
+  even if it exceeds the reserved estimate.
 - A lease can settle at most once and is released when work fails.
 - Refunds reference and cannot exceed the original charge.
 - Tenant context is transaction-local on shared database pools.

@@ -6,7 +6,6 @@ from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
     require_mapping_row,
-    require_row,
     validate_amount,
     validate_non_empty,
     validate_row,
@@ -27,14 +26,12 @@ from bursar.expr import quantize_money
 
 
 def _lease_result(row: LeaseAcquireRpcRow, user_id: str, context: str) -> LeaseRow:
-    # A replay of an already closed reservation cannot authorize new work.
     error = row.error_code
-    if error is None and row.status != "active":
-        error = f"{row.status}_lease"
     return validate_row(
         LeaseRow,
         {
             "lease_id": row.lease_id if error is None else None,
+            "status": row.status if row.status in ("active", "settled") else "active",
             "user_id": user_id,
             "amount": row.reserved_amount if error is None else None,
             "expires_at": row.expires_at if error is None else None,
@@ -53,7 +50,8 @@ class LeaseRepository:
 
     def create_lease(self, params: CreateLeaseParams) -> LeaseRow:
         validate_non_empty(params.user_id, "user_id")
-        validate_amount(params.amount, "amount")
+        if params.amount is not None:
+            validate_amount(params.amount, "amount")
         validate_non_empty(params.operation_type, "operation_type")
         validate_non_empty(params.idempotency_key, "idempotency_key")
         rows = (
@@ -69,8 +67,6 @@ class LeaseRepository:
                     params.feature,
                     params.measures,
                     params.dimensions,
-                    params.minimum_balance,
-                    params.max_concurrent,
                     *(
                         [params.expected_plan_id, params.expected_revision_no]
                         if params.expected_revision_no is not None
@@ -99,7 +95,6 @@ class LeaseRepository:
                     params.lease_id,
                     params.amount,
                     params.idempotency_key,
-                    params.feature,
                     params.model,
                     params.region,
                     params.measures,
@@ -114,9 +109,9 @@ class LeaseRepository:
             optional_mapping_row(rows, "LeaseRepository.settle_lease"),
             "LeaseRepository.settle_lease",
         )
-        net_amount = params.amount
+        net_amount = params.amount or "0"
         if row.error_code is None:
-            if row.settled_amount != quantize_money(Decimal(params.amount)):
+            if params.amount is not None and row.settled_amount != quantize_money(Decimal(params.amount)):
                 raise StoreError("LeaseRepository.settle_lease: amount differs from the request")
             if row.allowance_covered is None or not 0 <= row.allowance_covered <= row.settled_amount:
                 raise StoreError("LeaseRepository.settle_lease: invalid allowance")
@@ -176,13 +171,3 @@ class LeaseRepository:
             "LeaseRepository.renew_lease",
         )
         return _lease_result(row, user_id, "LeaseRepository.renew_lease")
-
-    def expire_leases(self, limit: int) -> int:
-        """Expire a bounded lease batch and release its reservations."""
-        expired = require_row(
-            self._callproc("expire_leases", [limit]),
-            "LeaseRepository.expire_leases",
-        )
-        if isinstance(expired, bool) or not isinstance(expired, int) or expired < 0:
-            raise StoreError("LeaseRepository.expire_leases: expected a non-negative integer")
-        return expired

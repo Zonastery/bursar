@@ -5,15 +5,16 @@ import { retryBursarOperation } from "../retry.js";
 import type { NormalizedLogger } from "../shared/logger.js";
 import type { CreditEventType } from "./events.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
-import { isAmount, rejectNativeCreditAmount, toDecimal } from "./amount.js";
-import { raiseLeaseError } from "./service-errors.js";
+import { isAmount, rejectNativeCreditAmount } from "./amount.js";
+import { raiseOperationError } from "./service-errors.js";
+import { LeaseSettledError, StoreError } from "../errors.js";
 import { requireStableKey, scopedStableKey } from "../shared/idempotency.js";
 import type {
   CanAffordOptions,
+  CanAffordRequest,
   BeginBilledOperationOptions,
   BilledOperation,
   MetricsOrAmount,
-  PolicyPreset,
   ReserveOptions,
   ResumeBilledOperationOptions,
   RunBilledOptions,
@@ -23,7 +24,6 @@ import type { CreditStore } from "./store.js";
 import type { StructuredObject } from "../shared/json.js";
 import type {
   AllowanceResult,
-  BillingMode,
   BucketBalancesResult,
   CanAffordResult,
   CreditMetadata,
@@ -36,16 +36,12 @@ import type {
 const identifier = z.string().trim().min(1);
 
 interface LeasePolicy {
-  preset: PolicyPreset;
-  overdraftFloor: Decimal | null;
-  maxConcurrent: number | null;
   ttlSeconds: number;
 }
 
 interface LeaseHooks {
   emit(type: CreditEventType, userId: string, data?: StructuredObject): void;
   emitQuotaEvents(userId: string, idempotencyKey: string): Promise<void>;
-  maybeLazyExpire(userId: string): Promise<void>;
   afterSettlement(userId: string, idempotencyKey: string, result: DeductionSuccess): Promise<void>;
 }
 
@@ -58,94 +54,76 @@ export class CreditLeaseWorkflow {
     private readonly hooks: LeaseHooks,
   ) {}
 
-  private expectedAdmissionPolicy(
-    plan: GetUserPlanResult,
-    operationType: string,
-    billingModeOverride?: BillingMode | null,
-  ) {
-    const creditPolicy = plan.planId == null ? null : plan.creditPolicy;
-    const planMode: BillingMode =
-      plan.planId == null
-        ? this.policy.preset === "overdraft"
-          ? "overdraft"
-          : "strict"
-        : creditPolicy?.type === "credit_line"
-          ? "overdraft"
-          : "strict";
-    const operationAdmission =
-      plan.planId == null ? null : (plan.admission?.operations[operationType] ?? null);
-    const billingMode = billingModeOverride ?? planMode;
-    const floor =
-      billingMode === "overdraft"
-        ? (creditPolicy?.creditLimit?.negated() ?? this.policy.overdraftFloor ?? new Decimal(0))
-        : new Decimal(0);
-    return {
-      billingMode,
-      floor,
-      maxConcurrent:
-        plan.planId == null
-          ? this.policy.maxConcurrent
-          : (operationAdmission?.maxInFlight ?? plan.admission?.maxInFlight ?? null),
-    };
-  }
-
   /**
    * Atomically acquire a lease — the only authoritative admission control.
    *
-   * Prices the estimate and delegates entitlement, quota, allowance, credit
-   * policy, and concurrency enforcement to the database in one atomic call.
+   * Prices known estimates and delegates policy enforcement to the database.
+   * An unknown estimate requires an operation type.
    */
   async reserve(
     userId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null,
     options: ReserveOptions,
   ): Promise<LeaseSuccess> {
     return this.catalogRuntime.withFreshQuote(() =>
-      this.reserveOnce(userId, metricsOrAmount, options),
+      this.reserveOnce(userId, metricsOrAmount, options, false),
     );
   }
 
-  private async reserveOnce(
+  async reserveOnce(
     userId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null,
     options: ReserveOptions,
+    allowSettled: boolean,
+    planSnapshot?: GetUserPlanResult,
   ): Promise<LeaseSuccess> {
-    rejectNativeCreditAmount(metricsOrAmount);
+    if (metricsOrAmount !== null) rejectNativeCreditAmount(metricsOrAmount);
+    if (metricsOrAmount === null && !options.operationType)
+      throw new TypeError("operationType is required for an unknown estimate");
     const leaseIdempotencyKey = requireStableKey(options?.idempotencyKey);
-    await this.hooks.maybeLazyExpire(userId);
     this.logger.debug("[CreditsService] reserve", {
       feature: options.feature,
       operationType: options.operationType,
     });
     const operationType =
-      options.operationType ?? (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation);
-    if (!isAmount(metricsOrAmount) && operationType !== metricsOrAmount.operation) {
+      options.operationType ??
+      (metricsOrAmount === null || isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation);
+    if (
+      metricsOrAmount !== null &&
+      !isAmount(metricsOrAmount) &&
+      operationType !== metricsOrAmount.operation
+    ) {
       throw new TypeError("operationType must match the usage metrics operation");
     }
-    const plan = await this.store.getUserPlan(userId);
-    const expectedPolicy = this.expectedAdmissionPolicy(plan, operationType, options.billingMode);
-    const priced = await this.catalogRuntime.costOf(metricsOrAmount, userId, null, plan);
-    const minimum = options.estimatedAmount == null ? null : toDecimal(options.estimatedAmount);
-    if (minimum?.lessThan(0)) throw new RangeError("estimatedAmount must be non-negative");
-    const amount = minimum != null && minimum.greaterThan(priced.amount) ? minimum : priced.amount;
-    const model = priced.model ?? options.model ?? null;
+    const plan =
+      metricsOrAmount !== null && !isAmount(metricsOrAmount)
+        ? (planSnapshot ?? (await this.store.getUserPlan(userId)))
+        : null;
+    const priced =
+      metricsOrAmount === null
+        ? null
+        : await this.catalogRuntime.costOf(metricsOrAmount, userId, null, plan ?? undefined);
+    const amount = priced?.amount ?? null;
     const ttlSeconds = options.ttl != null ? options.ttl : this.policy.ttlSeconds;
     const feature = options.feature ?? null;
-    const measures = isAmount(metricsOrAmount) ? {} : ratedMeasures(metricsOrAmount.measures);
-    const dimensions = isAmount(metricsOrAmount) ? {} : ratedDimensions(metricsOrAmount.dimensions);
-    const region = typeof dimensions.region === "string" ? dimensions.region : null;
+    const measures =
+      metricsOrAmount === null || isAmount(metricsOrAmount) ? {} : ratedMeasures(priced?.measures);
+    const dimensions =
+      metricsOrAmount === null || isAmount(metricsOrAmount)
+        ? {}
+        : ratedDimensions(metricsOrAmount.dimensions);
 
     const result = await this.store.createLease(userId, amount, operationType, {
       idempotencyKey: leaseIdempotencyKey,
-      expectedPricing: this.catalogRuntime.expectedPricing(plan, priced.catalogVersion),
-      billingMode: expectedPolicy.billingMode,
-      floor: expectedPolicy.floor,
-      maxConcurrent: expectedPolicy.maxConcurrent,
+      expectedPricing: plan
+        ? this.catalogRuntime.expectedPricing(plan, priced?.catalogVersion ?? null)
+        : null,
       ttlSeconds,
-      model,
-      metadata: callerMetadata(options.metadata, !isAmount(metricsOrAmount)),
+      metadata: callerMetadata(
+        options.metadata,
+        metricsOrAmount !== null && !isAmount(metricsOrAmount),
+      ),
       feature,
-      region,
       measures,
       dimensions,
     });
@@ -160,8 +138,11 @@ export class CreditLeaseWorkflow {
         stage: "reserve",
         operationType,
       });
-      raiseLeaseError(result.error, userId, amount);
+      raiseOperationError(result.error, userId, amount);
     }
+
+    if (result.status === "settled" && !allowSettled)
+      throw new LeaseSettledError(`Lease already settled. user=${userId}`);
 
     this.logger.info("[CreditsService] reservation acquired", {
       leaseId: result.leaseId,
@@ -183,42 +164,50 @@ export class CreditLeaseWorkflow {
   /**
    * Charge the actual cost against a lease and finalize it.
    *
-   * De-clamped: bills the full actual cost even if it exceeds the lease hold
-   * (overdraft). Emits ``credits.deducted``, then low-balance and overdraft
-   * signals as applicable.
+   * Bills the full actual cost even if it exceeds the hold. A null or omitted
+   * actual charges the held amount, and an expired lease can still be settled.
    */
   async settle(
     userId: string,
     leaseId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null = null,
     options?: SettleOptions,
   ): Promise<DeductionSuccess> {
-    rejectNativeCreditAmount(metricsOrAmount);
+    if (metricsOrAmount !== null) rejectNativeCreditAmount(metricsOrAmount);
     const idempotencyKey =
       options?.idempotencyKey === undefined
         ? `lease:${leaseId}:settle`
         : requireStableKey(options.idempotencyKey);
-    await this.hooks.maybeLazyExpire(userId);
     this.logger.debug("[CreditsService] settle", { leaseId });
-    const feature = options?.feature ?? null;
-    const { amount, model } = await this.catalogRuntime.costOf(metricsOrAmount, userId, leaseId);
-    const measures = isAmount(metricsOrAmount) ? {} : ratedMeasures(metricsOrAmount.measures);
-    const dimensions = isAmount(metricsOrAmount) ? {} : ratedDimensions(metricsOrAmount.dimensions);
+    const priced =
+      metricsOrAmount === null
+        ? { amount: null, model: null }
+        : await this.catalogRuntime.costOf(metricsOrAmount, userId, leaseId);
+    const { amount, model } = priced;
+    const measures =
+      metricsOrAmount === null || isAmount(metricsOrAmount)
+        ? {}
+        : ratedMeasures("measures" in priced ? priced.measures : undefined);
+    const dimensions =
+      metricsOrAmount === null || isAmount(metricsOrAmount)
+        ? {}
+        : ratedDimensions(metricsOrAmount.dimensions);
     const region = typeof dimensions.region === "string" ? dimensions.region : null;
 
     // Build ledger metadata with caller fields first and protected system fields last.
-    const txMeta: CreditMetadata = callerMetadata(options?.metadata, !isAmount(metricsOrAmount));
-    if (!isAmount(metricsOrAmount)) {
+    const txMeta: CreditMetadata = callerMetadata(
+      options?.metadata,
+      metricsOrAmount !== null && !isAmount(metricsOrAmount),
+    );
+    if (metricsOrAmount !== null && !isAmount(metricsOrAmount) && amount !== null) {
       txMeta["operation"] = metricsOrAmount.operation;
       txMeta["measures"] = measures;
       txMeta["dimensions"] = dimensions;
       txMeta["breakdownTotal"] = amount.toFixed(6);
     }
-    txMeta["idempotency_key"] = idempotencyKey;
 
     const result = await this.store.settleLease(userId, leaseId, amount, {
       idempotencyKey,
-      feature,
       model,
       region,
       measures,
@@ -233,10 +222,7 @@ export class CreditLeaseWorkflow {
         stage: "settle",
         leaseId,
       });
-      if (result.error === "expired_lease") {
-        this.hooks.emit("credits.lease_expired", userId, { leaseId });
-      }
-      raiseLeaseError(result.error, userId, amount);
+      raiseOperationError(result.error, userId, amount);
     }
 
     this.logger.info("[CreditsService] settled", {
@@ -285,118 +271,79 @@ export class CreditLeaseWorkflow {
       if (result.error === "expired_lease") {
         this.hooks.emit("credits.lease_expired", userId, { leaseId });
       }
-      raiseLeaseError(result.error, userId, new Decimal(0));
+      raiseOperationError(result.error, userId, new Decimal(0));
     }
     return result;
   }
 
   /**
-   * Advisory affordability check — UI only, non-locking, and potentially stale.
+   * Advisory affordability preview for display; results can become stale.
    *
    * Never use this as an admission gate; only ``reserve`` is authoritative.
    */
   async canAfford(
     userId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null,
     options?: CanAffordOptions,
   ): Promise<CanAffordResult> {
-    return (await this.canAffordMany(userId, [{ metricsOrAmount, options }]))[0]!;
+    return (await this.canAffordMany(userId, [{ estimate: metricsOrAmount, ...options }]))[0]!;
   }
 
-  /** Shared non-locking snapshot for a batch of advisory quotes. */
+  /** Preview independent admissions with one pricing snapshot. */
   async canAffordMany(
     userId: string,
-    requests: readonly { metricsOrAmount: MetricsOrAmount; options?: CanAffordOptions }[],
-    planSnapshot?: GetUserPlanResult,
+    requests: readonly CanAffordRequest[],
   ): Promise<CanAffordResult[]> {
-    for (const { metricsOrAmount, options } of requests) {
-      rejectNativeCreditAmount(metricsOrAmount);
-      if (
-        !isAmount(metricsOrAmount) &&
-        options?.operationType != null &&
-        options.operationType !== metricsOrAmount.operation
-      ) {
-        throw new TypeError("operationType must match the usage metrics operation");
-      }
-    }
-    await this.hooks.maybeLazyExpire(userId);
-    let plan: GetUserPlanResult;
-    try {
-      plan = planSnapshot ?? (await this.store.getUserPlan(userId));
-    } catch (error) {
-      if (requests.some(({ metricsOrAmount }) => !isAmount(metricsOrAmount))) throw error;
-      const { available } = await this.store.getAvailable(userId);
-      return await Promise.all(
-        requests.map(async ({ metricsOrAmount }) => {
-          const { amount: worstCase } = await this.catalogRuntime.costOf(metricsOrAmount);
+    if (requests.length < 1 || requests.length > 100)
+      throw new RangeError("requests must contain between 1 and 100 items");
+    return this.catalogRuntime.withFreshQuote(async () => {
+      const plan = await this.store.getUserPlan(userId);
+      const engine = await this.catalogRuntime.engineForPlan(plan);
+      const payload = await Promise.all(
+        requests.map(async ({ estimate, operationType, feature }) => {
+          if (estimate === null && !operationType)
+            throw new TypeError("operationType is required for an unknown estimate");
+          if (estimate !== null) rejectNativeCreditAmount(estimate);
+          const metrics = estimate !== null && !isAmount(estimate) ? estimate : null;
+          if (metrics && operationType != null && operationType !== metrics.operation)
+            throw new TypeError("operationType must match the usage metrics operation");
+          const priced =
+            estimate === null
+              ? null
+              : await this.catalogRuntime.costOf(estimate, userId, null, plan);
           return {
-            affordable: false,
-            spendable: available,
-            worstCase,
-            reason: "policy_unavailable",
+            operation: operationType ?? metrics?.operation ?? "usage",
+            estimate: priced?.amount ?? null,
+            feature: feature ?? null,
+            measures: metrics ? ratedMeasures(priced?.measures) : {},
           };
         }),
       );
-    }
-    const [avail, allowance] = await Promise.all([
-      this.store.getAvailable(userId),
-      this.store.checkAllowance(userId).catch((error: unknown) => {
-        this.logger.debug("[CreditsService] allowance fetch failed in canAfford", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return null;
-      }),
-    ]);
-    const funds = avail.available.plus(allowance?.allowanceRemaining ?? new Decimal(0));
-    const checks = new Map<string, Promise<boolean>>();
-    return await Promise.all(
-      requests.map(async ({ metricsOrAmount, options }) => {
-        const feature = options?.feature ?? null;
-        const { amount: worstCase } = await this.catalogRuntime.costOf(
-          metricsOrAmount,
-          userId,
-          null,
-          plan,
-        );
-        const operation =
-          options?.operationType ??
-          (isAmount(metricsOrAmount) ? "usage" : metricsOrAmount.operation);
-        const expectedPolicy = this.expectedAdmissionPolicy(plan, operation, options?.billingMode);
-        const spendable = funds.minus(expectedPolicy.floor);
-        const deferred = plan.admission?.deferredSettlement ?? {};
-        const isMappedOperation = Object.hasOwn(deferred, operation);
-        const isDeferred = worstCase.isZero() && feature != null && deferred[operation] === feature;
-        const isUnmappedFreeOperation =
-          worstCase.isZero() && Object.keys(deferred).length > 0 && !isMappedOperation;
-        const insufficientFunds = isDeferred
-          ? funds.lte(0)
-          : !isUnmappedFreeOperation && spendable.lt(worstCase);
-        if (feature != null && planSnapshot) {
-          const value = plan.entitlements[feature]?.value;
-          if (value === null || value === undefined || value === false)
-            return { affordable: false, spendable, worstCase, reason: "feature_not_entitled" };
-        } else if (feature != null) {
-          let check = checks.get(feature);
-          if (!check) {
-            check = this.store.checkFeature(userId, feature).then((result) => result.hasFeature);
-            checks.set(feature, check);
-          }
-          if (!(await check))
-            return { affordable: false, spendable, worstCase, reason: "feature_not_entitled" };
-        }
-        return {
-          affordable: !insufficientFunds,
-          spendable,
-          worstCase,
-          reason: insufficientFunds ? "insufficient_credits" : null,
-        };
-      }),
-    );
+      const rows = await this.store.previewOperations(
+        userId,
+        payload,
+        plan.planId,
+        plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
+      );
+      if (
+        rows.length !== requests.length ||
+        new Set(rows.map((row) => row.requestIndex)).size !== requests.length ||
+        rows.some((row) => row.requestIndex >= requests.length || row.requestIndex < 0)
+      )
+        throw new StoreError("preview_operations returned an unexpected set of rows");
+      return rows
+        .sort((a, b) => a.requestIndex - b.requestIndex)
+        .map((row) => ({
+          affordable: row.errorCode === null,
+          spendable: row.spendable,
+          cost: payload[row.requestIndex]!.estimate,
+          reason: row.errorCode,
+        }));
+    });
   }
 
   /** Get a user's per-bucket credit balances (credit buckets). Thin pass-through, no event emission. */
   async getBucketBalances(userId: string): Promise<BucketBalancesResult> {
-    await this.hooks.maybeLazyExpire(userId);
     return await this.store.getBucketBalances(userId);
   }
 
@@ -467,16 +414,14 @@ export class CreditLeaseWorkflow {
       throw new TypeError("userId must be a non-empty string");
     const operationKey = requireStableKey(options.operationKey, "operationKey");
     const { feature, metadata } = options;
-    const lease = await this.reserve(userId, options.estimate, {
+    const lease = await this.reserve(userId, options.estimate ?? null, {
       operationType: options.operationType,
-      estimatedAmount: options.estimatedAmount,
-      billingMode: options.billingMode,
       ttl: options.ttl,
       feature,
       metadata,
       idempotencyKey: scopedStableKey(operationKey, "reserve"),
     });
-    return this.resumeBilledOperation(userId, lease.leaseId, { operationKey, feature, metadata });
+    return this.resumeBilledOperation(userId, lease.leaseId, { operationKey, metadata });
   }
 
   resumeBilledOperation(
@@ -489,7 +434,7 @@ export class CreditLeaseWorkflow {
     if (!identifier.safeParse(leaseId).success)
       throw new TypeError("leaseId must be a non-empty string");
     const operationKey = requireStableKey(options.operationKey, "operationKey");
-    const { feature, metadata } = options;
+    const { metadata } = options;
     const idempotencyKey = scopedStableKey(operationKey, "settle");
     return {
       userId,
@@ -498,7 +443,6 @@ export class CreditLeaseWorkflow {
       settle: (actual, override) =>
         this.settle(userId, leaseId, actual, {
           idempotencyKey,
-          feature,
           metadata: override ?? metadata,
         }),
       renew: async (ttl) => {

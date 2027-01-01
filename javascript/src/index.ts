@@ -6,26 +6,19 @@ export type { CostBreakdown } from "./breakdown.js";
 export type { UsageMetrics } from "./metrics.js";
 export type {
   BursarConfigData,
-  CatalogRollout,
+  CanonicalBursarConfigData,
   ParsedBursarConfig,
   PricingConfig,
   CreditsConfig,
   PlanDefinition,
   PlanEvolution,
-  PlanRollout,
   PlanRolloutStrategy,
   CommerceConfig,
   Window,
   Charge,
   FeatureDefinition,
 } from "./config.js";
-export {
-  canonicalBursarConfigDict,
-  canonicalCatalogRolloutDict,
-  loadCatalogRollout,
-  loadConfigFromDict,
-  validateCatalogRollout,
-} from "./config.js";
+export { canonicalBursarConfigDict, loadConfigFromDict, validateCatalogRollout } from "./config.js";
 export { projectPublicCatalog } from "./catalog.js";
 export type {
   PublicCatalog,
@@ -37,11 +30,11 @@ export type {
 export {
   AutoRechargeDisabledError,
   AutoRechargeNotConfiguredError,
+  AutoRechargeTermsOutOfRangeError,
   BillingError,
   BursarError,
   CapabilityNotConfiguredError,
   CapabilityNotSupportedError,
-  CapReachedError,
   ConcurrencyLimitError,
   CreditError,
   ConfigError,
@@ -52,8 +45,8 @@ export {
   InsufficientCreditsError,
   LeaseExpiredError,
   LeaseNotFoundError,
+  LeaseSettledError,
   OperationNotAllowedError,
-  OperationCancelledError,
   PaymentMethodRequiredError,
   ProviderCapabilityNotSupportedError,
   ProviderResponseError,
@@ -77,14 +70,6 @@ export type {
   SerializedBursarError,
   StoreErrorOptions,
 } from "./errors.js";
-export {
-  chargeFixedJob,
-  admitFixedJob,
-  findFixedJobCharge,
-  refundFixedJob,
-  isDefiniteFixedJobDenial,
-} from "./credits/fixed-job.js";
-export type { FixedJobCharge, FixedJobCredits } from "./credits/fixed-job.js";
 export { retryBursarOperation } from "./retry.js";
 export type { BursarRetryOptions } from "./retry.js";
 export { validateExpression, evaluateExpression } from "./expr.js";
@@ -126,9 +111,9 @@ export type * from "./credits/service-types.js";
 // Store options
 export type {
   CreateLeaseOptions,
-  CreateTeamOptions,
-  DeductTeamStoreOptions,
   OperationUsageOptions,
+  PreviewOperation,
+  PreviewOperationResult,
   SettleLeaseOptions,
 } from "./credits/store.js";
 // Stores
@@ -153,9 +138,7 @@ export {
 } from "./billing/index.js";
 export type * from "./billing/types/index.js";
 export type {
-  AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
-  AutoRechargeProviderPaymentUpdate,
   AutoRechargeOutcome,
   AutoRechargeProcessResult,
   BillingCreditGrantCreate,

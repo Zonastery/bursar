@@ -11,7 +11,6 @@ import pytest
 from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import (
     AutoRechargeAttemptUpdate,
-    AutoRechargeProviderPaymentUpdate,
     BillingCreditGrantCreate,
     BillingRefundUpsert,
     BillingSubscriptionChangeUpdate,
@@ -21,7 +20,6 @@ from bursar.billing.postgres.repositories.subscription import BillingSubscriptio
 from bursar.billing.postgres.store import PostgresBillingStore
 from bursar.billing.service_types import BillingProvisioningPort, BillingServiceOptions
 from bursar.billing.types import (
-    BillingAutoRechargeProfile,
     BillingCustomerInfo,
     BillingEvent,
     BillingEventClaim,
@@ -59,6 +57,61 @@ def _subscription(status: BillingSubscriptionStatus, subscription_id: str) -> Bi
         provider_updated_at="2026-07-29T00:00:00Z",
         cancel_at_period_end=False,
     )
+
+
+@pytest.mark.parametrize("provider", ["stripe", "paddle", "dodo", "custom"])
+@pytest.mark.parametrize("handler", ["renewed", "resumed"])
+@pytest.mark.parametrize("status", [BillingSubscriptionStatus.trialing, BillingSubscriptionStatus.active, None])
+def test_subscription_handler_preserves_trialing_for_every_provider(monkeypatch, provider, handler, status):
+    store = MagicMock()
+    store.get_billing_subscription.return_value = None
+    service = BillingService(store)
+    apply = MagicMock(return_value=BillingEventResult(handled=True))
+    grant = MagicMock()
+    monkeypatch.setattr(service, "_apply_subscription_event", apply)
+    monkeypatch.setattr(service, "_grant_subscription_cycle", grant)
+    event = BillingEvent(
+        provider=provider,
+        event_id="evt-status",
+        event_type=BillingEventType.subscription_renewed
+        if handler == "renewed"
+        else BillingEventType.subscription_resumed,
+        occurred_at="2026-07-29T00:00:00Z",
+        subscription=BillingSubscriptionInfo(provider_subscription_id="sub-status", status=status),
+    )
+    assert getattr(service, f"_handle_subscription_{handler}")(event).handled
+    expected = (
+        BillingSubscriptionStatus.trialing
+        if status == BillingSubscriptionStatus.trialing
+        else BillingSubscriptionStatus.active
+    )
+    assert apply.call_args.kwargs["status"] == expected
+    if status == BillingSubscriptionStatus.trialing:
+        grant.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status", "incoming", "stored", "expected"),
+    [
+        (BillingSubscriptionStatus.active, None, "2026-08-15T00:00:00Z", "2026-07-29T00:00:00+00:00"),
+        (BillingSubscriptionStatus.active, "2026-08-10T00:00:00Z", None, "2026-07-29T00:00:00+00:00"),
+        (BillingSubscriptionStatus.active, None, "2026-07-01T00:00:00Z", "2026-07-01T00:00:00+00:00"),
+        (BillingSubscriptionStatus.active, None, None, None),
+        (BillingSubscriptionStatus.trialing, None, "2026-08-15T00:00:00Z", "2026-08-15T00:00:00+00:00"),
+        (BillingSubscriptionStatus.paused, None, "2026-08-15T00:00:00Z", "2026-08-15T00:00:00+00:00"),
+    ],
+)
+def test_active_subscription_trial_end_is_capped_at_event_time(status, incoming, stored, expected):
+    service = BillingService(MagicMock())
+    existing = _subscription(BillingSubscriptionStatus.trialing, "sub-status").model_copy(update={"trial_end": stored})
+    event = BillingEvent(
+        provider="stripe",
+        event_id="evt-status",
+        event_type=BillingEventType.subscription_updated,
+        occurred_at="2026-07-29T00:00:00Z",
+        subscription=BillingSubscriptionInfo(provider_subscription_id="sub-status", status=status, trial_end=incoming),
+    )
+    assert service._subscription_state(event, existing.user_id, existing).trial_end == expected
 
 
 def _persisted_subscription_row(**overrides: object) -> dict[str, object]:
@@ -119,56 +172,6 @@ def test_list_cancellable_subscriptions_matches_javascript_statuses() -> None:
     assert service.list_cancellable_provider_subscription_ids("00000000-0000-0000-0000-000000000001") == [
         subscription.provider_subscription_id for subscription in result
     ]
-
-
-def test_expire_past_due_grace_periods_matches_javascript_cas_flow() -> None:
-    user_id = "00000000-0000-0000-0000-000000000001"
-    subscription_id = "00000000-0000-0000-0000-000000000002"
-    store = MagicMock()
-    provisioning = MagicMock()
-    store.list_expired_grace_subscriptions.return_value = [
-        BillingSubscriptionState(
-            subscription_id=subscription_id,
-            user_id=user_id,
-            provider="stripe",
-            provider_subscription_id="sub_grace",
-            status=BillingSubscriptionStatus.past_due,
-            grace_ends_at="2026-07-29T00:00:00+00:00",
-            provider_updated_at="2026-07-29T00:00:00+00:00",
-            cancel_at_period_end=False,
-        )
-    ]
-    store.get_billing_subscription.return_value = BillingSubscriptionState(
-        subscription_id=subscription_id,
-        user_id=user_id,
-        provider="stripe",
-        provider_subscription_id="sub_grace",
-        status=BillingSubscriptionStatus.past_due,
-        grace_ends_at="2026-07-29T00:00:00+00:00",
-        provider_updated_at="2026-07-29T00:00:00Z",
-        cancel_at_period_end=False,
-    )
-    store.get_user_subscription.return_value = store.get_billing_subscription.return_value
-    store.expire_subscription_grace_period.return_value = True
-    service = BillingService(store, provisioning=provisioning)
-
-    assert service.expire_past_due_grace_periods(datetime(2026, 7, 30, tzinfo=UTC)) == 1
-    provisioning.unset_user_plan.assert_not_called()
-    store.expire_subscription_grace_period.assert_called_once_with(
-        user_id,
-        subscription_id,
-        "2026-07-29T00:00:00+00:00",
-        "2026-07-30T00:00:00+00:00",
-    )
-
-
-def test_grace_expiry_is_disabled_without_plan_provisioning() -> None:
-    store = MagicMock()
-    service = BillingService(store)
-
-    assert service.expire_past_due_grace_periods(datetime(2026, 7, 30, tzinfo=UTC)) == 0
-    store.list_expired_grace_subscriptions.assert_not_called()
-    store.expire_subscription_grace_period.assert_not_called()
 
 
 def test_terminal_subscription_replacement_is_source_aware() -> None:
@@ -497,16 +500,6 @@ def test_falsey_provisioning_adapter_still_enables_atomic_entitlement() -> None:
     assert store.reconcile_subscription_entitlement.call_args.args[6] is True
 
 
-def test_billing_preferences_read_is_subject_scoped() -> None:
-    store = object.__new__(PostgresBillingStore)
-    subject_id = "00000000-0000-0000-0000-000000000001"
-    store._execute = MagicMock(return_value=[])
-    assert store.get_billing_preferences(subject_id) is None
-    sql, params = store._execute.call_args.args
-    assert "FROM bursar.billing_preferences WHERE subject_id = %s::uuid" in sql
-    assert params == [subject_id]
-
-
 def test_billing_credit_grant_posts_in_one_call() -> None:
     store = object.__new__(PostgresBillingStore)
     store._execute = MagicMock(return_value=[{"ledger_entry_id": "entry", "balance_after": "25", "replayed": True}])
@@ -606,6 +599,7 @@ def test_get_user_subscription_uses_subsecond_timestamps() -> None:
                 "offer_key": "pro_monthly",
                 "plan_id": "00000000-0000-0000-0000-000000000023",
                 "plan_key": "pro",
+                "plan_rank": 1,
                 "billing_unit": "month",
                 "billing_count": 1,
             }
@@ -818,62 +812,43 @@ def test_checkout_intent_updates_only_through_transition_rpc() -> None:
         )
 
 
-def test_auto_recharge_profile_uses_current_rpcs() -> None:
+def test_auto_recharge_enrollment_uses_current_rpcs() -> None:
+    store = object.__new__(PostgresBillingStore)
+    execute = MagicMock(return_value=[{"outcome": "enabled"}])
+    store._execute = execute
+    user_id = "00000000-0000-0000-0000-000000000001"
+    assert store.enable_auto_recharge(user_id, "stripe", "pack", 2, Decimal("10")) == "enabled"
+    assert "bursar.enable_auto_recharge" in execute.call_args.args[0]
+    assert execute.call_args.args[1] == [user_id, "stripe", "pack", 2, Decimal("10")]
+    execute.return_value = [{"updated": True}]
+    assert store.resume_auto_recharge(user_id) is True
+    assert "bursar.resume_auto_recharge" in execute.call_args.args[0]
+    assert execute.call_args.args[1] == [user_id]
+    execute.return_value = [{"updated": False}]
+    assert store.resume_auto_recharge(user_id) is False
+
+
+def test_auto_recharge_updates_by_subject_and_attempt() -> None:
     store = object.__new__(PostgresBillingStore)
     execute = MagicMock(return_value=[{"updated": True}])
     store._execute = execute
-    profile = BillingAutoRechargeProfile(
-        user_id="00000000-0000-0000-0000-000000000001",
-        enabled=True,
-        state="active",
-        provider="stripe",
-        topup_id="00000000-0000-0000-0000-000000000002",
-        quantity=2,
-        threshold=Decimal("10"),
-        max_charges_per_window=3,
-        window_unit="month",
-        window_count=1,
-        window_anchor="calendar",
-        window_timezone="UTC",
-    )
-
-    store.upsert_auto_recharge_profile(profile)
-
-    assert "bursar.upsert_auto_recharge_profile" in execute.call_args.args[0]
-    assert execute.call_args.args[1][-2:] == [True, "active"]
-    assert store.resume_auto_recharge_profile(profile) is True
-    assert "bursar.resume_auto_recharge_profile" in execute.call_args.args[0]
-    assert execute.call_args.args[1] == [profile.user_id, profile.provider, profile.topup_id, 2, Decimal("10")]
-    execute.return_value = [{"updated": False}]
-    assert store.resume_auto_recharge_profile(profile) is False
-
-
-def test_auto_recharge_updates_once_by_either_identity() -> None:
-    store = object.__new__(PostgresBillingStore)
-    execute = MagicMock(return_value=[{"outcome": "advanced"}])
-    store._execute = execute
     update = AutoRechargeAttemptUpdate(
-        id="00000000-0000-0000-0000-000000000003", state="processing", provider_attempt_id="pay_1"
+        user_id="00000000-0000-0000-0000-000000000001",
+        id="00000000-0000-0000-0000-000000000003",
+        state="processing",
+        provider_attempt_id="pay_1",
     )
-    store.update_auto_recharge_attempt(update)
+    assert store.update_auto_recharge_attempt(update) is True
     execute.assert_called_once()
     assert "bursar.advance_auto_recharge_attempt" in execute.call_args.args[0]
-    assert execute.call_args.args[1] == [update.id, "processing", "pay_1", None, None, "{}", None]
+    assert execute.call_args.args[1] == [update.user_id, update.id, "processing", "pay_1", None, None]
 
     execute.reset_mock()
-    execute.return_value = [{"outcome": "not_found"}]
-    store.update_auto_recharge_attempt_by_provider_payment(
-        AutoRechargeProviderPaymentUpdate(provider="stripe", provider_payment_id="pay_2", state="succeeded")
-    )
+    execute.return_value = [{"updated": False}]
+    assert store.update_auto_recharge_attempt(update) is False
     execute.assert_called_once()
-    assert execute.call_args.args[1] == [None, "succeeded", "pay_2", None, None, "{}", "stripe"]
-    with pytest.raises(StoreError, match="not found"):
-        store.update_auto_recharge_attempt(update)
-    execute.return_value = [{"outcome": "rejected"}]
-    with pytest.raises(StoreError, match="transition rejected"):
-        store.update_auto_recharge_attempt(update)
-    execute.return_value = [{"outcome": None}]
-    with pytest.raises(StoreError, match="invalid outcome"):
+    execute.return_value = [{"updated": None}]
+    with pytest.raises(StoreError):
         store.update_auto_recharge_attempt(update)
 
 
@@ -888,7 +863,6 @@ def test_plan_change_advances_only_after_entitlement_version_fence() -> None:
         offer_key="monk_monthly",
         plan="monk",
         status=BillingSubscriptionStatus.active,
-        metadata={"pendingPlanChange": {"to": "sage"}},
         provider_updated_at="2026-07-29T00:00:00Z",
         cancel_at_period_end=False,
     )
@@ -901,7 +875,9 @@ def test_plan_change_advances_only_after_entitlement_version_fence() -> None:
         interval_count=1,
         grant=None,
     )
-    store.get_open_billing_subscription_change.return_value = SimpleNamespace(id="change_1")
+    store.get_open_billing_subscription_change.return_value = SimpleNamespace(
+        id="change_1", to_offer=SimpleNamespace(offer_key="sage_monthly")
+    )
     store.reconcile_subscription_entitlement.return_value = "preserved"
     service = BillingService(store)
     event = BillingEvent(
@@ -927,13 +903,11 @@ def test_plan_change_advances_only_after_entitlement_version_fence() -> None:
         "update_billing_subscription_change"
     )
     state = store.upsert_billing_subscription.call_args.args[0]
-    assert state.metadata == {"pendingPlanChange": None}
+    assert state.metadata is None
 
 
-def test_plan_change_captures_allowance_anchor_before_advancing() -> None:
-    anchor = datetime(2026, 7, 1, tzinfo=UTC)
+def test_plan_change_passes_event_period_without_reading_plan_anchor() -> None:
     provisioning = MagicMock()
-    provisioning.get_user_plan.return_value = SimpleNamespace(plan_assigned_at=anchor)
     store = MagicMock()
     store.get_billing_subscription.return_value = BillingSubscriptionState(
         subscription_id="00000000-0000-0000-0000-000000000011",
@@ -956,7 +930,9 @@ def test_plan_change_captures_allowance_anchor_before_advancing() -> None:
         interval_count=1,
         grant=None,
     )
-    store.get_open_billing_subscription_change.return_value = SimpleNamespace(id="12")
+    store.get_open_billing_subscription_change.return_value = SimpleNamespace(
+        id="12", to_offer=SimpleNamespace(offer_key="sage_monthly")
+    )
     store.reconcile_subscription_entitlement.return_value = "applied"
     service = BillingService(store, provisioning=provisioning)
     event = BillingEvent(
@@ -969,6 +945,7 @@ def test_plan_change_captures_allowance_anchor_before_advancing() -> None:
             provider_subscription_id="sub_1",
             status=BillingSubscriptionStatus.active,
             refs=ProviderRef(product_id="prod_sage"),
+            period_start="2026-07-29T00:00:00+00:00",
         ),
         billing_event_id="00000000-0000-0000-0000-000000000099",
     )
@@ -976,19 +953,18 @@ def test_plan_change_captures_allowance_anchor_before_advancing() -> None:
     result = service._handle_subscription_plan_changed(event)
 
     assert result.handled
-    assert provisioning.method_calls[0].args == (event.account_id,)
+    provisioning.get_user_plan.assert_not_called()
     store.reconcile_subscription_entitlement.assert_called_once_with(
         event.account_id,
         "00000000-0000-0000-0000-000000000011",
         "00000000-0000-0000-0000-000000000099",
         BillingSubscriptionStatus.active,
         "2026-07-29T00:00:00+00:00",
-        anchor,
+        "2026-07-29T00:00:00+00:00",
         True,
         "subscription_active",
     )
     provisioning.set_user_plan.assert_not_called()
-    assert provisioning.get_user_plan.call_count == 1
 
 
 def test_event_claim_envelope_matches_javascript_shape() -> None:
@@ -1096,11 +1072,11 @@ def test_subscription_repository_uses_current_catalog_and_lifecycle_rpc_shape() 
     execute.assert_called_once()
     upsert_sql, upsert_params = execute.call_args.args
     assert "bursar.upsert_billing_subscription" in upsert_sql
-    assert len(upsert_params) == 17
+    assert len(upsert_params) == 16
     assert upsert_params[0] == "00000000-0000-0000-0000-000000000001"
     assert upsert_params[3] == "cus_1"
     assert upsert_params[4] is None
-    assert upsert_params[16] == "monk_monthly"
+    assert upsert_params[15] == "monk_monthly"
     assert upsert_params[10:15] == [
         "2026-08-01T00:00:00+00:00",
         "2026-09-01T00:00:00+00:00",

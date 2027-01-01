@@ -37,6 +37,7 @@ def test_shared_transition_classification_fixture() -> None:
         result = classify_subscription_change(
             config,
             transition["current_plan"],
+            config.plans[transition["current_plan"]].rank,
             transition["current_interval"],
             offer,
         )
@@ -50,15 +51,21 @@ def test_same_plan_identity_and_cadence_count() -> None:
     offer = next(item for item in config.commerce.offers.values() if isinstance(item, SubscriptionOffer))
     interval = offer.billing_interval
     assert (
-        classify_subscription_change(config, offer.plan, interval.unit, offer, interval.count, True).classification
+        classify_subscription_change(
+            config, offer.plan, config.plans[offer.plan].rank, interval.unit, offer, interval.count, True
+        ).classification
         == "unchanged"
     )
     assert (
-        classify_subscription_change(config, offer.plan, interval.unit, offer, interval.count, False).classification
+        classify_subscription_change(
+            config, offer.plan, config.plans[offer.plan].rank, interval.unit, offer, interval.count, False
+        ).classification
         == "lateral"
     )
     assert (
-        classify_subscription_change(config, offer.plan, interval.unit, offer, interval.count + 1, True).classification
+        classify_subscription_change(
+            config, offer.plan, config.plans[offer.plan].rank, interval.unit, offer, interval.count + 1, True
+        ).classification
         == "cadence_change"
     )
 
@@ -279,13 +286,13 @@ async def test_provider_registry_propagates_factory_failure_to_active_waiter() -
         await registry.get("mock")
 
 
-def test_plan_change_classifies_by_tier_not_display_rank() -> None:
+def test_plan_change_classifies_by_rank() -> None:
     config = load_config_from_dict(FIXTURE["catalog"])
     config.plans["starter"].rank = 100
     config.plans["pro"].rank = 0
     offer = config.commerce.offers["pro_month"]
     assert isinstance(offer, SubscriptionOffer)
-    assert classify_subscription_change(config, "starter", "month", offer).classification == "upgrade"
+    assert classify_subscription_change(config, "starter", 100, "month", offer).classification == "downgrade"
 
 
 @pytest.mark.asyncio

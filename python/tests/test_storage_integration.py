@@ -36,7 +36,6 @@ from bursar.storage import (
     create_bursar_runtime,
 )
 from bursar.storage.adapters.clickhouse import ClickHouseUsageStoreOptions
-from bursar.storage.maintenance import MaintenanceRunOptions, OperatorMaintenanceRunOptions
 from bursar.storage.outbox_worker import OutboxEventOutcome
 from bursar.storage.ports import OutboxDeadLetterListOptions
 from bursar.storage.postgres_repository import PostgresStorageRepository
@@ -185,8 +184,8 @@ def _seed_usage_row(pg_database_url: str, *, clickhouse: bool = False, record_on
                 INSERT INTO bursar.subjects DEFAULT VALUES
                 RETURNING id
             ), account AS (
-                INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-                SELECT id, 'personal' FROM subject
+                INSERT INTO bursar.credit_accounts(subject_id)
+                SELECT id FROM subject
                 RETURNING id, subject_id
             )
             SELECT id, subject_id FROM account
@@ -531,13 +530,11 @@ def test_bursar_runtime_maintenance_expires_composed_credit_store_state(
             )
             assert cursor.rowcount == 1
 
-        result = runtime.maintenance.run_once(MaintenanceRunOptions(limit=10))
+        result = runtime.maintenance.run_once(limit=10)
 
-        assert result.count >= 2
-        assert result.tasks["expired_leases"].count == 1
-        assert result.tasks["expired_credits"].count == 1
-        assert result.tasks["expired_leases"].status == "completed"
-        assert result.tasks["expired_credits"].status == "completed"
+        assert result.status == "completed"
+        assert result.counts.expired_leases == 1
+        assert result.counts.expired_credits == 1
         assert service.get_available(lease_user_id).available == Decimal("5")
         assert service.get_available(credit_user_id).available == Decimal("0")
     finally:
@@ -557,8 +554,8 @@ def test_clickhouse_usage_mode_keeps_only_receipt_and_outbox_payload(
             WITH subject AS (
                 INSERT INTO bursar.subjects DEFAULT VALUES RETURNING id
             ), account AS (
-                INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-                SELECT id, 'personal' FROM subject
+                INSERT INTO bursar.credit_accounts(subject_id)
+                SELECT id FROM subject
                 RETURNING subject_id
             )
             SELECT subject_id FROM account
@@ -686,7 +683,22 @@ def test_s3_runtime_archives_received_outbox_payload(
             "invoice.paid",
             {"id": "evt-storage-s3-runtime-1", "amount": 1200},
         )
-        assert claim.status == "claimed"
+        assert claim.status == "claimed" and claim.claim_token
+        assert billing_store.fail_billing_event("stripe", "evt-storage-s3-runtime-1", claim.claim_token)
+        retry = billing_store.claim_billing_event(
+            "stripe",
+            "evt-storage-s3-runtime-1",
+            "invoice.paid",
+            {"id": "evt-storage-s3-runtime-1", "amount": 2400},
+        )
+        assert retry.status == "claimed" and retry.claim_token
+        assert billing_store.complete_billing_event("stripe", "evt-storage-s3-runtime-1", retry.claim_token)
+        assert (
+            billing_store.claim_billing_event(
+                "stripe", "evt-storage-s3-runtime-1", "invoice.paid", {"amount": 3600}
+            ).status
+            == "duplicate"
+        )
         assert runtime.flush() == OutboxRunResult(claimed=1, delivered=1, failed=0, claim_lost=0)
         assert archive.events[0].envelope == {"id": "evt-storage-s3-runtime-1", "amount": 1200}
     finally:
@@ -764,25 +776,9 @@ def test_operator_maintenance_runs_storage_and_partition_reconciliation(
         )
     )
     try:
-        storage = runtime.operator_maintenance.run_once(
-            OperatorMaintenanceRunOptions(mode="force", now=datetime.now(UTC))
-        )
-        assert storage.status == "completed"
-        assert storage.count >= 0
-        assert storage.count == sum(storage.counts.model_dump().values())
-        not_due = runtime.operator_maintenance.run_once(
-            OperatorMaintenanceRunOptions(mode="if_due", now=datetime.now(UTC))
-        )
-        assert not_due.status == "not_due"
-        assert not_due.count == 0
-
-        partition = runtime.operator_maintenance.run_partition_once(
-            "usage_charge_payloads",
-            now=datetime.now(UTC),
-        )
-        assert partition.parent_table == "usage_charge_payloads"
-        assert partition.status in {"completed", "busy"}
-        assert partition.count == partition.partitions_created + partition.partitions_dropped
+        result = runtime.maintenance.run_once()
+        assert result.status == "completed"
+        assert runtime.maintenance.run_once().status == "completed"
 
         runtime.start(BursarRuntimeStartOptions(load_catalog=False))
         runtime.start(BursarRuntimeStartOptions(load_catalog=False))

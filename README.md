@@ -6,7 +6,6 @@
 [![PyPI downloads](https://img.shields.io/pypi/dm/bursar.svg)](https://pypi.org/project/bursar/)
 [![npm](https://img.shields.io/npm/v/@zonastery/bursar.svg)](https://www.npmjs.com/package/@zonastery/bursar)
 [![npm downloads](https://img.shields.io/npm/dm/@zonastery/bursar.svg)](https://www.npmjs.com/package/@zonastery/bursar)
-[![Go Reference](https://pkg.go.dev/badge/github.com/Zonastery/bursar/golang/v3.svg)](https://pkg.go.dev/github.com/Zonastery/bursar/golang/v3)
 [![License](https://img.shields.io/github/license/Zonastery/bursar.svg)](https://github.com/Zonastery/bursar/blob/main/LICENSE)
 
 <p align="center">
@@ -21,7 +20,7 @@
 Bursar is Zonastery's open-source credit-ledger and billing SDK for AI SaaS
 platforms. It meters usage, prices operations, and manages credits and
 entitlements in your PostgreSQL database using one versioned configuration. The
-Python, TypeScript, and Go SDKs share the same accounting model. Your application
+Python and TypeScript SDKs share the same accounting model. Your application
 owns account identities and provider integration. Payment providers collect
 payments and own subscriptions and official invoices.
 
@@ -37,8 +36,8 @@ payments and own subscriptions and official invoices.
   estimated hold before uncertain work and settle the actual measured cost.
 - **Simple pricing** — use flat or per-unit prices for common operations. A
   restricted expression language handles more complex pricing.
-- **Identical behavior in Python, JavaScript, and Go** — same config, same
-  rounding, same results.
+- **Shared accounting** — Python and TypeScript use the same PostgreSQL
+  accounting functions.
 
 ## Quick start
 
@@ -59,7 +58,7 @@ The example uses local demo passwords and exposes no database port.
 
 ### Connect your application
 
-All three SDKs use the Python CLI (Python 3.12–3.15) to manage the schema
+The SDKs use the Python CLI (Python 3.12–3.15) to manage the schema
 and tenants. Use PostgreSQL 16 or 17 with pg_partman 5.x and pg_jsonschema
 0.3+ available to a dedicated migration owner.
 
@@ -137,56 +136,8 @@ try {
 }
 ```
 
-### Go
-
-On Go 1.27.4 or newer, install the versioned module.
-
-```bash
-go get github.com/Zonastery/bursar/golang/v3
-```
-
-```go
-package main
-
-import (
-	"context"
-	"log"
-	"os"
-
-	bursar "github.com/Zonastery/bursar/golang/v3"
-)
-
-func main() {
-	ctx := context.Background()
-	store, err := bursar.NewPostgresStore(ctx, os.Getenv("DATABASE_URL"), bursar.PostgresStoreOptions{
-		TenantID:            os.Getenv("BURSAR_TENANT_ID"),
-		ProviderEnvironment: bursar.ProviderEnvironmentTest,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer store.Close()
-	sdk, err := bursar.New(bursar.Options{CreditStore: store})
-	if err != nil {
-		log.Fatal(err)
-	}
-	accountID := "11111111-1111-4111-8111-111111111111"
-	_, err = sdk.Accounts.OnAccountCreated(ctx, bursar.AccountCreatedInput{
-		AccountID: accountID, EventKey: "signup:11111111",
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	charge, err := sdk.Credits.DeductUsage(ctx, accountID,
-		bursar.UsageMetrics{Operation: "export_report"},
-		bursar.PricedUsageOptions{IdempotencyKey: "export:42"},
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-	log.Println(charge.BalanceAfter)
-}
-```
+The standalone Go SDK is historical and incompatible with the current shared
+schema; it is outside this rewrite.
 
 See the [quickstart](https://zonastery.github.io/bursar/docs/quickstart) for
 ledger verification and the [Google ADK guide](https://zonastery.github.io/bursar/docs/guides/google-adk)
@@ -194,7 +145,7 @@ for the optional adapter.
 
 ## SDK structure
 
-The three SDKs group operations by responsibility. Start with the tenant-bound
+The SDKs group operations by responsibility. Start with the tenant-bound
 `Bursar` facade. Use the runtime when the application also needs startup checks,
 outbox delivery or managed storage connections.
 
@@ -206,12 +157,11 @@ outbox delivery or managed storage connections.
 | `billing`  | Process verified provider events and manage financial records      |
 | `commerce` | Handle checkout, subscription changes and auto-recharge            |
 
-Bursar includes Stripe, Dodo Payments and [Paddle Billing](https://zonastery.github.io/bursar/docs/guides/subscription-integration#use-paddle-billing) adapters for all three SDKs.
+Bursar includes Stripe, Dodo Payments and [Paddle Billing](https://zonastery.github.io/bursar/docs/guides/subscription-integration#use-paddle-billing) adapters.
 
 Billing requires a billing store. Commerce also requires provider configuration.
 Use `require_billing()` and `require_commerce()` in Python, `requireBilling()`
-and `requireCommerce()` in TypeScript, or `RequireBilling()` and
-`RequireCommerce()` in Go to check these optional services.
+and `requireCommerce()` in TypeScript to check these optional services.
 
 ## Pricing
 
@@ -240,7 +190,7 @@ The full documentation — concepts, guides, CLI, and API references — is at
 
 - [Python package](python/README.md) — `bursar` on PyPI
 - [TypeScript and JavaScript package](javascript/README.md) — `@zonastery/bursar` on npm
-- [Go package](docs/docs/go-api/index.mdx) — core SDK plus the optional Google ADK module
+- [Go SDK status](docs/docs/go-api/index.mdx) — historical and incompatible with the current schema
 - [Build a prepaid credit system for AI SaaS](https://zonastery.github.io/bursar/docs/guides/ai-saas-credits)
 - [Show Google ADK run and session costs in assistant-ui](https://zonastery.github.io/bursar/docs/guides/google-adk#show-costs-in-assistant-ui)
 - [Changelog](CHANGELOG.md)

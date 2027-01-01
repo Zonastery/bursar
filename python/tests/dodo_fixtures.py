@@ -14,7 +14,7 @@ DODO_ISO_DATE = "2026-07-18T05:15:24+00:00"
 
 
 def dodo_event_id(event_type: str, object_id: str) -> str:
-    return f"dodo:{event_type}:{object_id}:{DODO_ISO_DATE}"
+    return f"wh-{event_type}-{object_id}"
 
 
 async def map_dodo_event(
@@ -23,8 +23,15 @@ async def map_dodo_event(
     account_id: str | None,
     metadata: dict[str, str],
     sink: BillingEventSink,
+    *,
+    event_id: str | None = None,
 ) -> None:
     await handle_dodo_billing_event(
+        event_id=event_id
+        or dodo_event_id(
+            event_type,
+            str(data.get(event_type.split(".")[0] + "_id") or data.get("id") or "missing"),
+        ),
         event_type=event_type,
         data=data,
         event_timestamp=DODO_ISO_DATE,

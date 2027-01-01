@@ -43,6 +43,7 @@ def test_shared_config_file_cases() -> None:
                 load_config_from_dict(load_config_text(case["content"], is_yaml=case.get("format") != "json"))
             continue
         config = load_config_from_dict(load_config_text(case["content"], is_yaml=case.get("format") != "json"))
-        charge = config.pricing.rate_cards["standard"].operations["export_report"].unmatched.charge
+        assert config.pricing is not None
+        charge = config.pricing.rate_cards["standard"].operations["export_report"].charge
         assert str(getattr(charge, case.get("field", "amount"))) == case["amount"], case["name"]
         assert config.plans["on"].rank == 12, case["name"]

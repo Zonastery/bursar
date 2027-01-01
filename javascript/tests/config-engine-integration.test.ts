@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { projectPublicCatalog } from "../src/catalog.js";
-import { type BursarConfigData, loadConfigFromDict } from "../src/config.js";
+import {
+  type BursarConfigData,
+  canonicalBursarConfigDict,
+  loadConfigFromDict,
+} from "../src/config.js";
 import { loadRawConfigFile } from "../src/load-config-file.js";
 import { PricingEngine } from "../src/engine.js";
 
@@ -20,7 +24,7 @@ function productionConfig(): BursarConfigData {
         completion: {
           measures: {
             input_tokens: { unit: "token" },
-            output_tokens: { unit: "token", required: false },
+            output_tokens: { unit: "token", default: "0" },
           },
           dimensions: {
             model: { type: "string", required: true },
@@ -87,23 +91,20 @@ function productionConfig(): BursarConfigData {
                   },
                 },
               ],
-              unmatched: {
-                action: "charge",
-                charge: {
-                  type: "sum",
-                  components: [
-                    {
-                      type: "per_unit",
-                      measure: "input_tokens",
-                      rate: "1.000000",
-                    },
-                    {
-                      type: "per_unit",
-                      measure: "output_tokens",
-                      rate: "0.500000",
-                    },
-                  ],
-                },
+              charge: {
+                type: "sum",
+                components: [
+                  {
+                    type: "per_unit",
+                    measure: "input_tokens",
+                    rate: "1.000000",
+                  },
+                  {
+                    type: "per_unit",
+                    measure: "output_tokens",
+                    rate: "0.500000",
+                  },
+                ],
               },
             },
           },
@@ -124,20 +125,11 @@ function productionConfig(): BursarConfigData {
         },
       },
       default_bucket: "purchased",
-      policies: { prepaid: { type: "prepaid" } },
       grant_programs: {},
       display: { currency: "USD", units_per_major: "1000" },
     },
     entitlements: {
       features: { premium: { type: "boolean", default: false } },
-    },
-    admission: {
-      policies: {
-        interactive: {
-          max_in_flight: 4,
-          operations: { completion: { max_in_flight: 2 } },
-        },
-      },
     },
     plans: {
       pro: {
@@ -147,7 +139,7 @@ function productionConfig(): BursarConfigData {
         allowed_operations: ["completion"],
         features: { premium: true },
         quotas: {},
-        credit_policy: "prepaid",
+        concurrency: { max_in_flight: 4, operations: { completion: 2 } },
       },
     },
     commerce: {
@@ -198,7 +190,7 @@ function productionConfig(): BursarConfigData {
             type: "end_of_window",
             window: { type: "calendar", unit: "month", timezone: "UTC" },
           },
-          lot_behavior: "merge_and_refresh",
+          extends_previous: true,
         },
         custom_pack: {
           type: "topup",
@@ -226,12 +218,10 @@ function productionConfig(): BursarConfigData {
       auto_recharge: {
         eligible_topups: ["credit_pack"],
         balance_below: { minimum: "5", maximum: "10", default: "7" },
-        rearm_above: "20",
         quantity: { minimum: 1, maximum: 2, default: 1 },
         limits: {
           max_purchases: 5,
           window: { type: "rolling", duration: { unit: "day", count: 1 } },
-          max_charge_minor: 1000,
           cooldown: { unit: "minute", count: 30 },
           max_consecutive_failures: 2,
         },
@@ -251,6 +241,12 @@ describe("configuration and pricing public workflow", () => {
 
     expect(parsed.commerce.offers.pro_monthly?.type).toBe("subscription");
     expect(parsed.commerce.offers.credit_pack?.type).toBe("topup");
+    expect(parsed.commerce.offers.credit_pack).toMatchObject({ extendsPrevious: true });
+    expect(parsed.commerce.offers.custom_pack).toMatchObject({ extendsPrevious: false });
+    const canonical = canonicalBursarConfigDict(raw);
+    expect(canonical.commerce?.offers.credit_pack).toMatchObject({ extends_previous: true });
+    expect(canonical.commerce?.offers.custom_pack).toMatchObject({ extends_previous: false });
+    expect(canonicalBursarConfigDict(canonical)).toEqual(canonical);
     expect(parsed.commerce.autoRecharge?.limits.window.type).toBe("rolling");
     expect(pricing.getRateCardForPlan("pro")).toBe("inherited");
     expect(
@@ -269,5 +265,13 @@ describe("configuration and pricing public workflow", () => {
     expect(catalog.defaultPlan).toBe("pro");
     expect(catalog.plans[0]?.offers.map((offer) => offer.key)).toEqual(["pro_monthly"]);
     expect(JSON.stringify(catalog)).not.toContain("price_pro");
+  });
+
+  it("rejects the removed lot behavior field", () => {
+    const config = productionConfig();
+    const pack = config.commerce?.offers?.credit_pack;
+    if (!pack) throw new Error("missing top-up fixture");
+    Object.assign(pack, { lot_behavior: "merge_and_refresh" });
+    expect(() => loadConfigFromDict(config)).toThrow(/lot_behavior/);
   });
 });

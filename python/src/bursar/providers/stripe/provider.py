@@ -32,6 +32,7 @@ from bursar.providers.types import (
     ProviderUrlResult,
     SavedPaymentChargeParams,
     SavedPaymentChargeQuote,
+    SavedPaymentChargeRejectedError,
     SavedPaymentChargeResult,
     SavedPaymentChargeStatus,
     UpdatePaymentMethodParams,
@@ -540,26 +541,50 @@ class StripeProvider:
 
     async def charge_saved_payment_method(self, params: SavedPaymentChargeParams) -> SavedPaymentChargeResult:
         stripe = self._get_stripe()
-        price = await stripe.v1.prices.retrieve_async(params.product_id)
-        unit_amount = price.unit_amount
-        if unit_amount is None:
-            raise ProviderResponseError(
-                "stripe",
-                "charge_saved_payment_method",
-                details={"field": "unit_amount"},
+        try:
+            price = await stripe.v1.prices.retrieve_async(params.product_id)
+            unit_amount = price.unit_amount
+            if (
+                unit_amount is None
+                or unit_amount * params.quantity != params.expected_amount_minor
+                or price.currency.upper() != params.expected_currency.upper()
+            ):
+                raise SavedPaymentChargeRejectedError("Stripe price does not match the claimed recharge terms")
+            if params.expected_tax_behavior not in ("unspecified", getattr(price, "tax_behavior", None)):
+                raise SavedPaymentChargeRejectedError("Stripe tax behavior does not match the claimed recharge terms")
+        except SavedPaymentChargeRejectedError:
+            raise
+        except Exception as error:
+            raise SavedPaymentChargeRejectedError("Stripe price could not be validated before charge") from error
+        try:
+            intent = await stripe.v1.payment_intents.create_async(
+                {
+                    "amount": params.expected_amount_minor,
+                    "currency": params.expected_currency.lower(),
+                    "customer": params.customer_id,
+                    "payment_method": params.payment_method_id,
+                    "confirm": True,
+                    "off_session": True,
+                    "metadata": {**params.metadata, "price_id": params.product_id},
+                },
+                _request_options(params.idempotency_key),
             )
-        intent = await stripe.v1.payment_intents.create_async(
-            {
-                "amount": unit_amount * params.quantity,
-                "currency": price.currency,
-                "customer": params.customer_id,
-                "payment_method": params.payment_method_id,
-                "confirm": True,
-                "off_session": True,
-                "metadata": {**params.metadata, "price_id": params.product_id},
-            },
-            _request_options(params.idempotency_key),
-        )
+        except stripe_mod.CardError as error:
+            declined = _stripe_val(error.error, "payment_intent")
+            if declined is None or isinstance(declined, str):
+                raise
+            return SavedPaymentChargeResult(
+                provider_payment_id=_require_stripe_text(
+                    _stripe_val(declined, "id"), "charge_saved_payment_method", "id"
+                ),
+                status="requires_payment_method",
+                amount_minor=_require_stripe_int(
+                    _stripe_val(declined, "amount"), "charge_saved_payment_method", "amount"
+                ),
+                currency=_require_stripe_text(
+                    _stripe_val(declined, "currency"), "charge_saved_payment_method", "currency"
+                ),
+            )
         return SavedPaymentChargeResult(
             provider_payment_id=_require_stripe_text(
                 intent.id,

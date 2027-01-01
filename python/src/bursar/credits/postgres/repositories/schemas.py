@@ -238,6 +238,7 @@ class LeaseRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lease_id: UUID | None
+    status: Literal["active", "settled"] = "active"
     user_id: UUID
     amount: str | Decimal | None
     minimum_balance: str | Decimal | None
@@ -343,12 +344,6 @@ class EntitlementValueRow(BaseModel):
     value: Any
 
 
-class AdmissionOperationRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    max_in_flight: int | None = Field(gt=0)
-
-
 class EntitlementRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -365,9 +360,7 @@ class UserPlanRow(BaseModel):
 
     user_id: UUID
     plan_assigned_at: datetime
-    plan_assignment_ends_at: datetime | None
-    assignment_source_type: Literal["manual", "subscription", "migration", "system"]
-    assignment_source_id: UUID | None
+    subscription_id: UUID | None
     catalog_revision_pinned: StrictBool
     plan_id: UUID
     plan_key: str = Field(min_length=1)
@@ -382,14 +375,11 @@ class UserPlanRow(BaseModel):
     credit_allowance_reset_anchor: Literal["calendar", "plan_assignment", "rolling"] | None
     credit_allowance_reset_timezone: str | None
     entitlements: dict[str, EntitlementValueRow]
-    credit_policy_type: Literal["prepaid", "credit_line"] | None
-    credit_limit: str | Decimal | None
-    admission_max_in_flight: int | None = Field(gt=0)
-    operation_admission: dict[str, AdmissionOperationRow]
-    deferred_settlement: dict[str, str]
+    credit_line: str | Decimal | None
+    concurrency: dict[str, Any] | None
     catalog_revision_no: int = Field(gt=0)
 
-    @field_validator("plan_assigned_at", "plan_assignment_ends_at")
+    @field_validator("plan_assigned_at")
     @classmethod
     def validate_timestamps(cls, value: datetime | None) -> datetime | None:
         if value is not None and value.utcoffset() is None:
@@ -409,12 +399,6 @@ class UserPlanRow(BaseModel):
         populated = sum(value is not None for value in allowance)
         if populated not in (0, len(allowance)):
             raise ValueError("allowance policy fields must be all set or all null")
-        if (
-            (self.credit_policy_type is None and self.credit_limit is not None)
-            or (self.credit_policy_type == "prepaid" and self.credit_limit is not None)
-            or (self.credit_policy_type == "credit_line" and self.credit_limit is None)
-        ):
-            raise ValueError("credit policy fields are inconsistent")
         return self
 
 
@@ -435,18 +419,11 @@ class SetUserPlanRow(BaseModel):
         return value
 
 
-class PlanMigrationBatchRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    migrated: int = Field(ge=0)
-    done: StrictBool
-    next_cursor: UUID | None
-
-
 class AllowanceRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_id: UUID
     allowance_remaining: str | Decimal
+    allowance_total: str | Decimal
     period_start: datetime
     period_end: datetime
 
@@ -508,7 +485,6 @@ class UsageChargeRow(BaseModel):
     operation: str
     requested: str | Decimal
     charged: str | Decimal
-    allowance_requested: str | Decimal
     allowance_covered: str | Decimal
     billing_disposition: Literal["billable", "record_only"]
     feature: str | None
@@ -518,87 +494,6 @@ class UsageChargeRow(BaseModel):
     idempotency_key: str
     metadata: dict[str, Any] | None
     created_at: str | datetime
-
-
-class CreateTeamRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    team_id: UUID | None
-    name: str | None
-    team_subject_id: UUID | None
-    account_id: UUID | None
-    idempotent: bool
-    error_code: str | None
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> Self:
-        identity = (self.team_id, self.name, self.team_subject_id, self.account_id)
-        if self.error_code is None and any(value is None for value in identity):
-            raise ValueError("successful team creation requires identity fields")
-        if self.error_code is not None and any(value is not None for value in identity):
-            raise ValueError("failed team creation cannot expose identity fields")
-        if self.error_code is not None and self.idempotent:
-            raise ValueError("failed team creation cannot be idempotent")
-        return self
-
-
-class TeamBalanceRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    team_id: UUID
-    name: str = Field(min_length=1)
-    balance: str | Decimal
-    member_count: int = Field(ge=0)
-
-
-class AddTeamMemberRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    team_id: UUID
-    user_id: UUID
-    role: Literal["owner", "admin", "member"]
-
-
-class TeamMemberRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    user_id: UUID
-    role: Literal["owner", "admin", "member"]
-    spend_cap: str | Decimal | None
-    total_spent: str | Decimal
-
-
-class TeamDeductionRpcRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    entry_id: UUID | None
-    team_id: UUID
-    subject_id: UUID
-    amount: str | Decimal
-    balance_after: str | Decimal | None
-    replayed: StrictBool
-    error_code: str | None
-
-
-class TeamDeductionRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    entry_id: UUID | None
-    team_id: UUID
-    user_id: UUID
-    amount: str | Decimal
-    team_balance_after: str | Decimal | None
-    replayed: StrictBool
-    error: str | None
-
-    @model_validator(mode="after")
-    def validate_success(self) -> Self:
-        if self.error is None and (
-            (self.entry_id is None) != (Decimal(self.amount) == 0) or self.team_balance_after is None
-        ):
-            raise ValueError("successful team deductions require a matching entry and balance")
-        if self.error is not None and (self.entry_id is not None or self.replayed):
-            raise ValueError("failed team deductions cannot be replayed or committed")
-        return self
 
 
 class BucketBalanceRow(BaseModel):
@@ -716,7 +611,7 @@ class CreateLeaseParams(BaseModel):
     expected_plan_id: str | None = None
     expected_revision_no: int | None = None
     user_id: str
-    amount: str
+    amount: str | None
     operation_type: str
     idempotency_key: str
     metadata: str
@@ -724,17 +619,14 @@ class CreateLeaseParams(BaseModel):
     feature: str | None = None
     measures: str
     dimensions: str
-    minimum_balance: str | None = None
-    max_concurrent: int | None = None
 
 
 class SettleLeaseParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: str
     lease_id: str
-    amount: str
+    amount: str | None
     idempotency_key: str
-    feature: str | None = None
     model: str | None = None
     region: str | None = None
     measures: str

@@ -13,7 +13,7 @@ import pytest
 from psycopg2.extras import Json
 
 from bursar.billing.contracts import (
-    AutoRechargeProviderPaymentUpdate,
+    AutoRechargeAttemptUpdate,
     BillingSubscriptionChangeUpdate,
     CheckoutIntentUpdate,
 )
@@ -30,6 +30,7 @@ from bursar.billing.types import (
 )
 from bursar.bursar import Bursar
 from bursar.commerce import (
+    AutoRechargeEnableInput,
     AutoRechargeInput,
     CheckoutCompletedError,
     CheckoutConflictError,
@@ -183,10 +184,7 @@ CONFIG: dict[str, Any] = {
                 "operations": {
                     "completion": {
                         "rules": [],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {"type": "per_unit", "measure": "tokens", "rate": "1"},
-                        },
+                        "charge": {"type": "per_unit", "measure": "tokens", "rate": "1"},
                     }
                 }
             }
@@ -195,30 +193,24 @@ CONFIG: dict[str, Any] = {
     "credits": {
         "buckets": {"general": {"priority": 10}},
         "default_bucket": "general",
-        "policies": {"prepaid": {"type": "prepaid"}},
     },
     "entitlements": {"features": {}},
-    "admission": {"policies": {}},
     "plans": {
         "starter": {
             "display_name": "Starter",
             "rank": 0,
-            "tier": 0,
             "rate_card": "standard",
             "allowed_operations": ["completion"],
             "features": {},
             "quotas": {},
-            "credit_policy": "prepaid",
         },
         "pro": {
             "display_name": "Pro",
             "rank": 1,
-            "tier": 1,
             "rate_card": "standard",
             "allowed_operations": ["completion"],
             "features": {},
             "quotas": {},
-            "credit_policy": "prepaid",
         },
     },
     "commerce": {
@@ -259,7 +251,6 @@ CONFIG: dict[str, Any] = {
         "auto_recharge": {
             "eligible_topups": ["standard_topup"],
             "balance_below": {"minimum": "100", "maximum": "5000", "default": "1000"},
-            "rearm_above": "6000",
             "quantity": {"minimum": 1, "maximum": 3, "default": 1},
             "limits": {
                 "max_purchases": 3,
@@ -267,7 +258,6 @@ CONFIG: dict[str, Any] = {
                     "type": "rolling",
                     "duration": {"unit": "day", "count": 30},
                 },
-                "max_charge_minor": 1500,
                 "cooldown": {"unit": "hour", "count": 1},
             },
         },
@@ -279,7 +269,7 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-@pytest.mark.parametrize("mismatch", ["quantity", "currency", "rearm"])
+@pytest.mark.parametrize("mismatch", ["quantity", "currency"])
 def test_raw_catalog_rejects_incompatible_recharge_terms(pg_database_url: str, mismatch: str) -> None:
     document = canonical_bursar_config_dict(CONFIG, "test")
     policy = document["commerce"]["auto_recharge"]
@@ -291,8 +281,6 @@ def test_raw_catalog_rejects_incompatible_recharge_terms(pg_database_url: str, m
         offers["alternate"]["price"]["currency"] = "EUR"
         offers["alternate"]["providers"]["stripe"]["price_id"] = {"test": "price_alternate"}
         policy["eligible_topups"].append("alternate")
-    else:
-        policy["rearm_above"] = policy["balance_below"]["maximum"]
 
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
@@ -1063,16 +1051,16 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
             )
 
         enabled = await bursar.commerce.auto_recharge.enable(
-            AutoRechargeInput(
+            AutoRechargeEnableInput(
                 account_id=USER_ID,
                 return_url="https://app.example/auto-recharge",
             )
         )
         assert enabled is not None
         assert enabled.enabled is True
-        assert enabled.payment_method_last4 == "4242"
-        assert enabled.quote_amount_minor == 500
-        assert billing_store.count_auto_recharge_attempts(USER_ID, "2000-01-01T00:00:00+00:00") == 1
+        assert enabled.provider_product_id == "price_topup_500"
+        assert enabled.pending_attempt_id is not None
+        assert enabled.recharges_in_window == 1
 
         blocked_by_cooldown = await bursar.commerce.auto_recharge.process_if_needed(
             AutoRechargeInput(
@@ -1092,32 +1080,54 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
             )
         ]
         action_required = await bursar.commerce.auto_recharge.enable(
-            AutoRechargeInput(
+            AutoRechargeEnableInput(
                 account_id=USER_ID2,
                 return_url="https://app.example/auto-recharge/action",
             )
         )
         assert action_required is not None
         assert action_required.state == "paused"
-        assert action_required.suspended_reason == "auto_recharge_paused"
-        profile = billing_store.get_auto_recharge_profile(USER_ID2)
-        assert profile is not None
-        assert profile.state == "paused"
+        assert action_required.suspended_reason == "action_required"
+        from bursar.errors import StoreError
 
-        billing_store.update_auto_recharge_attempt_by_provider_payment(
-            AutoRechargeProviderPaymentUpdate(
+        assert action_required.pending_attempt_id is not None
+        with pytest.raises(StoreError) as failure:
+            billing_store.update_auto_recharge_attempt(
+                AutoRechargeAttemptUpdate(
+                    user_id=USER_ID2,
+                    id=action_required.pending_attempt_id,
+                    provider_attempt_id="auto_pay_action",
+                    state="succeeded",
+                )
+            )
+        assert failure.value.details and failure.value.details.get("sql_state") == "23514"
+        result = bursar.ingest_billing_event(
+            BillingEvent(
                 provider="stripe",
-                provider_payment_id="auto_pay_action",
-                state="succeeded",
+                event_id="evt_auto_action_paid",
+                event_type=BillingEventType.payment_succeeded,
+                occurred_at=_now(),
+                account_id=USER_ID2,
+                metadata={"auto_recharge_attempt_id": action_required.pending_attempt_id},
+                payment=BillingPaymentInfo(
+                    provider_payment_id="auto_pay_action",
+                    amount_minor=500,
+                    tax_minor=0,
+                    currency="USD",
+                    refs=ProviderRef(price_id="price_topup_500"),
+                    purpose="credit_topup",
+                    status="succeeded",
+                ),
             )
         )
+        assert result.handled
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT state FROM bursar.billing_auto_recharge_attempts WHERE subject_id = %s::uuid",
                 (USER_ID2,),
             )
             assert cursor.fetchone() == ("succeeded",)
-        profile = billing_store.get_auto_recharge_profile(USER_ID2)
+        profile = billing_store.get_auto_recharge_status(USER_ID2, "stripe")
         assert profile is not None
         assert profile.state == "active"
 
@@ -1130,17 +1140,16 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
             )
         ]
         failed = await bursar.commerce.auto_recharge.enable(
-            AutoRechargeInput(
+            AutoRechargeEnableInput(
                 account_id=USER_ID3,
                 return_url="https://app.example/auto-recharge/failed",
             )
         )
         assert failed is not None
         assert failed.state == "active"
-        failed_profile = billing_store.get_auto_recharge_profile(USER_ID3)
+        failed_profile = billing_store.get_auto_recharge_status(USER_ID3, "stripe")
         assert failed_profile is not None
         assert failed_profile.state == "active"
-        assert failed_profile.armed is True
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
@@ -1161,7 +1170,7 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
             )
         ]
         await bursar.commerce.auto_recharge.enable(
-            AutoRechargeInput(
+            AutoRechargeEnableInput(
                 account_id=USER_ID3,
                 return_url="https://app.example/auto-recharge/enable-again",
             )
@@ -1179,8 +1188,7 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
                 return_url="https://app.example/auto-recharge/retry",
             )
         )
-        assert retried is not None
-        assert retried.state == "active"
+        assert retried.outcome == "submitted"
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT state FROM bursar.billing_auto_recharge_attempts WHERE subject_id = %s::uuid",
@@ -1189,7 +1197,7 @@ async def test_commerce_auto_recharge_processes_saved_payment_attempts(
             assert {row[0] for row in cursor.fetchall()} == {"failed", "processing"}
 
         bursar.commerce.auto_recharge.disable(USER_ID)
-        profile = billing_store.get_auto_recharge_profile(USER_ID)
+        profile = billing_store.get_auto_recharge_status(USER_ID, "stripe")
         assert profile is not None
         assert profile.enabled is False
         disabled = await bursar.commerce.auto_recharge.process_if_needed(

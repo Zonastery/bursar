@@ -5,7 +5,10 @@
  * subscription events, and dates in JS Date.prototype.toString() format.
  */
 import type { BillingEventSink } from "../../src/billing/contracts.js";
-import { handleDodoBillingEvent } from "../../src/providers/dodo/event-mapper.js";
+import {
+  dodoBillingEventId,
+  handleDodoBillingEvent,
+} from "../../src/providers/dodo/event-mapper.js";
 import type { ExternalObject } from "../../src/shared/json.js";
 
 export const DODO_JS_DATE = "Sat Jul 18 2026 05:15:24 GMT+0000 (Coordinated Universal Time)";
@@ -22,11 +25,25 @@ export async function mapDodoEvent(
   metadata: Record<string, string>,
   sink: BillingEventSink,
 ): Promise<void> {
+  const resourceKey = eventType.startsWith("subscription.")
+    ? "subscription_id"
+    : eventType.startsWith("payment.")
+      ? "payment_id"
+      : eventType.startsWith("refund.")
+        ? "refund_id"
+        : eventType.startsWith("dispute.")
+          ? "dispute_id"
+          : "id";
+  const eventId =
+    data[resourceKey] || data.id
+      ? dodoBillingEventId({ type: eventType, timestamp: DODO_ISO_DATE, data })
+      : "msg_fixture";
   await handleDodoBillingEvent(
     { type: eventType, timestamp: DODO_ISO_DATE, data },
     userId,
     metadata,
     sink,
+    eventId,
   );
 }
 

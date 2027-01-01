@@ -101,7 +101,7 @@ must preserve, for every capability they expose:
   `StoreUnavailableError` or `StoreTimeoutError`. Preserve native failures in
   `cause` and mark uncertain mutation outcomes with `indeterminate: true`.
 
-Optional capabilities (usage analytics, team management, usage-charge lists,
+Optional capabilities (usage analytics, usage-charge lists,
 `getLedgerEntry`) throw `CapabilityNotSupportedError` by default on the base
 class; override them if your backend supports them. Billing is a separate
 hierarchy (`BillingStore`/`PostgresBillingStore`) with its own repositories.
@@ -125,18 +125,15 @@ within the callback.
 JavaScript billing callbacks for all event types run after event completion;
 for the four transactional payment types this is after the transaction commits.
 Delivery is best effort. A callback failure or a process crash after completion
-can leave a notification undelivered. Redelivery of a completed event does not
-automatically retry its callback. Use a durable outbox when delivery must be
-guaranteed.
+can leave a notification undelivered, and retries can repeat callbacks. Use a
+durable outbox and idempotent consumers when delivery must be guaranteed.
 
 JavaScript checkout retries bind the operation key to the return and cancel
 URLs, email, and effective provider metadata as well as the commercial request.
 Changing any of these inputs requires a new operation key. The selected provider
 customer is captured on the intent and reused even if the account's customer
 mapping changes during a retry. Metadata key order does not affect request
-identity. Current JavaScript, Python, and Go SDKs use the same checkout digest
-format. Older SDK versions may have stored a different digest, so coordinate
-upgrades before replaying an operation key created by an older version.
+identity.
 
 Custom billing stores must persist the checkout's original `providerCustomerId`
 with its intent and return it on replay. They must also enforce `expectedOwner`

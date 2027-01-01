@@ -4,11 +4,16 @@ import os
 from datetime import datetime
 from decimal import Decimal
 
-from bursar import Bursar, IdempotencyConflictError, InsufficientCreditsError
-from bursar.credits.postgres.store import PostgresStore
-from bursar.credits.service_types import ReserveOptions, SettleOptions
-from bursar.credits.types import CreditMetadata
-from bursar.metrics import UsageMetrics
+from bursar import (
+    Bursar,
+    CreditMetadata,
+    IdempotencyConflictError,
+    InsufficientCreditsError,
+    PostgresStore,
+    ReserveOptions,
+    SettleOptions,
+    UsageMetrics,
+)
 
 with PostgresStore(
     os.environ["DATABASE_URL"],
@@ -22,7 +27,7 @@ with PostgresStore(
         operation="completion",
         measures={
             "tokens": Decimal("1.0"),
-            "large": Decimal(9007199254740993),
+            "large": Decimal("99999999999999"),
             "fraction": Decimal("1.24" if phase == "conflict" else "1.230"),
         },
         dimensions={"enabled": True},

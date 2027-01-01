@@ -26,7 +26,7 @@ const CONFIG: BursarConfigData = {
         dimensions: {},
       },
       background_job: {
-        measures: { jobs: { unit: "job" } },
+        measures: { jobs: { unit: "job", default: "1" } },
         dimensions: {},
       },
     },
@@ -35,11 +35,11 @@ const CONFIG: BursarConfigData = {
         operations: {
           completion: {
             rules: [],
-            unmatched: { action: "charge", charge: { type: "flat", amount: "1" } },
+            charge: { type: "flat", amount: "1" },
           },
           background_job: {
             rules: [],
-            unmatched: { action: "charge", charge: { type: "flat", amount: "2" } },
+            charge: { type: "flat", amount: "2" },
           },
         },
       },
@@ -104,7 +104,7 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
         ...options,
         metadata: { settleOnly: "changed" },
       }),
-    ).rejects.toThrow(/settlement_conflict/);
+    ).rejects.toThrow(/Idempotency key conflicts/);
   });
 
   it("reports net settlement debits and low-balance crossings through the facade", async () => {
@@ -150,13 +150,13 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     expect((await bursar.credits.getBalance(ALLOWANCE_USER_ID)).balance.toString()).toBe("9");
   });
 
-  it("expires a stale lot on the next balance read and emits one expiry event", async () => {
+  it("excludes expired lots on balance reads without sweeping", async () => {
     const events: string[] = [];
     const emitter = new CreditEventEmitter();
     emitter.on("credits.expired", () => {
       events.push("expired");
     });
-    const credits = new CreditsService(store, { emitter, options: { lazyExpiry: true } });
+    const credits = new CreditsService(store, { emitter });
     await credits.catalog.publishAndActivate(CONFIG);
 
     const grant = await credits.addCredits(EXPIRING_USER_ID, new Decimal(7), {
@@ -188,11 +188,11 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     const expiredBalance = await credits.getBalance(EXPIRING_USER_ID);
     expect(expiredBalance.balance).toBeInstanceOf(Decimal);
     expect(expiredBalance.balance.toString()).toBe("0");
-    expect(events).toEqual(["expired"]);
+    expect(events).toEqual([]);
     const repeatedBalance = await credits.getBalance(EXPIRING_USER_ID);
     expect(repeatedBalance.balance).toBeInstanceOf(Decimal);
     expect(repeatedBalance.balance.toString()).toBe("0");
-    expect(events).toEqual(["expired"]);
+    expect(events).toEqual([]);
   });
 
   it("makes renewal webhook replay safe while rejecting relative expiry", async () => {
@@ -328,7 +328,6 @@ describe.runIf(DATABASE_URL)("CreditsService resilience integration", () => {
     await bursar.credits.setUserPlan(FACADE_USER_ID, "pro");
     await expect(bursar.catalog.setRevisionPin(FACADE_USER_ID, true)).resolves.toBe(true);
     await expect(bursar.catalog.setRevisionPin(FACADE_USER_ID, false)).resolves.toBe(true);
-    await expect(bursar.catalog.applyDueChanges(10)).resolves.toBe(0);
     await expect(bursar.catalog.getConfig()).resolves.toMatchObject({
       catalog: { defaultPlan: "pro" },
     });

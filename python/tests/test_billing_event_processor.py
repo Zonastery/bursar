@@ -200,10 +200,11 @@ def test_subscription_conflict_is_recorded_before_write_or_after_a_concurrent_in
 
 @pytest.mark.parametrize(
     ("event_type", "action"),
-    [(BillingEventType.dispute_created, "dispute_recorded"), (BillingEventType.dispute_closed, "dispute_closed")],
+    [(BillingEventType.dispute_created, "dispute_clawback"), (BillingEventType.dispute_closed, "dispute_restored")],
 )
 def test_dispute_events_preserve_their_action(event_type: BillingEventType, action: str) -> None:
     store = _claimed_store()
+    store.upsert_billing_dispute.return_value = action
     event = BillingEvent(
         provider="stripe",
         event_type=event_type,
@@ -239,15 +240,6 @@ def test_unhandled_event_is_failed_instead_of_completed() -> None:
     ("claim", "expected_error"),
     [
         (BillingEventClaim(status="invalid_request"), "invalid_request"),
-        (
-            BillingEventClaim(status="idempotency_conflict", billing_event_id=EVENT_ROW_ID),
-            "idempotency_conflict",
-        ),
-        (
-            BillingEventClaim(status="max_retries_exceeded", billing_event_id=EVENT_ROW_ID),
-            "max_retries_exceeded",
-        ),
-        (BillingEventClaim(status="retry"), "claim_failed_retry"),
     ],
 )
 def test_unclaimed_event_outcomes_are_not_routed(
@@ -264,12 +256,6 @@ def test_unclaimed_event_outcomes_are_not_routed(
     assert result.error == expected_error
     store.complete_billing_event.assert_not_called()
     store.fail_billing_event.assert_not_called()
-
-
-@pytest.mark.parametrize("status", ["idempotency_conflict", "max_retries_exceeded"])
-def test_stored_terminal_claim_requires_a_billing_event_id(status: str) -> None:
-    with pytest.raises(ValueError, match="requires billing_event_id"):
-        BillingEventClaim(status=status)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("raw_message", ["   ", f"  {'x' * 9_000}  "])
@@ -330,8 +316,6 @@ def test_billing_event_repository_fails_closed_without_mutation_result() -> None
         ("busy", EVENT_ROW_ID, USER_ID),
         ("duplicate", None, None),
         ("invalid_request", EVENT_ROW_ID, None),
-        ("idempotency_conflict", None, None),
-        ("max_retries_exceeded", None, None),
     ],
 )
 def test_rejects_inconsistent_claim_identifiers(result: str, event_id: str | None, claim_token: str | None) -> None:

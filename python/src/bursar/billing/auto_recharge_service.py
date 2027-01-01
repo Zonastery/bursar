@@ -2,43 +2,25 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from bursar.billing.contracts import (
-    AutoRechargeAttemptClaim,
-    AutoRechargeAttemptUpdate,
-    AutoRechargeOperationalWindow,
-)
-from bursar.billing.policy_window import resolve_auto_recharge_window
+from bursar.billing.contracts import AutoRechargeAttemptUpdate
 from bursar.billing.types import (
+    AutoRechargeDecision,
     BillingAutoRechargeAttempt,
-    BillingAutoRechargeProfile,
     BillingAutoRechargeStatus,
     BillingCustomerRecord,
-    BillingTopupResult,
 )
-from bursar.config import (
-    CustomObjectReference,
-    DodoProductReference,
-    PaddlePriceReference,
-    StripePriceReference,
-    TopupOffer,
-    load_config_from_dict,
-    resolve_provider_id,
-)
-from bursar.config.availability import offer_is_available
-from bursar.config.parse_commerce import has_provider_binding
 from bursar.errors import (
     AutoRechargeDisabledError,
     AutoRechargeNotConfiguredError,
+    AutoRechargeTermsOutOfRangeError,
     PaymentMethodRequiredError,
     ProviderCapabilityNotSupportedError,
+    StoreError,
 )
 from bursar.providers.types import (
     PaymentMethodInfo,
@@ -46,18 +28,21 @@ from bursar.providers.types import (
     PaymentProvider,
     SavedPaymentChargeParams,
     SavedPaymentChargeProvider,
-    SavedPaymentChargeQuote,
+    SavedPaymentChargeRejectedError,
     SavedPaymentChargeResult,
-    SavedPaymentPreviewProvider,
 )
 from bursar.shared.diagnostics import persisted_diagnostic_summary
 
 AutoRechargeOutcome = Literal[
-    "not_configured",
     "disabled",
-    "above_threshold",
+    "paused",
+    "terms_changed",
     "already_processing",
+    "above_threshold",
+    "cooling_down",
     "limit_reached",
+    "due",
+    "payment_method_required",
     "submitted",
     "action_required",
     "failed",
@@ -66,160 +51,29 @@ AutoRechargeOutcome = Literal[
 
 class AutoRechargeProcessResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-
     outcome: AutoRechargeOutcome
     charge: SavedPaymentChargeResult | None = None
 
 
 class AutoRechargeBillingPort(Protocol):
-    """Narrow billing capability required by ``AutoRechargeService``."""
-
-    def get_active_catalog_document(self) -> dict[str, object] | None: ...
-
-    def resolve_topup(
-        self,
-        provider: str,
-        product_id: str | None = None,
-        price_id: str | None = None,
-    ) -> BillingTopupResult | None: ...
-
-    def resolve_topup_by_lookup(
-        self,
-        provider: str,
-        lookup_key: str,
-    ) -> BillingTopupResult | None: ...
-
-    def get_customer_by_user_id(
-        self,
-        user_id: str,
-        provider: str | None = None,
-    ) -> BillingCustomerRecord | None: ...
-
-    def get_auto_recharge_profile(
-        self,
-        user_id: str,
-    ) -> BillingAutoRechargeProfile | None: ...
-
-    def upsert_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> None: ...
-
-    def claim_auto_recharge_attempt(
-        self,
-        input: AutoRechargeAttemptClaim,
-    ) -> BillingAutoRechargeAttempt | None: ...
-
-    def update_auto_recharge_attempt(
-        self,
-        input: AutoRechargeAttemptUpdate,
-    ) -> None: ...
-
-    def resume_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> bool:
-        raise NotImplementedError
-
-    def get_auto_recharge_operational_window(self, user_id: str) -> AutoRechargeOperationalWindow | None:
-        raise NotImplementedError
-
-    def count_auto_recharge_attempts(
-        self,
-        user_id: str,
-        since: str | datetime,
-    ) -> int: ...
-
-
-@dataclass(frozen=True, slots=True)
-class _ResolvedAutoRechargePolicy:
-    threshold: Decimal
-    topup_key: str
-    topup_id: str
-    quantity: int
-    max_charges_per_window: int
-    window_unit: Literal["second", "minute", "hour", "day", "week", "month", "year"]
-    window_count: int
-    window_anchor: Literal["calendar", "rolling"]
-    window_timezone: str
-    window_start: str
-    window_end: str
-    product_id: str
+    def auto_recharge_decision(self, user_id: str) -> AutoRechargeDecision: ...
+    def get_auto_recharge_status(self, user_id: str, provider: str | None) -> BillingAutoRechargeStatus | None: ...
+    def enable_auto_recharge(
+        self, user_id: str, provider: str, topup_key: str | None, quantity: int | None, threshold: Decimal | None
+    ) -> str: ...
+    def disable_auto_recharge(self, user_id: str) -> bool: ...
+    def resume_auto_recharge(self, user_id: str) -> bool: ...
+    def pause_auto_recharge(self, user_id: str, reason: str) -> bool: ...
+    def claim_auto_recharge_attempt(self, user_id: str) -> BillingAutoRechargeAttempt | None: ...
+    def update_auto_recharge_attempt(self, input: AutoRechargeAttemptUpdate) -> bool: ...
+    def get_customer_by_user_id(self, user_id: str, provider: str | None = None) -> BillingCustomerRecord | None: ...
 
 
 class AutoRechargeService:
     def __init__(self, billing: AutoRechargeBillingPort) -> None:
         self._billing = billing
 
-    def _policy(
-        self, provider: PaymentProvider, profile: BillingAutoRechargeProfile | None = None
-    ) -> _ResolvedAutoRechargePolicy | None:
-        raw = self._billing.get_active_catalog_document()
-        if raw is None:
-            return None
-        config = load_config_from_dict(raw, getattr(self._billing, "provider_environment", None))
-        policy = config.commerce.auto_recharge
-        if policy is None:
-            return None
-
-        topup_key = profile.topup_key if profile is not None and profile.enabled else policy.eligible_topups[0]
-        if not topup_key or topup_key not in policy.eligible_topups:
-            return None
-        quantity = profile.quantity if profile is not None and profile.enabled else policy.quantity.default
-        if not policy.quantity.minimum <= quantity <= policy.quantity.maximum:
-            return None
-        topup = config.commerce.offers.get(topup_key)
-        if not isinstance(topup, TopupOffer) or not offer_is_available(topup.availability):
-            return None
-        if (
-            profile is not None
-            and profile.enabled
-            and not policy.balance_below.minimum <= profile.threshold <= policy.balance_below.maximum
-        ):
-            return None
-        if topup.price.amount_minor * quantity > policy.limits.max_charge_minor:
-            return None
-        reference = topup.providers.get(provider.provider)
-        if reference is None:
-            return None
-
-        if not has_provider_binding(reference, getattr(self._billing, "provider_environment", None) or ""):
-            return None
-
-        resolved_topup: BillingTopupResult | None
-        if isinstance(reference, StripePriceReference | PaddlePriceReference):
-            product_id = resolve_provider_id(reference.price_id, getattr(self._billing, "provider_environment", None))
-            resolved_topup = self._billing.resolve_topup(provider.provider, None, product_id)
-        elif isinstance(reference, DodoProductReference):
-            product_id = resolve_provider_id(reference.product_id, getattr(self._billing, "provider_environment", None))
-            resolved_topup = self._billing.resolve_topup(provider.provider, product_id, None)
-        elif isinstance(reference, CustomObjectReference):
-            product_id = resolve_provider_id(
-                reference.external_id, getattr(self._billing, "provider_environment", None)
-            )
-            resolved_topup = self._billing.resolve_topup_by_lookup(provider.provider, product_id)
-        else:
-            return None
-        if resolved_topup is None:
-            return None
-
-        period = resolve_auto_recharge_window(policy.limits.window)
-        return _ResolvedAutoRechargePolicy(
-            threshold=profile.threshold
-            if profile is not None and profile.enabled
-            else Decimal(policy.balance_below.default),
-            topup_key=topup_key,
-            topup_id=resolved_topup.topup_id,
-            quantity=quantity,
-            max_charges_per_window=policy.limits.max_purchases,
-            window_unit=period.unit,
-            window_count=period.count,
-            window_anchor=period.anchor,
-            window_timezone=period.timezone,
-            window_start=period.start,
-            window_end=period.end,
-            product_id=product_id,
-        )
-
-    async def _payment_method(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-    ) -> tuple[str, PaymentMethodInfo] | None:
+    async def _payment_method(self, user_id: str, provider: PaymentProvider) -> tuple[str, PaymentMethodInfo] | None:
         customer = self._billing.get_customer_by_user_id(user_id, provider.provider)
         if customer is None:
             return None
@@ -231,203 +85,87 @@ class AutoRechargeService:
             method = methods[0]
         return (customer.provider_customer_id, method) if method is not None else None
 
-    async def quote(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-    ) -> SavedPaymentChargeQuote | None:
-        policy = self._policy(provider)
-        if policy is None:
-            return None
-        payment = await self._payment_method(user_id, provider)
-        if payment is None:
-            return None
-        return await self._preview(policy, payment, provider)
-
-    @staticmethod
-    async def _preview(
-        policy: _ResolvedAutoRechargePolicy,
-        payment: tuple[str, PaymentMethodInfo],
-        provider: PaymentProvider,
-    ) -> SavedPaymentChargeQuote | None:
-        if not isinstance(provider, SavedPaymentPreviewProvider):
-            return None
-        customer_id, method = payment
-        return await provider.preview_saved_payment_charge(
-            SavedPaymentChargeParams(
-                customer_id=customer_id,
-                payment_method_id=method.id,
-                product_id=policy.product_id,
-                quantity=policy.quantity,
-                metadata={},
-                idempotency_key="auto-recharge-preview",
-            )
-        )
-
-    async def get_status(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-    ) -> BillingAutoRechargeStatus | None:
-        profile = self._billing.get_auto_recharge_profile(user_id)
-        policy = self._policy(provider, profile)
-        if policy is None:
-            return None
-        window = self._billing.get_auto_recharge_operational_window(user_id)
-        if window is None:
-            return None
-        payment = await self._payment_method(user_id, provider) if profile is not None and profile.enabled else None
-        quote = await self._preview(policy, payment, provider) if payment is not None else None
-        method = payment[1] if payment is not None else None
-        return BillingAutoRechargeStatus(
-            enabled=bool(profile and profile.enabled),
-            state=profile.state if profile and profile.enabled else "disabled",
-            threshold_credits=policy.threshold,
-            topup_key=policy.topup_key,
-            quantity=policy.quantity,
-            max_recharges=window.max_recharges,
-            window_start=window.window_start.isoformat(),
-            window_end=window.window_end.isoformat(),
-            recharges_in_window=window.attempt_count,
-            payment_method_id=method.id if method is not None else None,
-            payment_method_last4=method.last4 if method is not None else None,
-            payment_method_brand=method.brand if method is not None else None,
-            suspended_reason=("auto_recharge_paused" if profile and profile.state == "paused" else None),
-            pending_attempt_id=None,
-            quote_amount_minor=quote.amount_minor if quote is not None else None,
-            quote_currency=quote.currency if quote is not None else None,
-        )
+    async def get_status(self, user_id: str, provider: PaymentProvider) -> BillingAutoRechargeStatus | None:
+        return self._billing.get_auto_recharge_status(user_id, provider.provider)
 
     async def enable(
         self,
         user_id: str,
         provider: PaymentProvider,
         *,
-        balance: Decimal | int,
-        return_url: str | None,
+        topup_key: str | None = None,
+        quantity: int | None = None,
+        threshold: Decimal | None = None,
+        return_url: str | None = None,
     ) -> BillingAutoRechargeStatus | None:
-        policy = self._policy(provider)
-        if policy is None:
-            raise AutoRechargeNotConfiguredError
-        payment = await self._payment_method(user_id, provider)
-        if payment is None:
+        if not isinstance(provider, SavedPaymentChargeProvider):
+            raise ProviderCapabilityNotSupportedError(provider.provider, "charge_saved_payment_method")
+        if await self._payment_method(user_id, provider) is None:
             raise PaymentMethodRequiredError
-
-        self._billing.upsert_auto_recharge_profile(
-            BillingAutoRechargeProfile(
-                user_id=user_id,
-                enabled=True,
-                state="active",
-                armed=True,
-                provider=provider.provider,
-                topup_id=policy.topup_id,
-                topup_key=policy.topup_key,
-                quantity=policy.quantity,
-                threshold=policy.threshold,
-                max_charges_per_window=policy.max_charges_per_window,
-                window_unit=policy.window_unit,
-                window_count=policy.window_count,
-                window_anchor=policy.window_anchor,
-                window_timezone=policy.window_timezone,
-            )
-        )
-        await self.process_if_needed(
-            user_id,
-            provider,
-            balance=balance,
-            return_url=return_url,
-        )
+        outcome = self._billing.enable_auto_recharge(user_id, provider.provider, topup_key, quantity, threshold)
+        if outcome == "not_configured":
+            raise AutoRechargeNotConfiguredError
+        if outcome == "out_of_range":
+            raise AutoRechargeTermsOutOfRangeError
+        if outcome != "enabled":
+            raise StoreError("auto-recharge enrollment returned an invalid outcome", indeterminate=True)
+        await self.process_if_needed(user_id, provider, return_url=return_url)
         return await self.get_status(user_id, provider)
 
     def disable(self, user_id: str) -> None:
-        profile = self._billing.get_auto_recharge_profile(user_id)
-        if profile is None:
-            return
-        self._billing.upsert_auto_recharge_profile(
-            profile.model_copy(
-                update={
-                    "enabled": False,
-                    "state": "disabled",
-                    "armed": True,
-                }
-            )
-        )
+        self._billing.disable_auto_recharge(user_id)
 
     async def retry(
-        self,
-        user_id: str,
-        provider: PaymentProvider,
-        *,
-        balance: Decimal | int,
-        return_url: str | None,
+        self, user_id: str, provider: PaymentProvider, *, return_url: str | None = None
     ) -> AutoRechargeProcessResult:
-        profile = self._billing.get_auto_recharge_profile(user_id)
-        if profile is None or not profile.enabled:
+        if self._billing.auto_recharge_decision(user_id) == "disabled":
             raise AutoRechargeDisabledError
-        if self._policy(provider, profile) is None or profile.provider != provider.provider:
-            return AutoRechargeProcessResult(outcome="not_configured")
-        if not self._billing.resume_auto_recharge_profile(profile):
-            return AutoRechargeProcessResult(outcome="not_configured")
-        return await self.process_if_needed(
-            user_id,
-            provider,
-            balance=balance,
-            return_url=return_url,
-        )
+        if not self._billing.resume_auto_recharge(user_id):
+            return AutoRechargeProcessResult(outcome="terms_changed")
+        return await self.process_if_needed(user_id, provider, return_url=return_url)
 
     async def process_if_needed(
         self,
         user_id: str,
         provider: PaymentProvider,
         *,
-        balance: Decimal | int,
-        return_url: str | None,
+        return_url: str | None = None,
     ) -> AutoRechargeProcessResult:
-        profile = self._billing.get_auto_recharge_profile(user_id)
-        if profile is None or not profile.enabled or profile.state != "active":
-            return AutoRechargeProcessResult(outcome="disabled")
-        policy = self._policy(provider, profile)
-        if policy is None:
-            return AutoRechargeProcessResult(outcome="not_configured")
-        if profile.provider != provider.provider:
-            return AutoRechargeProcessResult(outcome="not_configured")
-        if Decimal(balance) >= policy.threshold:
-            return AutoRechargeProcessResult(outcome="above_threshold")
+        decision = self._billing.auto_recharge_decision(user_id)
+        if decision != "due":
+            return AutoRechargeProcessResult(outcome=decision)
         if not isinstance(provider, SavedPaymentChargeProvider):
             raise ProviderCapabilityNotSupportedError(provider.provider, "charge_saved_payment_method")
-
+        status = self._billing.get_auto_recharge_status(user_id, provider.provider)
+        if status is None or status.provider != provider.provider:
+            return AutoRechargeProcessResult(outcome="terms_changed")
         payment = await self._payment_method(user_id, provider)
         if payment is None:
-            return AutoRechargeProcessResult(outcome="failed")
+            self._billing.pause_auto_recharge(user_id, "payment_method_required")
+            return AutoRechargeProcessResult(outcome="payment_method_required")
         customer_id, method = payment
-        idempotency_key = f"auto-recharge:{user_id}:{uuid4()}"
-        attempt = self._billing.claim_auto_recharge_attempt(
-            AutoRechargeAttemptClaim(
-                user_id=user_id,
-                idempotency_key=idempotency_key,
-                expected_product_id=policy.product_id,
-                expected_quantity=policy.quantity,
-                expected_topup_key=policy.topup_key,
-            )
-        )
+        attempt = self._billing.claim_auto_recharge_attempt(user_id)
         if attempt is None:
-            return AutoRechargeProcessResult(outcome="limit_reached")
-        # The claim RPC returns an existing in-flight attempt before it considers
-        # the newly proposed key. A prior request may already have committed,
-        # and provider idempotency keys can expire. Do not resubmit it; bind a
-        # verified payment before replaying its webhook if the response was lost.
-        if attempt.idempotency_key != idempotency_key:
-            return AutoRechargeProcessResult(outcome="already_processing")
-
+            return AutoRechargeProcessResult(outcome=self._billing.auto_recharge_decision(user_id))
+        if attempt.provider != provider.provider:
+            self._billing.update_auto_recharge_attempt(
+                AutoRechargeAttemptUpdate(
+                    user_id=user_id, id=attempt.id, state="failed", failure_code="provider_changed"
+                )
+            )
+            return AutoRechargeProcessResult(outcome="failed")
         try:
             charge = await provider.charge_saved_payment_method(
                 SavedPaymentChargeParams(
                     customer_id=customer_id,
                     payment_method_id=method.id,
-                    product_id=policy.product_id,
-                    quantity=policy.quantity,
+                    product_id=attempt.provider_product_id,
+                    quantity=attempt.quantity,
+                    expected_amount_minor=attempt.quoted_amount_minor,
+                    expected_currency=attempt.currency,
+                    expected_tax_behavior=attempt.tax_behavior,
                     return_url=return_url,
-                    idempotency_key=attempt.idempotency_key,
+                    idempotency_key=f"auto-recharge:{attempt.id}",
                     metadata={
                         "auto_recharge_attempt_id": attempt.id,
                         "purpose": "credit_topup",
@@ -435,9 +173,17 @@ class AutoRechargeService:
                     },
                 )
             )
+        except SavedPaymentChargeRejectedError:
+            self._billing.update_auto_recharge_attempt(
+                AutoRechargeAttemptUpdate(
+                    user_id=user_id, id=attempt.id, state="failed", failure_code="provider_terms_rejected"
+                )
+            )
+            return AutoRechargeProcessResult(outcome="failed")
         except Exception as error:
             self._billing.update_auto_recharge_attempt(
                 AutoRechargeAttemptUpdate(
+                    user_id=user_id,
                     id=attempt.id,
                     state="unknown",
                     failure_code="provider_request_failed",
@@ -448,13 +194,13 @@ class AutoRechargeService:
         if charge.status == "requires_customer_action":
             self._billing.update_auto_recharge_attempt(
                 AutoRechargeAttemptUpdate(
+                    user_id=user_id,
                     id=attempt.id,
                     state="action_required",
                     provider_attempt_id=charge.provider_payment_id,
                 )
             )
             return AutoRechargeProcessResult(outcome="action_required", charge=charge)
-
         if charge.status in {
             "succeeded",
             "processing",
@@ -466,15 +212,16 @@ class AutoRechargeService:
         }:
             self._billing.update_auto_recharge_attempt(
                 AutoRechargeAttemptUpdate(
+                    user_id=user_id,
                     id=attempt.id,
                     state="processing",
                     provider_attempt_id=charge.provider_payment_id,
                 )
             )
             return AutoRechargeProcessResult(outcome="submitted", charge=charge)
-
         self._billing.update_auto_recharge_attempt(
             AutoRechargeAttemptUpdate(
+                user_id=user_id,
                 id=attempt.id,
                 state="failed",
                 provider_attempt_id=charge.provider_payment_id,

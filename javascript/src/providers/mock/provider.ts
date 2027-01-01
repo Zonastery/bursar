@@ -88,8 +88,8 @@ export class MockPaymentProvider implements PaymentProvider {
     return {
       providerPaymentId: `mock_pay_${params.idempotencyKey}`,
       status: "succeeded",
-      amountMinor: 0,
-      currency: "USD",
+      amountMinor: params.expectedAmountMinor,
+      currency: params.expectedCurrency,
     };
   }
 

@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
 import math
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING, Any
 
 from bursar.billing.contracts import BillingEventSink
 from bursar.errors import ProviderResponseError
-from bursar.providers.dodo.event_mapper import dodo_billing_event_id, handle_dodo_billing_event
+from bursar.providers.dodo.event_mapper import handle_dodo_billing_event
 from bursar.providers.types import (
     ChangePlanLineItem,
     ChangePlanParams,
@@ -30,6 +29,7 @@ from bursar.providers.types import (
     ProviderUrlResult,
     SavedPaymentChargeParams,
     SavedPaymentChargeQuote,
+    SavedPaymentChargeRejectedError,
     SavedPaymentChargeResult,
     UpdatePaymentMethodParams,
     WebhookRequest,
@@ -183,10 +183,11 @@ class DodoProvider:
 
     async def handle_webhook(self, req: WebhookRequest) -> WebhookResult:
         client = self._get_client()
+        headers = {key.lower(): value for key, value in req.headers.items()}
         try:
             event = client.webhooks.unwrap(
                 req.raw_body,
-                headers=req.headers,
+                headers=headers,
                 key=self._webhook_key,
             )
         except Exception as exc:
@@ -202,47 +203,25 @@ class DodoProvider:
                 event_type=None,
             )
 
+        event_id = headers.get("webhook-id")
+        if not event_id or not event_id.strip():
+            self._logger.warning("Dodo webhook missing webhook-id")
+            return WebhookResult(
+                received=False, retryable=False, provider=self.provider, event_id=None, event_type=None
+            )
+
         event_type = event.type
         data_dict = event.data.model_dump(mode="json", exclude_unset=True)
-
-        # The SDK may convert the signed timestamp to datetime, discarding
-        # submicrosecond digits. Recover the original only after verification.
-        timestamp: object = event.timestamp
-        try:
-            raw_event = json.loads(req.raw_body)
-            raw_timestamp = raw_event.get("timestamp")
-            if raw_event.get("type") == str(event_type) and isinstance(raw_timestamp, str):
-                raw_instant = datetime.fromisoformat(raw_timestamp)
-                verified_instant = datetime.fromisoformat(str(event.timestamp))
-                if (
-                    raw_instant.tzinfo is not None
-                    and verified_instant.tzinfo is not None
-                    and raw_instant == verified_instant
-                ):
-                    timestamp = raw_timestamp
-                raw_data = raw_event.get("data")
-                if isinstance(raw_data, dict):
-                    for field in ("previous_billing_date", "next_billing_date"):
-                        source, verified = raw_data.get(field), data_dict.get(field)
-                        if isinstance(source, str) and isinstance(verified, str):
-                            try:
-                                source_time = datetime.fromisoformat(source)
-                                verified_time = datetime.fromisoformat(verified)
-                                if source_time.tzinfo and verified_time.tzinfo and source_time == verified_time:
-                                    data_dict[field] = source
-                            except ValueError:
-                                pass
-        except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
-            pass
 
         metadata = _normalize_metadata(data_dict.get("metadata"))
 
         account_id: str | None = metadata.get("bursar_account_id")
 
         await handle_dodo_billing_event(
+            event_id=event_id,
             event_type=str(event_type),
             data=data_dict,
-            event_timestamp=timestamp,
+            event_timestamp=event.timestamp,
             account_id=account_id,
             metadata=metadata,
             sink=self._sink,
@@ -252,7 +231,7 @@ class DodoProvider:
             received=True,
             retryable=False,
             provider=self.provider,
-            event_id=dodo_billing_event_id(str(event_type), data_dict, timestamp),
+            event_id=event_id,
             event_type=str(event_type) or None,
         )
 
@@ -337,7 +316,7 @@ class DodoProvider:
     async def list_payment_methods(self, customer_id: str) -> list[PaymentMethodInfo]:
         client = self._get_client()
         response = await client.customers.retrieve_payment_methods(customer_id)
-        result: list[PaymentMethodInfo] = []
+        result: list[tuple[datetime | None, PaymentMethodInfo]] = []
         for payment_method in response.items:
             if payment_method.payment_method != "card":
                 continue
@@ -362,42 +341,52 @@ class DodoProvider:
                     details={"field": "card.last4_digits"},
                 )
             result.append(
-                PaymentMethodInfo(
-                    id=_require_provider_text(
-                        payment_method.payment_method_id,
-                        "list_payment_methods",
-                        "payment_method_id",
-                    ),
-                    last4=last4,
-                    brand=_require_provider_text(
-                        card.card_network,
-                        "list_payment_methods",
-                        "card.card_network",
-                    ),
-                    expiry_month=_require_provider_int(
-                        card.expiry_month,
-                        "list_payment_methods",
-                        "card.expiry_month",
-                        minimum=1,
-                        maximum=12,
-                    ),
-                    expiry_year=_require_provider_int(
-                        card.expiry_year,
-                        "list_payment_methods",
-                        "card.expiry_year",
-                        minimum=1,
+                (
+                    payment_method.last_used_at,
+                    PaymentMethodInfo(
+                        id=_require_provider_text(
+                            payment_method.payment_method_id,
+                            "list_payment_methods",
+                            "payment_method_id",
+                        ),
+                        last4=last4,
+                        brand=_require_provider_text(
+                            card.card_network,
+                            "list_payment_methods",
+                            "card.card_network",
+                        ),
+                        expiry_month=_require_provider_int(
+                            card.expiry_month,
+                            "list_payment_methods",
+                            "card.expiry_month",
+                            minimum=1,
+                            maximum=12,
+                        ),
+                        expiry_year=_require_provider_int(
+                            card.expiry_year,
+                            "list_payment_methods",
+                            "card.expiry_year",
+                            minimum=1,
+                        ),
                     ),
                 )
             )
-        methods = deduplicate_payment_methods(result)
-        if len(methods) == 1:
+        result.sort(key=lambda item: item[0] or datetime.min.replace(tzinfo=UTC), reverse=True)
+        methods = deduplicate_payment_methods([method for _, method in result])
+        if methods:
             methods[0] = methods[0].model_copy(update={"is_default": True})
         return methods
 
     async def preview_saved_payment_charge(self, params: SavedPaymentChargeParams) -> SavedPaymentChargeQuote:
-        preview = await self._get_client().checkout_sessions.preview(
+        client = self._get_client()
+        product = await client.products.retrieve(params.product_id)
+        if product.price.currency != params.expected_currency:
+            raise SavedPaymentChargeRejectedError("Dodo product currency does not match claimed recharge terms")
+        preview = await client.checkout_sessions.preview(
             product_cart=[{"product_id": params.product_id, "quantity": params.quantity}],
             customer={"customer_id": params.customer_id},
+            billing_currency=product.price.currency,
+            feature_flags={"allow_currency_selection": False},
         )
         return SavedPaymentChargeQuote(
             amount_minor=_require_provider_int(
@@ -423,10 +412,33 @@ class DodoProvider:
 
     async def charge_saved_payment_method(self, params: SavedPaymentChargeParams) -> SavedPaymentChargeResult:
         client = self._get_client()
+        try:
+            product = await client.products.retrieve(params.product_id)
+            price = product.price
+            if (
+                product.pricing_mode is not None
+                or price.type != "one_time_price"
+                or price.pay_what_you_want is True
+                or price.price * params.quantity != params.expected_amount_minor
+                or price.currency != params.expected_currency
+                or (price.discount_bps if price.discount_bps is not None else (price.discount or 0) * 100) != 0
+                or price.purchasing_power_parity is True
+                or (
+                    params.expected_tax_behavior != "unspecified"
+                    and price.tax_inclusive is not (params.expected_tax_behavior == "inclusive")
+                )
+            ):
+                raise SavedPaymentChargeRejectedError("Dodo product does not match claimed recharge terms")
+        except SavedPaymentChargeRejectedError:
+            raise
+        except Exception as error:
+            raise SavedPaymentChargeRejectedError("Dodo product could not be validated before charge") from error
         metadata: dict[str, str | float | bool] = dict(params.metadata)
         session = await client.checkout_sessions.create(
             product_cart=[{"product_id": params.product_id, "quantity": params.quantity}],
             customer={"customer_id": params.customer_id},
+            billing_currency=price.currency,
+            feature_flags={"allow_currency_selection": False},
             payment_method_id=params.payment_method_id,
             confirm=True,
             return_url=params.return_url,

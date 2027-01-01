@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import optional_mapping_row, require_mapping_row, validate_row
 from bursar.credits.postgres.repositories.schemas import CatalogRevisionRow, CatalogRevisionSummaryRow
+from bursar.credits.types import CatalogRolloutPreview
 from bursar.errors import StoreError
 
 
@@ -39,22 +42,28 @@ class CatalogRepository:
             return None
         return self._parse_revision(row)
 
+    def preview_catalog_rollout(
+        self, config: dict[str, object], rollout: Mapping[str, object]
+    ) -> list[CatalogRolloutPreview]:
+        rows = self._callproc("preview_catalog_rollout", [config, rollout]) or []
+        return [validate_row(CatalogRolloutPreview, row, "CatalogRepository.preview_catalog_rollout") for row in rows]
+
     def publish_and_activate_catalog(
         self,
         config: dict[str, object],
         label: str | None,
-        rollout: dict[str, object],
+        rollout: Mapping[str, object],
     ) -> str:
         return self._publish_revision(config, label, rollout, activate=True)
 
     def publish_catalog_draft(self, config: dict[str, object], label: str | None) -> str:
-        return self._publish_revision(config, label, {"plans": {}}, activate=False)
+        return self._publish_revision(config, label, {}, activate=False)
 
     def _publish_revision(
         self,
         config: dict[str, object],
         label: str | None,
-        rollout: dict[str, object],
+        rollout: Mapping[str, object],
         *,
         activate: bool,
     ) -> str:
@@ -100,7 +109,7 @@ class CatalogRepository:
     def activate_catalog_revision(
         self,
         version: int,
-        rollout: dict[str, object],
+        rollout: Mapping[str, object],
     ) -> CatalogRevisionRow:
         rows = self._callproc("activate_catalog_revision", [version, rollout]) or []
         row = optional_mapping_row(rows, "CatalogRepository.activate_catalog_revision")

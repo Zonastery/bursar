@@ -49,12 +49,10 @@ describe("Bursar facade", () => {
     const getActiveCatalog = vi.fn().mockResolvedValue(active);
     const getCatalogHistory = vi.fn().mockResolvedValue([active]);
     const getCatalogRevision = vi.fn().mockResolvedValue(active);
-    const applyDuePlanChanges = vi.fn().mockResolvedValue(2);
     const creditStore = testCreditStore({
       getActiveCatalog,
       getCatalogHistory,
       getCatalogRevision,
-      applyDuePlanChanges,
     });
     const bursar = new Bursar({ creditStore });
 
@@ -64,8 +62,6 @@ describe("Bursar facade", () => {
     await expect(bursar.catalog.getHistory()).resolves.toEqual([active]);
     await expect(bursar.catalog.getRevision(3)).resolves.toBe(active);
     expect(getCatalogRevision).toHaveBeenCalledExactlyOnceWith(3);
-    await expect(bursar.catalog.applyDueChanges(25)).resolves.toBe(2);
-    expect(applyDuePlanChanges).toHaveBeenCalledWith(25);
   });
 
   it("scopes facade storefront offers while leaving config available for full inspection", async () => {

@@ -8,6 +8,7 @@ import psycopg2
 import pytest
 from psycopg2.extras import Json
 
+from bursar.config import canonical_bursar_config_dict
 from tests.conftest import TEST_TENANT_ID
 
 pytestmark = pytest.mark.integration
@@ -26,6 +27,7 @@ def _connection(dsn):
 def _config():
     return {
         "version": 1,
+        "catalog": {"default_plan": "pro"},
         "credits": {
             "buckets": {"default": {"priority": 10, "expiry": {"type": "never"}}},
             "default_bucket": "default",
@@ -38,14 +40,16 @@ def _config():
                 }
             },
         },
-        "pricing": {"operations": {"a": {"measures": {}}, "b": {"measures": {}}}},
-        "admission": {"policies": {"cap": {"max_in_flight": 1}}},
-        "plans": {"pro": {"display_name": "Pro", "allowed_operations": "all", "admission_policy": "cap"}},
+        "pricing": {"operations": {"a": {"charge": 0}, "b": {"charge": 0}}},
+        "plans": {"pro": {"display_name": "Pro", "allowed_operations": "all", "concurrency": {"max_in_flight": 1}}},
     }
 
 
 def _publish(cur, config, label):
-    cur.execute("SELECT revision_id FROM bursar.publish_and_activate_catalog(1,%s,%s)", (Json(config), label))
+    cur.execute(
+        "SELECT revision_id FROM bursar.publish_and_activate_catalog(1,%s,%s)",
+        (Json(canonical_bursar_config_dict(config)), label),
+    )
     return cur.fetchone()[0]
 
 
@@ -102,8 +106,8 @@ def test_global_admission_counts_across_operations(pg_database_url):
         revision = _publish(cur, _config(), "admission")
         cur.execute("SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id=%s AND plan_key='pro'", (revision,))
         plan = cur.fetchone()[0]
-        cur.execute("SELECT bursar.assign_plan(%s,%s,now(),NULL)", (SUBJECT, plan))
-        for operation, expected in (("a", None), ("b", "max_concurrent_reached")):
+        cur.execute("SELECT bursar.assign_plan(%s,%s,now())", (SUBJECT, plan))
+        for operation, expected in (("a", None), ("b", "concurrency_limit")):
             cur.execute(
                 "SELECT error_code FROM bursar.create_lease_for_operation(%s,%s,0,%s)", (SUBJECT, operation, operation)
             )
@@ -143,7 +147,7 @@ def test_unchanged_plan_stays_pinned_but_shared_policy_change_rolls_out(pg_datab
             (SUBJECT,),
         )
         assert cur.fetchone()[0] == first
-        other["admission"]["policies"]["cap"]["max_in_flight"] = 2
+        other["plans"]["pro"]["concurrency"]["max_in_flight"] = 2
         latest = _publish(cur, other, "shared-admission")
         cur.execute(
             "SELECT catalog_revision_id FROM bursar.account_plan_assignments a JOIN "
@@ -170,7 +174,7 @@ def test_concurrent_first_grant_requests_share_one_award(pg_database_url):
     assert all(row[2] is None for row in results)
 
 
-def test_next_renewal_skips_open_ended_assignment_without_blocking_others(pg_database_url):
+def test_next_renewal_moves_manual_assignments_immediately(pg_database_url):
     config = _config()
     config["plans"]["pro"]["evolution"] = {"default_rollout": "next_renewal"}
     config["commerce"] = {
@@ -193,11 +197,11 @@ def test_next_renewal_skips_open_ended_assignment_without_blocking_others(pg_dat
         first = _publish(cur, config, "renewal-first")
         cur.execute("SELECT id FROM bursar.catalog_plans WHERE catalog_revision_id=%s AND plan_key='pro'", (first,))
         plan = cur.fetchone()[0]
-        cur.execute("SELECT bursar.assign_plan(%s,%s,now(),NULL)", (SUBJECT, plan))
-        cur.execute("SELECT bursar.assign_plan(%s,%s,now(),now()+interval '1 day')", (other_subject, plan))
+        cur.execute("SELECT bursar.assign_plan(%s,%s,now())", (SUBJECT, plan))
+        cur.execute("SELECT bursar.assign_plan(%s,%s,now())", (other_subject, plan))
         changed = deepcopy(config)
-        changed["admission"]["policies"]["cap"]["max_in_flight"] = 2
-        _publish(cur, changed, "renewal-changed")
+        changed["plans"]["pro"]["concurrency"]["max_in_flight"] = 2
+        latest = _publish(cur, changed, "renewal-changed")
         cur.execute(
             "SELECT c.subject_id, a.catalog_revision_id, count(ch.id) FROM "
             "bursar.account_plan_assignments a JOIN bursar.credit_accounts c ON c.id=a.account_id "
@@ -206,16 +210,17 @@ def test_next_renewal_skips_open_ended_assignment_without_blocking_others(pg_dat
             "c.subject_id"
         )
         rows = cur.fetchall()
-        assert rows == [(SUBJECT, first, 0), (other_subject, first, 1)]
+        assert rows == [(SUBJECT, latest, 0), (other_subject, latest, 0)]
 
 
 def test_only_referenced_rate_card_changes_roll_out(pg_database_url):
     config = _config()
+    for operation in config["pricing"]["operations"].values():
+        operation.pop("charge")
+    config["plans"]["pro"]["allowed_operations"] = ["a"]
     config["plans"]["pro"]["rate_card"] = "standard"
     config["pricing"]["rate_cards"] = {
-        "standard": {
-            "operations": {"a": {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "1"}}}}
-        },
+        "standard": {"operations": {"a": {"charge": {"type": "flat", "amount": "1"}}}},
     }
     with _connection(pg_database_url) as conn, conn.cursor() as cur:
         first = _publish(cur, config, "rates-first")
@@ -231,7 +236,7 @@ def test_only_referenced_rate_card_changes_roll_out(pg_database_url):
             (SUBJECT,),
         )
         assert cur.fetchone()[0] == first
-        changed["pricing"]["rate_cards"]["standard"]["operations"]["a"]["unmatched"]["charge"]["amount"] = "2"
+        changed["pricing"]["rate_cards"]["standard"]["operations"]["a"]["charge"]["amount"] = "2"
         latest = _publish(cur, changed, "changed-rate")
         cur.execute(
             "SELECT catalog_revision_id FROM bursar.account_plan_assignments a JOIN "

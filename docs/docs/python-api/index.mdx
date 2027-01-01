@@ -40,11 +40,12 @@ the package never runs migrations from the store itself.
 
 ## Catalog
 
-Use `bursar.catalog.load()` to force a reload. `refresh()` only reads when
-pricing is missing, expired or invalidated. A zero `catalog_cache_ttl_ms`
-disables time-based expiry. `get_history()` lists revision summaries and
-`get_revision(version)` retrieves one document. After a successful `activate()`
-or `publish_and_activate()`, the next unpinned quote reloads pricing.
+Use `bursar.catalog.load()` to load the active catalog. `get_history()` lists
+revision summaries and `get_revision(version)` retrieves one document. Use
+`preview_catalog_rollout` before publication and pass a flat
+plan-key-to-strategy map to `activate` or `publish_and_activate`.
+The active-catalog pricing cache supports `refresh()` and `invalidate()`;
+`catalog_cache_ttl_ms` controls expiry, with zero disabling time-based expiry.
 
 ## Errors, deadlines, and retries
 
@@ -102,7 +103,7 @@ available when the `postgres` extra is installed.
 
 - [Google ADK plugin](../guides/google-adk.mdx) — meter model calls and publish settled costs to assistant-ui
 - [Credits service](/docs/python-api/credit-manager) — balances, metered
-  charging, leases, plans, ledger, analytics, teams
+  charging, leases, plans, ledger, analytics
 - [PricingEngine](/docs/python-api/pricing-engine) — pricing without a database
 - [Stores](/docs/python-api/stores) — `PostgresStore`, `PostgresBillingStore`,
   and the `CreditStore` contract

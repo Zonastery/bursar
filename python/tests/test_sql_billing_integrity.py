@@ -16,29 +16,21 @@ def _bind_client(cursor: psycopg2.extensions.cursor) -> None:
     cursor.execute("SET LOCAL bursar.provider_environment = 'test'")
 
 
-def test_recharge_quote_covers_the_requested_quantity_and_survives_retry(pg_database_url, pg_store):
+def test_recharge_claim_quotes_requested_quantity_and_blocks_a_second_claim(pg_database_url, pg_store):
     CreditsService(store=pg_store).catalog.publish_and_activate(CONFIG)
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         _bind_client(cursor)
         cursor.execute(
             """
-            SELECT bursar.upsert_auto_recharge_profile(
-                %s, true, 'stripe', id, 3, 1000, 3, 'day', 30, 'rolling', 'UTC'
-            )
-            FROM bursar.catalog_topups WHERE topup_key = 'standard_topup'
+            SELECT bursar.enable_auto_recharge(%s, 'stripe', 'standard_topup', 3, 1000)
             """,
             (USER_ID,),
         )
-        assert cursor.fetchone() == (True,)
-        for key in ("original", "original", "new-key"):
-            cursor.execute(
-                """
-                SELECT idempotency_key, quoted_amount_minor, currency
-                FROM bursar.claim_auto_recharge_attempt(%s, %s, 'price_topup_500', 3, 'standard_topup')
-                """,
-                (USER_ID, key),
-            )
-            assert cursor.fetchall() == [("original", 1500, "USD")]
+        assert cursor.fetchone() == ("enabled",)
+        cursor.execute("SELECT quoted_amount_minor, currency FROM bursar.claim_auto_recharge_attempt(%s)", (USER_ID,))
+        assert cursor.fetchall() == [(1500, "USD")]
+        cursor.execute("SELECT * FROM bursar.claim_auto_recharge_attempt(%s)", (USER_ID,))
+        assert cursor.fetchall() == []
 
 
 def test_stale_pending_refund_cannot_reserve_money_after_failure(pg_database_url):

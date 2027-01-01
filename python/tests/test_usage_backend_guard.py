@@ -44,7 +44,7 @@ def test_cutover_replay_and_rollup_deduplication(pg_database_url: str) -> None:
         cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
         cur.execute("INSERT INTO bursar.subjects DEFAULT VALUES RETURNING id")
         subject = cur.fetchone()[0]
-        cur.execute("INSERT INTO bursar.credit_accounts(subject_id, account_kind) VALUES (%s, 'personal')", (subject,))
+        cur.execute("INSERT INTO bursar.credit_accounts(subject_id) VALUES (%s)", (subject,))
         cur.execute("SELECT id FROM bursar.credit_accounts WHERE subject_id=%s", (subject,))
         account = cur.fetchone()[0]
         cur.execute(
@@ -112,9 +112,7 @@ def test_cutover_retention_fences_only_its_tenant(pg_database_url: str) -> None:
             cur.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
             cur.execute("INSERT INTO bursar.subjects DEFAULT VALUES RETURNING id")
             subject = cur.fetchone()[0]
-            cur.execute(
-                "INSERT INTO bursar.credit_accounts(subject_id, account_kind) VALUES (%s, 'personal')", (subject,)
-            )
+            cur.execute("INSERT INTO bursar.credit_accounts(subject_id) VALUES (%s)", (subject,))
             cur.execute("SELECT * FROM bursar.charge_usage(%s, 'completion', 0, 'cutover-retention')", (subject,))
             charges.append(cur.fetchone()[0])
     with psycopg2.connect(pg_database_url) as conn, conn.cursor() as cur:

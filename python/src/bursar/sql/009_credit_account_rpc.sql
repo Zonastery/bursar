@@ -35,7 +35,7 @@ END
 $$;
 
 -- Financial operations can precede signup. Lease changes only lock an
--- existing personal account and never provision a subject on a miss.
+-- existing account and never provision a subject on a miss.
 CREATE FUNCTION bursar.account_for_subject(p_subject_id uuid, p_create boolean DEFAULT TRUE)
 RETURNS uuid
 LANGUAGE plpgsql
@@ -55,12 +55,12 @@ BEGIN
 
     SELECT id INTO v_id
     FROM bursar.credit_accounts
-    WHERE subject_id = p_subject_id AND account_kind = 'personal'
-    FOR UPDATE;
+    WHERE subject_id = p_subject_id
+    FOR NO KEY UPDATE;
 
     IF NOT FOUND AND p_create THEN
-        INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-        VALUES (p_subject_id, 'personal')
+        INSERT INTO bursar.credit_accounts(subject_id)
+        VALUES (p_subject_id)
         RETURNING id INTO v_id;
     END IF;
 
@@ -293,11 +293,7 @@ BEGIN
     INTO v_plan_key
     FROM bursar.account_plan_assignments AS assignment
     WHERE assignment.account_id = v_account
-      AND assignment.starts_at <= now()
-      AND (
-          assignment.ends_at IS NULL
-          OR assignment.ends_at > now()
-      );
+      AND assignment.starts_at <= now();
 
     IF (
         jsonb_array_length(
@@ -443,8 +439,7 @@ BEGIN
                 ),
             v_award.bucket_key,
             v_revision,
-            v_expires_at,
-            NULL
+            v_expires_at
         );
 
         IF v_post.error_code IS NOT NULL THEN
@@ -529,7 +524,7 @@ BEGIN
     END IF;
     SELECT account.id, account.signup_receipt INTO v_account, v_receipt
     FROM bursar.credit_accounts AS account
-    WHERE account.subject_id = p_subject_id AND account.account_kind = 'personal'
+    WHERE account.subject_id = p_subject_id
     FOR UPDATE;
     IF v_receipt IS NOT NULL THEN
         SELECT assignment.plan_key INTO plan_key FROM bursar.account_plan_assignments AS assignment
@@ -634,6 +629,47 @@ $$;
 COMMENT ON FUNCTION bursar.resolve_active_tenant_for_trigger(text) IS
 'Internal resolver used by the host-table trigger before tenant RLS context is bound.';
 
+-- Function-level SET of these custom settings requires superuser privileges,
+-- which managed databases do not provide to the migration login.
+CREATE FUNCTION bursar.bind_host_tenant(p_tenant_slug text)
+RETURNS text[]
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_settings text[] := ARRAY[
+        current_setting('bursar.tenant_id', true),
+        current_setting('bursar.provider_environment', true),
+        current_setting('bursar.mutation_context', true),
+        current_setting('bursar.assignment_reason', true),
+        current_setting('bursar.usage_backend', true)
+    ];
+    v_tenant_id uuid;
+BEGIN
+    v_tenant_id := bursar.resolve_active_tenant_for_trigger(p_tenant_slug);
+    PERFORM set_config('bursar.tenant_id', v_tenant_id::text, true);
+    PERFORM set_config('bursar.provider_environment', tenant.provider_environment, true),
+            set_config('bursar.usage_backend', tenant.usage_backend, true)
+    FROM bursar.tenants AS tenant WHERE tenant.id = v_tenant_id;
+    RETURN v_settings;
+END
+$$;
+
+CREATE FUNCTION bursar.restore_host_tenant(p_settings text[])
+RETURNS void
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+    -- Errors unwind local settings when PostgreSQL rolls back the statement.
+    PERFORM set_config('bursar.tenant_id', p_settings[1], true);
+    PERFORM set_config('bursar.provider_environment', p_settings[2], true);
+    PERFORM set_config('bursar.mutation_context', p_settings[3], true);
+    PERFORM set_config('bursar.assignment_reason', p_settings[4], true);
+    PERFORM set_config('bursar.usage_backend', p_settings[5], true);
+END
+$$;
+
 -- Host applications attach this hook to their own principal table and pass
 -- their provisioned tenant slug as the sole trigger argument. Bursar owns
 -- tenant lookup, context binding, default-plan assignment, and signup grants.
@@ -644,11 +680,7 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
-    v_host_tenant text := current_setting('bursar.tenant_id', true);
-    v_host_environment text := current_setting('bursar.provider_environment', true);
-    v_host_mutation text := current_setting('bursar.mutation_context', true);
-    v_host_reason text := current_setting('bursar.assignment_reason', true);
-    v_tenant_id uuid;
+    v_settings text[];
     v_error text;
 BEGIN
     IF TG_NARGS <> 1 THEN
@@ -657,10 +689,7 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
-    v_tenant_id := bursar.resolve_active_tenant_for_trigger(TG_ARGV[0]);
-    PERFORM set_config('bursar.tenant_id', v_tenant_id::text, true);
-    PERFORM set_config('bursar.provider_environment', tenant.provider_environment, true)
-    FROM bursar.tenants AS tenant WHERE tenant.id = v_tenant_id;
+    v_settings := bursar.bind_host_tenant(TG_ARGV[0]);
 
     SELECT signup.error_code INTO v_error
     FROM bursar.provision_subject_account(NEW.id, NEW.id::text) AS signup;
@@ -668,12 +697,7 @@ BEGIN
         RAISE EXCEPTION 'Bursar signup failed: %', v_error USING ERRCODE = '55000';
     END IF;
 
-    -- A host insert can share a transaction with another tenant. Errors already
-    -- unwind local settings when PostgreSQL rolls back the failed statement.
-    PERFORM set_config('bursar.tenant_id', v_host_tenant, true);
-    PERFORM set_config('bursar.provider_environment', v_host_environment, true);
-    PERFORM set_config('bursar.mutation_context', v_host_mutation, true);
-    PERFORM set_config('bursar.assignment_reason', v_host_reason, true);
+    PERFORM bursar.restore_host_tenant(v_settings);
     RETURN NEW;
 END
 $$;
@@ -689,8 +713,7 @@ COMMENT ON FUNCTION bursar.provision_subject_account_on_insert() IS
 -- one atomic ordering snapshot.
 CREATE FUNCTION bursar.available_credit_before_priority(
     p_account_id uuid,
-    p_priority integer,
-    p_excluded_lease_id uuid DEFAULT NULL
+    p_priority integer
 )
 RETURNS numeric
 LANGUAGE sql
@@ -716,10 +739,6 @@ AS $$
         WHERE lease.account_id = p_account_id
           AND lease.status = 'active'
           AND lease.expires_at > now()
-          AND (
-              p_excluded_lease_id IS NULL
-              OR lease.id <> p_excluded_lease_id
-          )
     )
     SELECT greatest(available.amount - holds.amount, 0)
     FROM available
@@ -728,82 +747,70 @@ $$;
 
 -- 4. Exact ledger posting
 
--- Personal spending, team spending, and targeted debits all consume sources
--- in the same order under the account and lot locks. Aggregate allocations
--- and restorations separately because one allocation can be restored in parts.
-CREATE FUNCTION bursar.allocate_lot_sources(
-    p_lot_id uuid,
-    p_allocation_id bigint,
-    p_amount numeric
+-- Callers hold the account lock before selecting and locking lots.
+CREATE FUNCTION bursar.expire_account_lots(p_account_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+DECLARE
+    v_lot record;
+BEGIN
+    FOR v_lot IN
+        SELECT id, granted - consumed AS amount
+        FROM bursar.credit_lots
+        WHERE tenant_id = bursar.require_tenant_id() AND account_id = p_account_id
+          AND expires_at <= now()
+          AND consumed < granted
+        ORDER BY expires_at, id
+        FOR UPDATE
+    LOOP
+        PERFORM bursar.targeted_lot_debit(
+            v_lot.id, 'expiry', v_lot.amount, 'expiry:' || v_lot.id::text
+        );
+    END LOOP;
+END
+$$;
+
+-- A clawback prefers its own source; all remaining lots use spend order.
+CREATE FUNCTION bursar.allocate_credit_lots(
+    p_account_id uuid, p_debit_entry_id uuid, p_amount numeric,
+    p_bucket_key text, p_preferred_source uuid, p_allocation_kind text
 )
 RETURNS void
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 DECLARE
-    v_source record;
-    v_source_remaining numeric := p_amount;
-    v_source_take numeric;
+    v_lot record;
+    v_remaining numeric := p_amount;
+    v_take numeric;
 BEGIN
-    FOR v_source IN
-        SELECT
-            source.id,
-            source.amount
-                - COALESCE(allocated.amount, 0)
-                + COALESCE(restored.amount, 0) AS available
-        FROM bursar.credit_lot_sources AS source
-        LEFT JOIN LATERAL (
-            SELECT sum(source_allocation.amount) AS amount
-            FROM bursar.credit_lot_source_allocations AS source_allocation
-            WHERE source_allocation.lot_source_id = source.id
-        ) AS allocated ON true
-        LEFT JOIN LATERAL (
-            SELECT sum(source_restoration.amount) AS amount
-            FROM bursar.credit_lot_source_restorations
-                AS source_restoration
-            JOIN bursar.credit_lot_source_allocations
-                AS source_allocation
-              ON source_allocation.id =
-                 source_restoration.source_allocation_id
-            WHERE source_allocation.lot_source_id = source.id
-        ) AS restored ON true
-        WHERE source.lot_id = p_lot_id
-          AND source.amount
-                - COALESCE(allocated.amount, 0)
-                + COALESCE(restored.amount, 0) > 0
-        ORDER BY source.created_at, source.id
-        FOR UPDATE OF source
+    FOR v_lot IN
+        SELECT id, granted - consumed AS available
+        FROM bursar.credit_lots
+        WHERE tenant_id = bursar.require_tenant_id() AND account_id = p_account_id
+          AND consumed < granted
+          AND (expires_at IS NULL OR expires_at > now())
+          AND (p_bucket_key IS NULL OR bucket_key = p_bucket_key)
+        ORDER BY CASE WHEN source_entry_id = p_preferred_source THEN 0 ELSE 1 END,
+                 priority, expires_at NULLS LAST, created_at, id
+        FOR UPDATE
     LOOP
-        v_source_take := LEAST(
-            v_source_remaining,
-            v_source.available
-        );
+        v_take := LEAST(v_remaining, v_lot.available);
+        UPDATE bursar.credit_lots SET consumed = consumed + v_take WHERE id = v_lot.id;
+        INSERT INTO bursar.credit_lot_allocations(debit_entry_id, lot_id, amount, allocation_kind)
+        VALUES (p_debit_entry_id, v_lot.id, v_take, p_allocation_kind);
 
-        INSERT INTO bursar.credit_lot_source_allocations(
-            lot_allocation_id,
-            lot_source_id,
-            amount
-        )
-        VALUES (
-            p_allocation_id,
-            v_source.id,
-            v_source_take
-        );
-
-        v_source_remaining := v_source_remaining - v_source_take;
-        EXIT WHEN v_source_remaining <= 0;
+        v_remaining := v_remaining - v_take;
+        EXIT WHEN v_remaining <= 0;
     END LOOP;
-
-    IF v_source_remaining > 0 THEN
-        RAISE EXCEPTION 'credit lot source balance mismatch'
-            USING ERRCODE = '23514';
-    END IF;
 END
 $$;
 
 -- Lock the tenant account before replay detection and all lot mutations, hash
 -- canonical numeric text into the idempotency contract, and atomically append
--- the ledger entry, cached balance, lot/source allocations, and debt state.
+-- the ledger entry, cached balance, lot allocations, and debt state.
 -- Internal mutation context is transaction-local; stable retries return the
 -- original entry while divergent payloads fail with idempotency_conflict.
 CREATE FUNCTION bursar.post_credit(
@@ -815,8 +822,7 @@ CREATE FUNCTION bursar.post_credit(
     p_request jsonb DEFAULT '{}'::jsonb,
     p_bucket_key text DEFAULT 'default',
     p_catalog_revision_id uuid DEFAULT NULL,
-    p_expires_at timestamptz DEFAULT NULL,
-    p_minimum_balance numeric DEFAULT NULL
+    p_expires_at timestamptz DEFAULT NULL
 )
 RETURNS TABLE (
     entry_id uuid,
@@ -840,25 +846,18 @@ DECLARE
     v_available numeric;
     v_target_available numeric;
     v_reserved numeric := 0;
-    v_remaining numeric;
-    v_take numeric;
-    v_lot record;
     v_revision uuid;
     v_effective_expiry timestamptz;
     v_bucket_key text;
     v_bucket bursar.catalog_buckets;
     v_policy_minimum numeric := 0;
-    v_deferred_settlement boolean := false;
+    v_settling boolean := false;
     v_lot_amount numeric;
-    v_lot_id uuid;
-    v_source_type text;
     v_debit_bucket_key text;
-    v_allocation_id bigint;
 BEGIN
     -- PostgreSQL numeric column assignment rounds implicitly. Normalize before
     -- validation and hashing so every SDK observes one explicit 6dp contract.
     p_amount := round(p_amount, 6);
-    p_minimum_balance := round(p_minimum_balance, 6);
 
     IF p_subject_id IS NULL
        OR p_kind IS NULL
@@ -875,10 +874,6 @@ BEGIN
            AND NOT bursar.is_nonempty_bounded_text(p_bucket_key, 255)
        )
        OR (
-           p_minimum_balance IS NOT NULL
-           AND NOT bursar.is_credit_numeric(p_minimum_balance)
-       )
-       OR (
            p_expires_at IS NOT NULL
            AND NOT pg_catalog.isfinite(p_expires_at)
        )
@@ -889,17 +884,13 @@ BEGIN
        OR (
            p_amount > 0
            AND p_kind NOT IN (
-               'grant', 'purchase', 'refund', 'release', 'adjustment'
+               'grant', 'purchase', 'refund', 'adjustment'
            )
        )
        OR (
            p_amount < 0
            AND p_kind NOT IN (
                'usage',
-               'expiry',
-               'revocation',
-               'refund_clawback',
-               'reservation',
                'adjustment'
            )
        )
@@ -923,8 +914,6 @@ BEGIN
                 'bucket', p_bucket_key,
                 'catalog_revision_id', p_catalog_revision_id,
                 'expires_at', extract(epoch FROM p_expires_at),
-                'minimum_balance',
-                    bursar.digest_numeric_text(p_minimum_balance),
                 'request', COALESCE(p_request, '{}'::jsonb)
             )::text,
             'UTF8'
@@ -952,22 +941,7 @@ BEGIN
     -- Expiry is an accounting event, not merely a read filter. Settle this
     -- account's due lots before using its cached balance so a credit line
     -- cannot spend against expired credits and later make expiry impossible.
-    FOR v_lot IN
-        SELECT id, granted - consumed AS amount
-        FROM bursar.credit_lots
-        WHERE account_id = v_account
-          AND expires_at <= now()
-          AND consumed < granted
-        ORDER BY expires_at, id
-        FOR UPDATE
-    LOOP
-        PERFORM bursar.targeted_lot_debit(
-            v_lot.id,
-            'expiry',
-            v_lot.amount,
-            'expiry:' || v_lot.id::text
-        );
-    END LOOP;
+    PERFORM bursar.expire_account_lots(v_account);
 
     -- account_for_subject holds the row lock. Read the balance once, after
     -- any expiry debits have been applied.
@@ -979,49 +953,21 @@ BEGIN
         v_lifetime_purchased := v_lifetime_purchased + p_amount;
     END IF;
 
-    -- Positive postings with no requested floor need no policy lookup.
-    IF p_amount < 0 OR p_minimum_balance IS NOT NULL THEN
+    IF p_amount < 0 AND p_kind = 'usage' THEN
         SELECT COALESCE((
-            SELECT -policy.credit_limit
+            SELECT -plan.credit_line
             FROM bursar.account_plan_assignments AS assignment
             JOIN bursar.catalog_plans AS plan
               ON plan.id = assignment.plan_id
              AND plan.catalog_revision_id = assignment.catalog_revision_id
-            JOIN bursar.catalog_credit_policies AS policy
-              ON policy.catalog_revision_id = plan.catalog_revision_id
-             AND policy.policy_key = plan.credit_policy_key
-            WHERE assignment.account_id = v_account AND policy.policy_type = 'credit_line'
-              AND assignment.starts_at <= now() AND (assignment.ends_at IS NULL OR assignment.ends_at > now())
+            WHERE assignment.account_id = v_account
+              AND assignment.starts_at <= now()
         ), 0) INTO v_policy_minimum;
-        -- Only settle_lease can put a lease in this state while holding the
-        -- account lock; the policy is snapshotted at admission.
-        SELECT p_kind = 'usage' AND EXISTS (
+        -- Only settle_lease can enter this state, while holding the account lock.
+        SELECT EXISTS (
             SELECT 1 FROM bursar.credit_leases AS lease
             WHERE lease.account_id = v_account AND lease.status = 'settling'
-              AND lease.operation = p_operation AND lease.deferred_settlement
-              AND lease.minimum_balance = p_minimum_balance
-        ) INTO v_deferred_settlement;
-    END IF;
-
-    IF p_minimum_balance IS NULL THEN
-        p_minimum_balance := v_policy_minimum;
-    -- Only settle_lease can enter 'settling', and it holds this account's
-    -- row lock until the status becomes terminal or reverts to 'active'.
-    -- Honor the admitted floor even if the current plan became stricter.
-    ELSIF p_minimum_balance < v_policy_minimum
-          AND NOT (
-              p_kind = 'usage' AND EXISTS (
-                  SELECT 1 FROM bursar.credit_leases AS lease
-                  WHERE lease.account_id = v_account
-                    AND lease.status = 'settling'
-                    AND lease.operation = p_operation
-                    AND lease.minimum_balance = p_minimum_balance
-              )
-          )
-    THEN
-        RETURN QUERY
-        SELECT NULL::uuid, v_balance, false, 'policy_mismatch', NULL::numeric, NULL::text;
-        RETURN;
+        ) INTO v_settling;
     END IF;
 
     IF p_amount > 0 THEN
@@ -1068,7 +1014,8 @@ BEGIN
 
         v_effective_expiry := p_expires_at;
 
-        IF v_effective_expiry IS NULL THEN
+        -- Billing resolves its own expiry policy, including an explicit never.
+        IF v_effective_expiry IS NULL AND p_operation <> 'billing_grant' THEN
             v_effective_expiry := bursar.expiry_policy_at(
                 p_subject_id,
                 v_revision,
@@ -1082,9 +1029,7 @@ BEGIN
             RETURN;
         END IF;
     ELSE
-        -- Administrative adjustments may intentionally target one bucket
-        -- (for example replacing unused subscription-cycle credits). Usage,
-        -- expiry, revocation, and clawbacks retain their own allocation rules.
+        -- Administrative adjustments may intentionally target one bucket.
         IF p_kind = 'adjustment' AND p_bucket_key IS NOT NULL THEN
             v_debit_bucket_key := p_bucket_key;
         END IF;
@@ -1100,25 +1045,18 @@ BEGIN
           AND consumed < granted
           AND (expires_at IS NULL OR expires_at > now());
 
-        -- Every discretionary debit must preserve admitted lease holds.
-        -- Refund clawbacks remain an explicit debt-producing exception below.
-        IF p_kind <> 'refund_clawback' THEN
-            SELECT COALESCE(
-                sum(lease.reserved_amount - lease.reserved_allowance),
-                0
-            )
-            INTO v_reserved
-            FROM bursar.credit_leases AS lease
-            WHERE lease.account_id = v_account
-              AND lease.status = 'active'
-              AND lease.expires_at > now();
-        END IF;
+        SELECT COALESCE(sum(lease.reserved_amount - lease.reserved_allowance), 0)
+        INTO v_reserved
+        FROM bursar.credit_leases AS lease
+        WHERE lease.account_id = v_account
+          AND lease.status = 'active'
+          AND lease.expires_at > now();
 
-        IF p_kind <> 'refund_clawback' AND NOT v_deferred_settlement
+        IF NOT v_settling
            AND (
-               v_balance + p_amount - v_reserved < p_minimum_balance
+               v_balance + p_amount - v_reserved < v_policy_minimum
                OR (
-                   p_minimum_balance >= 0
+                   v_policy_minimum >= 0
                    AND (
                        v_available - v_reserved < -p_amount
                        OR v_target_available < -p_amount
@@ -1150,8 +1088,7 @@ BEGIN
             INTO v_revision
             FROM bursar.account_plan_assignments
             WHERE account_id = v_account
-              AND starts_at <= now()
-              AND (ends_at IS NULL OR ends_at > now());
+              AND starts_at <= now();
         END IF;
 
         IF v_revision IS NULL THEN
@@ -1208,65 +1145,13 @@ BEGIN
     WHERE id = v_account;
 
     IF p_amount < 0 THEN
-        v_remaining := -p_amount;
-
-        FOR v_lot IN
-            SELECT id, granted - consumed AS available
-            FROM bursar.credit_lots
-            WHERE account_id = v_account
-              AND consumed < granted
-              AND (expires_at IS NULL OR expires_at > now())
-              AND (
-                  v_debit_bucket_key IS NULL
-                  OR bucket_key = v_debit_bucket_key
-              )
-            ORDER BY priority, expires_at NULLS LAST, created_at, id
-            FOR UPDATE
-        LOOP
-            v_take := LEAST(v_remaining, v_lot.available);
-
-            UPDATE bursar.credit_lots
-            SET consumed = consumed + v_take
-            WHERE id = v_lot.id;
-
-            INSERT INTO bursar.credit_lot_allocations(
-                debit_entry_id,
-                lot_id,
-                amount,
-                allocation_kind
-            )
-            VALUES (
-                v_entry,
-                v_lot.id,
-                v_take,
-                CASE p_kind
-                    WHEN 'expiry' THEN 'expiry'
-                    WHEN 'revocation' THEN 'revocation'
-                    WHEN 'refund_clawback' THEN 'clawback'
-                    ELSE 'spend'
-                END
-            )
-            RETURNING id INTO v_allocation_id;
-
-            PERFORM bursar.allocate_lot_sources(v_lot.id, v_allocation_id, v_take);
-
-            v_remaining := v_remaining - v_take;
-            EXIT WHEN v_remaining <= 0;
-        END LOOP;
+        PERFORM bursar.allocate_credit_lots(v_account, v_entry, -p_amount, v_debit_bucket_key, NULL, 'spend');
     ELSE
         -- Positive credit first repays an existing negative balance. Only the
         -- portion that increases spendable balance becomes a new lot.
         v_lot_amount := LEAST(p_amount, GREATEST(v_balance, 0));
 
         IF v_lot_amount > 0 THEN
-            v_source_type := CASE p_kind
-                WHEN 'purchase' THEN 'topup'
-                WHEN 'grant' THEN 'grant_program'
-                WHEN 'refund' THEN 'refund'
-                WHEN 'adjustment' THEN 'adjustment'
-                ELSE 'ledger'
-            END;
-
             INSERT INTO bursar.credit_lots(
                 account_id,
                 source_entry_id,
@@ -1274,9 +1159,7 @@ BEGIN
                 bucket_key,
                 priority,
                 granted,
-                expires_at,
-                expiry_policy_snapshot,
-                source_type
+                expires_at
             )
             VALUES (
                 v_account,
@@ -1285,23 +1168,7 @@ BEGIN
                 v_bucket_key,
                 v_bucket.priority,
                 v_lot_amount,
-                v_effective_expiry,
-                v_bucket.expiry_policy,
-                v_source_type
-            )
-            RETURNING id INTO v_lot_id;
-
-            INSERT INTO bursar.credit_lot_sources(
-                lot_id,
-                ledger_entry_id,
-                amount,
-                source_type
-            )
-            VALUES (
-                v_lot_id,
-                v_entry,
-                v_lot_amount,
-                v_source_type
+                v_effective_expiry
             );
         END IF;
     END IF;

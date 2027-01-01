@@ -3,7 +3,7 @@ import { extname } from "path";
 import { CORE_SCHEMA, load as parseYaml, realMapTag } from "js-yaml";
 import { z } from "zod";
 import { canonicalBursarConfigDict } from "./config.js";
-import type { BursarConfigData } from "./config/types.js";
+import type { CanonicalBursarConfigData } from "./config/types.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
 import { ConfigError } from "./errors.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "./shared/json.js";
@@ -144,6 +144,6 @@ export async function loadRawConfigFile(filepath: string): Promise<JsonObject> {
 export async function loadConfigFile(
   filepath: string,
   environment?: ProviderEnvironment,
-): Promise<BursarConfigData> {
+): Promise<CanonicalBursarConfigData> {
   return canonicalBursarConfigDict(await loadRawConfigFile(filepath), environment);
 }

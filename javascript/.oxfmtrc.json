@@ -8,6 +8,7 @@
   "ignorePatterns": [
     "dist/**",
     "node_modules/**",
-    "src/generated/pricing-config.schema.json"
+    "src/generated/pricing-config.schema.json",
+    "src/generated/canonical-config.schema.json"
   ]
 }

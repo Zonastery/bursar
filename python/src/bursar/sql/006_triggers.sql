@@ -5,7 +5,7 @@
 -- Security: Makes protected mutation paths and cross-row guards unavoidable.
 
 -- Tenant ownership and insert-only rows are protected by RLS and column
--- grants in 029 and 030. These hooks serve independent business rules.
+-- grants in 027 and 028. These hooks serve independent business rules.
 DO $$
 DECLARE
     v_table text;
@@ -25,8 +25,8 @@ BEGIN
     -- Some accounting rows require UPDATE privilege solely for row locks.
     -- Real mutations must originate inside an accounting or retention path.
     FOREACH v_table IN ARRAY ARRAY[
-        'credit_ledger_entries', 'credit_lots', 'credit_lot_sources',
-        'credit_lot_allocations', 'credit_lot_source_allocations',
+        'credit_ledger_entries', 'credit_lots',
+        'credit_lot_allocations',
         'credit_lot_restorations', 'credit_usage_charges', 'usage_charge_reversals', 'quota_usage_events'
     ] LOOP
         EXECUTE format(
@@ -43,11 +43,6 @@ $$;
 CREATE TRIGGER catalog_revision_state
 BEFORE UPDATE OR DELETE ON bursar.catalog_revisions
 FOR EACH ROW EXECUTE FUNCTION bursar.one_active_catalog_revision();
-
-CREATE TRIGGER catalog_admission_operations_validate
-AFTER INSERT ON bursar.catalog_admission_policies
-REFERENCING NEW TABLE AS inserted
-FOR EACH STATEMENT EXECUTE FUNCTION bursar.validate_catalog_pricing_references();
 
 CREATE TRIGGER catalog_plan_pricing_validate
 AFTER INSERT ON bursar.catalog_plans
@@ -89,25 +84,13 @@ CREATE TRIGGER lot_source_invariant
 BEFORE INSERT ON bursar.credit_lots
 FOR EACH ROW EXECUTE FUNCTION bursar.check_credit_lot();
 
-CREATE TRIGGER lot_funding_source_invariant
-BEFORE INSERT ON bursar.credit_lot_sources
-FOR EACH ROW EXECUTE FUNCTION bursar.check_credit_lot_source();
-
 CREATE TRIGGER lot_allocation_invariant
 BEFORE INSERT ON bursar.credit_lot_allocations
 FOR EACH ROW EXECUTE FUNCTION bursar.check_lot_allocation();
 
-CREATE TRIGGER lot_source_allocation_invariant
-BEFORE INSERT ON bursar.credit_lot_source_allocations
-FOR EACH ROW EXECUTE FUNCTION bursar.check_lot_source_allocation();
-
 CREATE TRIGGER lot_restoration_invariant
 BEFORE INSERT ON bursar.credit_lot_restorations
 FOR EACH ROW EXECUTE FUNCTION bursar.check_lot_restoration();
-
-CREATE TRIGGER lot_source_restoration_invariant
-BEFORE INSERT ON bursar.credit_lot_source_restorations
-FOR EACH ROW EXECUTE FUNCTION bursar.check_lot_source_restoration();
 
 -- Usage, quota, and grant facts
 
@@ -133,11 +116,6 @@ FOR EACH ROW EXECUTE FUNCTION bursar.enqueue_quota_notification();
 
 -- Mutable operational lifecycle
 
-CREATE TRIGGER account_rearm_auto_recharge
-AFTER UPDATE OF balance ON bursar.credit_accounts
-FOR EACH ROW WHEN (NEW.account_kind = 'personal' AND NEW.balance > OLD.balance)
-EXECUTE FUNCTION bursar.rearm_auto_recharge_profile();
-
 CREATE TRIGGER plan_assignment_archive
 BEFORE UPDATE OR DELETE ON bursar.account_plan_assignments
 FOR EACH ROW EXECUTE FUNCTION bursar.archive_plan_assignment();
@@ -151,7 +129,7 @@ FOR EACH ROW EXECUTE FUNCTION bursar.validate_billing_payment_transition();
 CREATE TRIGGER billing_event_completed_outbox
 AFTER UPDATE OF status ON bursar.billing_events
 FOR EACH ROW WHEN (
-    NEW.status IN ('completed', 'ignored') AND OLD.status IS DISTINCT FROM NEW.status
+    NEW.status = 'completed' AND OLD.status IS DISTINCT FROM NEW.status
 )
 EXECUTE FUNCTION bursar.enqueue_completed_billing_event();
 

@@ -1,0 +1,81 @@
+version: 1
+catalog: {default_plan: free, past_due_grace: 7 days}
+credits:
+  display: {currency: USD, units_per_major: 1000}
+  on_signup: 20
+  default_bucket: credits
+  buckets:
+    credits: {priority: 0, expiry: {type: after_grant, interval: 365 days}}
+    purchased: {priority: 2}
+    bonus: {priority: 3, expiry: 365 days}
+  grant_programs:
+    bonus:
+      trigger: manual
+      awards:
+        - amount: 1
+          bucket: credits
+          expiry: {type: end_of_window, window: month}
+pricing:
+  operations:
+    chat:
+      measures: {tokens: {unit: token, default: 0}, cached: token}
+      dimensions: {model: string}
+      rules:
+        - when: {model: [fast, faster]}
+          charge: tokens * 2
+        - when: {model: slow}
+          charge: 4
+        - when: {model: sum}
+          charge: {type: sum, components: [{type: flat, amount: 2}, {type: per_unit, measure: tokens, rate: 1}]}
+      charge: "0.5"
+    report: {charge: 20}
+    charge: {charge: 1}
+  rate_cards:
+    partner:
+      operations: {report: {charge: 10}}
+    reseller: {extends: partner}
+entitlements:
+  features: {enabled: false, seats: 0, label: basic, limit: 5, quantity: 3, window: basic}
+plans:
+  free:
+    display_name: Free
+    rank: 1
+    allowed_operations: all
+    credit_allowance: {amount: 100, window: month}
+    quotas:
+      report: {limit: 5, window: month}
+      chat: {measure: tokens, limit: 20, window: {type: rolling, duration: 1 hour}}
+    concurrency: {operations: {charge: 3}}
+commerce:
+  providers: {stripe: {type: stripe}}
+  offers:
+    sub:
+      type: subscription
+      display_name: Subscription
+      plan: free
+      billing_interval: month
+      trial: 14 days
+      cycle_grant: {amount: 10, bucket: credits, renewal: accumulate, expiry: subscription_end}
+      price: {amount_minor: 100, currency: USD}
+      providers: {stripe: {price_id: test_price}}
+    pack:
+      type: topup
+      display_name: Pack
+      credits_per_unit: 100
+      quantity: {maximum: 2}
+      bucket: credits
+      expiry: never
+      price: {amount_minor: 100, currency: USD}
+      providers: {stripe: {price_id: pack_price}}
+    extra:
+      type: topup
+      display_name: Extra
+      credits_per_unit: 50
+      quantity: 2
+      bucket: credits
+      price: {amount_minor: 50, currency: USD}
+      providers: {stripe: {price_id: extra_price}}
+  auto_recharge:
+    eligible_topups: [pack]
+    balance_below: 2
+    limits: {max_purchases: 3, window: month}

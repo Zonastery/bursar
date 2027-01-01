@@ -28,7 +28,7 @@ The example builds an isolated PostgreSQL database, applies the schema, and runs
 
 ## Integrate an SDK
 
-The remaining steps use the Python CLI to install the shared schema and provision a tenant. Choose Python, TypeScript, or Go for the application code and keep the same choice through the examples.
+The remaining steps use the Python CLI to install the shared schema and provision a tenant. Choose Python or TypeScript for the application code and keep the same choice through the examples.
 
 ### Prerequisites
 
@@ -39,7 +39,6 @@ Prepare these dependencies for the SDK integration.
 - A PostgreSQL migration-owner connection and permission to create two
   least-privilege login roles
 - Node.js 22 or newer if you will use the TypeScript example
-- Go 1.27.4 or newer if you will use the Go example
 
 :::caution Use a development database
 
@@ -49,7 +48,7 @@ Prepare these dependencies for the SDK integration.
 
 ### 1. Install the package and schema
 
-Install the Python package with PostgreSQL support. The package supplies the CLI used by all three SDKs.
+Install the Python package with PostgreSQL support. The package supplies the CLI used by both SDKs.
 
 ```bash title="Terminal"
 python -m pip install "bursar[postgres]"
@@ -86,13 +85,6 @@ TypeScript applications also install the Node.js package:
 npm install @zonastery/bursar pg
 ```
 
-Go applications install the versioned module. The Python package still owns
-the migration CLI, so every SDK uses the same ordered SQL baseline:
-
-```bash title="Terminal"
-go get github.com/Zonastery/bursar/golang/v3
-```
-
 `bursar migrate` applies the ordered SQL baseline and records each file checksum. Re-running the command is a no-op. The command fails if an applied migration file has changed.
 
 ### 2. Create a tenant
@@ -119,11 +111,11 @@ bursar config list
 
 JavaScript developers can instead author locally with `npx bursar-config init bursar.yaml`, `npx bursar-config validate bursar.yaml`, and `npx bursar-config quote bursar.yaml --operation export_report`. Run `bursar config set` with the application login to publish the catalog.
 
-The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL; Go loads this compiled catalog via `Catalog.Load`.
+The starter assigns the `free` plan, grants 20 credits once on signup, and prices `export_report` at 2 credits. Amounts are decimal strings. The catalog is stored in PostgreSQL.
 
 ### 4. Construct the facade
 
-Create a script using the connection and tenant identifiers from the environment. Add the code from steps 5 through 7 to the same script, in order. For Go, place those steps inside `main` after `Catalog.Load` and before the closing brace. Run the completed script using your chosen language tooling.
+Create a script using the connection and tenant identifiers from the environment. Add the code from steps 5 through 7 to the same script, in order. Run the completed script using your chosen language tooling.
 
 <Tabs groupId="lang">
   <TabItem value="python" label="Python">
@@ -168,42 +160,6 @@ const bursar = new Bursar({ creditStore: store });
 ```
 
   </TabItem>
-  <TabItem value="go" label="Go">
-
-```go
-package main
-
-import (
-	"context"
-	"log"
-	"os"
-
-	bursar "github.com/Zonastery/bursar/golang/v3"
-)
-
-func main() {
-	ctx := context.Background()
-
-	store, err := bursar.NewPostgresStore(ctx, os.Getenv("DATABASE_URL"), bursar.PostgresStoreOptions{
-		TenantID:            os.Getenv("BURSAR_TENANT_ID"),
-		ProviderEnvironment: bursar.ProviderEnvironmentTest,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer store.Close()
-
-	sdk, err := bursar.New(bursar.Options{CreditStore: store})
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := sdk.Catalog.Load(ctx); err != nil {
-		log.Fatal(err)
-	}
-}
-```
-
-  </TabItem>
 </Tabs>
 
 Keep the store tenant-bound for its full lifetime. Never set a session-scoped tenant value on a shared connection pool.
@@ -233,20 +189,6 @@ for (let i = 0; i < 2; i++) {
     eventKey: "signup:11111111",
   });
   console.log((await bursar.credits.getBalance(accountId)).balance); // 20, then 20
-}
-```
-
-  </TabItem>
-  <TabItem value="go" label="Go">
-
-```go
-accountID := "11111111-1111-4111-8111-111111111111"
-for i := 0; i < 2; i++ {
-    _, err := sdk.Accounts.OnAccountCreated(ctx, bursar.AccountCreatedInput{AccountID: accountID, EventKey: "signup:11111111"})
-    if err != nil { log.Fatal(err) }
-    balance, err := sdk.Credits.GetBalance(ctx, accountID)
-    if err != nil { log.Fatal(err) }
-    log.Println(balance.Balance) // 20, then 20
 }
 ```
 
@@ -284,20 +226,6 @@ console.log(charge.amount, charge.balanceAfter, charge.entryId);
 ```
 
   </TabItem>
-  <TabItem value="go" label="Go">
-
-```go
-charge, err := sdk.Credits.DeductUsage(ctx, accountID,
-	bursar.UsageMetrics{Operation: "export_report"},
-	bursar.PricedUsageOptions{IdempotencyKey: "request:quickstart:0195"},
-)
-if err != nil {
-	log.Fatal(err)
-}
-log.Println(charge.Amount, charge.EntryID)
-```
-
-  </TabItem>
 </Tabs>
 
 Repeat the charge with the same idempotency key and payload while pricing is unchanged. Bursar returns the original result without adding another ledger entry. Reusing the key with a different priced request returns a conflict. If pricing changes, the same metrics can produce a conflict; if the operation is removed, pricing can fail before the receipt lookup. Retain the original receipt when you need it after catalog changes.
@@ -332,28 +260,9 @@ for (const entry of page.items) {
 ```
 
   </TabItem>
-  <TabItem value="go" label="Go">
-
-```go
-balance, err := sdk.Credits.GetBalance(ctx, accountID)
-if err != nil {
-	log.Fatal(err)
-}
-page, err := sdk.Credits.ListLedgerEntries(ctx, accountID, bursar.ListLedgerEntriesOptions{Limit: 10})
-if err != nil {
-	log.Fatal(err)
-}
-
-log.Println(balance.Balance)
-for _, entry := range page.Items {
-	log.Println(entry.EntryType, entry.Amount)
-}
-```
-
-  </TabItem>
 </Tabs>
 
-Close the store when the script finishes with `store.close()` in Python or `await store.close()` in TypeScript. The Go example already defers `store.Close()`. In a server, reuse the tenant-bound store until shutdown.
+Close the store when the script finishes with `store.close()` in Python or `await store.close()` in TypeScript. In a server, reuse the tenant-bound store until shutdown.
 
 ## Troubleshooting
 

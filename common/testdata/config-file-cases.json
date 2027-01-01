@@ -72,6 +72,12 @@
     "amount": "2"
   },
   {
+    "name": "yaml_plan_spending",
+    "content": "version: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge: {type: flat, amount: \"2\"}\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 12\n    allowed_operations: [export_report]\n    credit_line: \"10\"\n    concurrency: 6\n",
+    "accepted": true,
+    "amount": "2"
+  },
+  {
     "name": "json_quoted_amount",
     "content": "{\"version\":1,\"catalog\":{\"default_plan\":\"on\"},\"credits\":{\"on_signup\":\"20\"},\"pricing\":{\"operations\":{\"export_report\":{\"charge\":{\"type\":\"flat\",\"amount\":\"0.12345678901234567890123456789\"}}}},\"plans\":{\"on\":{\"display_name\":\"2025-01-01\",\"rank\":12,\"allowed_operations\":[\"export_report\"]}}}",
     "accepted": true,

@@ -1,9 +1,11 @@
 import { NotFoundError } from "dodopayments";
 import type { CheckoutSessionCreateParams } from "dodopayments/resources/checkout-sessions";
 import { z } from "zod";
+import { dodoFixedPriceMatches } from "./checkout-price.js";
 import type { CheckoutPaymentStatus, PaymentProvider } from "../types.js";
 import {
   deduplicatePaymentMethods,
+  SavedPaymentChargeRejectedError,
   type ProviderLogger,
   normalizeProviderLogger,
 } from "../types.js";
@@ -30,6 +32,7 @@ import { persistedDiagnosticSummary } from "../../shared/diagnostics.js";
 import { requireStableKey } from "../../shared/idempotency.js";
 import type { DodoClient, DodoWebhookEnvelope, DodoWebhookPayload } from "./client-contract.js";
 import { dodoBillingEventId, handleDodoBillingEvent } from "./event-mapper.js";
+import { requireProviderString } from "../_shared.js";
 import { isExternalObject, type ExternalValue } from "../../shared/json.js";
 
 type DodoCustomerCreateParams = Parameters<DodoClient["customers"]["create"]>[0];
@@ -133,7 +136,7 @@ export class DodoWebhookProcessor {
 
   async handle<TData>(
     payload: DodoWebhookEnvelope<TData>,
-    exactRawTimestamp = false,
+    webhookId?: string,
   ): Promise<WebhookResult> {
     if (!isExternalObject(payload.data)) {
       throw new TypeError("Dodo webhook data must be an object");
@@ -142,20 +145,17 @@ export class DodoWebhookProcessor {
     const type = payload.type;
     const metadata = normalizeMetadata(data.metadata);
     const accountId = metadata.bursar_account_id ?? null;
+    const eventId =
+      webhookId === undefined
+        ? dodoBillingEventId(payload)
+        : requireProviderString(webhookId, "Dodo webhook-id");
 
-    await handleDodoBillingEvent(
-      payload,
-      accountId,
-      metadata,
-      this.sink,
-      this.logger,
-      exactRawTimestamp,
-    );
+    await handleDodoBillingEvent(payload, accountId, metadata, this.sink, eventId, this.logger);
     return {
       received: true,
       retryable: false,
       provider: "dodo",
-      eventId: dodoBillingEventId(payload),
+      eventId,
       eventType: type,
     };
   }
@@ -269,8 +269,11 @@ export class DodoProvider implements PaymentProvider {
       };
     }
 
-    // Only the verified raw body proves the source timestamp's precision.
-    let exactRawTimestamp = false;
+    const webhookId = Object.entries(req.headers).find(
+      ([key]) => key.toLowerCase() === "webhook-id",
+    )?.[1];
+    requireProviderString(webhookId, "Dodo webhook-id");
+    // Preserve the timestamp from the verified bytes if the SDK parsed it as a Date.
     try {
       const raw = z.json().safeParse(JSON.parse(req.rawBody));
       if (
@@ -287,13 +290,12 @@ export class DodoProvider implements PaymentProvider {
             : new Date(timestamp.data).getTime() === new Date(payload.timestamp).getTime());
         if (timestamp.success && sameInstant) {
           payload = { ...payload, timestamp: timestamp.data };
-          exactRawTimestamp = true;
         }
       }
     } catch {
       /* Keep the verified payload authoritative. */
     }
-    return this.webhookProcessor.handle(payload, exactRawTimestamp);
+    return this.webhookProcessor.handle(payload, webhookId);
   }
 
   /** Process a payload already verified and parsed by an official Dodo adapter. */
@@ -378,6 +380,9 @@ export class DodoProvider implements PaymentProvider {
     const { items } = await client.customers.retrievePaymentMethods(customerId);
     const methods = items
       .filter((method) => method.payment_method === "card" && method.recurring_enabled)
+      .sort(
+        (a, b) => (Date.parse(b.last_used_at ?? "") || 0) - (Date.parse(a.last_used_at ?? "") || 0),
+      )
       .map((method) => {
         if (method.card === null || method.card === undefined) {
           throw new ProviderResponseError("dodo", "listPaymentMethods", {
@@ -421,16 +426,25 @@ export class DodoProvider implements PaymentProvider {
         };
       });
     const deduplicated = deduplicatePaymentMethods(methods);
-    if (deduplicated.length === 1) deduplicated[0]!.isDefault = true;
+    if (deduplicated.length) deduplicated[0]!.isDefault = true;
     return deduplicated;
   }
 
   async previewSavedPaymentCharge(
     params: SavedPaymentChargeParams,
   ): Promise<SavedPaymentChargeQuote> {
-    const preview = await this.getClient().checkoutSessions.preview({
+    const client = this.getClient();
+    const product = await client.products.retrieve(params.productId);
+    if (product.price.currency !== params.expectedCurrency) {
+      throw new SavedPaymentChargeRejectedError(
+        "Dodo product currency does not match claimed recharge terms",
+      );
+    }
+    const preview = await client.checkoutSessions.preview({
       product_cart: [{ product_id: params.productId, quantity: params.quantity }],
       customer: { customer_id: params.customerId },
+      billing_currency: product.price.currency,
+      feature_flags: { allow_currency_selection: false },
     });
     return {
       amountMinor: requireProviderInteger(
@@ -455,10 +469,37 @@ export class DodoProvider implements PaymentProvider {
   ): Promise<SavedPaymentChargeResult> {
     const requestOptions = dodoIdempotencyOptions(params.idempotencyKey);
     const client = this.getClient();
+    let product: Awaited<ReturnType<DodoClient["products"]["retrieve"]>>;
+    try {
+      product = await client.products.retrieve(params.productId);
+      if (
+        product.pricing_mode != null ||
+        params.expectedAmountMinor % params.quantity !== 0 ||
+        !dodoFixedPriceMatches(product.price, {
+          amountMinor: params.expectedAmountMinor / params.quantity,
+          currency: params.expectedCurrency,
+          taxBehavior: params.expectedTaxBehavior,
+        })
+      ) {
+        throw new SavedPaymentChargeRejectedError(
+          "Dodo product does not match claimed recharge terms",
+        );
+      }
+    } catch (error) {
+      if (error instanceof SavedPaymentChargeRejectedError) throw error;
+      throw new SavedPaymentChargeRejectedError(
+        "Dodo product could not be validated before charge",
+        {
+          cause: error,
+        },
+      );
+    }
     const session = await client.checkoutSessions.create(
       {
         product_cart: [{ product_id: params.productId, quantity: params.quantity }],
         customer: { customer_id: params.customerId },
+        billing_currency: product.price.currency,
+        feature_flags: { allow_currency_selection: false },
         payment_method_id: params.paymentMethodId,
         confirm: true,
         return_url: params.returnUrl,

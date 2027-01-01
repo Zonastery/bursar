@@ -303,7 +303,6 @@ export class PostgresStorageRepository implements OutboxRecoveryStore {
       metadata: jsonObject(row.metadata, "usage charge export.metadata"),
       requested: requiredString(row, "requested", "usage charge export"),
       charged: requiredString(row, "charged", "usage charge export"),
-      allowanceRequested: requiredString(row, "allowance_requested", "usage charge export"),
       allowanceCovered: requiredString(row, "allowance_covered", "usage charge export"),
       billingDisposition: safeParse(
         z.enum(["billable", "record_only"]),

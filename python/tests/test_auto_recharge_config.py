@@ -36,7 +36,6 @@ def test_auto_recharge_config_is_guardrails_not_forced_activation() -> None:
                         "maximum": "5000.000000",
                         "default": "1000.000000",
                     },
-                    "rearm_above": "6000.000000",
                     "quantity": {"minimum": 1, "maximum": 3, "default": 1},
                     "limits": {
                         "max_purchases": 3,
@@ -44,7 +43,6 @@ def test_auto_recharge_config_is_guardrails_not_forced_activation() -> None:
                             "type": "rolling",
                             "duration": {"unit": "day", "count": 30},
                         },
-                        "max_charge_minor": 1500,
                         "cooldown": {"unit": "hour", "count": 1},
                     },
                 },
@@ -55,7 +53,7 @@ def test_auto_recharge_config_is_guardrails_not_forced_activation() -> None:
     assert config.commerce.auto_recharge.balance_below.default == 1000
 
 
-def test_auto_recharge_rearm_and_quantity_ranges_are_cross_validated() -> None:
+def test_auto_recharge_quantity_ranges_are_cross_validated() -> None:
     data = {
         "version": 1,
         "credits": {
@@ -87,7 +85,6 @@ def test_auto_recharge_rearm_and_quantity_ranges_are_cross_validated() -> None:
                     "maximum": "5000",
                     "default": "1000",
                 },
-                "rearm_above": "500",
                 "quantity": {"minimum": 1, "maximum": 3, "default": 1},
                 "limits": {
                     "max_purchases": 3,
@@ -95,17 +92,12 @@ def test_auto_recharge_rearm_and_quantity_ranges_are_cross_validated() -> None:
                         "type": "rolling",
                         "duration": {"unit": "day", "count": 30},
                     },
-                    "max_charge_minor": 1500,
                     "cooldown": {"unit": "hour", "count": 1},
                 },
             },
         },
     }
 
-    with pytest.raises(ConfigError, match="rearm_above"):
-        load_config_from_dict(data)
-
-    data["commerce"]["auto_recharge"]["rearm_above"] = "6000"
     data["commerce"]["auto_recharge"]["quantity"]["maximum"] = 4
     with pytest.raises(ConfigError, match="quantity must fit"):
         load_config_from_dict(data)

@@ -1,234 +1,293 @@
-"""Focused recovery tests for provider-side auto-recharge outcomes."""
-
-from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
-from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
 
-from bursar.billing.auto_recharge_service import AutoRechargeService, _ResolvedAutoRechargePolicy
-from bursar.billing.policy_window import resolve_auto_recharge_window
-from bursar.billing.types import BillingAutoRechargeAttempt, BillingAutoRechargeProfile
-from bursar.config.types import CalendarWindow
-from bursar.providers.types import PaymentMethodInfo, SavedPaymentChargeParams, SavedPaymentChargeResult
-
-
-def test_calendar_policy_windows_preserve_local_boundaries() -> None:
-    instant = datetime(2026, 3, 18, 12, 0, tzinfo=ZoneInfo("America/New_York"))
-    expected: dict[Literal["day", "week", "month", "year"], tuple[str, str]] = {
-        "day": ("2026-03-18", "2026-03-19"),
-        "week": ("2026-03-16", "2026-03-23"),
-        "month": ("2026-03-01", "2026-04-01"),
-        "year": ("2026-01-01", "2027-01-01"),
-    }
-
-    for unit, (start_date, end_date) in expected.items():
-        result = resolve_auto_recharge_window(
-            CalendarWindow(type="calendar", unit=unit, timezone="America/New_York"),
-            now=instant,
-        )
-        local_start = datetime.fromisoformat(result.start).astimezone(ZoneInfo("America/New_York"))
-        local_end = datetime.fromisoformat(result.end).astimezone(ZoneInfo("America/New_York"))
-        assert result.anchor == "calendar"
-        assert result.timezone == "America/New_York"
-        assert local_start.date().isoformat() == start_date
-        assert local_end.date().isoformat() == end_date
+from bursar import AutoRechargeEnableInput as PublicAutoRechargeEnableInput
+from bursar.billing.auto_recharge_service import AutoRechargeProcessResult, AutoRechargeService
+from bursar.billing.types import BillingAutoRechargeAttempt, BillingCustomerRecord
+from bursar.commerce import AutoRechargeEnableInput
+from bursar.commerce.service import CommerceAutoRecharge
+from bursar.commerce.types import AutoRechargeInput
+from bursar.errors import PaymentMethodRequiredError, ProviderCapabilityNotSupportedError
+from bursar.providers.dodo.provider import DodoProvider
+from bursar.providers.stripe.provider import StripeProvider
+from bursar.providers.types import (
+    PaymentMethodInfo,
+    SavedPaymentChargeParams,
+    SavedPaymentChargeRejectedError,
+    SavedPaymentChargeResult,
+)
 
 
 @pytest.mark.asyncio
-async def test_unknown_attempt_does_not_submit_another_charge(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_non_due_decision_never_calls_provider() -> None:
     billing = MagicMock()
-    billing.get_auto_recharge_profile.return_value = BillingAutoRechargeProfile(
+    billing.auto_recharge_decision.return_value = "above_threshold"
+    provider = MagicMock()
+    result = await AutoRechargeService(billing).process_if_needed("user-1", provider)
+    assert result.outcome == "above_threshold"
+    billing.get_customer_by_user_id.assert_not_called()
+    billing.claim_auto_recharge_attempt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_payment_method_pauses_without_claim() -> None:
+    billing = MagicMock()
+    billing.auto_recharge_decision.return_value = "due"
+    billing.get_auto_recharge_status.return_value.provider = "stripe"
+    billing.get_customer_by_user_id.return_value = None
+    provider = MagicMock()
+    provider.provider = "stripe"
+    provider.charge_saved_payment_method = AsyncMock()
+    result = await AutoRechargeService(billing).process_if_needed("user-1", provider)
+    assert result.outcome == "payment_method_required"
+    billing.pause_auto_recharge.assert_called_once_with("user-1", "payment_method_required")
+    billing.claim_auto_recharge_attempt.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_charge_uses_claim_terms_and_attempt_id() -> None:
+    billing = MagicMock()
+    billing.auto_recharge_decision.return_value = "due"
+    billing.get_auto_recharge_status.return_value.provider = "stripe"
+    billing.get_customer_by_user_id.return_value = BillingCustomerRecord(provider="stripe", provider_customer_id="cus")
+    billing.claim_auto_recharge_attempt.return_value = BillingAutoRechargeAttempt(
+        id="attempt",
         user_id="user-1",
-        enabled=True,
-        state="active",
         provider="stripe",
-        topup_id="topup-1",
-        topup_key="small_pack",
-        quantity=1,
-        threshold=Decimal("10"),
-        max_charges_per_window=3,
-        window_unit="day",
-        window_count=1,
-        window_anchor="rolling",
-        window_timezone="UTC",
+        provider_product_id="price_db",
+        quantity=2,
+        quoted_amount_minor=1000,
+        currency="USD",
+        tax_behavior="unspecified",
     )
-    existing = BillingAutoRechargeAttempt(
-        id="attempt-1",
-        user_id="user-1",
-        provider="stripe",
-        idempotency_key="auto-recharge:user-1:stable-attempt",
-        provider_attempt_id=None,
-        topup_id="topup-1",
-        quantity=1,
-        state="unknown",
-        window_start="2026-08-01T00:00:00+00:00",
-        window_end="2026-08-02T00:00:00+00:00",
-        quoted_amount_minor=None,
-        currency=None,
-        failure_code="provider_request_failed",
-        failure_message="connection lost",
-        metadata={},
-        created_at="2026-08-01T00:00:00+00:00",
-        updated_at="2026-08-01T00:00:01+00:00",
-    )
-    billing.claim_auto_recharge_attempt.return_value = existing
-    service = AutoRechargeService(billing)
-    policy = _ResolvedAutoRechargePolicy(
-        threshold=Decimal("10"),
-        topup_key="small_pack",
-        topup_id="topup-1",
-        quantity=1,
-        max_charges_per_window=3,
-        window_unit="day",
-        window_count=1,
-        window_anchor="rolling",
-        window_timezone="UTC",
-        window_start="2026-08-01T00:00:00+00:00",
-        window_end="2026-08-02T00:00:00+00:00",
-        product_id="price-1",
-    )
-    monkeypatch.setattr(service, "_policy", lambda _provider, _profile=None: policy)
-    monkeypatch.setattr(
-        service,
-        "_payment_method",
-        AsyncMock(
-            return_value=(
-                "customer-1",
-                PaymentMethodInfo(
-                    id="payment-method-1",
-                    last4="4242",
-                    brand="visa",
-                    expiry_month=12,
-                    expiry_year=2030,
-                ),
+    provider = MagicMock()
+    provider.provider = "stripe"
+    provider.list_payment_methods = AsyncMock(
+        return_value=[
+            PaymentMethodInfo(
+                id="card",
+                last4="4242",
+                brand="visa",
+                expiry_month=12,
+                expiry_year=2030,
+                is_default=True,
             )
-        ),
+        ]
     )
-
-    class Provider:
-        provider = "stripe"
-
-        def __init__(self) -> None:
-            self.keys: list[str] = []
-            self.metadata: list[dict[str, str]] = []
-
-        async def charge_saved_payment_method(self, params: SavedPaymentChargeParams) -> SavedPaymentChargeResult:
-            self.keys.append(params.idempotency_key)
-            self.metadata.append(params.metadata)
-            return SavedPaymentChargeResult(
-                provider_payment_id="payment-1",
-                status="processing",
-                amount_minor=500,
-                currency="USD",
-            )
-
-    provider = Provider()
-    result = await service.process_if_needed(
-        "user-1",
-        provider,  # type: ignore[arg-type]
-        balance=Decimal("5"),
-        return_url="https://example.test/return",
+    provider.charge_saved_payment_method = AsyncMock(
+        return_value=SavedPaymentChargeResult(
+            provider_payment_id="payment",
+            status="processing",
+            amount_minor=1000,
+            currency="USD",
+        )
     )
+    result = await AutoRechargeService(billing).process_if_needed("user-1", provider)
+    assert result.outcome == "submitted"
+    args = provider.charge_saved_payment_method.await_args.args[0]
+    assert (args.idempotency_key, args.product_id, args.quantity) == ("auto-recharge:attempt", "price_db", 2)
+    assert (args.expected_amount_minor, args.expected_currency) == (1000, "USD")
 
-    assert result.outcome == "already_processing"
-    assert provider.keys == []
-    billing.update_auto_recharge_attempt.assert_not_called()
+    provider.charge_saved_payment_method.side_effect = SavedPaymentChargeRejectedError("mismatch")
+    result = await AutoRechargeService(billing).process_if_needed("user-1", provider)
+    assert result.outcome == "failed"
+    update = billing.update_auto_recharge_attempt.call_args.args[0]
+    assert (update.state, update.failure_code) == ("failed", "provider_terms_rejected")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "availability",
-    [{"regions": ["IN"]}, {"starts_at": "2099-01-01T00:00:00Z"}, {"ends_at": "2000-01-01T00:00:00Z"}],
+    ("kind", "phase"),
+    [
+        ("stripe", "lookup"),
+        ("stripe", "invalid"),
+        ("stripe", "charge"),
+        ("dodo", "lookup"),
+        ("dodo", "invalid"),
+        ("dodo", "charge"),
+        ("dodo", "postcharge"),
+    ],
 )
-async def test_auto_recharge_skips_unavailable_saved_offer(availability: dict[str, object]) -> None:
-    from copy import deepcopy
-
-    from tests.test_commerce_integration import CONFIG
-
+async def test_real_provider_failure_classification(kind: str, phase: str) -> None:
     billing = MagicMock()
-    billing.provider_environment = "test"
-    billing.get_auto_recharge_profile.return_value = BillingAutoRechargeProfile(
-        user_id="user-1",
-        enabled=True,
-        state="active",
-        provider="stripe",
-        topup_id="topup-1",
-        topup_key="standard_topup",
+    billing.auto_recharge_decision.return_value = "due"
+    billing.get_auto_recharge_status.return_value.provider = kind
+    billing.get_customer_by_user_id.return_value = BillingCustomerRecord(provider=kind, provider_customer_id="cus")
+    billing.claim_auto_recharge_attempt.return_value = BillingAutoRechargeAttempt(
+        id="attempt",
+        user_id="user",
+        provider=kind,
+        provider_product_id="product",
         quantity=1,
-        threshold=Decimal("1000"),
-        max_charges_per_window=3,
-        window_unit="day",
-        window_count=30,
-        window_anchor="rolling",
-        window_timezone="UTC",
+        quoted_amount_minor=500,
+        currency="USD",
+        tax_behavior="exclusive",
     )
-    config = deepcopy(CONFIG)
-    config["commerce"]["offers"]["standard_topup"]["availability"] = availability
-    billing.get_active_catalog_document.return_value = config
+    error = RuntimeError("network")
+    create = AsyncMock(side_effect=error if phase == "charge" else None)
+    if kind == "stripe":
+        price = SimpleNamespace(
+            unit_amount=500, currency=None if phase == "invalid" else "usd", tax_behavior="exclusive"
+        )
+        retrieve = AsyncMock(side_effect=error if phase == "lookup" else None, return_value=price)
+        client = SimpleNamespace(
+            v1=SimpleNamespace(
+                prices=SimpleNamespace(retrieve_async=retrieve),
+                payment_intents=SimpleNamespace(create_async=create),
+            )
+        )
+        adapter = StripeProvider(event_sink=MagicMock(), webhook_secret="secret", get_client=lambda: cast(Any, client))
+    else:
+        price = SimpleNamespace(
+            type="one_time_price",
+            pay_what_you_want=False,
+            price=500,
+            currency="USD",
+            discount_bps=0,
+            discount=0,
+            purchasing_power_parity=False,
+            tax_inclusive=False,
+        )
+        product = SimpleNamespace(price=None if phase == "invalid" else price, pricing_mode=None)
+        retrieve = AsyncMock(side_effect=error if phase == "lookup" else None, return_value=product)
+        create.return_value = SimpleNamespace(payment_id="pay")
+        client = SimpleNamespace(
+            products=SimpleNamespace(retrieve=retrieve),
+            checkout_sessions=SimpleNamespace(create=create),
+            payments=SimpleNamespace(retrieve=AsyncMock(side_effect=error)),
+        )
+        adapter = DodoProvider(event_sink=MagicMock(), webhook_key="key", get_client=lambda: cast(Any, client))
     provider = MagicMock()
-    provider.provider = "stripe"
-    result = await AutoRechargeService(billing).process_if_needed("user-1", provider, balance=0, return_url=None)
-    assert result.outcome == "not_configured"
-    billing.claim_auto_recharge_attempt.assert_not_called()
-    billing.resolve_topup.assert_not_called()
-
-
-def test_saved_selection_survives_reordered_defaults() -> None:
-    from copy import deepcopy
-
-    from tests.test_commerce_integration import CONFIG
-
-    billing = MagicMock()
-    billing.provider_environment = "test"
-    config = deepcopy(CONFIG)
-    offers = config["commerce"]["offers"]
-    offers["other_topup"] = deepcopy(offers["standard_topup"])
-    offers["other_topup"]["providers"]["stripe"]["price_id"] = "other_price"
-    guardrails = config["commerce"]["auto_recharge"]
-    guardrails["eligible_topups"] = ["other_topup", "standard_topup"]
-    guardrails["quantity"]["default"] = 2
-    billing.get_active_catalog_document.return_value = config
-    billing.resolve_topup.return_value.topup_id = "new-revision-topup"
-    provider = MagicMock()
-    provider.provider = "stripe"
-    profile = BillingAutoRechargeProfile(
-        user_id="user-1",
-        enabled=True,
-        state="active",
-        provider="stripe",
-        topup_id="old-revision-topup",
-        topup_key="standard_topup",
-        quantity=1,
-        threshold=Decimal("1000"),
-        max_charges_per_window=3,
-        window_unit="day",
-        window_count=30,
-        window_anchor="rolling",
-        window_timezone="UTC",
+    provider.provider = kind
+    provider.charge_saved_payment_method = adapter.charge_saved_payment_method
+    provider.list_payment_methods = AsyncMock(
+        return_value=[
+            PaymentMethodInfo(id="pm", last4="4242", brand="visa", expiry_month=12, expiry_year=2030, is_default=True)
+        ]
     )
-    policy = AutoRechargeService(billing)._policy(provider, profile)
-    assert policy is not None and policy.topup_key == "standard_topup" and policy.quantity == 1
-    billing.resolve_topup.assert_called_once_with("stripe", None, "price_topup_500")
+    if phase == "lookup":
+        with pytest.raises(SavedPaymentChargeRejectedError) as captured:
+            await adapter.charge_saved_payment_method(
+                SavedPaymentChargeParams(
+                    customer_id="cus",
+                    payment_method_id="pm",
+                    product_id="product",
+                    quantity=1,
+                    expected_amount_minor=500,
+                    expected_currency="USD",
+                    expected_tax_behavior="exclusive",
+                    metadata={},
+                    idempotency_key="test",
+                )
+            )
+        assert captured.value.__cause__ is error
+    if phase in {"lookup", "invalid"}:
+        result = await AutoRechargeService(billing).process_if_needed("user", provider)
+        assert result.outcome == "failed"
+        create.assert_not_awaited()
+        assert billing.update_auto_recharge_attempt.call_args.args[0].state == "failed"
+    else:
+        with pytest.raises(RuntimeError, match="network"):
+            await AutoRechargeService(billing).process_if_needed("user", provider)
+        create.assert_awaited_once()
+        assert billing.update_auto_recharge_attempt.call_args.args[0].state == "unknown"
 
 
 @pytest.mark.asyncio
-async def test_auto_recharge_is_unavailable_for_other_environment_binding() -> None:
-    from copy import deepcopy
-
-    from tests.test_commerce_integration import CONFIG
-
-    config = deepcopy(CONFIG)
-    config["commerce"]["offers"]["standard_topup"]["providers"]["stripe"]["price_id"] = {"live": "price_live"}
+async def test_enable_checks_capability_and_payment_before_enrollment() -> None:
     billing = MagicMock()
-    billing.provider_environment = "test"
-    billing.get_active_catalog_document.return_value = config
-    billing.get_auto_recharge_profile.return_value = None
+    service = AutoRechargeService(billing)
+
+    class Unsupported:
+        provider = "unsupported"
+
+    with pytest.raises(ProviderCapabilityNotSupportedError):
+        await service.enable("user-1", Unsupported())  # type: ignore[arg-type]
     provider = MagicMock()
     provider.provider = "stripe"
-    assert await AutoRechargeService(billing).get_status("user-1", provider) is None
-    billing.resolve_topup.assert_not_called()
+    provider.charge_saved_payment_method = AsyncMock()
+    billing.get_customer_by_user_id.return_value = None
+    with pytest.raises(PaymentMethodRequiredError):
+        await service.enable("user-1", provider, threshold=Decimal("20"))
+    billing.enable_auto_recharge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_enrolled_provider_used_and_sweep_isolates_errors() -> None:
+    commerce = MagicMock()
+    commerce.billing.get_auto_recharge_status.return_value = MagicMock(enabled=True, provider="original")
+    provider = MagicMock()
+    commerce._providers.get = AsyncMock(return_value=provider)
+    commerce.provider_for_account = AsyncMock()
+    commerce.billing.auto_recharge.get_status = AsyncMock(return_value=None)
+    commerce.billing.auto_recharge.enable = AsyncMock(return_value=None)
+    commerce.billing.auto_recharge.retry = AsyncMock(return_value=AutoRechargeProcessResult(outcome="submitted"))
+    commerce.billing.auto_recharge.process_if_needed = AsyncMock(
+        return_value=AutoRechargeProcessResult(outcome="submitted")
+    )
+    commerce.billing.auto_recharge_decision.return_value = "due"
+    recharge = CommerceAutoRecharge(commerce)
+    await recharge.get_status("user-1")
+    await recharge.enable(
+        AutoRechargeEnableInput(account_id="user-1", topup_key="pack", quantity=2, threshold=Decimal("20"))
+    )
+    await recharge.retry(AutoRechargeInput(account_id="user-1"))
+    await recharge.process_if_needed(AutoRechargeInput(account_id="user-1"))
+    assert commerce._providers.get.await_count == 4
+    commerce._providers.get.assert_awaited_with("original")
+    commerce.provider_for_account.assert_not_awaited()
+    commerce.billing.get_auto_recharge_status.assert_called_with("user-1", None)
+    commerce.billing.auto_recharge.enable.assert_awaited_once_with(
+        "user-1", provider, topup_key="pack", quantity=2, threshold=Decimal("20"), return_url=None
+    )
+    commerce.billing.list_due_auto_recharges.side_effect = [["a", "b"], ["c"], []]
+    recharge.process_if_needed = AsyncMock(
+        side_effect=[
+            AutoRechargeProcessResult(outcome="submitted"),
+            RuntimeError("network"),
+            AutoRechargeProcessResult(outcome="above_threshold"),
+        ]
+    )
+    result = await recharge.process_due(batch_size=2)
+    assert result.processed == 3
+    assert result.errors == 1
+    assert result.outcomes == {"submitted": 1, "above_threshold": 1}
+    assert commerce.billing.list_due_auto_recharges.call_args_list[1].args == ("b", 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, MagicMock(enabled=False, provider="old")])
+async def test_unenrolled_recharge_uses_account_provider(status: object) -> None:
+    commerce = MagicMock()
+    commerce.billing.get_auto_recharge_status.return_value = status
+    provider = MagicMock()
+    commerce.provider_for_account = AsyncMock(return_value=provider)
+    commerce._providers.get = AsyncMock()
+    commerce.billing.auto_recharge.get_status = AsyncMock(return_value=None)
+
+    await CommerceAutoRecharge(commerce).get_status("user-1")
+
+    commerce.billing.get_auto_recharge_status.assert_called_once_with("user-1", None)
+    commerce.provider_for_account.assert_awaited_once_with("user-1")
+    commerce._providers.get.assert_not_awaited()
+    commerce.billing.auto_recharge.get_status.assert_awaited_once_with("user-1", provider)
+
+
+@pytest.mark.parametrize("field", ["topup_key", "quantity", "threshold"])
+def test_recharge_terms_are_only_enable_inputs(field: str) -> None:
+    assert PublicAutoRechargeEnableInput is AutoRechargeEnableInput
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        AutoRechargeInput.model_validate({"account_id": "user-1", field: "1"})
+    assert issubclass(AutoRechargeEnableInput, AutoRechargeInput)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [0, 1001])
+async def test_recharge_sweep_rejects_invalid_batch_size(batch_size: int) -> None:
+    with pytest.raises(ValueError, match="batch_size must be between 1 and 1000"):
+        await CommerceAutoRecharge(MagicMock()).process_due(batch_size=batch_size)

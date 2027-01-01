@@ -22,8 +22,9 @@ BEGIN
         RAISE EXCEPTION 'canonical catalog JSON Schema is invalid';
     END IF;
 
-    IF NOT bursar.valid_plan_rollout('{"plans":{"pro":{"effective":"next_renewal"}}}')
-       OR bursar.valid_plan_rollout('{"plans":{"pro":{"effective":"bad"}}}')
+    IF NOT bursar.valid_plan_rollout('{"pro":"next_renewal"}')
+       OR bursar.valid_plan_rollout('{"pro":"bad"}')
+       OR bursar.valid_plan_rollout('{"plans":{"pro":{"effective":"immediate"}}}')
        OR bursar.valid_plan_rollout('{"unknown":true}')
     THEN
         RAISE EXCEPTION 'invalid plan rollout contract';
@@ -62,10 +63,10 @@ BEGIN
     END IF;
 
     IF NOT bursar.matches_catalog_definitions(
-        '{"amount":"10","priority":20,"window":{"type":"calendar","unit":"month"}}'::jsonb,
+        '{"amount":"10","priority":20,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"}}'::jsonb,
         'CreditAllowance'
     ) OR bursar.matches_catalog_definitions(
-        '{"amount":"10","priority":20,"window":{"type":"calendar","unit":"month"},"unknown":true}'::jsonb,
+        '{"amount":"10","priority":20,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"unknown":true}'::jsonb,
         'CreditAllowance'
     ) THEN
         RAISE EXCEPTION 'credit-allowance snapshot schema was not enforced';
@@ -110,54 +111,10 @@ BEGIN
             '$defs', v_schema->'$defs',
             '$ref', '#/$defs/AutoRechargeLimits'
         )::json,
-        '{"max_purchases":1,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"max_charge_minor":100,"cooldown":{"unit":"hour","count":1},"max_failures":3}'::jsonb
+        '{"max_purchases":1,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"cooldown":{"unit":"hour","count":1},"max_failures":3}'::jsonb
     ) THEN
         RAISE EXCEPTION 'removed max_failures was not rejected';
     END IF;
-END $$;
-
-DO $$
-BEGIN
-    BEGIN
-        PERFORM bursar.publish_and_activate_catalog(
-            1,
-            $json$
-            {
-              "version": 1,
-              "catalog": {"default_plan": "collision"},
-              "credits": {
-                "buckets": {
-                  "gifted": {"priority": 10},
-                  "purchased": {"priority": 30}
-                },
-                "default_bucket": "purchased"
-              },
-              "plans": {
-                "collision": {
-                  "display_name": "Collision",
-                  "credit_allowance": {
-                    "amount": "50",
-                    "priority": 10,
-                    "window": {
-                      "type": "calendar",
-                      "unit": "month",
-                      "count": 1,
-                      "timezone": "UTC"
-                    }
-                  }
-                }
-              }
-            }
-            $json$::jsonb,
-            'allowance-priority-collision'
-        );
-        RAISE EXCEPTION 'colliding allowance priority was accepted';
-    EXCEPTION
-        WHEN SQLSTATE '22023' THEN
-            IF SQLERRM NOT LIKE '%allowance priority%bucket priority%' THEN
-                RAISE;
-            END IF;
-    END;
 END $$;
 
 DO $$
@@ -181,23 +138,26 @@ BEGIN
         $json$
         {
           "version": 1,
-          "catalog": {"default_plan": "ordered"},
+          "catalog": {"default_plan": "ordered", "subscription_end_plan": "ordered", "past_due_grace": {"unit": "day", "count": 7}},
           "pricing": {
-            "operations": {"chat": {"measures": {"calls": {"unit": "call"}}}},
+            "operations": {"chat": {"measures": {"calls": {"unit": "call"}}, "dimensions": {}}},
             "rate_cards": {"standard": {"operations": {"chat": {
-              "unmatched": {"action": "charge", "charge": {"type": "per_unit", "measure": "calls", "rate": "1"}}
+              "rules": [], "charge": {"type": "per_unit", "measure": "calls", "rate": "1", "unit_size": "1"}
             }}}}
           },
           "credits": {
             "buckets": {
-              "gifted": {"priority": 10},
-              "purchased": {"priority": 30}
+              "gifted": {"priority": 10, "expiry": {"type": "never"}},
+              "purchased": {"priority": 30, "expiry": {"type": "never"}}
             },
-            "default_bucket": "purchased"
+            "default_bucket": "purchased", "grant_programs": {}
           },
+          "entitlements": {"features": {}},
+          "commerce": {"providers": {}, "offers": {}},
           "plans": {
             "ordered": {
               "display_name": "Ordered",
+              "rank": 0, "features": {}, "quotas": {}, "evolution": {"default_rollout": "immediate"},
               "rate_card": "standard",
               "allowed_operations": ["chat"],
               "credit_allowance": {
@@ -223,7 +183,7 @@ BEGIN
     WHERE catalog_revision_id = v_revision
       AND plan_key = 'ordered';
 
-    PERFORM bursar.assign_plan(v_direct_subject, v_plan, now(), NULL);
+    PERFORM bursar.assign_plan(v_direct_subject, v_plan, now());
     PERFORM bursar.post_credit(
         v_direct_subject,
         'grant',
@@ -310,7 +270,7 @@ BEGIN
     END IF;
 
     -- Receipt-priced work may have tokens at admission but zero quoted cost.
-    PERFORM bursar.assign_plan(v_zero_subject, v_plan, now(), NULL);
+    PERFORM bursar.assign_plan(v_zero_subject, v_plan, now());
     PERFORM bursar.post_credit(v_zero_subject, 'purchase', 40, 'seed',
         'zero-estimate-purchase', '{}'::jsonb, 'purchased', v_revision);
     SELECT * INTO v_lease FROM bursar.create_lease_for_operation(
@@ -334,7 +294,7 @@ BEGIN
         RAISE EXCEPTION 'zero estimate settlement missed allowance: %', row_to_json(v_charge);
     END IF;
 
-    PERFORM bursar.assign_plan(v_lease_subject, v_plan, now(), NULL);
+    PERFORM bursar.assign_plan(v_lease_subject, v_plan, now());
     PERFORM bursar.post_credit(
         v_lease_subject,
         'grant',
@@ -432,23 +392,26 @@ BEGIN
         $json$
         {
           "version": 1,
-          "catalog": {"default_plan": "priority_first"},
+          "catalog": {"default_plan": "priority_first", "subscription_end_plan": "priority_first", "past_due_grace": {"unit": "day", "count": 7}},
           "pricing": {
-            "operations": {"chat": {"measures": {"calls": {"unit": "call"}}}},
+            "operations": {"chat": {"measures": {"calls": {"unit": "call"}}, "dimensions": {}}},
             "rate_cards": {"standard": {"operations": {"chat": {
-              "unmatched": {"action": "charge", "charge": {"type": "per_unit", "measure": "calls", "rate": "1"}}
+              "rules": [], "charge": {"type": "per_unit", "measure": "calls", "rate": "1", "unit_size": "1"}
             }}}}
           },
           "credits": {
             "buckets": {
-              "gifted": {"priority": 10},
-              "purchased": {"priority": 30}
+              "gifted": {"priority": 10, "expiry": {"type": "never"}},
+              "purchased": {"priority": 30, "expiry": {"type": "never"}}
             },
-            "default_bucket": "purchased"
+            "default_bucket": "purchased", "grant_programs": {}
           },
+          "entitlements": {"features": {}},
+          "commerce": {"providers": {}, "offers": {}},
           "plans": {
             "priority_first": {
               "display_name": "Priority first",
+              "rank": 0, "features": {}, "quotas": {}, "evolution": {"default_rollout": "immediate"},
               "rate_card": "standard",
               "allowed_operations": ["chat"],
               "credit_allowance": {
@@ -474,7 +437,7 @@ BEGIN
     WHERE catalog_revision_id = v_revision
       AND plan_key = 'priority_first';
 
-    PERFORM bursar.assign_plan(v_subject, v_plan, now(), NULL);
+    PERFORM bursar.assign_plan(v_subject, v_plan, now());
     PERFORM bursar.post_credit(
         v_subject,
         'grant',
@@ -519,7 +482,7 @@ DECLARE
 BEGIN
     SELECT revision_id INTO v_revision FROM bursar.publish_and_activate_catalog(
         1,
-        '{"version":1,"catalog":{"default_plan":"p"},"pricing":{"operations":{"chat":{"measures":{"tokens":{"unit":"token"}},"dimensions":{}}},"rate_cards":{"standard":{"operations":{"chat":{"rules":[],"unmatched":{"action":"charge","charge":{"type":"per_unit","measure":"tokens","rate":"1"}}}}}}},"credits":{"buckets":{"expiring":{"priority":10,"expiry":{"type":"after_grant","interval":{"unit":"month","count":2},"timezone":"Asia/Kolkata"}}},"default_bucket":"expiring"},"plans":{"p":{"display_name":"P","rate_card":"standard","credit_allowance":{"amount":"3","priority":5,"window":{"type":"plan_assignment","interval":{"unit":"month","count":1},"timezone":"Asia/Kolkata"}}}},"commerce":{"providers":{"stripe":{"type":"stripe"},"vendor":{"type":"custom","adapter":"tests.vendor"}},"offers":{"o":{"type":"subscription","display_name":"O","price":{"amount_minor":1000,"currency":"USD"},"providers":{"stripe":{"type":"stripe_price","price_id":"price_1"}},"plan":"p","billing_interval":{"unit":"year","count":1}},"pack":{"type":"topup","display_name":"Pack","price":{"amount_minor":1000,"currency":"USD"},"providers":{"vendor":{"type":"custom_object","object_kind":"one_time","external_id":"pack_1"}},"credits_per_unit":"10","bucket":"expiring","quantity":{"minimum":1,"maximum":3,"default":2}}},"auto_recharge":{"eligible_topups":["pack"],"balance_below":{"minimum":"0","maximum":"2","default":"2"},"rearm_above":"3","quantity":{"minimum":1,"maximum":3,"default":2},"limits":{"max_purchases":3,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"max_charge_minor":10000,"cooldown":{"unit":"hour","count":1},"max_consecutive_failures":3}}}}'::jsonb,
+        '{"version":1,"catalog":{"default_plan":"p","past_due_grace":{"unit":"day","count":7},"subscription_end_plan":"p"},"pricing":{"operations":{"chat":{"measures":{"tokens":{"unit":"token"}},"dimensions":{}}},"rate_cards":{"standard":{"operations":{"chat":{"rules":[],"charge":{"type":"per_unit","measure":"tokens","rate":"1","unit_size":"1"}}}}}},"credits":{"buckets":{"expiring":{"priority":10,"expiry":{"type":"after_grant","interval":{"unit":"month","count":2},"timezone":"Asia/Kolkata"}}},"default_bucket":"expiring","grant_programs":{}},"entitlements":{"features":{}},"plans":{"p":{"display_name":"P","rank":0,"rate_card":"standard","allowed_operations":"none","features":{},"credit_allowance":{"amount":"3","priority":5,"window":{"type":"plan_assignment","interval":{"unit":"month","count":1},"timezone":"Asia/Kolkata"}},"quotas":{},"evolution":{"default_rollout":"next_renewal"}}},"commerce":{"providers":{"stripe":{"type":"stripe"},"vendor":{"type":"custom","adapter":"tests.vendor"}},"offers":{"o":{"display_name":"O","sort_order":0,"price":{"amount_minor":1000,"currency":"USD","tax_behavior":"unspecified"},"providers":{"stripe":{"type":"stripe_price","price_id":"price_1"}},"type":"subscription","plan":"p","billing_interval":{"unit":"year","count":1}},"pack":{"display_name":"Pack","sort_order":0,"price":{"amount_minor":1000,"currency":"USD","tax_behavior":"unspecified"},"providers":{"vendor":{"type":"custom_object","object_kind":"one_time","external_id":"pack_1"}},"type":"topup","credits_per_unit":"10","quantity":{"minimum":1,"maximum":3,"default":2},"bucket":"expiring","extends_previous":false}},"subscription_changes":{"upgrade":{"effective":"immediate","proration":"prorated","payment_failure":"prevent_change"},"downgrade":{"effective":"renewal","proration":"none","payment_failure":"prevent_change"},"lateral":{"effective":"immediate","proration":"prorated","payment_failure":"prevent_change"},"cadence_change":{"effective":"renewal","proration":"none","payment_failure":"prevent_change"}},"auto_recharge":{"eligible_topups":["pack"],"balance_below":{"minimum":"0","maximum":"2","default":"2"},"quantity":{"minimum":1,"maximum":3,"default":2},"limits":{"max_purchases":3,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"cooldown":{"unit":"hour","count":1},"max_consecutive_failures":3}}}}'::jsonb,
         'regression'
     );
     IF NOT EXISTS (
@@ -556,11 +519,11 @@ DECLARE
 BEGIN
     PERFORM bursar.publish_and_activate_catalog(
         1,
-        '{"version":1,"catalog":{"default_plan":"metered"},"pricing":{"operations":{"chat":{"measures":{"calls":{"unit":"call"}},"dimensions":{}}},"rate_cards":{"standard":{"operations":{"chat":{"rules":[],"unmatched":{"action":"charge","charge":{"type":"per_unit","measure":"calls","rate":"1"}}}}}}},"credits":{"buckets":{"default":{"priority":10,"expiry":{"type":"never"}}},"default_bucket":"default"},"plans":{"metered":{"display_name":"Metered","rate_card":"standard","allowed_operations":["chat"],"credit_allowance":{"amount":"3","priority":5,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"}},"quotas":{"chat":{"operation":"chat","measure":"calls","limit":"1","window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"enforcement":"block"}}}}}'::jsonb,
+        '{"version":1,"catalog":{"default_plan":"metered","past_due_grace":{"unit":"day","count":7},"subscription_end_plan":"metered"},"pricing":{"operations":{"chat":{"measures":{"calls":{"unit":"call"}},"dimensions":{}}},"rate_cards":{"standard":{"operations":{"chat":{"rules":[],"charge":{"type":"per_unit","measure":"calls","rate":"1","unit_size":"1"}}}}}},"credits":{"buckets":{"default":{"priority":10,"expiry":{"type":"never"}}},"default_bucket":"default","grant_programs":{}},"entitlements":{"features":{}},"plans":{"metered":{"display_name":"Metered","rank":0,"rate_card":"standard","allowed_operations":["chat"],"features":{},"credit_allowance":{"amount":"3","priority":5,"window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"}},"quotas":{"chat":{"operation":"chat","measure":"calls","limit":"1","window":{"type":"calendar","unit":"month","count":1,"timezone":"UTC"},"enforcement":"block","emit_at_percent":[100]}},"evolution":{"default_rollout":"immediate"}}},"commerce":{"providers":{},"offers":{}}}'::jsonb,
         'atomic-policy'
     );
     SELECT id INTO v_plan FROM bursar.catalog_plans WHERE plan_key='metered' AND catalog_revision_id=(SELECT id FROM bursar.catalog_revisions WHERE status='active');
-    PERFORM bursar.assign_plan(v_subject,v_plan,now(),NULL);
+    PERFORM bursar.assign_plan(v_subject,v_plan,now());
     SELECT * INTO v_result
     FROM bursar.post_usage(
         v_subject,
@@ -701,23 +664,21 @@ DECLARE
     v_doc jsonb := $json$
     {
       "version": 1,
-      "catalog": {"default_plan": "prepaid"},
+      "catalog": {"default_plan": "prepaid", "subscription_end_plan": "prepaid", "past_due_grace": {"unit": "day", "count": 7}},
       "credits": {
-        "buckets": {"default": {"priority": 10}},
-        "default_bucket": "default",
-        "policies": {
-          "prepaid": {"type": "prepaid"},
-          "line": {"type": "credit_line", "limit": "20"}
-        }
+        "buckets": {"default": {"priority": 10, "expiry": {"type": "never"}}},
+        "default_bucket": "default", "grant_programs": {}
       },
+      "entitlements": {"features": {}},
+      "commerce": {"providers": {}, "offers": {}},
       "plans": {
         "prepaid": {
-          "display_name": "Prepaid",
-          "credit_policy": "prepaid"
+          "display_name": "Prepaid", "rank": 0, "allowed_operations": "none", "features": {}, "quotas": {}, "evolution": {"default_rollout": "immediate"}
         },
         "line": {
           "display_name": "Credit line",
-          "credit_policy": "line"
+          "rank": 0, "allowed_operations": "none", "features": {}, "quotas": {}, "evolution": {"default_rollout": "immediate"},
+          "credit_line": "20"
         }
       }
     }
@@ -765,8 +726,7 @@ BEGIN
     PERFORM bursar.assign_plan(
         v_policy_subject,
         v_prepaid_plan,
-        now(),
-        NULL
+        now()
     );
     PERFORM bursar.post_credit(
         v_policy_subject,
@@ -789,8 +749,7 @@ BEGIN
     PERFORM bursar.assign_plan(
         v_policy_subject,
         v_line_plan,
-        now(),
-        NULL
+        now()
     );
 
     SELECT *
@@ -960,7 +919,7 @@ END
 $$;
 
 -- PostgreSQL orders NaN above every finite numeric, so relational checks alone
--- can accept non-finite upper/rearm values. The financial projection must
+-- can accept non-finite bounds. The financial projection must
 -- reject every such value at its table boundary.
 DO $$
 DECLARE
@@ -995,12 +954,9 @@ BEGIN
                 balance_min,
                 balance_max,
                 balance_below,
-                rearm_above,
                 max_purchases,
-                max_charge_minor,
                 cooldown_seconds,
                 max_consecutive_failures,
-                failure_action,
                 period_unit,
                 period_count,
                 period_anchor,
@@ -1014,21 +970,18 @@ BEGIN
                 v_policy.quantity_min,
                 v_policy.quantity_max,
                 v_policy.quantity,
-                v_policy.balance_min,
+                CASE
+                    WHEN v_case > 2 THEN v_nonfinite
+                    ELSE v_policy.balance_min
+                END,
                 CASE
                     WHEN v_case <= 2 THEN v_nonfinite
                     ELSE v_policy.balance_max
                 END,
                 v_policy.balance_below,
-                CASE
-                    WHEN v_case > 2 THEN v_nonfinite
-                    ELSE v_policy.rearm_above
-                END,
                 v_policy.max_purchases,
-                v_policy.max_charge_minor,
                 v_policy.cooldown_seconds,
                 v_policy.max_consecutive_failures,
-                v_policy.failure_action,
                 v_policy.period_unit,
                 v_policy.period_count,
                 v_policy.period_anchor,
@@ -1098,7 +1051,6 @@ $$;
 DO $$
 DECLARE
     v_subject uuid := '00000000-0000-0000-0000-000000000144';
-    v_team uuid := '00000000-0000-0000-0000-000000000145';
     v_lease uuid := gen_random_uuid();
     v_existing_subject uuid := gen_random_uuid();
     v_result record;
@@ -1187,10 +1139,6 @@ BEGIN
             NULL;
     END;
 
-    IF bursar.change_team_member(v_team, v_subject, 'set', NULL) THEN
-        RAISE EXCEPTION 'change_team_member accepted a NULL role';
-    END IF;
-
     BEGIN
         PERFORM bursar.upsert_billing_refund(
             'test-provider', 'test-payment',
@@ -1228,53 +1176,26 @@ BEGIN
     END;
 
     BEGIN
-        PERFORM bursar.upsert_auto_recharge_profile(
-            v_subject,
-            NULL,
-            'test-provider',
-            '00000000-0000-0000-0000-000000000001',
-            1,
-            1,
-            1,
-            'day',
-            1,
-            'rolling',
-            'UTC'
-        );
-        RAISE EXCEPTION 'auto-recharge profile accepted NULL enabled';
+        PERFORM bursar.enable_auto_recharge(v_subject, NULL);
+        RAISE EXCEPTION 'auto-recharge enrollment accepted NULL provider';
     EXCEPTION
         WHEN invalid_parameter_value THEN
             NULL;
     END;
 
     BEGIN
-        PERFORM bursar.upsert_auto_recharge_profile(
-            v_subject,
-            true,
-            'test-provider',
-            '00000000-0000-0000-0000-000000000001',
-            1,
-            1,
-            1,
-            'day',
-            1,
-            'rolling',
-            'UTC',
-            true,
-            NULL
-        );
-        RAISE EXCEPTION 'auto-recharge profile accepted NULL state';
+        PERFORM bursar.pause_auto_recharge(v_subject, 'invalid');
+        RAISE EXCEPTION 'auto-recharge pause accepted invalid reason';
     EXCEPTION
         WHEN invalid_parameter_value THEN
             NULL;
     END;
 
-    IF bursar.advance_auto_recharge_attempt(
-        '00000000-0000-0000-0000-000000000001',
-        NULL
-    ) IS DISTINCT FROM 'rejected' THEN
+    BEGIN
+        PERFORM bursar.advance_auto_recharge_attempt(v_subject, '00000000-0000-0000-0000-000000000001', NULL);
         RAISE EXCEPTION 'advance_auto_recharge_attempt accepted NULL state';
-    END IF;
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
 
     SELECT *
     INTO v_result
@@ -1349,207 +1270,6 @@ BEGIN
         WHERE id = v_subject
     ) THEN
         RAISE EXCEPTION 'invalid NULL-boundary requests provisioned a subject';
-    END IF;
-END
-$$;
-
--- Removing a member preserves historical usage provenance without leaving an
--- authorization path open. Re-adding reactivates the same durable identity
--- and deliberately retains lifetime spend-cap consumption.
-DO $$
-DECLARE
-    v_owner uuid := '00000000-0000-0000-0000-000000000148';
-    v_member uuid := '00000000-0000-0000-0000-000000000149';
-    v_team uuid;
-    v_membership_created_at timestamptz;
-    v_first record;
-    v_replay record;
-    v_denied record;
-    v_cap_denied record;
-    v_after_rejoin record;
-    v_balance numeric;
-    v_member_count bigint;
-    v_total_spent numeric;
-BEGIN
-    SELECT team_id
-    INTO v_team
-    FROM bursar.create_team(
-        v_owner,
-        'Membership history team',
-        'team:create:membership-history',
-        10
-    );
-
-    IF v_team IS NULL
-       OR NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
-    THEN
-        RAISE EXCEPTION 'team membership history fixture failed';
-    END IF;
-
-    IF bursar.change_team_member(v_team, v_owner, 'remove')
-       OR bursar.change_team_member(v_team, v_owner, 'set', 'admin')
-    THEN
-        RAISE EXCEPTION 'final owner could be removed or demoted';
-    END IF;
-
-    IF bursar.change_team_member(v_team, v_member, NULL)
-       OR bursar.change_team_member(v_team, v_member, 'unknown')
-       OR bursar.change_team_member(v_team, v_member, 'set', NULL)
-       OR bursar.change_team_member(v_team, v_member, 'set', 'remove')
-       OR bursar.change_team_member(v_team, v_member, 'set', 'member', -0.0000001)
-       OR bursar.change_team_member(v_team, v_member, 'remove', 'owner')
-       OR bursar.change_team_member(v_team, v_member, 'remove', NULL, 3)
-    THEN
-        RAISE EXCEPTION 'invalid membership change accepted';
-    END IF;
-
-    SELECT created_at
-    INTO v_membership_created_at
-    FROM bursar.credit_team_members
-    WHERE team_id = v_team
-      AND subject_id = v_member;
-
-    SELECT *
-    INTO v_first
-    FROM bursar.deduct_team(
-        v_team,
-        v_member,
-        2,
-        'membership-history-first'
-    );
-
-    IF v_first.error_code IS NOT NULL OR v_first.replayed THEN
-        RAISE EXCEPTION
-            'initial team deduction failed: %',
-            row_to_json(v_first);
-    END IF;
-
-    IF NOT bursar.change_team_member(v_team, v_member, 'remove') THEN
-        RAISE EXCEPTION 'active team member was not removed';
-    END IF;
-
-    IF bursar.change_team_member(v_team, v_member, 'remove') THEN
-        RAISE EXCEPTION 'inactive team member was removed twice';
-    END IF;
-
-    IF NOT EXISTS (
-        SELECT 1
-        FROM bursar.credit_team_members AS member
-        WHERE member.team_id = v_team
-          AND member.subject_id = v_member
-          AND member.left_at IS NOT NULL
-          AND member.created_at = v_membership_created_at
-    ) OR NOT EXISTS (
-        SELECT 1
-        FROM bursar.credit_team_usage_charges AS team_usage
-        WHERE team_usage.team_id = v_team
-          AND team_usage.subject_id = v_member
-          AND team_usage.ledger_entry_id = v_first.entry_id
-    )
-    THEN
-        RAISE EXCEPTION 'removal discarded membership or usage provenance';
-    END IF;
-
-    IF EXISTS (
-        SELECT 1
-        FROM bursar.list_team_members(v_team) AS member
-        WHERE member.user_id = v_member
-    ) THEN
-        RAISE EXCEPTION 'inactive member remained in the active member list';
-    END IF;
-
-    SELECT balance, member_count
-    INTO v_balance, v_member_count
-    FROM bursar.get_team_balance(v_team);
-
-    IF v_balance <> 8 OR v_member_count <> 1 THEN
-        RAISE EXCEPTION
-            'removal changed balance or active member count: % / %',
-            v_balance,
-            v_member_count;
-    END IF;
-
-    -- An exact retry reports the already-committed result; it does not create
-    -- new usage and remains safe after authorization has been revoked.
-    SELECT *
-    INTO v_replay
-    FROM bursar.deduct_team(
-        v_team,
-        v_member,
-        2,
-        'membership-history-first'
-    );
-
-    SELECT *
-    INTO v_denied
-    FROM bursar.deduct_team(
-        v_team,
-        v_member,
-        1,
-        'membership-history-removed'
-    );
-
-    IF v_replay.error_code IS NOT NULL
-       OR NOT v_replay.replayed
-       OR v_replay.entry_id <> v_first.entry_id
-       OR v_denied.error_code <> 'not_team_member'
-    THEN
-        RAISE EXCEPTION
-            'removed-member replay/new-charge semantics failed: % / %',
-            row_to_json(v_replay),
-            row_to_json(v_denied);
-    END IF;
-
-    IF NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
-       OR NOT bursar.change_team_member(v_team, v_member, 'set', 'member', 3)
-    THEN
-        RAISE EXCEPTION 'membership reactivation was not idempotent';
-    END IF;
-
-    IF (
-        SELECT count(*)
-        FROM bursar.credit_team_members AS member
-        WHERE member.team_id = v_team
-          AND member.subject_id = v_member
-          AND member.left_at IS NULL
-          AND member.created_at = v_membership_created_at
-    ) <> 1
-    THEN
-        RAISE EXCEPTION 'reactivation created a second membership identity';
-    END IF;
-
-    SELECT member.total_spent
-    INTO v_total_spent
-    FROM bursar.list_team_members(v_team) AS member
-    WHERE member.user_id = v_member;
-
-    SELECT *
-    INTO v_cap_denied
-    FROM bursar.deduct_team(
-        v_team,
-        v_member,
-        2,
-        'membership-history-cap-denied'
-    );
-    SELECT *
-    INTO v_after_rejoin
-    FROM bursar.deduct_team(
-        v_team,
-        v_member,
-        1,
-        'membership-history-after-rejoin'
-    );
-
-    IF v_total_spent <> 2
-       OR v_cap_denied.error_code <> 'member_spend_cap_exceeded'
-       OR v_after_rejoin.error_code IS NOT NULL
-       OR v_after_rejoin.replayed
-    THEN
-        RAISE EXCEPTION
-            'reactivation did not retain lifetime spend semantics: % / % / %',
-            v_total_spent,
-            row_to_json(v_cap_denied),
-            row_to_json(v_after_rejoin);
     END IF;
 END
 $$;
@@ -1673,6 +1393,10 @@ BEGIN
         $json$
         {
           "version": 1,
+          "catalog": {"past_due_grace": {"unit": "day", "count": 7}},
+          "entitlements": {"features": {}},
+          "plans": {},
+          "commerce": {"providers": {}, "offers": {}},
           "credits": {
             "buckets": {
               "default": {
@@ -1682,7 +1406,7 @@ BEGIN
             },
             "default_bucket": "default",
             "grant_programs": {
-              "event-grant": {
+              "event_grant": {
                 "trigger": "manual",
                 "awards": [
                   {
@@ -1692,6 +1416,7 @@ BEGIN
                   }
                 ],
                 "availability": {"regions": ["US", "CA"]},
+                "eligibility": {"plans": [], "regions": []},
                 "max_awards_per_subject": 10,
                 "idempotency_scope": "event"
               }
@@ -1706,7 +1431,7 @@ BEGIN
     INTO v_first
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-1',
         v_referrer,
@@ -1717,7 +1442,7 @@ BEGIN
     INTO v_exact
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-1',
         v_referrer,
@@ -1745,7 +1470,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-invalid-blank-region',
         v_referrer,
@@ -1760,7 +1485,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-invalid-large-region',
         v_referrer,
@@ -1775,7 +1500,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-invalid-malformed-region',
         v_referrer,
@@ -1790,7 +1515,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-enriched-metadata-too-large',
         v_referrer,
@@ -1805,7 +1530,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-1',
         v_other_referrer,
@@ -1828,7 +1553,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-1',
         v_referrer,
@@ -1843,7 +1568,7 @@ BEGIN
     INTO v_conflict
     FROM bursar.execute_grant_program(
         'manual',
-        'event-grant',
+        'event_grant',
         v_subject,
         'event-1',
         v_referrer,
@@ -1924,8 +1649,7 @@ BEGIN
         'evt-stale-failure-fence',
         'test.event',
         '{}'::jsonb,
-        60,
-        3
+        60
     );
 
     UPDATE bursar.billing_events
@@ -1951,12 +1675,11 @@ BEGIN
         'evt-stale-failure-fence',
         'test.event',
         '{}'::jsonb,
-        60,
-        3
+        60
     );
 
     IF bursar.finish_billing_event(
-        'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'ignored'
+        'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'processing'
     ) OR bursar.finish_billing_event(
         'stripe', 'evt-stale-failure-fence', v_billing_second.claim_token, 'completed', 'invalid'
     ) OR bursar.finish_billing_event(

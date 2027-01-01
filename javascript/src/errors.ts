@@ -38,6 +38,7 @@ export interface StoreErrorOptions extends BursarErrorOptions {
 export const BURSAR_ERROR_CODES = [
   "AUTO_RECHARGE_DISABLED",
   "AUTO_RECHARGE_NOT_CONFIGURED",
+  "AUTO_RECHARGE_TERMS_OUT_OF_RANGE",
   "BILLING_ERROR",
   "BURSAR_ERROR",
   "BURSAR_IMPORT_ERROR",
@@ -54,6 +55,7 @@ export const BURSAR_ERROR_CODES = [
   "INSUFFICIENT_CREDITS",
   "LEASE_EXPIRED",
   "LEASE_NOT_FOUND",
+  "LEASE_SETTLED",
   "OPERATION_NOT_ALLOWED",
   "OPERATION_CANCELLED",
   "PAYMENT_METHOD_REQUIRED",
@@ -146,6 +148,16 @@ export class AutoRechargeDisabledError extends BillingError {
 
   constructor() {
     super("Auto-recharge is disabled for this account");
+  }
+}
+
+export class AutoRechargeTermsOutOfRangeError extends BillingError {
+  override readonly name = "AutoRechargeTermsOutOfRangeError";
+  override readonly code = "AUTO_RECHARGE_TERMS_OUT_OF_RANGE";
+  override readonly category = "invalid_request" as const;
+
+  constructor() {
+    super("Auto-recharge terms are outside the allowed range");
   }
 }
 
@@ -285,13 +297,6 @@ export class StoreClosedError extends StoreError {
   override readonly category = "conflict" as const;
 }
 
-export class CapReachedError extends StoreError {
-  override readonly name = "CapReachedError";
-  override readonly code = "CAP_REACHED";
-  override readonly category = "rate_limited" as const;
-  override readonly retryable = false;
-}
-
 export class RefundError extends StoreError {
   override readonly name = "RefundError";
   override readonly code = "REFUND_REJECTED";
@@ -317,13 +322,6 @@ export class OperationNotAllowedError extends CreditError {
   override readonly category = "forbidden" as const;
 }
 
-/** The operation key was cancelled before its charge could commit. */
-export class OperationCancelledError extends CreditError {
-  override readonly name = "OperationCancelledError";
-  override readonly code = "OPERATION_CANCELLED";
-  override readonly category = "conflict" as const;
-}
-
 export class QuotaExceededError extends CreditError {
   override readonly name = "QuotaExceededError";
   override readonly code = "QUOTA_EXCEEDED";
@@ -340,6 +338,12 @@ export class LeaseNotFoundError extends CreditError {
   override readonly name = "LeaseNotFoundError";
   override readonly code = "LEASE_NOT_FOUND";
   override readonly category = "not_found" as const;
+}
+
+export class LeaseSettledError extends CreditError {
+  override readonly name = "LeaseSettledError";
+  override readonly code = "LEASE_SETTLED";
+  override readonly category = "conflict" as const;
 }
 
 /**

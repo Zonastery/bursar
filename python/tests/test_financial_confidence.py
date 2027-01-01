@@ -2,8 +2,8 @@
 
 The Postgres integration suite owns SQL atomicity and concurrency coverage.  This
 module covers the high-level service contract that must remain true regardless of
-the backing store: exact money values, policy resolution, replay-key scoping, and
-failure handling around the reserve/settle lifecycle.
+the backing store: exact money values, replay-key scoping, and failure handling
+around the reserve/settle lifecycle.
 """
 
 from __future__ import annotations
@@ -19,11 +19,9 @@ from hypothesis import strategies as st
 
 from bursar.credits.events import CreditEventEmitter
 from bursar.credits.service import CreditsService
-from bursar.credits.service_types import CanAffordOptions, CreditsServiceOptions, ReserveOptions, RunBilledOptions
+from bursar.credits.service_types import ReserveOptions, RunBilledOptions
 from bursar.credits.types import (
     AddCreditsResult,
-    AllowanceResult,
-    AvailableResult,
     DeductionResult,
     LeaseResult,
     RefundResult,
@@ -41,7 +39,6 @@ def _successful_lease(amount: Decimal = Decimal("3.000001")) -> LeaseResult:
         available=Decimal("20.000000"),
         reserved_total=amount,
         minimum_balance=Decimal("0"),
-        billing_mode="strict",
         expires_at="2030-01-01T00:00:00+00:00",
     )
 
@@ -59,7 +56,7 @@ def _successful_deduction(amount: Decimal = Decimal("2.123456")) -> DeductionRes
 
 def _planless_store(**overrides: Any) -> SimpleNamespace:
     values: dict[str, Any] = {
-        "get_user_plan": MagicMock(return_value=SimpleNamespace(plan_id=None)),
+        "get_user_plan": MagicMock(return_value=SimpleNamespace(plan_id=None, credit_line=None)),
         # Reserve emits any persisted quota notifications after admission;
         # an in-memory test double has no quota events unless a test opts in.
         "list_quota_events": MagicMock(return_value=[]),
@@ -104,14 +101,10 @@ def test_public_credit_amounts_reject_non_finite_or_binary_float_values(amount: 
     store.add_credits.assert_not_called()
 
 
-def test_plan_credit_line_and_operation_admission_policy_reach_atomic_reservation() -> None:
+def test_atomic_reservation_does_not_send_client_policy() -> None:
     plan = SimpleNamespace(
         plan_id="plan-pro",
-        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("7.50")),
-        admission=SimpleNamespace(
-            max_in_flight=4,
-            operations={"completion": SimpleNamespace(max_in_flight=2)},
-        ),
+        credit_line=Decimal("7.50"),
     )
     store = SimpleNamespace(
         get_user_plan=MagicMock(return_value=plan),
@@ -127,38 +120,8 @@ def test_plan_credit_line_and_operation_admission_policy_reach_atomic_reservatio
     )
 
     options = store.create_lease.call_args.args[3]
-    assert options.billing_mode == "overdraft"
-    assert options.overdraft_floor == Decimal("-7.50")
-    assert options.floor == Decimal("-7.50")
-    assert options.max_concurrent == 2
-
-
-def test_can_afford_includes_allowance_headroom_for_send_button_consistency() -> None:
-    store = _planless_store(
-        get_available=MagicMock(
-            return_value=AvailableResult(
-                user_id=USER_ID,
-                balance=Decimal("2"),
-                reserved=Decimal("0"),
-                available=Decimal("2"),
-            )
-        ),
-        check_allowance=MagicMock(
-            return_value=AllowanceResult(
-                plan_id="plan-free",
-                allowance_remaining=Decimal("3"),
-                period_start="2030-01-01T00:00:00+00:00",
-                period_end="2030-02-01T00:00:00+00:00",
-            )
-        ),
-    )
-    service = CreditsService(store=cast(Any, store))
-
-    result = service.can_afford(USER_ID, Decimal("5"), CanAffordOptions())
-
-    assert result.affordable is True
-    assert result.spendable == Decimal("5")
-    assert result.worst_case == Decimal("5")
+    assert not {"billing_mode", "overdraft_floor", "floor", "max_concurrent"} & set(options.model_fields_set)
+    store.get_user_plan.assert_not_called()
 
 
 def test_run_billed_scopes_replay_keys_and_settles_actual_decimal_cost() -> None:
@@ -219,31 +182,6 @@ def test_failed_refund_emits_failure_only_and_never_a_success_event() -> None:
     )
 
 
-def test_per_call_strict_override_cannot_inherit_credit_line_floor() -> None:
-    plan = SimpleNamespace(
-        plan_id="plan-pro",
-        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("7.50")),
-        admission=None,
-    )
-    store = SimpleNamespace(
-        get_user_plan=MagicMock(return_value=plan),
-        create_lease=MagicMock(return_value=_successful_lease(Decimal("1"))),
-        list_quota_events=MagicMock(return_value=[]),
-    )
-    service = CreditsService(store=cast(Any, store), options=CreditsServiceOptions(policy="overdraft"))
-
-    service.reserve(
-        USER_ID,
-        Decimal("1"),
-        ReserveOptions(billing_mode="strict", idempotency_key="reserve:strict"),
-    )
-
-    options = store.create_lease.call_args.args[3]
-    assert options.billing_mode == "strict"
-    assert options.floor == Decimal("0")
-    assert options.overdraft_floor == Decimal("-7.50")
-
-
 def test_run_billed_preserves_work_error_if_release_fails() -> None:
     store = _planless_store(
         create_lease=MagicMock(return_value=_successful_lease()),
@@ -256,100 +194,3 @@ def test_run_billed_preserves_work_error_if_release_fails() -> None:
 
     with pytest.raises(ValueError, match="work failed"):
         service.run_billed(USER_ID, RunBilledOptions(estimate=Decimal(1), do_work=fail, operation_key="job:failure"))
-
-
-@pytest.mark.parametrize(
-    ("balance", "allowance", "feature", "has_feature", "operation", "amount", "expected"),
-    [
-        ("-2", "3", "assist", True, "completion", "0", True),
-        ("-3", "3", "assist", True, "completion", "0", False),
-        ("-2", "0", "assist", False, "completion", "0", False),
-        ("-2", "0", None, True, "import", "0", True),
-        ("-12", "0", None, True, "completion", "0", False),
-        ("-12", "0", "other", True, "completion", "0", False),
-        ("-2", "0", None, True, "import", "1", True),
-    ],
-)
-def test_can_afford_deferred_net_headroom(balance, allowance, feature, has_feature, operation, amount, expected):
-    plan = SimpleNamespace(
-        plan_id="plan",
-        allowance=SimpleNamespace(),
-        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("10")),
-        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
-    )
-    store = _planless_store(
-        get_user_plan=MagicMock(return_value=plan),
-        get_available=MagicMock(
-            return_value=AvailableResult(
-                user_id=USER_ID,
-                balance=Decimal(balance),
-                reserved=Decimal(0),
-                available=Decimal(balance),
-            )
-        ),
-        check_allowance=MagicMock(return_value=SimpleNamespace(allowance_remaining=Decimal(allowance))),
-        check_feature=MagicMock(return_value=SimpleNamespace(has_feature=has_feature)),
-    )
-    result = CreditsService(store=cast(Any, store)).can_afford(
-        USER_ID,
-        Decimal(amount),
-        CanAffordOptions(operation_type=operation, feature=feature),
-    )
-    assert result.affordable is expected
-
-
-def test_can_afford_paid_credit_line_without_allowance_keeps_ordinary_floor() -> None:
-    plan = SimpleNamespace(
-        plan_id="plan",
-        allowance=None,
-        credit_policy=SimpleNamespace(type="credit_line", credit_limit=Decimal("10")),
-        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
-    )
-    store = _planless_store(
-        get_user_plan=MagicMock(return_value=plan),
-        get_available=MagicMock(
-            return_value=AvailableResult(
-                user_id=USER_ID, balance=Decimal("-2"), reserved=Decimal(0), available=Decimal("-2")
-            )
-        ),
-        check_allowance=MagicMock(return_value=None),
-    )
-    result = CreditsService(store=cast(Any, store)).can_afford(
-        USER_ID, Decimal("1"), CanAffordOptions(operation_type="import")
-    )
-    assert result.affordable is True
-
-
-@pytest.mark.parametrize(
-    ("policy", "balance", "allowance", "expected"),
-    [
-        ("credit_line", "-2", "1", True),
-        ("credit_line", "-10", "1", True),
-        ("credit_line", "-11", "1", False),
-        ("prepaid", "-2", "3", True),
-        ("prepaid", "-2", "2", False),
-    ],
-)
-def test_can_afford_paid_work_uses_current_credit_floor(policy, balance, allowance, expected):
-    plan = SimpleNamespace(
-        plan_id="plan",
-        allowance=SimpleNamespace(),
-        credit_policy=SimpleNamespace(type=policy, credit_limit=Decimal("10") if policy == "credit_line" else None),
-        admission=SimpleNamespace(max_in_flight=None, operations={}, deferred_settlement={"completion": "assist"}),
-    )
-    store = _planless_store(
-        get_user_plan=MagicMock(return_value=plan),
-        get_available=MagicMock(
-            return_value=AvailableResult(
-                user_id=USER_ID, balance=Decimal(balance), reserved=Decimal(0), available=Decimal(balance)
-            )
-        ),
-        check_allowance=MagicMock(return_value=SimpleNamespace(allowance_remaining=Decimal(allowance))),
-    )
-    service = CreditsService(store=cast(Any, store))
-    options = CanAffordOptions(operation_type="import")
-    assert service.can_afford(USER_ID, Decimal("1"), options).affordable is expected
-    # An effective plan change must replace the old credit floor on the next quote.
-    plan.credit_policy = SimpleNamespace(type="prepaid", credit_limit=None)
-    plan.admission = None
-    assert service.can_afford(USER_ID, Decimal("1"), options).affordable is (Decimal(balance) + Decimal(allowance) >= 1)

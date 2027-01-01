@@ -19,4 +19,6 @@ Use `credits.deduct` for measured usage and `credits.run_billed` or `credits.run
 
 Run `uv sync --locked`, `uv run ruff check src/ tests/ scripts/`, `uv run ruff format --check src/ tests/ scripts/` and `uv run pyright src/`. Run `uv run pytest` for the full suite. Real PostgreSQL tests use testcontainers by default. An external `DATABASE_URL` requires `BURSAR_ALLOW_DATABASE_RESET=1` and a disposable database. See `tests/conftest.py`.
 
-Keep pricing and accounting behavior consistent with TypeScript and Go. Use `../tests/parity/` for shared cases.
+Keep pricing and accounting behavior consistent with TypeScript. The standalone
+Go SDK is incompatible with the current shared schema and is outside this
+rewrite. Use `../tests/parity/` for applicable shared cases.

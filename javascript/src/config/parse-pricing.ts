@@ -173,6 +173,7 @@ function validateCharge(
   charge: Charge,
   definition: OperationDefinition,
   operationKey: string,
+  path: string,
 ): void {
   const unknown = new Set<string>();
   const formulas: string[] = [];
@@ -185,12 +186,20 @@ function validateCharge(
   visit(charge);
   if (unknown.size) {
     semanticError(
-      `pricing for operation '${operationKey}' references undeclared measures ${[...unknown].join(", ")}`,
+      `${path}: pricing for operation '${operationKey}' references undeclared measures ${[...unknown].join(", ")}`,
     );
   }
   if (!formulas.length) return;
   const measures = new Set(Object.keys(definition.measures));
-  for (const formula of formulas) validateExpression(formula, measures);
+  for (const formula of formulas) {
+    try {
+      validateExpression(formula, measures);
+    } catch (error) {
+      semanticError(
+        `${path}: invalid expression charge for operation '${operationKey}': ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
 }
 
 function validateRateCardInheritance(rateCards: Record<string, RateCard>): void {
@@ -209,7 +218,10 @@ function validateRateCardInheritance(rateCards: Record<string, RateCard>): void 
   Object.keys(rateCards).forEach(visit);
 }
 
-export function parsePricing(value: JsonValue): PricingConfig {
+export function parsePricing(
+  value: JsonValue,
+  inlinePrices: ReadonlySet<string> = new Set(),
+): PricingConfig {
   const raw = asObject(value);
   const operationsRaw = asObject(raw.operations);
   const cardsRaw = asObject(raw.rate_cards);
@@ -236,13 +248,15 @@ export function parsePricing(value: JsonValue): PricingConfig {
       measures: Object.fromEntries(
         Object.entries(measuresRaw).map(([key, definition]) => {
           const item = asObject(definition);
-          return [
-            key,
-            {
-              unit: identifier(asString(item.unit), `${operationKey}.${key}.unit`),
-              required: asBoolean(item.required ?? true),
-            },
-          ];
+          const parsed: OperationDefinition["measures"][string] = {
+            unit: identifier(asString(item.unit), `${operationKey}.${key}.unit`),
+          };
+          if (item.default != null)
+            parsed.default = nonNegativeDecimal(
+              item.default,
+              `pricing.operations.${operationKey}.measures.${key}.default`,
+            );
+          return [key, parsed];
         }),
       ),
       dimensions: Object.fromEntries(
@@ -272,11 +286,14 @@ export function parsePricing(value: JsonValue): PricingConfig {
       if (!definition) {
         semanticError(`rate card '${cardKey}' references unknown operation '${operationKey}'`);
       }
-      const operationPath = `pricing.rate_cards.${cardKey}.operations.${operationKey}`;
+      const operationPath =
+        cardKey === "standard" && inlinePrices.has(operationKey)
+          ? `pricing.operations.${operationKey}`
+          : `pricing.rate_cards.${cardKey}.operations.${operationKey}`;
       const operationPriceRaw = asObject(operationInput);
       const checkedCharge = (input: JsonValue | undefined, path: string): Charge => {
         const charge = parseCharge(input, path);
-        validateCharge(charge, definition, operationKey);
+        validateCharge(charge, definition, operationKey, path);
         return charge;
       };
       const rules = asArray(operationPriceRaw.rules ?? [], "pricing.rules").map(
@@ -305,15 +322,10 @@ export function parsePricing(value: JsonValue): PricingConfig {
           };
         },
       );
-      const unmatchedRaw = asObject(operationPriceRaw.unmatched);
-      const unmatched: OperationPricing["unmatched"] =
-        unmatchedRaw.action === "charge"
-          ? {
-              action: "charge",
-              charge: checkedCharge(unmatchedRaw.charge, `${operationPath}.unmatched.charge`),
-            }
-          : { action: "reject" };
-      operationPrices[operationKey] = { rules, unmatched };
+      const price: OperationPricing = { rules };
+      if (operationPriceRaw.charge != null)
+        price.charge = checkedCharge(operationPriceRaw.charge, `${operationPath}.charge`);
+      operationPrices[operationKey] = price;
     }
     const rateCard: RateCard = { operations: operationPrices };
     if (rawCard.extends != null) rateCard.extends = asString(rawCard.extends);

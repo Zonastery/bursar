@@ -3,7 +3,7 @@ import { LRUCache } from "lru-cache";
 import {
   canonicalBursarConfigDict,
   type BursarConfigData,
-  type CatalogRollout,
+  type PlanRolloutStrategy,
 } from "../config.js";
 import { PricingEngine } from "../engine.js";
 import { LeaseNotFoundError, CatalogNotLoadedError, StaleQuoteError } from "../errors.js";
@@ -111,7 +111,7 @@ export class CatalogRuntime {
   async publishAndActivate(
     config: BursarConfigData,
     label?: string | null,
-    rollout?: CatalogRollout | null,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
   ): Promise<string> {
     this.logger.info("[CatalogService] publishing and activating catalog", {
       label,
@@ -129,7 +129,10 @@ export class CatalogRuntime {
     );
   }
 
-  async activateRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
+  async activateRevision(
+    version: number,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
+  ): Promise<string> {
     const id = await this.store.activateCatalogRevision(version, rollout);
     this.invalidate();
     return id;
@@ -144,6 +147,7 @@ export class CatalogRuntime {
     amount: Decimal;
     model: string | null;
     catalogVersion: number | null;
+    measures?: Record<string, string>;
   }> {
     rejectNativeCreditAmount(metricsOrAmount);
     if (isAmount(metricsOrAmount)) {
@@ -178,6 +182,8 @@ export class CatalogRuntime {
     return {
       amount: breakdown.total,
       catalogVersion,
+      // SAFETY: PricingEngine.calculate always emits string-valued completed measures.
+      measures: breakdown.breakdown.measures as Record<string, string>,
       model:
         typeof metricsOrAmount.dimensions?.model === "string"
           ? metricsOrAmount.dimensions.model

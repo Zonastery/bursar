@@ -1,6 +1,17 @@
 {
   "cases": [
     {
+      "name": "paddle_renewal_plan_change_rejected",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "commerce": {
+          "providers": { "merchant": { "type": "paddle" } },
+          "subscription_changes": { "downgrade": { "effective": "renewal", "proration": "none" } }
+        }
+      }
+    },
+    {
       "name": "plan_authorizes_operation_priced_by_grandparent",
       "expect": "accept",
       "config": {
@@ -12,7 +23,7 @@
             "base": {
               "operations": {
                 "report": {
-                  "unmatched": { "action": "charge", "charge": { "type": "flat", "amount": "2" } }
+                  "charge": { "type": "flat", "amount": "2" }
                 }
               }
             },
@@ -325,9 +336,7 @@
                       }
                     }
                   ],
-                  "unmatched": {
-                    "action": "charge",
-                    "charge": {
+                  "charge": {
                       "type": "sum",
                       "components": [
                         {
@@ -341,7 +350,6 @@
                           "rate": "0.003000"
                         }
                       ]
-                    }
                   }
                 }
               }
@@ -368,12 +376,7 @@
               }
             }
           },
-          "default_bucket": "purchased",
-          "policies": {
-            "prepaid": {
-              "type": "prepaid"
-            }
-          }
+          "default_bucket": "purchased"
         },
         "entitlements": {
           "features": {
@@ -393,8 +396,7 @@
             ],
             "features": {
               "tutor_chat": true
-            },
-            "credit_policy": "prepaid"
+            }
           }
         }
       }
@@ -496,13 +498,10 @@
               "operations": {
                 "completion": {
                   "rules": [],
-                  "unmatched": {
-                    "action": "charge",
-                    "charge": {
+                  "charge": {
                       "type": "per_unit",
                       "measure": "tokens",
                       "rate": 0.1
-                    }
                   }
                 }
               }
@@ -624,10 +623,7 @@
                         "amount": "1"
                       }
                     }
-                  ],
-                  "unmatched": {
-                    "action": "reject"
-                  }
+                  ]
                 }
               }
             }
@@ -673,10 +669,7 @@
                         "amount": "1"
                       }
                     }
-                  ],
-                  "unmatched": {
-                    "action": "reject"
-                  }
+                  ]
                 }
               }
             }
@@ -820,9 +813,7 @@
             "standard": {
               "operations": {
                 "completion": {
-                  "unmatched": {
-                    "action": "charge",
-                    "charge": {
+                  "charge": {
                       "type": "graduated",
                       "measure": "tokens",
                       "tiers": [
@@ -838,7 +829,6 @@
                           "rate": "3"
                         }
                       ]
-                    }
                   }
                 }
               }
@@ -1027,7 +1017,7 @@
               "type": "topup",
               "display_name": "Pack",
               "price": {
-                "amount_minor": 500,
+                "amount_minor": 3002399751580331,
                 "currency": "USD"
               },
               "providers": {
@@ -1054,7 +1044,6 @@
               "maximum": "500",
               "default": "200"
             },
-            "rearm_above": "600",
             "quantity": {
               "minimum": 1,
               "maximum": 3,
@@ -1069,7 +1058,6 @@
                   "count": 30
                 }
               },
-              "max_charge_minor": 9007199254740992,
               "cooldown": {
                 "unit": "hour",
                 "count": 1
@@ -1116,8 +1104,8 @@
       }
     },
     {
-      "name": "null_inline_charge_uses_explicit_price",
-      "expect": "accept",
+      "name": "null_inline_charge_is_not_a_price",
+      "expect": "reject",
       "config": {
         "version": 1,
         "credits": {
@@ -1144,12 +1132,9 @@
             "custom": {
               "operations": {
                 "report": {
-                  "unmatched": {
-                    "action": "charge",
-                    "charge": {
+                  "charge": {
                       "type": "flat",
                       "amount": "3"
-                    }
                   }
                 }
               }
@@ -1159,8 +1144,8 @@
       }
     },
     {
-      "name": "multiple_cards_need_plan_choice",
-      "expect": "reject",
+      "name": "multiple_cards_use_standard_when_inline_priced",
+      "expect": "accept",
       "config": {
         "version": 1,
         "credits": {
@@ -1395,8 +1380,8 @@
       }
     },
     {
-      "name": "inline_charge_conflicts_with_root_rate_card",
-      "expect": "reject",
+      "name": "explicit_standard_price_overrides_inline_charge",
+      "expect": "accept",
       "config": {
         "version": 1,
         "pricing": {
@@ -1435,10 +1420,7 @@
                         "amount": "1"
                       }
                     }
-                  ],
-                  "unmatched": {
-                    "action": "reject"
-                  }
+                  ]
                 }
               }
             }
@@ -1485,10 +1467,7 @@
                         "amount": "1"
                       }
                     }
-                  ],
-                  "unmatched": {
-                    "action": "reject"
-                  }
+                  ]
                 }
               }
             }
@@ -1498,7 +1477,7 @@
       }
     },
     {
-      "name": "unmatched_charge_requires_charge",
+      "name": "flat_charge_requires_amount",
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1535,8 +1514,8 @@
                       }
                     }
                   ],
-                  "unmatched": {
-                    "action": "charge"
+                  "charge": {
+                    "type": "flat"
                   }
                 }
               }
@@ -1583,27 +1562,15 @@
                         "amount": "1"
                       }
                     }
-                  ],
-                  "unmatched": {
-                    "action": "reject"
-                  }
+                  ]
                 }
               }
             }
           }
         },
         "credits": {},
-        "admission": {
-          "policies": {
-            "default": {
-              "operations": {
-                "missing": {
-                  "max_in_flight": 1
-                }
-              }
-            }
-          }
-        }
+        "catalog": {"default_plan": "pro"},
+        "plans": {"pro": {"display_name": "Pro", "concurrency": {"operations": {"missing": 1}}}}
       }
     },
     {
@@ -1612,23 +1579,19 @@
       "config": {
         "version": 1,
         "credits": {},
-        "admission": {
-          "policies": {
-            "default": {
-              "operations": {
-                "missing": {
-                  "max_in_flight": 1
-                }
-              }
-            }
-          }
-        }
+        "catalog": {"default_plan": "pro"},
+        "plans": {"pro": {"display_name": "Pro", "concurrency": {"operations": {"missing": 1}}}}
       }
     },
-    {"name": "deferred_settlement_valid", "expect": "accept", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "tutor_chat"}}}}}},
-    {"name": "deferred_settlement_unknown_operation", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"missing": "tutor_chat"}}}}}},
-    {"name": "deferred_settlement_unknown_feature", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "missing"}}}}}},
-    {"name": "deferred_settlement_nonboolean_feature", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"completion": "other"}}}}}},
-    {"name": "deferred_settlement_invalid_operation_key", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "entitlements": {"features": {"tutor_chat": {"type": "boolean", "default": false}, "other": {"type": "string", "default": "x"}}}, "admission": {"policies": {"interactive": {"deferred_settlement": {"Bad Key": "tutor_chat"}}}}}}
+    {"name": "plan_credit_line_and_concurrency", "expect": "accept", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "plans": {"pro": {"display_name": "Pro", "credit_line": "10", "concurrency": {"max_in_flight": 2, "operations": {"completion": 1}}}}}},
+    {"name": "plan_concurrency_out_of_range", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "plans": {"pro": {"display_name": "Pro", "concurrency": {"max_in_flight": 2147483648}}}}},
+    {"name": "shorthand_flat_price", "expect": "accept", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 2}}}}},
+    {"name": "fractional_numeric_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 0.5}}}}},
+    {"name": "boolean_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": true}}}}},
+    {"name": "unknown_interval_unit", "expect": "reject", "config": {"version": 1, "catalog": {"past_due_grace": "3 fortnights"}}},
+    {"name": "quota_operation_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"missing": {"limit": 1, "window": "month"}}}}}},
+    {"name": "quota_measure_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"measures": {"a": "job", "b": "job"}, "charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"report": {"limit": 1, "window": "month"}}}}}},
+    {"name": "standard_with_parent_and_inline_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 1}}, "rate_cards": {"standard": {"extends": "other"}, "other": {}}}}},
+    {"name": "operation_price_cannot_be_empty", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {}}, "rate_cards": {"standard": {"operations": {"report": {}}}}}}}
   ]
 }
