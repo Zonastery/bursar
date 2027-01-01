@@ -31,7 +31,6 @@ def _normalize_instant(value: str) -> str:
 class BillingEventType(StrEnum):
     customer_created = "customer.created"
     customer_updated = "customer.updated"
-    customer_deleted = "customer.deleted"
     checkout_completed = "checkout.completed"
     checkout_expired = "checkout.expired"
     subscription_created = "subscription.created"
@@ -113,6 +112,7 @@ class BillingSubscriptionInfo(BaseModel):
     period_start: str | None = None
     period_end: str | None = None
     trial_end: str | None = None
+    trial_reported: bool = True
     cancel_at: str | None = None
     ended_at: str | None = None
     refs: ProviderRef | None = None
@@ -238,9 +238,6 @@ class BillingEvent(BaseModel):
     event_id: NonEmptyString
     event_type: BillingEventType
     occurred_at: str
-    dodo_precise_identity: bool = Field(default=False, exclude=True)
-    dodo_exact_identity: bool = Field(default=False, exclude=True)
-    dodo_trusted_identity: bool = Field(default=False, exclude=True)
 
     account_id: NonEmptyString | None = None
     customer: BillingCustomerInfo | None = None
@@ -332,9 +329,6 @@ class BillingEventClaim(BaseModel):
         "duplicate",
         "busy",
         "invalid_request",
-        "idempotency_conflict",
-        "max_retries_exceeded",
-        "retry",
     ]
     claim_token: str | None = None
     billing_event_id: str | None = None
@@ -347,10 +341,6 @@ class BillingEventClaim(BaseModel):
             return self
         if self.claim_token is not None:
             raise ValueError("non-claimed billing event cannot include a claim_token")
-        if self.status in {"idempotency_conflict", "max_retries_exceeded"}:
-            if self.billing_event_id is None:
-                raise ValueError("stored billing event outcome requires billing_event_id")
-            return self
         if self.billing_event_id is not None:
             raise ValueError("unstored billing event outcome cannot include billing_event_id")
         return self
@@ -391,6 +381,7 @@ class BillingSubscriptionState(BaseModel):
     offer_id: str | None = None
     plan: str | None = None
     plan_id: str | None = None
+    plan_rank: int | None = None
     status: BillingSubscriptionStatus
     current_period_start: str | None = None
     current_period_end: str | None = None
@@ -524,22 +515,10 @@ class BillingTopupResult(BaseModel):
     max_amount_minor: NonNegativeSafeInteger
 
 
-class BillingPreferences(BaseModel):
-    """Per-user billing preferences (auto-recharge, notification toggles, overage protection)."""
-
-    user_id: str
-    auto_recharge: bool
-    overage_protection: bool
-    email_notifications: bool
-    usage_alerts: bool
-    invoice_reminders: bool
-
-
 AUTO_RECHARGE_STATES = ("disabled", "active", "paused")
 BillingAutoRechargeState = Literal["disabled", "active", "paused"]
 BillingAutoRechargeAttemptState = Literal[
     "claimed",
-    "submitted",
     "processing",
     "unknown",
     "succeeded",
@@ -548,46 +527,29 @@ BillingAutoRechargeAttemptState = Literal[
 ]
 
 
-class BillingAutoRechargeProfile(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    user_id: str
-    enabled: bool
-    state: BillingAutoRechargeState
-    armed: bool = True
-    provider: str | None
-    topup_id: str | None
-    topup_key: str | None = None
-    quantity: PositiveSafeInteger
-    threshold: Decimal
-    max_charges_per_window: PositiveSafeInteger | None
-    window_unit: Literal["second", "minute", "hour", "day", "week", "month", "year"]
-    window_count: PositiveSafeInteger
-    window_anchor: Literal["calendar", "rolling"]
-    window_timezone: str
-    updated_at: str | None = None
-
-
 class BillingAutoRechargeAttempt(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
     user_id: str
     provider: str
-    idempotency_key: str
-    provider_attempt_id: str | None
-    topup_id: str
+    provider_product_id: str
     quantity: PositiveSafeInteger
-    state: BillingAutoRechargeAttemptState
-    window_start: str
-    window_end: str
-    quoted_amount_minor: NonNegativeSafeInteger | None
-    currency: str | None
-    failure_code: str | None
-    failure_message: str | None
-    metadata: dict[str, Any]
-    created_at: str
-    updated_at: str
+    quoted_amount_minor: NonNegativeSafeInteger
+    currency: str
+    tax_behavior: Literal["inclusive", "exclusive", "unspecified"]
+
+
+AutoRechargeDecision = Literal[
+    "disabled",
+    "paused",
+    "terms_changed",
+    "already_processing",
+    "above_threshold",
+    "cooling_down",
+    "limit_reached",
+    "due",
+]
 
 
 class BillingAutoRechargeStatus(BaseModel):
@@ -595,6 +557,9 @@ class BillingAutoRechargeStatus(BaseModel):
 
     enabled: bool
     state: BillingAutoRechargeState
+    decision: AutoRechargeDecision
+    provider: str
+    provider_product_id: str
     threshold_credits: Decimal
     topup_key: str
     quantity: PositiveSafeInteger
@@ -602,13 +567,8 @@ class BillingAutoRechargeStatus(BaseModel):
     window_start: str
     window_end: str
     recharges_in_window: NonNegativeSafeInteger
-    payment_method_id: str | None
-    payment_method_last4: str | None
-    payment_method_brand: str | None
     suspended_reason: str | None
     pending_attempt_id: str | None
-    quote_amount_minor: NonNegativeSafeInteger | None
-    quote_currency: str | None
 
 
 class BillingCustomerRecord(BaseModel):

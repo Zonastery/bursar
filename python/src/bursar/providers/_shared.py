@@ -19,8 +19,6 @@ _ACKNOWLEDGED_BILLING_EVENT_ERRORS = {
     "unhandled_event_type",
     "account_not_found",
     "invalid_request",
-    "idempotency_conflict",
-    "max_retries_exceeded",
 }
 
 
@@ -105,11 +103,6 @@ def call_billing_event_sink(sink: BillingEventSink, event: BillingEvent) -> Bill
     if result.error == "subscription_lifecycle_pending":
         raise StoreUnavailableError(
             "Billing event is waiting for its originating checkout, subscription or payment",
-            details={"reason": result.error},
-        )
-    if result.error == "claim_failed_retry":
-        raise StoreUnavailableError(
-            "Billing event claim could not be acquired",
             details={"reason": result.error},
         )
     if not result.handled and result.error not in _ACKNOWLEDGED_BILLING_EVENT_ERRORS:

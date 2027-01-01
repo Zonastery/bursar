@@ -330,7 +330,8 @@ async def test_cancel_reactivate_preserve_unrelated_changes(provider, transport)
         await provider.cancel_subscription("sub_one", "cancel")
 
 
-async def test_plan_change_preview_and_update(provider, transport):
+@pytest.mark.parametrize("mode", ["prorated_immediately", "prorated_immediately_keep_cycle", "do_not_bill"])
+async def test_plan_change_preview_and_update(provider, transport, mode):
     active = _subscription()
     details = _transaction()["details"]
     details["totals"].update(credit="120", grand_total="1080", grand_total_tax="180")
@@ -344,7 +345,7 @@ async def test_plan_change_preview_and_update(provider, transport):
     active["custom_data"] = {"retained": "value", "plan_slug": "starter"}
     transport.enqueue(active, preview, active, updated)
     preview_params = PreviewChangePlanParams(
-        provider_subscription_id="sub_one", product_id="pri_new", proration_billing_mode="prorated_immediately"
+        provider_subscription_id="sub_one", product_id="pri_new", proration_billing_mode=mode
     )
     quote = await provider.preview_change_plan(preview_params)
     assert (quote.total_amount, quote.settlement_amount, quote.tax_amount, quote.customer_credits) == (
@@ -354,9 +355,14 @@ async def test_plan_change_preview_and_update(provider, transport):
         120,
     )
     assert quote.recurring_amount == 1200 and quote.line_items[0].unit_price == 500
-    body = {"items": [{"price_id": "pri_new", "quantity": 1}], "proration_billing_mode": "prorated_immediately"}
+    body = {
+        "items": [{"price_id": "pri_new", "quantity": 1}],
+        "proration_billing_mode": "do_not_bill" if mode == "do_not_bill" else "prorated_immediately",
+    }
     assert transport.calls[-1] == ("PATCH", "/subscriptions/sub_one/preview", body)
-    await provider.change_plan(_plan("upgrade", metadata={"plan_slug": "pro"}))
+    await provider.change_plan(
+        _plan("upgrade", metadata={"plan_slug": "pro"}).model_copy(update={"proration_billing_mode": mode})
+    )
     assert transport.calls[-1] == (
         "PATCH",
         "/subscriptions/sub_one",

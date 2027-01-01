@@ -21,10 +21,7 @@ const CONFIG = {
         operations: {
           completion: {
             rules: [],
-            unmatched: {
-              action: "charge",
-              charge: { type: "expression", formula: "tokens * 2" },
-            },
+            charge: { type: "expression", formula: "tokens * 2" },
           },
         },
       },
@@ -32,10 +29,7 @@ const CONFIG = {
         operations: {
           completion: {
             rules: [],
-            unmatched: {
-              action: "charge",
-              charge: { type: "expression", formula: "tokens * 10" },
-            },
+            charge: { type: "expression", formula: "tokens * 10" },
           },
         },
       },

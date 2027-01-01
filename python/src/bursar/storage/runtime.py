@@ -40,11 +40,7 @@ from bursar.storage.diagnostics import (
     RuntimeDiagnosticsTracker,
     RuntimeStateInput,
 )
-from bursar.storage.maintenance import (
-    BursarMaintenance,
-    BursarOperatorMaintenance,
-    MaintenanceOperations,
-)
+from bursar.storage.maintenance import BursarMaintenance
 from bursar.storage.outbox_worker import (
     OutboxRunResult,
     OutboxWorker,
@@ -396,26 +392,9 @@ class BursarRuntime:
         self._tenant_id = str(options.tenant_id)
         self._tenant_slug = options.tenant_slug
         self.maintenance = BursarMaintenance(
-            MaintenanceOperations(
-                expire_leases=self.credit_store.expire_leases,
-                expire_credits=lambda limit: (
-                    self.credit_store.sweep_expired_credits(
-                        dry_run=False,
-                        user_id=None,
-                        limit=limit,
-                    ).expired_count
-                ),
-                apply_due_plan_changes=self.credit_store.apply_due_plan_changes,
-                expire_past_due_grace_periods=(
-                    self.bursar.billing.expire_past_due_grace_periods if self.bursar.billing is not None else None
-                ),
-                past_due_grace_period_limit=100,
-                past_due_grace_periods_unavailable_reason=(
-                    None if self.bursar.billing is not None else "billing is not configured"
-                ),
-            )
+            self._query if operator_pool is not None else self.credit_store._client.query,
+            operator=operator_pool is not None,
         )
-        self._operator_maintenance = BursarOperatorMaintenance(self._query) if operator_pool is not None else None
         repository = (
             PostgresStorageRepository(
                 self._query,
@@ -489,12 +468,6 @@ class BursarRuntime:
                 self.worker.start()
                 self._diagnostics.mark_worker_started()
             self._started = True
-
-    @property
-    def operator_maintenance(self) -> BursarOperatorMaintenance:
-        if self._operator_maintenance is None:
-            raise ConfigError("operator_postgres is required for operator maintenance")
-        return self._operator_maintenance
 
     @property
     def outbox_recovery(self) -> OutboxRecoveryStore:

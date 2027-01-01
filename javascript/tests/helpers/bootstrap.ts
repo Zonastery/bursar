@@ -94,6 +94,18 @@ export async function applyMigrations(pool: pg.Pool): Promise<void> {
 
 /** Reset all Bursar data and provision the canonical test tenant. */
 export async function truncateBursarTables(pool: pg.Pool): Promise<void> {
+  const books = await pool.query(`
+    SELECT account.id, COALESCE(sum(lot.granted - lot.consumed), 0) AS lots,
+           GREATEST(account.balance, 0) AS balance
+    FROM bursar.credit_accounts AS account
+    LEFT JOIN bursar.credit_lots AS lot
+      ON lot.tenant_id = account.tenant_id AND lot.account_id = account.id
+    GROUP BY account.tenant_id, account.id, account.balance
+    HAVING COALESCE(sum(lot.granted - lot.consumed), 0) <> GREATEST(account.balance, 0)
+    ORDER BY account.id LIMIT 1
+  `);
+  if (books.rows.length)
+    throw new Error(`Credit books do not balance: ${JSON.stringify(books.rows[0])}`);
   await pool.query(RESET_SQL);
   await pool.query("SELECT bursar.create_tenant($1::uuid, $2::text, $3::text, 'test')", [
     TEST_TENANT_ID,

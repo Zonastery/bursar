@@ -32,16 +32,16 @@ class BillingProvisioningPort(Protocol):
 
 
 class BillingServiceOptions(BaseModel):
+    """Billing options.
+
+    event_handlers receive subscription.created and checkout.completed even when
+    stale; other events marked stale do not reach their callbacks.
+    """
+
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
     event_handlers: dict[BillingEventType, BillingEventHandler] = Field(default_factory=dict)
     auto_select_entitlement_source: bool = Field(default=True, strict=True)
-    past_due_grace_period_ms: float = Field(
-        default=7 * 24 * 60 * 60 * 1_000,
-        ge=0,
-        allow_inf_nan=False,
-        strict=True,
-    )
     logger: SkipValidation[Logger] | None = None
 
 

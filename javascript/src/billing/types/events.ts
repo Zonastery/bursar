@@ -13,7 +13,6 @@ import { SUBSCRIPTION_STATUS, type BillingSubscriptionInfo } from "./subscriptio
 export const BillingEventType = {
   CUSTOMER_CREATED: "customer.created",
   CUSTOMER_UPDATED: "customer.updated",
-  CUSTOMER_DELETED: "customer.deleted",
   CHECKOUT_COMPLETED: "checkout.completed",
   CHECKOUT_EXPIRED: "checkout.expired",
   SUBSCRIPTION_CREATED: "subscription.created",
@@ -66,8 +65,6 @@ export interface BillingEvent {
   metadata?: JsonObject | null;
   raw?: unknown;
   billingEventId?: string;
-  /** Internal identity version set only for a verified, exact Dodo timestamp. */
-  dodoIdentityVersion?: 1 | 2 | 3;
 }
 
 const BILLING_EVENT_TYPES = new Set<string>(Object.values(BillingEventType));
@@ -95,7 +92,6 @@ const billingEventEnvelopeSchema = z
     metadata: z.json().nullable().optional(),
     raw: z.unknown().optional(),
     billingEventId: z.json().optional(),
-    dodoIdentityVersion: z.json().optional(),
   })
   .passthrough();
 
@@ -218,7 +214,6 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
       "metadata",
       "raw",
       "billingEventId",
-      "dodoIdentityVersion",
     ],
     "billing event",
   );
@@ -226,14 +221,6 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
   requireNonEmptyString(record.eventId, "billing event id");
   requireOptionalNonEmptyString(record.accountId, "billing event accountId");
   requireOptionalNonEmptyString(record.billingEventId, "billing event billingEventId");
-  if (
-    record.dodoIdentityVersion !== undefined &&
-    record.dodoIdentityVersion !== 1 &&
-    record.dodoIdentityVersion !== 2 &&
-    record.dodoIdentityVersion !== 3
-  ) {
-    throw new TypeError("invalid Dodo identity version");
-  }
   if (record.metadata !== null && record.metadata !== undefined) {
     requireObject(record.metadata, "billing event metadata");
   }
@@ -277,6 +264,7 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
         "periodStart",
         "periodEnd",
         "trialEnd",
+        "trialReported",
         "cancelAt",
         "endedAt",
         "refs",
@@ -296,6 +284,8 @@ export function assertBillingEvent<T>(value: T): asserts value is T & BillingEve
       subscription.cancelAtPeriodEnd,
       `${eventName} subscription.cancelAtPeriodEnd`,
     );
+    if (subscription.trialReported !== undefined && typeof subscription.trialReported !== "boolean")
+      throw new TypeError(`${eventName} subscription.trialReported must be a boolean`);
     if (subscription.cyclePayment !== undefined && typeof subscription.cyclePayment !== "boolean") {
       throw new TypeError(`${eventName} subscription.cyclePayment must be a boolean`);
     }
@@ -417,7 +407,4 @@ export type BillingEventClaim =
   | { status: "claimed"; claimToken: string; billingEventId: string }
   | { status: "duplicate" }
   | { status: "busy" }
-  | { status: "invalid_request" }
-  | { status: "idempotency_conflict"; billingEventId: string }
-  | { status: "max_retries_exceeded"; billingEventId: string }
-  | { status: "retry" };
+  | { status: "invalid_request" };

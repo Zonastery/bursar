@@ -23,7 +23,6 @@ from bursar.billing.types import (
     BillingEvent,
     BillingEventType,
     BillingPaymentRecord,
-    BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
     BillingSubscriptionInfo,
@@ -51,7 +50,9 @@ from bursar.commerce.types import (
     AccountCreditDisplay,
     AccountCreditOverview,
     AccountSubscriptionSummary,
+    AutoRechargeEnableInput,
     AutoRechargeInput,
+    AutoRechargeSweepResult,
     BillingDocumentInvoiceRef,
     BillingDocumentLedgerRef,
     BillingDocumentRef,
@@ -128,13 +129,6 @@ _TERMINAL_CHECKOUT_STATUSES = {
 }
 _CURRENT_SUBSCRIPTION_STATUSES = {"active", "trialing", "past_due", "incomplete"}
 _TERMINAL_SUBSCRIPTION_STATUSES = {"canceled", "unpaid", "paused", "incomplete_expired", "expired"}
-_DEFAULT_PREFERENCES = {
-    "auto_recharge": False,
-    "overage_protection": True,
-    "email_notifications": True,
-    "usage_alerts": True,
-    "invoice_reminders": False,
-}
 
 
 def _js_decimal_string(value: Decimal) -> str:
@@ -209,10 +203,16 @@ def _quote_fingerprint(preview: ChangePlanPreview) -> str:
 
 def _plan_change_provider_args(
     policy: SubscriptionChangePolicy,
+    shorter_interval: bool,
 ) -> tuple[str, str]:
+    prorated_mode = (
+        "prorated_immediately_keep_cycle"
+        if policy.effective == "immediate" and not shorter_interval
+        else "prorated_immediately"
+    )
     return (
         "next_billing_date" if policy.effective == "renewal" else "immediately",
-        "do_not_bill" if policy.proration == "none" else "prorated_immediately",
+        "do_not_bill" if policy.proration == "none" else prorated_mode,
     )
 
 
@@ -220,58 +220,84 @@ class CommerceAutoRecharge:
     def __init__(self, commerce: CommerceService) -> None:
         self._commerce = commerce
 
+    async def _provider_for_account(self, account_id: str) -> PaymentProvider:
+        status = self._commerce.billing.get_auto_recharge_status(account_id, None)
+        if status is not None and status.enabled:
+            return await self._commerce._providers.get(status.provider)
+        return await self._commerce.provider_for_account(account_id)
+
     async def get_status(self, account_id: str) -> BillingAutoRechargeStatus | None:
-        provider = await self._commerce.provider_for_account(account_id)
+        provider = await self._provider_for_account(account_id)
         return await self._commerce.billing.auto_recharge.get_status(
             account_id,
             provider,
         )
 
-    async def enable(self, input: AutoRechargeInput) -> BillingAutoRechargeStatus | None:
-        provider = await self._commerce.provider_for_account(input.account_id)
-        balance = self._commerce.credits.get_balance(input.account_id)
+    async def enable(self, input: AutoRechargeEnableInput) -> BillingAutoRechargeStatus | None:
+        provider = await self._provider_for_account(input.account_id)
         return await self._commerce.billing.auto_recharge.enable(
             input.account_id,
             provider,
-            balance=balance.balance,
+            topup_key=input.topup_key,
+            quantity=input.quantity,
+            threshold=input.threshold,
             return_url=input.return_url,
         )
 
     def disable(self, account_id: str) -> None:
         self._commerce.billing.auto_recharge.disable(account_id)
 
-    async def retry(self, input: AutoRechargeInput) -> BillingAutoRechargeStatus | None:
-        provider = await self._commerce.provider_for_account(input.account_id)
-        balance = self._commerce.credits.get_balance(input.account_id)
-        result = await self._commerce.billing.auto_recharge.retry(
+    async def retry(self, input: AutoRechargeInput) -> AutoRechargeProcessResult:
+        provider = await self._provider_for_account(input.account_id)
+        return await self._commerce.billing.auto_recharge.retry(
             input.account_id,
             provider,
-            balance=balance.balance,
             return_url=input.return_url,
-        )
-        if result.outcome == "not_configured":
-            return None
-        return await self._commerce.billing.auto_recharge.get_status(
-            input.account_id,
-            provider,
         )
 
     async def process_if_needed(self, input: AutoRechargeInput) -> AutoRechargeProcessResult:
-        profile = self._commerce.billing.get_auto_recharge_profile(input.account_id)
-        if profile is None or not profile.enabled or profile.state != "active":
-            return AutoRechargeProcessResult(outcome="disabled")
-        provider = (
-            await self._commerce._providers.get(profile.provider)
-            if profile.provider
-            else await self._commerce.provider_for_account(input.account_id)
-        )
-        balance = self._commerce.credits.get_balance(input.account_id)
+        decision = self._commerce.billing.auto_recharge_decision(input.account_id)
+        if decision != "due":
+            return AutoRechargeProcessResult(outcome=decision)
+        provider = await self._provider_for_account(input.account_id)
         return await self._commerce.billing.auto_recharge.process_if_needed(
             input.account_id,
             provider,
-            balance=balance.balance,
             return_url=input.return_url,
         )
+
+    async def process_due(self, batch_size: int = 100) -> AutoRechargeSweepResult:
+        """Process due accounts in pages of ``batch_size`` until none remain after the cursor.
+
+        This catches usage recorded by other services and retries after downtime.
+        Failed accounts are left for a later sweep.
+        """
+        if not 1 <= batch_size <= 1000:
+            raise ValueError("batch_size must be between 1 and 1000")
+        after = None
+        processed = 0
+        errors = 0
+        outcomes: dict[str, int] = {}
+        while True:
+            subjects = self._commerce.billing.list_due_auto_recharges(after, batch_size)
+            if not subjects:
+                break
+            for subject in subjects:
+                processed += 1
+                try:
+                    result = await self.process_if_needed(AutoRechargeInput(account_id=subject))
+                    outcomes[result.outcome] = outcomes.get(result.outcome, 0) + 1
+                except Exception as exc:
+                    errors += 1
+                    self._commerce.logger.warn(
+                        "auto-recharge sweep failed",
+                        {
+                            "account_id": subject,
+                            "error": persisted_diagnostic_summary(exc, "auto_recharge_sweep_failed"),
+                        },
+                    )
+            after = subjects[-1]
+        return AutoRechargeSweepResult(processed=processed, outcomes=outcomes, errors=errors)
 
 
 class CommerceService:
@@ -803,23 +829,18 @@ class CommerceService:
         account_id: str,
         subscription: BillingSubscriptionState | None,
         entitlement: GetUserPlanResult,
-        config: BursarConfig,
         pending: BillingSubscriptionChange | None,
     ) -> AccountSubscriptionSummary:
         pending_change = None
         if pending is not None:
             plan_key = pending.to_offer.plan
             interval = pending.to_offer.interval
-            if (
-                not plan_key
-                or plan_key not in config.plans
-                or interval not in {"month", "year"}
-                or not pending.effective_at
-            ):
+            if not plan_key or interval not in {"day", "week", "month", "year"} or not pending.effective_at:
                 raise CoreBillingDataUnavailableError("Pending subscription change has incomplete catalog context")
             pending_change = NormalizedPendingPlanChange(
                 plan_key=plan_key,
-                interval=cast(Literal["month", "year"], interval),
+                interval=cast(Literal["day", "week", "month", "year"], interval),
+                interval_count=pending.to_offer.interval_count,
                 effective_at=pending.effective_at,
                 scheduled=pending.effective == "renewal" and pending.error_message != "provider_outcome_unknown",
                 provider_outcome_unknown=pending.error_message == "provider_outcome_unknown",
@@ -829,8 +850,6 @@ class CommerceService:
         is_current = status in _CURRENT_SUBSCRIPTION_STATUSES
         is_entitled = entitlement.plan_key is not None
         plan_key = entitlement.plan_key or (subscription.plan if is_current and subscription else None)
-        if plan_key and plan_key not in config.plans:
-            raise CoreBillingDataUnavailableError("The account plan is not present in the catalog")
         grace_ends_at = subscription.grace_ends_at if subscription else None
         in_grace = (
             status == "past_due"
@@ -861,7 +880,6 @@ class CommerceService:
     def get_account_subscription_summary(self, account_id: str) -> AccountSubscriptionSummary:
         subscription = self.billing.get_user_subscription(account_id)
         entitlement = self.credits.get_user_plan(account_id)
-        config = self._active_config()
         pending = (
             self.billing.get_open_billing_subscription_change(
                 subscription.provider,
@@ -874,7 +892,6 @@ class CommerceService:
             account_id,
             subscription,
             entitlement,
-            config,
             pending,
         )
 
@@ -885,7 +902,6 @@ class CommerceService:
         region: str | None = None,
     ) -> dict[str, Any]:
         subscription = self.billing.get_active_subscription(account_id)
-        entitlement = self.credits.get_user_plan(account_id)
         config, _key, offer = self._resolve_offer(
             offer_key=offer_key,
             checkout_type="subscription",
@@ -933,12 +949,13 @@ class CommerceService:
             raise CoreBillingDataUnavailableError("Target provider reference resolves to a different offer")
         if not subscription.offer_key:
             raise CoreBillingDataUnavailableError("Current subscription offer is unknown")
-        current_plan = entitlement.plan_key or subscription.plan
-        if not current_plan:
+        current_plan = subscription.plan
+        if not current_plan or subscription.plan_rank is None:
             raise CommerceResourceNotFoundError("Current subscription plan is unknown")
         classified = classify_subscription_change(
             config,
             current_plan,
+            subscription.plan_rank,
             subscription.interval,
             offer,
             subscription.interval_count,
@@ -952,6 +969,7 @@ class CommerceService:
             "product_id": _external_id(reference, self.options.provider_environment),
             "classification": classified.classification,
             "policy": classified.policy,
+            "shorter_interval": classified.shorter_interval,
             "target_interval": classified.target_interval,
         }
 
@@ -965,7 +983,7 @@ class CommerceService:
                 provider.provider,
                 "preview_change_plan",
             )
-        effective_at, proration = _plan_change_provider_args(context["policy"])
+        effective_at, proration = _plan_change_provider_args(context["policy"], context["shorter_interval"])
         raw_preview = await provider.preview_change_plan(
             PreviewChangePlanParams.model_validate(
                 {
@@ -1150,7 +1168,7 @@ class CommerceService:
                     scope_stable_key(provider_key, "keep"),
                 )
                 cancellation_was_reactivated = True
-            provider_effective, proration = _plan_change_provider_args(context["policy"])
+            provider_effective, proration = _plan_change_provider_args(context["policy"], context["shorter_interval"])
             provider_mutation_started = True
             result = await provider.change_plan(
                 ChangePlanParams.model_validate(
@@ -1353,30 +1371,6 @@ class CommerceService:
             )
         )
 
-    def _preferences(
-        self,
-        account_id: str,
-        current: BillingPreferences | None,
-    ) -> BillingPreferences:
-        values = {
-            **_DEFAULT_PREFERENCES,
-            **self.options.preference_defaults.model_dump(exclude_none=True),
-        }
-        if current is not None:
-            values.update(current.model_dump(exclude={"user_id"}))
-        return BillingPreferences(user_id=account_id, **values)
-
-    def update_preferences(
-        self,
-        account_id: str,
-        patch: dict[str, bool],
-    ) -> BillingPreferences:
-        current = self.billing.get_user_preferences(account_id)
-        next_preferences = self._preferences(account_id, current)
-        next_preferences = next_preferences.model_copy(update=patch)
-        self.billing.update_user_preferences(next_preferences)
-        return next_preferences
-
     @staticmethod
     def _ledger_document(entry: Any) -> BillingDocumentLedgerRef | None:
         metadata = entry.metadata or {}
@@ -1416,10 +1410,6 @@ class CommerceService:
             entitlement = self.credits.get_user_plan(account_id)
             allowance = self.credits.check_allowance(account_id)
             subscription = self.billing.get_user_subscription(account_id)
-            preferences = self._preferences(
-                account_id,
-                self.billing.get_user_preferences(account_id),
-            )
         except Exception as exc:
             raise CoreBillingDataUnavailableError("Core credit state is unavailable") from exc
 
@@ -1436,7 +1426,6 @@ class CommerceService:
             account_id,
             subscription,
             entitlement,
-            config,
             pending_change,
         )
         transactions_available = usage_available = documents_available = True
@@ -1499,10 +1488,7 @@ class CommerceService:
                 else:
                     payment_methods_available = False
                 try:
-                    auto_recharge = await self.billing.auto_recharge.get_status(
-                        account_id,
-                        provider,
-                    )
+                    auto_recharge = await self.auto_recharge.get_status(account_id)
                 except Exception as exc:
                     auto_recharge_available = False
                     self.logger.warn(
@@ -1517,12 +1503,7 @@ class CommerceService:
                 {"account_id": account_id, "error": str(exc)},
             )
 
-        credit_policy = entitlement.credit_policy
-        floor = (
-            -(credit_policy.credit_limit or Decimal(0))
-            if credit_policy is not None and credit_policy.type == "credit_line"
-            else Decimal(0)
-        )
+        floor = -(entitlement.credit_line or Decimal(0))
         allowance_remaining = allowance.allowance_remaining if allowance is not None else Decimal(0)
         spend_order = [
             *(
@@ -1556,7 +1537,7 @@ class CommerceService:
                 lifetime_purchases=balance.lifetime_purchased,
                 allowance=AccountAllowanceOverview(
                     remaining=allowance_remaining,
-                    limit=entitlement.allowance.amount if entitlement.allowance is not None else None,
+                    limit=allowance.allowance_total if allowance is not None else None,
                     period_start=allowance.period_start if allowance is not None else None,
                     period_end=allowance.period_end if allowance is not None else None,
                 ),
@@ -1576,7 +1557,6 @@ class CommerceService:
             subscription_summary=subscription_summary,
             subscription=subscription,
             pending_change=pending_change,
-            preferences=preferences,
             payment_methods=payment_methods,
             documents=documents,
             provider_invoices=invoices,

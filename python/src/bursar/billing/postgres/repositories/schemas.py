@@ -89,6 +89,7 @@ class SubscriptionRow(PersistedSubscriptionRow):
     offer_key: str = Field(min_length=1)
     plan_id: UUID
     plan_key: str = Field(min_length=1)
+    plan_rank: int
     billing_unit: Literal["day", "week", "month", "year"]
     billing_count: int = Field(gt=0)
     cycle_grant_amount: Decimal | None = None
@@ -101,8 +102,6 @@ class BillingEventRow(ProjectedRow):
         "duplicate",
         "busy",
         "invalid_request",
-        "idempotency_conflict",
-        "max_retries_exceeded",
     ] = Field(validation_alias="result")
     claim_token: UUID | None
 

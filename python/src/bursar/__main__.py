@@ -178,6 +178,30 @@ def _cmd_migrate(_args: argparse.Namespace) -> None:
     print("Migrations applied successfully.")
 
 
+def _cmd_maintenance(args: argparse.Namespace) -> None:
+    _require_extra("postgres")
+    import psycopg2
+
+    try:
+        with (
+            closing(psycopg2.connect(_database_url_from_env("BURSAR_OPERATOR_DATABASE_URL"))) as connection,
+            connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SET LOCAL ROLE bursar_operator")
+            cursor.execute("SELECT bursar.run_maintenance(%s)", (args.limit,))
+            row = cursor.fetchone()
+            if row is None:
+                raise RuntimeError("maintenance returned no result")
+            result = row[0]
+    except psycopg2.Error as exc:
+        print(f"Maintenance failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(json.dumps(result))
+    if result["status"] == "partial":
+        raise SystemExit(1)
+
+
 def _provision_tenant(
     *,
     tenant_id: UUID | None,
@@ -371,22 +395,23 @@ def _validated_config(filepath: str) -> dict[str, Any]:
 
 
 def _validated_rollout(
-    filepath: str | None,
+    entries: list[str] | None,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    if filepath is None:
+    if not entries:
         return None
 
-    from bursar.config import (
-        ConfigError,
-        canonical_catalog_rollout_dict,
-        load_config_from_dict,
-    )
+    from bursar.config import ConfigError, load_config_from_dict, validate_catalog_rollout
 
-    data = _load_config_file(filepath)
     try:
+        data: dict[str, Any] = {}
+        for entry in entries:
+            key, separator, strategy = entry.partition("=")
+            if not separator or not key or not strategy or key in data:
+                raise ConfigError(f"expected unique PLAN=STRATEGY, got {entry!r}")
+            data[key] = strategy
         parsed_config = load_config_from_dict(config, _provider_environment_from_env()) if config is not None else None
-        return canonical_catalog_rollout_dict(data, parsed_config)
+        return validate_catalog_rollout(parsed_config, data)
     except ConfigError as exc:
         print(f"Rollout validation failed: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
@@ -404,7 +429,7 @@ def _set_config(
         # version churn. First-time setup always proceeds.
         active = store.get_active_catalog()
         if active is not None and data == active.config:
-            if rollout is not None and rollout.get("plans"):
+            if rollout:
                 _retry_store_operation(
                     lambda: store.activate_catalog_revision(active.version, rollout),
                     what="apply catalog rollout",
@@ -503,15 +528,6 @@ def _cmd_config_pin(args: argparse.Namespace) -> None:
     print(f"Plan revision {state} for {args.subject_id}.")
 
 
-def _cmd_config_apply_due(args: argparse.Namespace) -> None:
-    with _store_from_env() as store:
-        applied = _retry_store_operation(
-            lambda: store.apply_due_plan_changes(args.limit),
-            what="apply due plan changes",
-        )
-    print(f"Applied {applied} due plan change(s).")
-
-
 def _cmd_config_export(args: argparse.Namespace) -> None:
     from bursar.config import BursarConfig
 
@@ -524,6 +540,17 @@ def _cmd_config_export(args: argparse.Namespace) -> None:
         print(f"Version {args.version} not found.", file=sys.stderr)
         raise SystemExit(1)
     print(json.dumps(BursarConfig.model_validate(result.config).model_dump(mode="json"), indent=2))
+
+
+def _write_config_diff(previous: dict[str, Any], proposed: dict[str, Any], *, fromfile: str, tofile: str) -> None:
+    sys.stdout.writelines(
+        difflib.unified_diff(
+            json.dumps(previous, indent=2, sort_keys=True).splitlines(keepends=True),
+            json.dumps(proposed, indent=2, sort_keys=True).splitlines(keepends=True),
+            fromfile=fromfile,
+            tofile=tofile,
+        )
+    )
 
 
 def _cmd_config_diff(args: argparse.Namespace) -> None:
@@ -542,22 +569,55 @@ def _cmd_config_diff(args: argparse.Namespace) -> None:
         print(f"Version {args.version_b} not found.", file=sys.stderr)
         raise SystemExit(1)
 
-    a_json = json.dumps(BursarConfig.model_validate(a.config).model_dump(mode="json"), indent=2)
-    b_json = json.dumps(BursarConfig.model_validate(b.config).model_dump(mode="json"), indent=2)
-    diff = difflib.unified_diff(
-        a_json.splitlines(keepends=True),
-        b_json.splitlines(keepends=True),
+    _write_config_diff(
+        BursarConfig.model_validate(a.config).model_dump(mode="json"),
+        BursarConfig.model_validate(b.config).model_dump(mode="json"),
         fromfile=f"v{args.version_a}",
         tofile=f"v{args.version_b}",
     )
-    sys.stdout.writelines(diff)
+
+
+def _cmd_config_plan(args: argparse.Namespace) -> None:
+    from bursar.config import BursarConfig
+
+    data = _validated_config(args.file)
+    rollout = _validated_rollout(args.rollout, data)
+    with _store_from_env() as store:
+        active = _retry_store_operation(store.get_active_catalog, what="get active catalog")
+        rows = _retry_store_operation(lambda: store.preview_catalog_rollout(data, rollout), what="preview rollout")
+    previous = BursarConfig.model_validate(active.config).model_dump(mode="json") if active else {}
+    proposed = BursarConfig.model_validate(data).model_dump(mode="json")
+    _write_config_diff(
+        previous,
+        proposed,
+        fromfile=f"v{active.version}" if active else "active",
+        tofile=args.file,
+    )
+    print("\nPLAN\tCHANGE\tACCOUNTS\tAFFECTED\tPINNED\tROLLOUT")
+    for row in rows:
+        print(f"{row.plan_key}\t{row.change}\t{row.accounts}\t{row.affected}\t{row.pinned}\t{row.rollout or '-'}")
+        if row.change == "removed":
+            print(f"  {row.plan_key}: accounts keep their terms until config move-plan.")
+
+
+def _cmd_config_move_plan(args: argparse.Namespace) -> None:
+    total = 0
+    with _store_from_env() as store:
+        while True:
+            moved = _retry_store_operation(
+                lambda: store.move_plan_accounts(args.from_plan, args.to_plan), what="move plan accounts"
+            )
+            total += moved
+            if moved == 0:
+                break
+    print(f"Moved {total} accounts.")
 
 
 def _cmd_config_schema(_args: argparse.Namespace) -> None:
     """Print the Bursar config JSON Schema for editors and validation."""
-    from bursar.config.types import public_config_json_schema
+    from bursar.config.authoring import authoring_json_schema
 
-    print(json.dumps(public_config_json_schema(), indent=2))
+    print(json.dumps(authoring_json_schema(), indent=2))
 
 
 def _cmd_usage_cutover(args: argparse.Namespace) -> None:
@@ -688,6 +748,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_migrate.set_defaults(func=_cmd_migrate)
 
+    p_maintenance = sub.add_parser("maintenance", help="Run one operator maintenance pass")
+    p_maintenance.add_argument("--limit", type=int, default=100, help="Tenant batch limit (1-1000)")
+    p_maintenance.set_defaults(func=_cmd_maintenance)
+
     # tenant
     p_tenant = sub.add_parser(
         "tenant",
@@ -786,9 +850,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--label", default=None, help="Optional label/message for this version")
     p_set.add_argument(
         "--rollout",
-        default=None,
-        metavar="FILE",
-        help="Optional JSON/YAML per-release rollout manifest",
+        action="append",
+        metavar="PLAN=STRATEGY",
+        help="Per-plan rollout override (repeatable)",
     )
     p_set.set_defaults(func=_cmd_config_set)
 
@@ -802,9 +866,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_activate.add_argument("version", type=int, help="Version number to activate")
     p_activate.add_argument(
         "--rollout",
-        default=None,
-        metavar="FILE",
-        help="Optional JSON/YAML per-release rollout manifest",
+        action="append",
+        metavar="PLAN=STRATEGY",
+        help="Per-plan rollout override (repeatable)",
     )
     p_activate.set_defaults(func=_cmd_config_activate)
 
@@ -820,18 +884,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pin.set_defaults(func=_cmd_config_pin)
 
-    p_apply_due = psub.add_parser(
-        "apply-due",
-        help="Apply renewal-effective plan changes that are now due",
-    )
-    p_apply_due.add_argument(
-        "--limit",
-        type=int,
-        default=100,
-        help="Maximum assignments to process (1-1000; default: 100)",
-    )
-    p_apply_due.set_defaults(func=_cmd_config_apply_due)
-
     p_validate = psub.add_parser("validate", help="Validate a Bursar config without applying it")
     p_validate.add_argument("file", help="JSON/YAML Bursar config file, or '-' for stdin")
     p_validate.add_argument("--json", action="store_true", help="Emit native validator errors as JSON")
@@ -844,6 +896,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("version_a", type=int, help="First version")
     p_diff.add_argument("version_b", type=int, help="Second version")
     p_diff.set_defaults(func=_cmd_config_diff)
+
+    p_plan = psub.add_parser("plan", help="Preview a catalog change without applying it")
+    p_plan.add_argument("file")
+    p_plan.add_argument("--rollout", action="append", metavar="PLAN=STRATEGY")
+    p_plan.set_defaults(func=_cmd_config_plan)
+
+    p_move = psub.add_parser("move-plan", help="Move unpinned accounts between plan keys")
+    p_move.add_argument("from_plan")
+    p_move.add_argument("to_plan")
+    p_move.set_defaults(func=_cmd_config_move_plan)
 
     p_export = psub.add_parser("export", help="Dump a version as JSON")
     p_export.add_argument("version", type=int, help="Version number to export")

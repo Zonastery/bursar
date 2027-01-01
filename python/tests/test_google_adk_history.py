@@ -51,7 +51,6 @@ def _charge(invocation: str, charge_id: str) -> UsageCharge:
         operation="completion",
         requested=Decimal("0.123456"),
         charged=Decimal(0),
-        allowance_requested=Decimal("0.123456"),
         allowance_covered=Decimal("0.123456"),
         billing_disposition="billable",
         feature="chat",

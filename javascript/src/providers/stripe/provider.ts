@@ -4,6 +4,7 @@ import type { CheckoutPaymentStatus, PaymentProvider } from "../types.js";
 import {
   deduplicatePaymentMethods,
   ProviderOperationOutcomeUnknownError,
+  SavedPaymentChargeRejectedError,
   type ProviderLogger,
   normalizeProviderLogger,
 } from "../types.js";
@@ -468,24 +469,53 @@ export class StripeProvider implements PaymentProvider {
     params: SavedPaymentChargeParams,
   ): Promise<SavedPaymentChargeResult> {
     const stripe = this.getStripe();
-    const price = await stripe.prices.retrieve(params.productId);
-    if (price.unit_amount == null) {
-      throw new ProviderResponseError("stripe", "chargeSavedPaymentMethod", {
-        details: { field: "unit_amount" },
-      });
+    try {
+      const price = await stripe.prices.retrieve(params.productId);
+      if (
+        price.unit_amount == null ||
+        !Number.isSafeInteger(price.unit_amount * params.quantity) ||
+        price.unit_amount * params.quantity !== params.expectedAmountMinor ||
+        price.currency.toUpperCase() !== params.expectedCurrency.toUpperCase() ||
+        (params.expectedTaxBehavior !== "unspecified" &&
+          price.tax_behavior !== params.expectedTaxBehavior)
+      ) {
+        throw new SavedPaymentChargeRejectedError(
+          "Stripe price does not match the claimed recharge terms",
+        );
+      }
+    } catch (error) {
+      if (error instanceof SavedPaymentChargeRejectedError) throw error;
+      throw new SavedPaymentChargeRejectedError(
+        "Stripe price could not be validated before charge",
+        {
+          cause: error,
+        },
+      );
     }
-    const intent = await stripe.paymentIntents.create(
-      {
-        amount: price.unit_amount * params.quantity,
-        currency: price.currency,
-        customer: params.customerId,
-        payment_method: params.paymentMethodId,
-        confirm: true,
-        off_session: true,
-        metadata: { ...params.metadata, price_id: params.productId },
-      },
-      { idempotencyKey: params.idempotencyKey },
-    );
+    let intent: Stripe.PaymentIntent;
+    try {
+      intent = await stripe.paymentIntents.create(
+        {
+          amount: params.expectedAmountMinor,
+          currency: params.expectedCurrency.toLowerCase(),
+          customer: params.customerId,
+          payment_method: params.paymentMethodId,
+          confirm: true,
+          off_session: true,
+          metadata: { ...params.metadata, price_id: params.productId },
+        },
+        { idempotencyKey: params.idempotencyKey },
+      );
+    } catch (error) {
+      if (!(error instanceof Stripe.errors.StripeCardError) || !error.payment_intent) throw error;
+      const declined = error.payment_intent;
+      return {
+        providerPaymentId: requireStripeText(declined.id, "chargeSavedPaymentMethod", "id"),
+        status: "requires_payment_method",
+        amountMinor: requireStripeInteger(declined.amount, "chargeSavedPaymentMethod", "amount"),
+        currency: requireStripeText(declined.currency, "chargeSavedPaymentMethod", "currency"),
+      };
+    }
     const providerPaymentId = requireStripeText(intent.id, "chargeSavedPaymentMethod", "id");
     const status = paymentIntentStatus(intent);
     if (status === null) {

@@ -67,7 +67,6 @@ BEGIN
             'measures', p_measures,
             'dimensions', p_dimensions,
             'metadata', p_metadata,
-            'allowance_requested', bursar.digest_numeric_text(p_charge.allowance_requested),
             'catalog_revision_id', p_charge.catalog_revision_id,
             'plan_id', p_charge.plan_id,
             'rate_card_key', p_charge.rate_card_key,
@@ -102,11 +101,8 @@ CREATE FUNCTION bursar.charge_usage(
     p_region text DEFAULT NULL,
     p_allowance numeric DEFAULT 0,
     p_metadata jsonb DEFAULT '{}'::jsonb,
-    p_allowance_requested numeric DEFAULT NULL,
     p_catalog_revision_id uuid DEFAULT NULL,
     p_plan_id uuid DEFAULT NULL,
-    p_rate_card_key text DEFAULT NULL,
-    p_minimum_balance numeric DEFAULT NULL,
     p_event_at timestamptz DEFAULT NULL,
     p_measures jsonb DEFAULT '{}'::jsonb,
     p_dimensions jsonb DEFAULT '{}'::jsonb,
@@ -138,17 +134,11 @@ DECLARE
     v_ledger_metadata jsonb;
     v_dimensions jsonb;
     v_negative_requested boolean := p_requested < 0;
-    v_negative_allowance boolean := p_allowance < 0 OR p_allowance_requested < 0;
+    v_negative_allowance boolean := p_allowance < 0;
 
 BEGIN
-    p_allowance_requested := COALESCE(p_allowance_requested, p_allowance);
     p_requested := round(p_requested, 6);
     p_allowance := round(p_allowance, 6);
-    p_allowance_requested := round(p_allowance_requested, 6);
-    p_minimum_balance := CASE
-        WHEN p_minimum_balance IS NULL THEN NULL
-        ELSE round(p_minimum_balance, 6)
-    END;
     v_dimensions := COALESCE(p_dimensions, '{}'::jsonb)
         || jsonb_strip_nulls(
             jsonb_build_object('model', p_model, 'region', p_region)
@@ -158,16 +148,9 @@ BEGIN
        OR p_requested IS NULL
        OR NOT bursar.is_credit_numeric(p_requested)
        OR NOT bursar.is_credit_numeric(p_allowance)
-       OR NOT bursar.is_credit_numeric(p_allowance_requested)
        OR v_negative_requested
        OR v_negative_allowance
        OR p_allowance > p_requested
-       OR p_allowance_requested < p_allowance
-       OR p_allowance_requested > p_requested
-       OR (
-           p_minimum_balance IS NOT NULL
-           AND NOT bursar.is_credit_numeric(p_minimum_balance)
-       )
        OR NOT bursar.is_nonempty_bounded_text(p_operation, 255)
        OR NOT bursar.is_nonempty_bounded_text(p_idempotency_key, 255)
        OR (
@@ -187,7 +170,6 @@ BEGIN
            AND NOT pg_catalog.isfinite(p_event_at)
        )
        OR (p_plan_id IS NOT NULL AND p_catalog_revision_id IS NULL)
-       OR (p_plan_id IS NULL AND p_rate_card_key IS NOT NULL)
        OR NOT bursar.is_bounded_json_object(
            COALESCE(p_metadata, '{}'::jsonb),
            1048576
@@ -219,12 +201,9 @@ BEGIN
         'feature', p_feature,
         'model', p_model,
         'region', p_region,
-        'allowance_requested', bursar.digest_numeric_text(p_allowance_requested),
         'allowance_covered', bursar.digest_numeric_text(p_allowance),
         'catalog_revision_id', p_catalog_revision_id,
         'plan_id', p_plan_id,
-        'rate_card_key', p_rate_card_key,
-        'minimum_balance', bursar.digest_numeric_text(p_minimum_balance),
         'event_at', extract(epoch FROM p_event_at),
         'measures', COALESCE(p_measures, '{}'::jsonb),
         'dimensions', COALESCE(p_dimensions, '{}'::jsonb),
@@ -253,12 +232,7 @@ BEGIN
         WHERE plan.catalog_revision_id = p_catalog_revision_id
           AND plan.id = p_plan_id;
 
-        IF NOT FOUND
-           OR (
-               p_rate_card_key IS NOT NULL
-               AND p_rate_card_key <> v_rate_card
-           )
-        THEN
+        IF NOT FOUND THEN
             RETURN QUERY
             SELECT
                 NULL::uuid,
@@ -297,8 +271,7 @@ BEGIN
           ON plan.id=assignment.plan_id
          AND plan.catalog_revision_id=assignment.catalog_revision_id
         WHERE assignment.account_id=v_account
-          AND assignment.starts_at<=p_event_at
-          AND (assignment.ends_at IS NULL OR assignment.ends_at>p_event_at);
+          AND assignment.starts_at<=p_event_at;
     END IF;
 
     v_id := bursar.uuid_v7();
@@ -324,8 +297,7 @@ BEGIN
             v_ledger_metadata,
             'default',
             v_revision,
-            NULL,
-            p_minimum_balance
+            NULL
         );
 
         IF v_post.error_code IS NOT NULL THEN
@@ -343,14 +315,14 @@ BEGIN
 
     INSERT INTO bursar.credit_usage_charges(
         id,account_id,operation,event_at,requested,charged,
-        allowance_requested,allowance_covered,allowance_window_id,billing_disposition,
+        allowance_covered,allowance_window_id,billing_disposition,
         catalog_revision_id,plan_id,rate_card_key,ledger_entry_id,zero_charge_balance,
         idempotency_key,request_digest
     )
     VALUES(
         v_id,v_account,p_operation,p_event_at,
         p_requested,p_requested-p_allowance,
-        p_allowance_requested,p_allowance,p_allowance_window_id,'billable',v_revision,v_plan,v_rate_card,
+        p_allowance,p_allowance_window_id,'billable',v_revision,v_plan,v_rate_card,
         v_ledger_entry,v_zero_charge_balance,p_idempotency_key,v_digest
     )
     RETURNING * INTO v_receipt;

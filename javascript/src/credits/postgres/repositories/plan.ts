@@ -26,17 +26,18 @@ const safeInteger = z
   .transform(Number)
   .refine(Number.isSafeInteger, "expected a safe integer");
 const entitlementValue = z.object({ value: z.json() }).strict();
-const admissionOperation = z
-  .object({ max_in_flight: z.number().int().positive().nullable() })
+const concurrency = z
+  .object({
+    max_in_flight: z.number().int().positive().nullable().optional(),
+    operations: z.record(z.string().min(1), z.number().int().positive()).optional(),
+  })
   .strict();
 
 const UserPlanRowSchema = z
   .object({
     user_id: postgresUuid,
     plan_assigned_at: timestamp,
-    plan_assignment_ends_at: timestamp.nullable(),
-    assignment_source_type: z.enum(["manual", "subscription", "migration", "system"]),
-    assignment_source_id: postgresUuid.nullable(),
+    subscription_id: postgresUuid.nullable(),
     catalog_revision_pinned: z.boolean(),
     plan_id: postgresUuid,
     plan_key: z.string().min(1),
@@ -53,11 +54,8 @@ const UserPlanRowSchema = z
     credit_allowance_reset_anchor: z.enum(["calendar", "plan_assignment", "rolling"]).nullable(),
     credit_allowance_reset_timezone: z.string().min(1).nullable(),
     entitlements: z.record(z.string().min(1), entitlementValue),
-    credit_policy_type: z.enum(["prepaid", "credit_line"]).nullable(),
-    credit_limit: decimal.nullable(),
-    admission_max_in_flight: z.number().int().positive().nullable(),
-    operation_admission: z.record(z.string().min(1), admissionOperation),
-    deferred_settlement: z.record(z.string().min(1), z.string().min(1)),
+    credit_line: decimal.nullable(),
+    concurrency: concurrency.nullable(),
     catalog_revision_no: safeInteger,
   })
   .strict()
@@ -75,16 +73,6 @@ const UserPlanRowSchema = z
       context.addIssue({
         code: "custom",
         message: "allowance policy fields must be all set or all null",
-      });
-    }
-    if (
-      (row.credit_policy_type === null && row.credit_limit !== null) ||
-      (row.credit_policy_type === "prepaid" && row.credit_limit !== null) ||
-      (row.credit_policy_type === "credit_line" && row.credit_limit === null)
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "credit policy fields are inconsistent",
       });
     }
   });
@@ -114,6 +102,7 @@ const AllowanceRowSchema = z
   .object({
     plan_id: postgresUuid,
     allowance_remaining: decimal,
+    allowance_total: decimal,
     period_start: timestamp.transform((value) => value.toISOString()),
     period_end: timestamp.transform((value) => value.toISOString()),
   })
@@ -125,14 +114,6 @@ const UnsetPlanRowSchema = z
   })
   .strict();
 
-const PlanMigrationStartRowSchema = postgresUuid;
-const PlanMigrationBatchRowSchema = z
-  .object({
-    migrated: z.number().int().nonnegative(),
-    done: z.boolean(),
-    next_cursor: postgresUuid.nullable(),
-  })
-  .strict();
 const QuotaStateRowSchema = z
   .object({
     user_id: postgresUuid,
@@ -171,8 +152,6 @@ export type UserPlanRow = z.infer<typeof UserPlanRowSchema>;
 export type SetUserPlanRow = z.infer<typeof SetUserPlanRowSchema>;
 export type EntitlementRow = z.infer<typeof EntitlementRowSchema>;
 export type AllowanceRow = z.infer<typeof AllowanceRowSchema>;
-export type PlanMigrationStartRow = z.infer<typeof PlanMigrationStartRowSchema>;
-export type PlanMigrationBatchRow = z.infer<typeof PlanMigrationBatchRowSchema>;
 export type QuotaStateRow = z.infer<typeof QuotaStateRowSchema>;
 export type QuotaEventRow = z.infer<typeof QuotaEventRowSchema>;
 
@@ -236,35 +215,15 @@ export class PlanRepository {
     );
   }
 
-  /** Apply one bounded batch of renewal-effective plan changes. */
-  async applyDuePlanChanges(limit: number): Promise<number> {
-    const rows = await this.callproc("apply_due_plan_assignment_changes", [limit]);
+  async movePlanAccounts(fromPlan: string, toPlan: string, limit = 1000): Promise<number> {
+    if (!fromPlan || !toPlan || !Number.isSafeInteger(limit) || limit < 1) {
+      throw new TypeError("plan keys and a positive integer limit are required");
+    }
+    const rows = await this.callproc("move_plan_accounts", [fromPlan, toPlan, limit]);
     return safeParse(
-      z.number().int().nonnegative(),
-      requireRow(rows, "PlanRepository.applyDuePlanChanges"),
-      "PlanRepository.applyDuePlanChanges",
-    );
-  }
-
-  /** Check a user's remaining free allowance. */
-  async startPlanMigration(
-    fromPlanId: string | null,
-    toPlanId: string,
-  ): Promise<PlanMigrationStartRow> {
-    const rows = await this.callproc("start_plan_migration", [fromPlanId, toPlanId]);
-    return safeParse(
-      PlanMigrationStartRowSchema,
-      requireRow(rows, "PlanRepository.startPlanMigration"),
-      "PlanRepository.startPlanMigration",
-    );
-  }
-
-  async migratePlanBatch(migrationId: string, batchSize?: number): Promise<PlanMigrationBatchRow> {
-    const rows = await this.callproc("migrate_plan_batch", [migrationId, batchSize ?? 100]);
-    return safeParse(
-      PlanMigrationBatchRowSchema,
-      requireRow(rows, "PlanRepository.migratePlanBatch"),
-      "PlanRepository.migratePlanBatch",
+      safeInteger,
+      requireRow(rows, "PlanRepository.movePlanAccounts"),
+      "PlanRepository.movePlanAccounts",
     );
   }
 

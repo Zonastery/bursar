@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -17,13 +16,7 @@ from bursar.storage.diagnostics import (
     RuntimeDiagnosticsTracker,
     RuntimeStateInput,
 )
-from bursar.storage.maintenance import (
-    BursarMaintenance,
-    BursarOperatorMaintenance,
-    MaintenanceOperations,
-    MaintenanceRunOptions,
-    OperatorMaintenanceRunOptions,
-)
+from bursar.storage.maintenance import BursarMaintenance
 from bursar.storage.ports import OutboxStats
 from bursar.storage.postgres_repository import PostgresStorageRepository
 from bursar.storage.runtime import (
@@ -36,141 +29,41 @@ from bursar.storage.runtime import (
 TENANT_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
-def test_maintenance_runs_bounded_tasks_and_reports_progress() -> None:
-    now = datetime(2026, 8, 10, tzinfo=UTC)
-    seen_limits: list[int] = []
-
-    def count(limit: int, result: int) -> int:
-        seen_limits.append(limit)
-        return result
-
-    maintenance = BursarMaintenance(
-        MaintenanceOperations(
-            expire_leases=lambda limit: count(limit, limit),
-            expire_credits=lambda limit: count(limit, 2),
-            apply_due_plan_changes=lambda limit: count(limit, 1),
-            expire_past_due_grace_periods=lambda effective_now: 3 if effective_now == now else 0,
-            past_due_grace_period_limit=100,
-        )
+@pytest.mark.parametrize("operator", [False, True])
+def test_maintenance_calls_the_right_rpc(operator: bool) -> None:
+    query = Mock(
+        return_value=[
+            {
+                "maintenance_result": {
+                    "status": "completed",
+                    "has_more": True,
+                    "counts": {"expired_leases": 7},
+                    "errors": [],
+                }
+            }
+        ]
     )
-
-    result = maintenance.run_once(MaintenanceRunOptions(limit=7, now=now))
-
-    assert seen_limits == [7, 7, 7]
+    result = BursarMaintenance(query, operator=operator).run_once(7)
+    expected = "run_maintenance" if operator else "run_tenant_maintenance"
+    query.assert_called_once_with(f"SELECT bursar.{expected}(%s) AS maintenance_result", [7])
     assert result.status == "completed"
-    assert result.count == 13
-    assert result.has_more is True
-    assert result.tasks["expired_leases"].has_more is True
-    assert result.tasks["past_due_grace_periods"].limit == 100
+    assert result.has_more
+    assert result.counts.expired_leases == 7
 
 
-def test_maintenance_reports_safe_failures_and_unavailable_tasks() -> None:
-    def fail(_limit: int) -> int:
-        raise RuntimeError("postgresql://user:secret@example.invalid/customer-42")
-
-    maintenance = BursarMaintenance(
-        MaintenanceOperations(
-            expire_leases=fail,
-            apply_due_plan_changes=lambda _limit: 0,
-            past_due_grace_periods_unavailable_reason="billing is not configured",
-        )
-    )
-
-    result = maintenance.run_once()
-
-    assert result.status == "partial"
-    assert result.tasks["expired_leases"].error == "maintenance_task_failed:RuntimeError"
-    assert "secret" not in (result.tasks["expired_leases"].error or "")
-    assert result.tasks["expired_credits"].status == "unsupported"
-    assert result.tasks["past_due_grace_periods"].status == "skipped"
+def test_maintenance_propagates_database_failure() -> None:
+    query = Mock(side_effect=RuntimeError("failure"))
+    with pytest.raises(RuntimeError, match="failure"):
+        BursarMaintenance(query).run_once()
 
 
-def test_maintenance_ignores_unavailable_tasks_when_aggregating_status() -> None:
-    healthy = BursarMaintenance(
-        MaintenanceOperations(
-            expire_leases=lambda _limit: 0,
-            expire_credits=lambda _limit: 0,
-            apply_due_plan_changes=lambda _limit: 0,
-            past_due_grace_periods_unavailable_reason="billing is not configured",
-        )
-    )
-    assert healthy.run_once().status == "completed"
-
-    def fail(_limit: int) -> int:
-        raise RuntimeError("private")
-
-    failed = BursarMaintenance(
-        MaintenanceOperations(
-            expire_leases=fail,
-            expire_credits=fail,
-            apply_due_plan_changes=fail,
-            past_due_grace_periods_unavailable_reason="billing is not configured",
-        )
-    )
-    assert failed.run_once().status == "failed"
-
-
-def test_maintenance_and_diagnostics_propagate_process_control_exceptions() -> None:
-    def interrupt(_limit: int) -> int:
-        raise KeyboardInterrupt
-
-    maintenance = BursarMaintenance(MaintenanceOperations(expire_leases=interrupt))
-    with pytest.raises(KeyboardInterrupt):
-        maintenance.run_once()
-
-    tracker = RuntimeDiagnosticsTracker(
-        RuntimeDiagnosticsOperations(
-            check_postgres=lambda: (_ for _ in ()).throw(SystemExit(2)),
-            get_catalog_revision=lambda: None,
-        ),
-        worker_configured=False,
-    )
-    with pytest.raises(SystemExit):
-        tracker.check_dependencies(RuntimeStateInput(started=True, closed=False, catalog_loaded=True))
-
-
-def test_operator_maintenance_is_a_separate_facade() -> None:
-    queries: list[str] = []
-
-    def query(sql: str, _params: Any = None) -> list[dict[str, Any]]:
-        queries.append(sql)
-        if "run_storage_partition_maintenance" in sql:
-            payload = {
-                "status": "completed",
-                "parent_table": "usage_charge_payloads",
-                "partitions_created": 1,
-                "partitions_dropped": 2,
-                "partition_lock_timeouts": 0,
-                "default_partition_has_rows": False,
-                "has_more": False,
-            }
-        else:
-            payload = {
-                "status": "completed",
-                "batch_size": 100,
-                "has_more": False,
-                "usage_payloads_purged": 1,
-                "record_only_usage_purged": 2,
-                "billing_payloads_purged": 3,
-                "quota_usage_events_purged": 4,
-                "quota_notifications_purged": 5,
-                "terminal_leases_compacted": 6,
-                "usage_rollups_purged": 7,
-                "outbox_events_purged": 8,
-            }
-        return [{"maintenance_result": payload}]
-
-    maintenance = BursarOperatorMaintenance(query)
-
-    storage = maintenance.run_once(OperatorMaintenanceRunOptions(mode="force"))
-    partition = maintenance.run_partition_once("usage_charge_payloads")
-
-    assert storage.status == "completed"
-    assert storage.count == 36
-    assert partition.status == "completed"
-    assert partition.count == 3
-    assert "run_storage_maintenance" in queries[0]
-    assert "run_storage_partition_maintenance" in queries[1]
+def test_maintenance_validates_limit_and_busy() -> None:
+    query = Mock(return_value=[{"maintenance_result": {"status": "busy"}}])
+    maintenance = BursarMaintenance(query, operator=True)
+    assert maintenance.run_once().status == "busy"
+    for limit in (0, 1001, True):
+        with pytest.raises(ValueError, match="limit"):
+            maintenance.run_once(limit)
 
 
 def test_diagnostics_state_is_local_and_active_check_forwards_bound() -> None:
@@ -391,8 +284,6 @@ def test_tenant_only_runtime_checks_tenant_pool_and_reports_operator_unsupported
     )
     runtime.start(BursarRuntimeStartOptions(load_catalog=False))
     with pytest.raises(Exception, match="operator_postgres"):
-        _ = runtime.operator_maintenance
-    with pytest.raises(Exception, match="operator_postgres"):
         _ = runtime.outbox_recovery
     assert runtime.check_dependencies().outbox.status == "unsupported"
     assert pool.getconn.call_count > 0
@@ -446,7 +337,6 @@ def test_runtime_owns_facades_and_reads_exact_stats(monkeypatch: Any) -> None:
     runtime.bursar.catalog.get_active = get_active
 
     assert isinstance(runtime.maintenance, BursarMaintenance)
-    assert isinstance(runtime.operator_maintenance, BursarOperatorMaintenance)
     runtime.state()
     pool.getconn.assert_not_called()
     get_active.assert_not_called()

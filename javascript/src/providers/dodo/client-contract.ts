@@ -46,6 +46,9 @@ export interface DodoWebhookEnvelope<TData> {
 }
 
 export interface DodoClient {
+  products: {
+    retrieve(productId: string): Promise<Awaited<ReturnType<DodoPayments["products"]["retrieve"]>>>;
+  };
   webhooks: {
     unwrap(
       body: string,

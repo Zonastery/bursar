@@ -1,17 +1,17 @@
 ---
 title: Credits service
 sidebar_label: Credits service
-description: The bursar credits service — balances and adjustments, metered charging, the lease lifecycle, plans, ledger history, analytics, and team charging.
+description: The bursar credits service — balances, metered charging, leases, plans, ledger history, and analytics.
 ---
 
 # Credits service
 
 `bursar.credits` owns credit balances, usage charging, the lease lifecycle,
-plans, ledger history, analytics, and team charging. Use `run_billed_async`
+plans, ledger history, and analytics. Use `run_billed_async`
 for asynchronous work. Every monetary amount is a `Decimal` quantized to six decimal
 places with half-up rounding. The account model is bucket-based: credits live
 in named buckets (e.g. `promotional` priority 1, `purchased` priority 10) and
-are consumed highest-priority-first.
+are consumed by ascending numeric priority.
 
 ## Balances and adjustments
 
@@ -62,10 +62,6 @@ returns the original receipt. The SDK prices metrics before the database
 checks replay. Changes to a price can produce `IdempotencyConflictError`,
 and a removed operation can fail during pricing. Use `get_operation_receipt`
 to look up a committed operation by its original key.
-
-`catalog_cache_ttl_ms` controls automatic catalog refresh. Setting it to `0`
-disables automatic refresh; an explicitly invalidated catalog still reloads on
-the next refresh.
 
 The PostgreSQL store checks that the plan and catalog revision used to price a
 new request still match at commit time. If they change, the SDK refreshes the
@@ -129,8 +125,8 @@ charge. Reuse the same reversal key and request on retries. See
 
 ## AI and batch usage accounting
 
-Bursar records financial events, not workflow execution state. Charge a
-fixed-price workload once with `deduct_flat_job`; keep its stages, retries,
+Bursar records financial events, not workflow execution state. Use `hold_job`
+for durable fixed-price work and settle transactionally with delivery; keep stages, retries,
 latency, model calls, and parent/child trace structure in your workflow store
 and OpenTelemetry backend. For dynamically priced inference, use `deduct` when
 the amount is known up front or a lease when the final provider usage is known
@@ -155,8 +151,8 @@ above to at or below a threshold. A replay does not fire another notification.
 
 When the final cost is only known after the work runs, reserve the estimate,
 do the work, then settle the actual cost. `reserve` is the only admission
-gate; a lease whose TTL expires before settlement is released by the store's
-reaper. `settle` bills the actual amount and finalizes the lease; `release`
+gate; expired holds can be released by maintenance. `settle` bills the actual
+amount and finalizes the lease; `release`
 returns an unused hold; `renew` extends an active lease without changing its
 captured policy snapshot.
 
@@ -190,15 +186,13 @@ bursar.credits.settle(
 | `renew`      | `user_id: str`, `lease_id: str`, `ttl: int \| None = None`                             | `LeaseResult`     |
 | `run_billed` | `user_id: str`, `options: RunBilledOptions`                                            | `RunBilledResult` |
 
-`ReserveOptions` carries `estimated_amount`, `idempotency_key`, `operation_type`, `billing_mode`,
-`ttl`, `metadata`, `feature`, and `model`; `SettleOptions` carries
-`idempotency_key`, `metadata`, and `feature`. A caller-supplied settlement key
+`ReserveOptions` carries `idempotency_key`, `operation_type`, `ttl`,
+`metadata`, and `feature`; `SettleOptions` carries `idempotency_key` and
+`metadata`. A caller-supplied settlement key
 is validated like every other replay key; if it is omitted, Bursar derives the
 stable key from the lease ID because a lease can settle only once.
 
-For receipt-priced inference, `estimated_amount` sets a non-negative minimum
-hold when the catalog estimate is zero. Admission uses the greater of that
-floor and the priced estimate. It does not set the final charge. Reconcile the
+For unknown cost, pass `None` to reserve, rather than zero. Reconcile the
 provider cost and settle actual metrics after work succeeds. Persist the lease,
 settlement key and metrics so that an uncertain settlement can be retried
 without repeating work. Inspect the lease receipt status and expiry when
@@ -206,8 +200,8 @@ reconciling an uncertain outcome.
 
 Use `bursar.credits.begin_billed_operation(user_id, options)` when work
 continues in another process. Save the lease ID, operation key and original
-feature and metadata. `bursar.credits.resume_billed_operation(user_id, lease_id,
-operation_key, feature=feature, metadata=metadata)` rebuilds the handle without
+metadata. `bursar.credits.resume_billed_operation(user_id, lease_id,
+operation_key, metadata=metadata)` rebuilds the handle without
 reserving again. Call `settle`, `renew` or `release` on the handle.
 
 ## Plans
@@ -285,35 +279,10 @@ that omit them raise `CapabilityNotSupportedError`.
 | `daily_spend`     | `start: datetime`, `end: datetime`               | `list[DailySpendRow]`   |
 | `aggregate_stats` | `start: datetime`, `end: datetime`               | `AggregateStats`        |
 
-## Teams
+## Organization accounts
 
-Team management is a store-level capability: `create_team`, `get_team_balance`,
-`add_team_member`, `remove_team_member`, and `list_team_members` live on the
-`CreditStore` (call them on your store object), while `bursar.credits.deduct_team`
-charges the shared pool through the facade. New charges, including zero-cost
-usage, require active team membership. A matching idempotent replay returns the
-original amount and balance even after membership or the balance changes; a
-changed request under the same key raises `IdempotencyConflictError`. Zero-cost
-usage creates a replay receipt without a debit ledger entry.
-
-```python
-from decimal import Decimal
-from bursar import UsageMetrics
-
-team = store.create_team(
-    owner_id, "Acme", initial_balance=Decimal("10"), idempotency_key="team:create:acme"
-)
-store.add_team_member(team.team_id, user_id)
-bursar.credits.deduct_team(
-    team.team_id, user_id,
-    UsageMetrics(operation="export_report"),
-    idempotency_key="team:run:3",
-)
-```
-
-| Method        | Parameters                                                                                            | Returns               |
-| ------------- | ----------------------------------------------------------------------------------------------------- | --------------------- |
-| `deduct_team` | `team_id: str`, `user_id: str`, `metrics: UsageMetrics`, `*`, `idempotency_key: str`, `metadata=None` | `TeamDeductionResult` |
+Use an ordinary subject UUID for an organization. The host owns membership
+and authorizes access before calling Bursar.
 
 See [Credit lifecycle](/docs/guides/credit-lifecycle) for the full account
 model, and [Leases and financial safety](/docs/guides/financial-safety) for

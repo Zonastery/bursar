@@ -8,9 +8,7 @@ import {
   validateIdentifiers,
 } from "./parse-utils.js";
 import type { JsonValue } from "../shared/json.js";
-import type { AdmissionPolicy, EntitlementsConfig, FeatureDefinition } from "./types.js";
-
-type ParsedAdmission = { policies: Record<string, AdmissionPolicy> };
+import type { EntitlementsConfig, FeatureDefinition } from "./types.js";
 
 function parseFeatureDefinition(value: JsonValue, path: string): FeatureDefinition {
   const feature = asObject(value);
@@ -77,40 +75,6 @@ export function parseEntitlements(value: JsonValue | undefined): EntitlementsCon
         key,
         parseFeatureDefinition(input, `entitlements.features.${key}`),
       ]),
-    ),
-  };
-}
-
-export function parseAdmission(value: JsonValue | undefined): ParsedAdmission {
-  const raw = asObject(value ?? {});
-  const policiesRaw = asObject(raw.policies ?? {});
-  validateIdentifiers(policiesRaw, "admission.policies");
-  return {
-    policies: Object.fromEntries(
-      Object.entries(policiesRaw).map(([key, input]) => {
-        const policy = asObject(input);
-        const operationsRaw = asObject(policy.operations ?? {});
-        validateIdentifiers(operationsRaw, `admission.policies.${key}.operations`);
-        const parsedPolicy: AdmissionPolicy = {
-          operations: Object.fromEntries(
-            Object.entries(operationsRaw).map(([operation, definition]) => [
-              operation,
-              { maxInFlight: asInteger(asObject(definition).max_in_flight) },
-            ]),
-          ),
-        };
-        if (policy.deferred_settlement != null) {
-          const mapping = asObject(policy.deferred_settlement);
-          validateIdentifiers(mapping, `admission.policies.${key}.deferred_settlement`);
-          parsedPolicy.deferredSettlement = Object.fromEntries(
-            Object.entries(mapping).map(([operation, feature]) => [operation, asString(feature)]),
-          );
-        }
-        if (policy.max_in_flight != null) {
-          parsedPolicy.maxInFlight = asInteger(policy.max_in_flight);
-        }
-        return [key, parsedPolicy];
-      }),
     ),
   };
 }

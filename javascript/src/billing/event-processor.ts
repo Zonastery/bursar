@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { StoreError } from "../errors.js";
 import { boundedDiagnosticMessage, persistedDiagnosticSummary } from "../shared/diagnostics.js";
-import type { LogContext, NormalizedLogger } from "../shared/logger.js";
+import type { NormalizedLogger } from "../shared/logger.js";
 import { normalizeLogger } from "../shared/logger.js";
 import type { BillingStore } from "./billing-store.js";
 import type { BillingEvent, BillingEventHandler, BillingEventResult } from "./types/index.js";
@@ -32,14 +32,9 @@ export class BillingEventProcessor {
     this.handlers = new BillingEventHandlers(store, options);
   }
 
-  /** Invalidate the offer cache so the next resolution call re-fetches fresh data. */
-  invalidateOfferCache(): void {
-    this.handlers.invalidateOfferCache();
-  }
-
   // Paddle.js custom_data can be supplied by the client and copied to later
   // transactions. Bind initial events to the server-created checkout and all
-  // later events to persisted ownership before taking a finite event claim.
+  // later events to persisted ownership before claiming the event.
   private async bindPaddleEvent(event: BillingEvent): Promise<string | null> {
     const paymentId = event.refund?.providerPaymentId ?? event.dispute?.providerPaymentId;
     if (paymentId) {
@@ -95,8 +90,7 @@ export class BillingEventProcessor {
     }
     // Dodo can deliver the receipt before the lifecycle event. Never create a
     // subscription from that receipt: lifecycle handling owns duplicate checks,
-    // period dates and activation callbacks. Defer before claiming so provider
-    // retries cannot exhaust the event's finite claim-attempt budget.
+    // period dates and activation callbacks.
     if (
       event.provider === "dodo" &&
       event.eventType === BillingEventType.PAYMENT_SUCCEEDED &&
@@ -123,16 +117,9 @@ export class BillingEventProcessor {
     const claimEnvelope = Object.fromEntries(
       Object.entries(event).filter(
         ([key, value]) =>
-          key !== "occurredAt" &&
-          key !== "raw" &&
-          key !== "billingEventId" &&
-          key !== "dodoIdentityVersion" &&
-          value !== undefined,
+          key !== "occurredAt" && key !== "raw" && key !== "billingEventId" && value !== undefined,
       ),
     );
-    if (event.provider === "dodo" && event.dodoIdentityVersion) {
-      claimEnvelope.__bursarDodoIdentity = event.dodoIdentityVersion;
-    }
     const claimDocument = z.record(z.string(), z.json()).parse(claimEnvelope);
     const claim = await this.store.claimBillingEvent(
       event.provider,
@@ -157,26 +144,12 @@ export class BillingEventProcessor {
       });
       return { handled: false, error: "claim_busy" };
     }
-    if (
-      claim.status === "invalid_request" ||
-      claim.status === "idempotency_conflict" ||
-      claim.status === "max_retries_exceeded"
-    ) {
-      const rejectionContext: LogContext = {
+    if (claim.status === "invalid_request") {
+      this.logger.warn("[BillingService] permanent claim rejection", {
         status: claim.status,
         eventId: event.eventId,
-      };
-      if (claim.status !== "invalid_request") {
-        rejectionContext.billingEventId = claim.billingEventId;
-      }
-      this.logger.warn("[BillingService] permanent claim rejection", rejectionContext);
-      return { handled: false, error: claim.status };
-    }
-    if (claim.status === "retry") {
-      this.logger.warn("[BillingService] claim retry", {
-        eventId: event.eventId,
       });
-      return { handled: false, error: "claim_failed_retry" };
+      return { handled: false, error: claim.status };
     }
 
     if (
@@ -275,7 +248,9 @@ export class BillingEventProcessor {
     }
     if (
       result.action !== "ignored" &&
-      result.action !== "stale_subscription_event" &&
+      (result.action !== "stale_subscription_event" ||
+        event.eventType === BillingEventType.SUBSCRIPTION_CREATED ||
+        event.eventType === BillingEventType.CHECKOUT_COMPLETED) &&
       result.action !== "stale_payment_event"
     ) {
       await this.fireEventHandlers(routedEvent, routedEvent.accountId ?? null);

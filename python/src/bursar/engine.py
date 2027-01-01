@@ -9,7 +9,6 @@ from bursar.breakdown import CostBreakdown
 from bursar.config import (
     BursarConfig,
     Charge,
-    ChargeUnmatched,
     ConfigError,
     EqualMatcher,
     ExpressionCharge,
@@ -27,6 +26,7 @@ from bursar.config import (
     VolumeCharge,
     load_config_from_dict,
 )
+from bursar.config.types import _canonical_decimal
 from bursar.expr import evaluate_expression, quantize_money
 from bursar.metrics import UsageMetrics
 
@@ -63,8 +63,8 @@ class PricingEngine:
         )
         if rule is not None:
             charge = rule.charge
-        elif isinstance(operation_price.unmatched, ChargeUnmatched):
-            charge = operation_price.unmatched.charge
+        elif operation_price.charge is not None:
+            charge = operation_price.charge
         else:
             raise ConfigError(f"no price rule matched operation '{operation_name}' in rate card '{card_key}'")
 
@@ -85,7 +85,7 @@ class PricingEngine:
                 "operation": operation_name,
                 "rate_card": card_key,
                 "charge_type": charge.type,
-                "measures": {key: str(value) for key, value in measures.items()},
+                "measures": {key: _canonical_decimal(value) for key, value in measures.items()},
                 "dimensions": metrics.dimensions,
             },
         )
@@ -101,20 +101,12 @@ class PricingEngine:
 
     @staticmethod
     def _validate_usage(pricing: PricingConfig, metrics: UsageMetrics) -> dict[str, Decimal]:
-        """Check declared inputs and fill omitted optional measures with zero."""
+        """Check declared inputs and fill omitted measures from their defaults."""
         operation_name = metrics.operation
         definition = pricing.operations.get(operation_name)
         if definition is None:
             raise ConfigError(f"unknown usage operation '{operation_name}'")
 
-        unknown_measures = metrics.measures.keys() - definition.measures.keys()
-        unknown_dimensions = metrics.dimensions.keys() - definition.dimensions.keys()
-        if unknown_measures:
-            raise ConfigError(f"operation '{operation_name}' received undeclared measures {sorted(unknown_measures)}")
-        if unknown_dimensions:
-            raise ConfigError(
-                f"operation '{operation_name}' received undeclared dimensions {sorted(unknown_dimensions)}"
-            )
         for name, dimension in definition.dimensions.items():
             value = metrics.dimensions.get(name)
             if value is None:
@@ -129,10 +121,14 @@ class PricingEngine:
                 raise ConfigError(f"dimension '{name}' must be boolean")
 
         for name, measure in definition.measures.items():
-            if measure.required and name not in metrics.measures:
+            if measure.default is None and name not in metrics.measures:
                 raise ConfigError(f"operation '{operation_name}' requires usage measure '{name}'")
 
-        return {name: metrics.measures.get(name, Decimal(0)) for name in definition.measures}
+        completed = dict(metrics.measures)
+        for name, measure in definition.measures.items():
+            if name not in completed and measure.default is not None:
+                completed[name] = measure.default
+        return completed
 
     @staticmethod
     def _resolve_rate_card(pricing: PricingConfig, requested: str | None) -> str:
@@ -141,6 +137,8 @@ class PricingEngine:
             if requested not in cards:
                 raise ConfigError(f"unknown rate card '{requested}'")
             return requested
+        if "standard" in cards:
+            return "standard"
         if len(cards) == 1:
             return next(iter(cards))
         raise ConfigError("rate_card is required when more than one rate card is configured")

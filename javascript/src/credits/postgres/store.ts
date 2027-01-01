@@ -14,12 +14,10 @@ import {
 } from "../../errors.js";
 import {
   canonicalParsedBursarConfigDict,
-  canonicalCatalogRolloutDict,
-  loadCatalogRollout,
   loadConfigFromDict,
   validateCatalogRollout,
   type BursarConfigData,
-  type CatalogRollout,
+  type PlanRolloutStrategy,
 } from "../../config.js";
 import {
   PostgresClient,
@@ -34,14 +32,11 @@ import type {
   AccountCreatedInput,
   AccountCreatedResult,
   AddCreditsResult,
-  AddTeamMemberResult,
   AggregateStats,
   AllowanceResult,
   AvailableResult,
   BalanceResult,
   CheckFeatureResult,
-  CreditMetadata,
-  CreateTeamResult,
   DailySpendRow,
   DeductionResult,
   DeductWithAllowanceOptions,
@@ -54,8 +49,6 @@ import type {
   ListUsageChargesOptions,
   ListQuotaEventsOptions,
   ListUsageEntriesOptions,
-  PlanMigrationBatchResult,
-  PlanMigrationStartResult,
   QuotaEvent,
   QuotaState,
   LedgerPage,
@@ -71,10 +64,6 @@ import type {
   SpendByModelRow,
   SpendByUserRow,
   SweepResult,
-  TeamBalanceResult,
-  TeamDeductionResult,
-  TeamMember,
-  TeamRole,
   BucketBalance,
   BucketBalancesResult,
   TopUserRow,
@@ -90,9 +79,9 @@ import type {
 import { CreditStore } from "../store.js";
 import type {
   CreateLeaseOptions,
-  CreateTeamOptions,
-  DeductTeamStoreOptions,
   SettleLeaseOptions,
+  PreviewOperation,
+  PreviewOperationResult,
 } from "../store.js";
 import {
   BalanceRepository,
@@ -105,7 +94,6 @@ import type { CallProc } from "../../shared/postgres-types.js";
 import { CatalogRepository } from "./repositories/catalog.js";
 import { PlanRepository } from "./repositories/plan.js";
 import { AnalyticsRepository } from "./repositories/analytics.js";
-import { TeamRepository } from "./repositories/team.js";
 import { BucketRepository } from "./repositories/bucket.js";
 import {
   ZERO,
@@ -201,7 +189,6 @@ async function mapLease(
   row: LeaseRow,
   callproc: CallProc,
   procedure: string,
-  requestedMode: LeaseResult["billingMode"] = "strict",
 ): Promise<LeaseResult> {
   const userId = row.user_id;
   // Rejected mutations may return before the account is locked.
@@ -217,7 +204,6 @@ async function mapLease(
       available: availability.available,
       reservedTotal: availability.reserved,
       minimumBalance: null,
-      billingMode: requestedMode,
       expiresAt: null,
       error: row.error,
     };
@@ -225,12 +211,12 @@ async function mapLease(
   const minimumBalance = dec(row.minimum_balance);
   return {
     leaseId: requireText(row.lease_id, procedure),
+    status: row.status,
     userId,
     amount: dec(row.amount),
     available: availability.available,
     reservedTotal: availability.reserved,
     minimumBalance,
-    billingMode: minimumBalance.lt(0) ? "overdraft" : "strict",
     expiresAt: requireText(row.expires_at, procedure),
     error: null,
   };
@@ -332,17 +318,6 @@ export class PostgresStore extends CreditStore {
       usageChargeId: row.usage_charge_id,
     };
   }
-  async cancelMissingCharge(userId: string, key: string): Promise<"recorded" | "cancelled"> {
-    const rows = await this.callproc("cancel_missing_charge", [userId, requireStableKey(key)]);
-    const parsed = z
-      .object({ cancel_missing_charge: z.enum(["recorded", "cancelled"]) })
-      .strict()
-      .safeParse(rows[0]);
-    if (rows.length !== 1 || !parsed.success) {
-      throw new StoreError("cancel_missing_charge returned a malformed result");
-    }
-    return parsed.data.cancel_missing_charge;
-  }
   readonly tenantId: string;
   readonly providerEnvironment: NonNullable<PostgresConnectionOptions["providerEnvironment"]>;
   private readonly postgres: PostgresClient;
@@ -353,7 +328,6 @@ export class PostgresStore extends CreditStore {
   private readonly catalogRepo: CatalogRepository;
   private readonly planRepo: PlanRepository;
   private readonly analyticsRepo: AnalyticsRepository;
-  private readonly teamRepo: TeamRepository;
   private readonly bucketRepo: BucketRepository;
 
   constructor(options: PostgresStoreOptions) {
@@ -388,7 +362,6 @@ export class PostgresStore extends CreditStore {
     this.catalogRepo = new CatalogRepository(callproc, this.postgres.query);
     this.planRepo = new PlanRepository(callproc);
     this.analyticsRepo = new AnalyticsRepository(callproc);
-    this.teamRepo = new TeamRepository(callproc);
     this.bucketRepo = new BucketRepository(callproc);
   }
 
@@ -436,7 +409,7 @@ export class PostgresStore extends CreditStore {
     ],
     [
       "list_usage_charges",
-      "usage_id, account_id, operation, requested, charged, allowance_requested, allowance_covered, " +
+      "usage_id, account_id, operation, requested, charged, allowance_covered, " +
         "billing_disposition, feature, model, region, event_at::text AS event_at, " +
         "idempotency_key, metadata, created_at",
     ],
@@ -448,9 +421,8 @@ export class PostgresStore extends CreditStore {
   ]);
   private static readonly SCALAR_RPC_NAMES = new Set([
     "apply_due_plan_assignment_changes",
-    "change_team_member",
     "set_plan_revision_pin",
-    "start_plan_migration",
+    "move_plan_accounts",
     "unassign_plan",
   ]);
 
@@ -575,7 +547,7 @@ export class PostgresStore extends CreditStore {
 
   async createLease(
     userId: string,
-    amount: Decimal,
+    amount: Decimal | null,
     operationType: string,
     options: CreateLeaseOptions,
   ): Promise<LeaseResult> {
@@ -585,7 +557,7 @@ export class PostgresStore extends CreditStore {
       const row = await repository
         .createLease({
           userId,
-          amount: decParam(amount),
+          amount: amount === null ? null : decParam(amount),
           operationType,
           idempotencyKey,
           ttlSeconds: options?.ttlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
@@ -593,21 +565,19 @@ export class PostgresStore extends CreditStore {
           feature: options?.feature ?? null,
           measures: JSON.stringify(options?.measures ?? {}),
           dimensions: JSON.stringify(options?.dimensions ?? {}),
-          minimumBalance: options?.floor == null ? null : decParam(options.floor),
-          maxConcurrent: options?.maxConcurrent ?? null,
           expectedPlanId: options.expectedPricing?.planId ?? null,
           expectedRevisionNo: options.expectedPricing?.catalogVersion ?? null,
         })
         .catch(mapStaleQuote);
 
-      return mapLease(row, callproc, "create_lease_for_operation", options.billingMode);
+      return mapLease(row, callproc, "create_lease_for_operation");
     });
   }
 
   async settleLease(
     userId: string,
     leaseId: string,
-    amount: Decimal,
+    amount: Decimal | null,
     options?: SettleLeaseOptions,
   ): Promise<DeductionResult> {
     const idempotencyKey =
@@ -619,9 +589,8 @@ export class PostgresStore extends CreditStore {
       const row = await repository.settleLease({
         userId,
         leaseId,
-        amount: decParam(amount),
+        amount: amount === null ? null : decParam(amount),
         idempotencyKey,
-        feature: options?.feature ?? null,
         model: options?.model ?? null,
         region: options?.region ?? null,
         measures: JSON.stringify(options?.measures ?? {}),
@@ -630,6 +599,36 @@ export class PostgresStore extends CreditStore {
       });
 
       return mapDeduction(row, userId, "settle_lease");
+    });
+  }
+
+  async previewOperations(
+    userId: string,
+    requests: readonly PreviewOperation[],
+    expectedPlanId: string | null,
+    expectedRevisionNo: number | null,
+  ): Promise<PreviewOperationResult[]> {
+    const rows = await this.callproc("preview_operations", [
+      userId,
+      JSON.stringify(requests),
+      expectedPlanId,
+      expectedRevisionNo,
+    ]).catch(mapStaleQuote);
+    const schema = z
+      .object({
+        request_index: z.number().int().nonnegative(),
+        error_code: z.string().nullable(),
+        spendable: z.union([z.string(), z.number()]),
+      })
+      .strict();
+    return rows.map((row) => {
+      const parsed = schema.safeParse(row);
+      if (!parsed.success) throw new StoreError("preview_operations returned a malformed row");
+      return {
+        requestIndex: parsed.data.request_index,
+        errorCode: parsed.data.error_code,
+        spendable: dec(parsed.data.spendable),
+      };
     });
   }
 
@@ -668,13 +667,6 @@ export class PostgresStore extends CreditStore {
     });
   }
 
-  async expireLeases(limit = 100): Promise<number> {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-      throw new RangeError("lease expiry limit must be an integer between 1 and 1000");
-    }
-    return this.leaseRepo.expireLeases(limit);
-  }
-
   async getAvailable(userId: string): Promise<AvailableResult> {
     return mapAvailable(userId, await this.balanceRepo.getAvailable(userId));
   }
@@ -684,16 +676,33 @@ export class PostgresStore extends CreditStore {
     return row === null ? null : normalizeCatalogRevision(row);
   }
 
+  async previewCatalogRollout(
+    config: BursarConfigData,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
+  ) {
+    const parsed = loadConfigFromDict(config, this.providerEnvironment);
+    const rows = await this.catalogRepo.previewCatalogRollout(
+      canonicalParsedBursarConfigDict(parsed),
+      validateCatalogRollout(parsed, rollout ?? {}),
+    );
+    return rows.map((row) => ({
+      planKey: row.plan_key,
+      change: row.change,
+      accounts: row.accounts,
+      affected: row.affected,
+      pinned: row.pinned,
+      rollout: row.rollout,
+    }));
+  }
+
   async publishAndActivateCatalog(
     config: BursarConfigData | JsonObject,
     label?: string | null,
-    rollout?: CatalogRollout | null,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
   ): Promise<string> {
     const parsed = loadConfigFromDict(config, this.providerEnvironment);
     const canonical = canonicalParsedBursarConfigDict(parsed);
-    const rolloutDocument = canonicalCatalogRolloutDict(
-      validateCatalogRollout(parsed, loadCatalogRollout(rollout ?? {})),
-    );
+    const rolloutDocument = validateCatalogRollout(parsed, rollout ?? {});
     return this.catalogRepo.publishAndActivateCatalog(canonical, label ?? null, rolloutDocument);
   }
 
@@ -723,19 +732,19 @@ export class PostgresStore extends CreditStore {
     return row === null ? null : normalizeCatalogRevision(row);
   }
 
-  async activateCatalogRevision(version: number, rollout?: CatalogRollout | null): Promise<string> {
+  async activateCatalogRevision(
+    version: number,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
+  ): Promise<string> {
     const target = await this.getCatalogRevision(version);
-    const parsedRollout = loadCatalogRollout(rollout ?? {});
+    const parsedRollout = rollout ?? {};
     if (target != null) {
       validateCatalogRollout(
         loadConfigFromDict(target.config, this.providerEnvironment),
         parsedRollout,
       );
     }
-    const row = await this.catalogRepo.activateCatalogRevision(
-      version,
-      canonicalCatalogRolloutDict(parsedRollout),
-    );
+    const row = await this.catalogRepo.activateCatalogRevision(version, parsedRollout);
     return row.id;
   }
 
@@ -750,14 +759,12 @@ export class PostgresStore extends CreditStore {
         allowance: null,
         entitlements: {},
         rateCard: null,
-        creditPolicy: null,
-        admission: null,
+        creditLine: null,
+        concurrency: null,
         allowedOperations: [],
         operationAccess: null,
         planAssignedAt: null,
-        planAssignmentEndsAt: null,
-        assignmentSourceType: null,
-        assignmentSourceId: null,
+        subscriptionId: null,
         catalogRevisionPinned: false,
         catalogVersion: null,
       };
@@ -787,12 +794,6 @@ export class PostgresStore extends CreditStore {
         resetTimezone,
       };
     }
-    const admissionOperations = Object.fromEntries(
-      Object.entries(row.operation_admission).map(([operation, policy]) => [
-        operation,
-        { maxInFlight: policy.max_in_flight },
-      ]),
-    );
     return {
       userId: row.user_id,
       planId: row.plan_id,
@@ -801,29 +802,18 @@ export class PostgresStore extends CreditStore {
       allowance,
       entitlements: row.entitlements,
       rateCard: row.rate_card,
-      creditPolicy:
-        row.credit_policy_type == null
+      creditLine: row.credit_line == null ? null : dec(row.credit_line),
+      concurrency:
+        row.concurrency == null
           ? null
           : {
-              type: row.credit_policy_type,
-              creditLimit: row.credit_limit == null ? null : dec(row.credit_limit),
-            },
-      admission:
-        row.admission_max_in_flight == null &&
-        Object.keys(admissionOperations).length === 0 &&
-        Object.keys(row.deferred_settlement).length === 0
-          ? null
-          : {
-              maxInFlight: row.admission_max_in_flight,
-              operations: admissionOperations,
-              deferredSettlement: row.deferred_settlement,
+              maxInFlight: row.concurrency.max_in_flight ?? null,
+              operations: row.concurrency.operations ?? {},
             },
       allowedOperations: row.allowed_operations,
       operationAccess: row.operation_access,
       planAssignedAt: row.plan_assigned_at,
-      planAssignmentEndsAt: row.plan_assignment_ends_at,
-      assignmentSourceType: row.assignment_source_type,
-      assignmentSourceId: row.assignment_source_id,
+      subscriptionId: row.subscription_id,
       catalogRevisionPinned: row.catalog_revision_pinned,
       catalogVersion: row.catalog_revision_no,
     };
@@ -868,31 +858,12 @@ export class PostgresStore extends CreditStore {
     return this.planRepo.setPlanRevisionPin(userId, pinned);
   }
 
-  async applyDuePlanChanges(limit = 100): Promise<number> {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-      throw new RangeError("plan change limit must be an integer between 1 and 1000");
-    }
-    return this.planRepo.applyDuePlanChanges(limit);
-  }
-
-  async startPlanMigration(
-    fromPlanId: string | null,
-    toPlanId: string,
-  ): Promise<PlanMigrationStartResult> {
-    const migrationId = await this.planRepo.startPlanMigration(fromPlanId, toPlanId);
-    return { migrationId };
-  }
-
-  async migratePlanBatch(
-    migrationId: string,
-    batchSize?: number,
-  ): Promise<PlanMigrationBatchResult> {
-    const row = await this.planRepo.migratePlanBatch(migrationId, batchSize);
-    return {
-      migrated: row.migrated,
-      done: row.done,
-      nextCursor: row.next_cursor,
-    };
+  async movePlanAccounts(
+    fromPlan: string,
+    toPlan: string,
+    options?: { limit?: number },
+  ): Promise<number> {
+    return this.planRepo.movePlanAccounts(fromPlan, toPlan, options?.limit);
   }
 
   async getQuotaState(userId: string, quotaKey?: string | null): Promise<QuotaState[]> {
@@ -948,6 +919,7 @@ export class PostgresStore extends CreditStore {
     return {
       planId: row.plan_id,
       allowanceRemaining: dec(row.allowance_remaining),
+      allowanceTotal: dec(row.allowance_total),
       periodStart: row.period_start,
       periodEnd: row.period_end,
     };
@@ -1127,117 +1099,6 @@ export class PostgresStore extends CreditStore {
     return {
       items,
       nextCursor: hasMore && last ? { eventAt: last.eventAt, usageId: last.usageId } : null,
-    };
-  }
-
-  async createTeam(
-    ownerSubjectId: string,
-    name: string,
-    options: CreateTeamOptions,
-  ): Promise<CreateTeamResult> {
-    const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    const initialBalance = options?.initialBalance ?? ZERO;
-    const row = await this.teamRepo.createTeam(
-      ownerSubjectId,
-      name,
-      idempotencyKey,
-      decParam(initialBalance),
-    );
-    if (row.error_code !== null) throw new StoreError(row.error_code);
-    return {
-      teamId: requireText(row.team_id, "create_team"),
-      name: requireText(row.name, "create_team"),
-      idempotent: row.idempotent,
-    };
-  }
-
-  async getTeamBalance(teamId: string): Promise<TeamBalanceResult | null> {
-    const row = await this.teamRepo.getTeamBalance(teamId);
-    if (!row) return null;
-    return {
-      teamId: row.team_id,
-      name: row.name,
-      balance: dec(row.balance),
-      memberCount: row.member_count,
-    };
-  }
-
-  async addTeamMember(
-    teamId: string,
-    userId: string,
-    role: TeamRole = "member",
-    spendCap?: Decimal | null,
-  ): Promise<AddTeamMemberResult> {
-    const row = await this.teamRepo.addTeamMember(
-      teamId,
-      userId,
-      role,
-      spendCap != null ? decParam(spendCap) : null,
-    );
-    return {
-      teamId: row.team_id,
-      userId: row.user_id,
-      role: row.role,
-    };
-  }
-
-  async getTeamMembers(teamId: string): Promise<TeamMember[]> {
-    const rows = await this.teamRepo.getTeamMembers(teamId);
-    return rows.map((r) => ({
-      userId: r.user_id,
-      role: r.role,
-      spendCap: r.spend_cap != null ? dec(r.spend_cap) : null,
-      totalSpent: dec(r.total_spent),
-    }));
-  }
-
-  async removeTeamMember(teamId: string, userId: string): Promise<boolean> {
-    return this.teamRepo.removeTeamMember(teamId, userId);
-  }
-
-  async deductTeam(
-    teamId: string,
-    userId: string,
-    amount: Decimal,
-    options: DeductTeamStoreOptions,
-  ): Promise<TeamDeductionResult> {
-    if (amount.isNegative() && !amount.isZero())
-      throw new RangeError("team deduction amount must be non-negative");
-    const meta: CreditMetadata = { ...(options?.metadata ?? {}) };
-    const effectiveIdempotencyKey = requireStableKey(options?.idempotencyKey);
-    meta.idempotency_key = effectiveIdempotencyKey;
-    const operation = z.string().min(1).safeParse(meta.operation).data ?? "team_usage";
-    const row = await this.teamRepo
-      .deductTeam(
-        teamId,
-        userId,
-        decParam(amount),
-        effectiveIdempotencyKey,
-        operation,
-        JSON.stringify(meta),
-        options.expectedPricing?.planId ?? null,
-        options.expectedPricing?.catalogVersion ?? null,
-      )
-      .catch(mapStaleQuote);
-    if (row.error !== null) {
-      return {
-        entryId: null,
-        teamId,
-        userId,
-        amount: dec(row.amount),
-        teamBalanceAfter: row.team_balance_after == null ? null : dec(row.team_balance_after),
-        idempotent: false,
-        error: row.error,
-      };
-    }
-    return {
-      entryId: row.entry_id,
-      teamId: row.team_id,
-      userId: row.user_id,
-      amount: dec(row.amount),
-      teamBalanceAfter: dec(row.team_balance_after),
-      idempotent: row.replayed,
-      error: null,
     };
   }
 

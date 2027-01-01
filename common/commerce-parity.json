@@ -10,18 +10,10 @@
           "priority": 10
         }
       },
-      "default_bucket": "general",
-      "policies": {
-        "prepaid": {
-          "type": "prepaid"
-        }
-      }
+      "default_bucket": "general"
     },
     "entitlements": {
       "features": {}
-    },
-    "admission": {
-      "policies": {}
     },
     "plans": {
       "starter": {
@@ -29,27 +21,21 @@
         "rank": 0,
         "allowed_operations": "none",
         "features": {},
-        "quotas": {},
-        "credit_policy": "prepaid",
-        "tier": 0
+        "quotas": {}
       },
       "peer": {
         "display_name": "Peer",
         "rank": 0,
         "allowed_operations": "none",
         "features": {},
-        "quotas": {},
-        "credit_policy": "prepaid",
-        "tier": 0
+        "quotas": {}
       },
       "pro": {
         "display_name": "Pro",
         "rank": 1,
         "allowed_operations": "none",
         "features": {},
-        "quotas": {},
-        "credit_policy": "prepaid",
-        "tier": 1
+        "quotas": {}
       }
     },
     "commerce": {

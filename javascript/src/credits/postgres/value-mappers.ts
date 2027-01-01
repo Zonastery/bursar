@@ -75,7 +75,6 @@ export function mapUsageCharge(row: UsageChargeRow): UsageCharge {
     operation: row.operation,
     requested: decimalValue(row.requested),
     charged: decimalValue(row.charged),
-    allowanceRequested: decimalValue(row.allowance_requested),
     allowanceCovered: decimalValue(row.allowance_covered),
     billingDisposition: row.billing_disposition,
     feature: row.feature,

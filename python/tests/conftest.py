@@ -173,7 +173,23 @@ def pg_database_url(migrated_pg_database_url: str) -> Iterator[str]:
     try:
         yield migrated_pg_database_url
     finally:
-        _reset_bursar_database(migrated_pg_database_url)
+        try:
+            with psycopg2.connect(migrated_pg_database_url) as connection, connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT account.id, COALESCE(sum(lot.granted - lot.consumed), 0), GREATEST(account.balance, 0)
+                    FROM bursar.credit_accounts AS account
+                    LEFT JOIN bursar.credit_lots AS lot
+                      ON lot.tenant_id = account.tenant_id AND lot.account_id = account.id
+                    GROUP BY account.tenant_id, account.id, account.balance
+                    HAVING COALESCE(sum(lot.granted - lot.consumed), 0) <> GREATEST(account.balance, 0)
+                    ORDER BY account.id
+                    LIMIT 1
+                """)
+                mismatch = cursor.fetchone()
+                if mismatch is not None:
+                    pytest.fail(str(mismatch), pytrace=False)
+        finally:
+            _reset_bursar_database(migrated_pg_database_url)
 
 
 @pytest.fixture(scope="function")

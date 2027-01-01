@@ -36,6 +36,8 @@ export interface BillingSubscriptionInfo {
   periodStart?: string | null;
   periodEnd?: string | null;
   trialEnd?: string | null;
+  /** False when the provider only guesses whether an active subscription is in trial. */
+  trialReported?: boolean;
   cancelAt?: string | null;
   endedAt?: string | null;
   refs?: ProviderRef | null;
@@ -56,6 +58,7 @@ export interface BillingSubscriptionState {
   offerKey?: string | null;
   planId?: string | null;
   plan?: string | null;
+  planRank?: number | null;
   status: BillingSubscriptionStatus;
   currentPeriodStart?: string | null;
   currentPeriodEnd?: string | null;

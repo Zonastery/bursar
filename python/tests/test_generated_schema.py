@@ -6,7 +6,8 @@ import json
 import re
 from pathlib import Path
 
-from bursar.config.types import public_config_json_schema
+from bursar.config.authoring import authoring_json_schema
+from bursar.config.types import canonical_json_schema
 
 
 def _compact_shape_schema(value: object) -> object:
@@ -20,6 +21,7 @@ def _compact_shape_schema(value: object) -> object:
         "if",
         "then",
         "minProperties",
+        "minItems",
         "oneOf",
         "propertyNames",
         "required",
@@ -42,15 +44,19 @@ def _compact_shape_schema(value: object) -> object:
 
 def test_generated_json_schema_is_current() -> None:
     repository = Path(__file__).resolve().parents[2]
-    expected = public_config_json_schema()
+    expected = canonical_json_schema()
 
     outputs = [
-        repository / "docs" / "pricing-config.schema.json",
-        repository / "javascript" / "src" / "generated" / "pricing-config.schema.json",
+        repository / "javascript" / "src" / "generated" / "canonical-config.schema.json",
         repository / "golang" / "internal" / "config" / "pricing-config.schema.json",
     ]
     for output in outputs:
         assert json.loads(output.read_text(encoding="utf-8")) == expected
+    for output in (
+        repository / "docs" / "pricing-config.schema.json",
+        repository / "javascript" / "src" / "generated" / "pricing-config.schema.json",
+    ):
+        assert json.loads(output.read_text(encoding="utf-8")) == authoring_json_schema()
 
     sql_dir = repository / "python" / "src" / "bursar" / "sql"
     definitions: list[tuple[Path, str]] = []

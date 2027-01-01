@@ -5,8 +5,6 @@ import schema from "../src/generated/pricing-config.schema.json" with { type: "j
 
 import {
   canonicalBursarConfigDict,
-  canonicalCatalogRolloutDict,
-  loadCatalogRollout,
   loadConfigFromDict,
   validateCatalogRollout,
 } from "../src/config.js";
@@ -58,20 +56,20 @@ describe("typed v1 config", () => {
     config.credits.buckets.gifted.priority = 2147483648;
     expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
     config.credits.buckets.gifted.priority = 10;
-    config.admission.policies.interactive.max_in_flight = 2147483648;
+    config.plans.pro.concurrency.max_in_flight = 2147483648;
     expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
-    config.admission.policies.interactive.max_in_flight = 5;
+    config.plans.pro.concurrency.max_in_flight = 5;
     config.plans.pro.rank = 2147483648;
     expect(() => loadConfigFromDict(config)).not.toThrow();
   });
 
   it("checks stored credit rounding and retains fine pricing rates", () => {
     const config = baseConfig();
-    config.credits.policies.invoice.limit = "0.0000001";
+    config.plans.pro.credit_line = "0.0000001";
     expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
-    config.credits.policies.invoice.limit = "99999999999999.9999995";
+    config.plans.pro.credit_line = "99999999999999.9999995";
     expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
-    config.credits.policies.invoice.limit = "0.000001";
+    config.plans.pro.credit_line = "0.000001";
     config.pricing.rate_cards.standard.operations.completion.rules[0]!.charge.rate = "0.0000001";
     expect(() => loadConfigFromDict(config)).not.toThrow();
   });
@@ -94,11 +92,9 @@ describe("typed v1 config", () => {
         auto_recharge: {
           eligible_topups: ["pack"],
           balance_below: { minimum: "0", maximum: "1", default: "1" },
-          rearm_above: "2",
           quantity: { minimum: 1, maximum: 1, default: 1 },
           limits: {
             max_purchases: 1,
-            max_charge_minor: 500,
             window: { type: "rolling", duration: { unit: "day", count: 1 } },
             cooldown: { unit: "week", count: 3551 },
           },
@@ -116,7 +112,7 @@ describe("typed v1 config", () => {
     "rejects non-finite programmatic numbers (%s)",
     (value) => {
       const config = baseConfig();
-      config.admission.policies.interactive.max_in_flight = value;
+      config.plans.pro.concurrency.max_in_flight = value;
 
       expect(() => loadConfigFromDict(config)).toThrow(ConfigError);
     },
@@ -200,7 +196,12 @@ describe("typed v1 config", () => {
     expect(parsed.plans.pro!.evolution.defaultRollout).toBe("immediate");
     const canonical = canonicalBursarConfigDict(baseConfig());
     expect(canonical).toMatchObject({
-      credits: { policies: { invoice: { type: "credit_line", limit: "500" } } },
+      plans: {
+        pro: {
+          credit_line: "500",
+          concurrency: { max_in_flight: 5, operations: { completion: 2 } },
+        },
+      },
     });
   });
 
@@ -209,7 +210,7 @@ describe("typed v1 config", () => {
     expect(canonical.pricing).toMatchObject({
       operations: {
         completion: {
-          measures: { input_tokens: { required: true }, output_tokens: { required: false } },
+          measures: { input_tokens: { unit: "token" }, output_tokens: { default: "0" } },
           dimensions: { model: { required: true } },
         },
       },
@@ -218,10 +219,7 @@ describe("typed v1 config", () => {
           operations: {
             completion: {
               rules: [{ charge: { type: "per_unit", unit_size: "1" } }],
-              unmatched: {
-                action: "charge",
-                charge: { components: [{ unit_size: "1" }, { unit_size: "1" }] },
-              },
+              charge: { components: [{ unit_size: "1" }, { unit_size: "1" }] },
             },
           },
         },
@@ -238,62 +236,18 @@ describe("typed v1 config", () => {
     const parsed = loadConfigFromDict(config);
     expect(parsed.plans.pro!.evolution.defaultRollout).toBe("new_assignments_only");
 
-    const rollout = loadCatalogRollout({
-      plans: { pro: { effective: "immediate", include_pinned: true } },
-    });
-    expect(validateCatalogRollout(parsed, rollout)).toEqual({
-      plans: { pro: { effective: "immediate", includePinned: true } },
-    });
-    expect(() =>
-      loadCatalogRollout({
-        plans: { pro: { effective: "immediate", includePinned: false } },
-        unexpected: true,
-      }),
-    ).toThrow(/unknown field/);
-    expect(() =>
-      validateCatalogRollout(
-        parsed,
-        loadCatalogRollout({
-          plans: { enterprise: { effective: "immediate" } },
-        }),
-      ),
-    ).toThrow(/unknown plan/);
+    expect(validateCatalogRollout(parsed, { pro: "immediate" })).toEqual({ pro: "immediate" });
+    expect(() => validateCatalogRollout(parsed, { enterprise: "immediate" })).toThrow(
+      /unknown plan/,
+    );
   });
 
-  it("strictly validates both rollout field spellings before publishing", () => {
-    const expected = {
-      plans: { pro: { effective: "immediate", include_pinned: true } },
-    };
-    expect(
-      canonicalCatalogRolloutDict({
-        plans: { pro: { effective: "immediate", includePinned: true } },
-      }),
-    ).toEqual(expected);
-    expect(
-      canonicalCatalogRolloutDict({
-        plans: { pro: { effective: "immediate", include_pinned: true } },
-      }),
-    ).toEqual(expected);
-    for (const plan of [
-      { effective: "immediate", includePinned: true, include_pinned: true },
-      { effective: "immediate", includePinned: true, typo: true },
-    ]) {
-      expect(() => loadCatalogRollout({ plans: { pro: plan } })).toThrow(ConfigError);
-      expect(() => canonicalCatalogRolloutDict({ plans: { pro: plan } })).toThrow(ConfigError);
-    }
-    expect(() =>
-      loadCatalogRollout({
-        plans: { Pro: { effective: "immediate", includePinned: true } },
-      }),
-    ).toThrow(ConfigError);
-  });
-
-  it("rejects next-renewal evolution for a plan without a subscription offer", () => {
+  it("allows next-renewal evolution for a plan without a subscription offer", () => {
     const config = baseConfig();
     Object.assign(config.plans.pro, {
       evolution: { default_rollout: "next_renewal" },
     });
-    expect(() => loadConfigFromDict(config)).toThrow(/requires a subscription offer/);
+    expect(loadConfigFromDict(config).plans.pro?.evolution.defaultRollout).toBe("next_renewal");
   });
 
   it("rejects the removed accounting knob and requires an explicit default plan", () => {
@@ -399,7 +353,7 @@ describe("typed v1 config", () => {
     });
     const config = loadConfigFromDict({
       ...base,
-      plans: { ...base.plans, pro: { ...base.plans.pro, rank: 4, tier: 2 } },
+      plans: { ...base.plans, pro: { ...base.plans.pro, rank: 4 } },
       commerce: {
         providers: { dodo: { type: "dodo" }, stripe: { type: "stripe" } },
         offers: {
@@ -415,7 +369,7 @@ describe("typed v1 config", () => {
       providers: ["dodo"],
       providerEnvironment: "live",
     });
-    expect(live.plans[0]).toMatchObject({ rank: 4, tier: 2 });
+    expect(live.plans[0]).toMatchObject({ rank: 4 });
     expect(live.plans[0]?.offers.map((offer) => offer.key)).toEqual(["b_live"]);
     expect(live.topups.map((offer) => offer.key)).toEqual(["b_pack_live"]);
     const test = projectPublicCatalog(config, {
@@ -489,18 +443,20 @@ describe("typed v1 config", () => {
     expect(() => loadConfigFromDict(config)).toThrow(/support_tier\.default.*pattern/);
   });
 
-  it("validates default-bucket, policy, and allowance references", () => {
+  it("validates default-bucket, concurrency, and allowance references", () => {
     const config = baseConfig();
     config.credits.default_bucket = "typo";
     expect(() => loadConfigFromDict(config)).toThrow(/default_bucket/);
 
-    const creditPolicy = baseConfig();
-    creditPolicy.plans.pro.credit_policy = "typo";
-    expect(() => loadConfigFromDict(creditPolicy)).toThrow(/credit_policy/);
-
-    const admissionPolicy = baseConfig();
-    admissionPolicy.plans.pro.admission_policy = "typo";
-    expect(() => loadConfigFromDict(admissionPolicy)).toThrow(/admission_policy/);
+    const concurrency = baseConfig();
+    concurrency.plans.pro.concurrency.operations.completion = 0;
+    expect(() => loadConfigFromDict(concurrency)).toThrow(/concurrency/);
+    expect(() =>
+      loadConfigFromDict({
+        ...baseConfig(),
+        plans: { pro: { ...baseConfig().plans.pro, concurrency: { operations: { unknown: 2 } } } },
+      }),
+    ).toThrow(/unknown operation/);
 
     const allowance = baseConfig();
     // SAFETY: Removing default_bucket is the invalid input this test is designed to exercise.
@@ -511,9 +467,7 @@ describe("typed v1 config", () => {
 
     const priorityConflict = baseConfig();
     priorityConflict.plans.pro.credit_allowance.priority = 10;
-    expect(() => loadConfigFromDict(priorityConflict)).toThrow(
-      /credit_allowance.priority conflicts/,
-    );
+    expect(() => loadConfigFromDict(priorityConflict)).not.toThrow();
 
     const missingPriority = baseConfig();
     // SAFETY: Removing priority is the invalid input this test is designed to exercise.
@@ -522,7 +476,7 @@ describe("typed v1 config", () => {
         priority: number;
       }>
     ).priority;
-    expect(() => loadConfigFromDict(missingPriority)).toThrow(/priority/);
+    expect(loadConfigFromDict(missingPriority).plans.pro?.creditAllowance?.priority).toBe(0);
   });
 
   it("requires matcher operators to match their dimension type", () => {

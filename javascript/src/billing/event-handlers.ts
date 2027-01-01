@@ -1,5 +1,3 @@
-import { loadConfigFromDict } from "../config.js";
-import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import type { NormalizedLogger } from "../shared/logger.js";
 import { normalizeLogger } from "../shared/logger.js";
@@ -17,24 +15,13 @@ import { BillingFinancialEventHandlers } from "./financial-event-handlers.js";
 import { StoreError } from "../errors.js";
 import type { BillingProvisioningPort, BillingServiceOptions } from "./service-types.js";
 import type { JsonObject } from "../shared/json.js";
-
-interface OfferCacheValue {
-  offer: BillingOfferResult | null;
-}
-
-interface OfferContext {
-  provider: string;
-  productId: string | null;
-  priceId: string | null;
-}
+import { compareTimestamps } from "../shared/timestamp.js";
 
 interface SubscriptionEventOptions {
   action: string;
   status?: BillingSubscriptionStatus | null;
   cancelAtPeriodEnd?: boolean | null;
   resolveOffers?: boolean;
-  graceEndsAt?: string | null;
-  graceExpiredAt?: string | null;
 }
 
 interface SubscriptionStateOverrides {
@@ -46,16 +33,48 @@ interface SubscriptionStateOverrides {
   interval?: string | null;
   intervalCount?: number | null;
   metadata?: JsonObject | null;
-  graceEndsAt?: string | null;
-  graceExpiredAt?: string | null;
+}
+
+function renewalStatus(event: BillingEvent): "trialing" | "active" {
+  return event.subscription?.status === "trialing" ? "trialing" : "active";
+}
+
+interface TrialState {
+  status: BillingSubscriptionStatus;
+  trialEnd: string | null;
+}
+
+function trialState(
+  event: BillingEvent,
+  existing: BillingSubscriptionState | null,
+  status?: BillingSubscriptionStatus | null,
+): TrialState {
+  const sub = event.subscription;
+  let effective = status ?? sub?.status ?? existing?.status ?? "incomplete";
+  const storedEnd = existing?.trialEnd ?? null;
+  let reportedEnd = sub?.trialEnd ?? null;
+  if (sub?.trialReported === false) {
+    const started =
+      existing != null &&
+      existing.status !== "incomplete" &&
+      existing.status !== "incomplete_expired";
+    const knownEnd = started ? storedEnd : sub.status === "trialing" ? reportedEnd : null;
+    const running = knownEnd != null && compareTimestamps(knownEnd, event.occurredAt) > 0;
+    if (effective === "active" || effective === "trialing")
+      effective = running ? "trialing" : "active";
+    if (!running && (started || effective === "active" || effective === "trialing"))
+      reportedEnd = null;
+  }
+  let trialEnd = reportedEnd ?? storedEnd;
+  if (effective === "active" && trialEnd && compareTimestamps(trialEnd, event.occurredAt) > 0)
+    trialEnd = event.occurredAt;
+  return { status: effective, trialEnd };
 }
 
 export class BillingEventHandlers {
   private readonly provisioning: BillingProvisioningPort | null;
   private readonly autoSelectEntitlementSource: boolean;
-  private readonly pastDueGracePeriodMs: number;
   private readonly logger: NormalizedLogger;
-  private readonly offerCache: LRUCache<string, OfferCacheValue, OfferContext>;
   private readonly financial: BillingFinancialEventHandlers;
   private readonly handlerMap: Record<string, (event: BillingEvent) => Promise<BillingEventResult>>;
 
@@ -69,43 +88,23 @@ export class BillingEventHandlers {
   ) {
     this.provisioning = options?.provisioning ?? null;
     this.autoSelectEntitlementSource = options?.autoSelectEntitlementSource ?? true;
-    this.pastDueGracePeriodMs = options?.pastDueGracePeriodMs ?? 7 * 24 * 60 * 60 * 1000;
-    if (!Number.isFinite(this.pastDueGracePeriodMs) || this.pastDueGracePeriodMs < 0) {
-      throw new RangeError("pastDueGracePeriodMs must be a finite non-negative number");
-    }
     this.logger = normalizeLogger(options?.logger);
-    this.offerCache = new LRUCache<string, OfferCacheValue, OfferContext>({
-      max: 100,
-      ttl: 60_000,
-      allowStale: false,
-      fetchMethod: async (_, __, { context }) => {
-        const offer = await this.store.resolveBillingOffer(
-          context.provider,
-          context.productId,
-          context.priceId,
-        );
-        return { offer };
-      },
-    });
     this.financial = new BillingFinancialEventHandlers(
       store,
       this.logger,
-      this.pastDueGracePeriodMs,
       (event) => this.resolveAccountId(event),
       (event) => this.handleSubscriptionRenewed(event),
       (event, status) => this.updateCheckoutIntentFromEvent(event, status),
-      (event, graceEndsAt) =>
+      (event) =>
         this.applySubscriptionEvent(event, {
           action: "payment_failed_recorded",
           status: "past_due",
-          graceEndsAt,
-          graceExpiredAt: null,
+          resolveOffers: false,
         }),
     );
     this.handlerMap = {
       [BillingEventType.CUSTOMER_CREATED]: this.handleCustomerCreated.bind(this),
       [BillingEventType.CUSTOMER_UPDATED]: this.handleCustomerCreated.bind(this),
-      [BillingEventType.CUSTOMER_DELETED]: this.handleCustomerDeleted.bind(this),
       [BillingEventType.CHECKOUT_COMPLETED]: this.handleCheckoutCompleted.bind(this),
       [BillingEventType.SUBSCRIPTION_CREATED]: this.handleSubscriptionCreated.bind(this),
       [BillingEventType.SUBSCRIPTION_UPDATED]: this.handleSubscriptionUpdated.bind(this),
@@ -121,7 +120,18 @@ export class BillingEventHandlers {
       [BillingEventType.SUBSCRIPTION_PAUSED]: this.handleSubscriptionPaused.bind(this),
       [BillingEventType.SUBSCRIPTION_RESUMED]: this.handleSubscriptionResumed.bind(this),
       [BillingEventType.SUBSCRIPTION_TRIAL_WILL_END]: this.handleTrialWillEnd.bind(this),
-      [BillingEventType.INVOICE_PAID]: this.financial.handleInvoicePaid.bind(this.financial),
+      [BillingEventType.INVOICE_PAID]: this.financial.handleInvoiceDocument.bind(this.financial),
+      [BillingEventType.INVOICE_CREATED]: this.financial.handleInvoiceDocument.bind(this.financial),
+      [BillingEventType.INVOICE_FINALIZED]: this.financial.handleInvoiceDocument.bind(
+        this.financial,
+      ),
+      [BillingEventType.INVOICE_FINALIZATION_FAILED]: this.financial.handleInvoiceDocument.bind(
+        this.financial,
+      ),
+      [BillingEventType.INVOICE_PAYMENT_ACTION_REQUIRED]: this.financial.handleInvoiceDocument.bind(
+        this.financial,
+      ),
+      [BillingEventType.INVOICE_VOIDED]: this.financial.handleInvoiceDocument.bind(this.financial),
       [BillingEventType.PAYMENT_SUCCEEDED]: this.financial.handlePaymentSucceeded.bind(
         this.financial,
       ),
@@ -145,10 +155,6 @@ export class BillingEventHandlers {
 
   async recordStaleInvoicePayment(event: BillingEvent): Promise<BillingEventResult> {
     return this.financial.recordStaleInvoicePayment(event);
-  }
-
-  invalidateOfferCache(): void {
-    this.offerCache.clear();
   }
 
   async updateCheckoutIntentFromEvent(
@@ -207,18 +213,6 @@ export class BillingEventHandlers {
     return null;
   }
 
-  private async resolveBillingOfferCached(
-    provider: string,
-    productId: string | null,
-    priceId: string | null,
-  ): Promise<BillingOfferResult | null> {
-    const cacheKey = `${provider}:${productId ?? ""}:${priceId ?? ""}`;
-    const result = await this.offerCache.fetch(cacheKey, {
-      context: { provider, productId, priceId },
-    });
-    return result?.offer ?? null;
-  }
-
   private async upsertCustomer(event: BillingEvent): Promise<void> {
     if (!event.customer?.providerCustomerId) return;
     const userId = await this.resolveAccountId(event);
@@ -237,21 +231,13 @@ export class BillingEventHandlers {
       customerId: event.customer?.providerCustomerId,
     });
     await this.upsertCustomer(event);
-    return { handled: true, action: "customer_created" };
-  }
-
-  private async handleCustomerDeleted(event: BillingEvent): Promise<BillingEventResult> {
-    this.logger.info("[BillingService] handleCustomerDeleted", {
-      provider: event.provider,
-      customerId: event.customer?.providerCustomerId,
-    });
-    if (event.customer?.providerCustomerId) {
-      const uid = await this.resolveAccountId(event);
-      if (uid && this.provisioning) {
-        await this.revokeCustomerAccess(uid);
-      }
-    }
-    return { handled: true, action: "customer_deleted" };
+    return {
+      handled: true,
+      action:
+        event.eventType === BillingEventType.CUSTOMER_CREATED
+          ? "customer_created"
+          : "customer_updated",
+    };
   }
 
   private async handleCheckoutCompleted(event: BillingEvent): Promise<BillingEventResult> {
@@ -288,7 +274,7 @@ export class BillingEventHandlers {
       throw new TypeError("billing subscription event requires subscription data");
     }
     const sub = event.subscription;
-    const status = overrides?.status ?? sub.status ?? existing?.status ?? "incomplete";
+    const { status, trialEnd } = trialState(event, existing, overrides?.status);
     return {
       userId,
       billingEventId: event.billingEventId ?? null,
@@ -302,23 +288,11 @@ export class BillingEventHandlers {
       status,
       currentPeriodStart: sub.periodStart ?? existing?.currentPeriodStart ?? null,
       currentPeriodEnd: sub.periodEnd ?? existing?.currentPeriodEnd ?? null,
-      trialEnd: sub.trialEnd ?? existing?.trialEnd ?? null,
+      trialEnd,
       cancelAt: sub.cancelAt ?? existing?.cancelAt ?? null,
       endedAt: ["incomplete_expired", "canceled", "expired"].includes(status)
         ? (sub.endedAt ?? existing?.endedAt ?? null)
         : null,
-      graceEndsAt:
-        status === "past_due"
-          ? overrides && "graceEndsAt" in overrides
-            ? (overrides.graceEndsAt ?? null)
-            : (existing?.graceEndsAt ?? null)
-          : null,
-      graceExpiredAt:
-        status === "past_due"
-          ? overrides && "graceExpiredAt" in overrides
-            ? (overrides.graceExpiredAt ?? null)
-            : (existing?.graceExpiredAt ?? null)
-          : null,
       providerUpdatedAt: event.occurredAt,
       cancelAtPeriodEnd:
         overrides?.cancelAtPeriodEnd ??
@@ -370,7 +344,7 @@ export class BillingEventHandlers {
             refs.priceId ?? null,
             { accountId: resolvedAccountId, intentId, lookupKey: refs.lookupKey },
           )
-        : await this.resolveBillingOfferCached(
+        : await this.store.resolveBillingOffer(
             event.provider,
             refs.productId ?? null,
             refs.priceId ?? null,
@@ -407,39 +381,10 @@ export class BillingEventHandlers {
     return { offer: null, offerId: null, offerKey: null, plan: null };
   }
 
-  private subscriptionPlanAnchor(
-    event: BillingEvent,
-    preserveAllowanceAnchor: boolean,
-    preservedAllowanceAnchor: Date | string | null,
-  ): Date | null {
-    if (preserveAllowanceAnchor) {
-      if (preservedAllowanceAnchor === null) return null;
-      const anchor = new Date(preservedAllowanceAnchor);
-      if (Number.isNaN(anchor.getTime())) return null;
-      return anchor.getTime() > Date.now() ? new Date() : anchor;
-    }
-
-    const periodStart = event.subscription?.periodStart;
-    if (!periodStart) return null;
-    const anchor = new Date(periodStart);
-    if (Number.isNaN(anchor.getTime())) {
-      this.logger.warn("[BillingService] invalid periodStart; using database assignment time", {
-        periodStart,
-        userId: event.accountId ?? null,
-      });
-      return null;
-    }
-    return anchor;
-  }
-
   private async reconcileSubscriptionEvent(
     uid: string,
     event: BillingEvent,
     expected: BillingSubscriptionState,
-    options?: {
-      preserveAllowanceAnchor?: boolean;
-      preservedAllowanceAnchor?: Date | string | null;
-    },
   ): Promise<SubscriptionEntitlementOutcome> {
     if (!event.subscription || !event.billingEventId) {
       throw new StoreError("subscription reconciliation requires a claimed billing event", {
@@ -463,18 +408,13 @@ export class BillingEventHandlers {
     }
 
     const applyEntitlement = this.provisioning !== null && this.autoSelectEntitlementSource;
-    const planAssignedAt = this.subscriptionPlanAnchor(
-      event,
-      options?.preserveAllowanceAnchor ?? false,
-      options?.preservedAllowanceAnchor ?? null,
-    );
     const outcome = await this.store.reconcileSubscriptionEntitlement(
       uid,
       persisted.subscriptionId,
       event.billingEventId,
       expected.status,
       expected.providerUpdatedAt,
-      planAssignedAt,
+      event.subscription.periodStart ?? null,
       applyEntitlement,
       `subscription_${expected.status}`,
     );
@@ -499,36 +439,26 @@ export class BillingEventHandlers {
     }
 
     const existing = await this.getExistingSubscription(event);
+    if (!existing && (options.status ?? event.subscription.status) === "incomplete_expired") {
+      await this.updateCheckoutIntentFromEvent(event, "failed");
+      return { handled: true, action: options.action };
+    }
     const resolved =
-      options.resolveOffers === false
+      options.resolveOffers === false && existing != null
         ? { offer: null, offerId: null, offerKey: null, plan: null }
         : await this.resolveOfferAndKeys(event, !existing, uid);
-    // Paddle sends subscription.updated for item changes and status-only
-    // updates. Only a price transition can confirm a pending plan change.
+    if (options.action === "subscription_plan_changed" && !resolved.offer) {
+      throw new StoreError("Subscription plan change offer could not be resolved", {
+        retryable: true,
+      });
+    }
     const isPlanChange =
       options.action === "subscription_plan_changed" ||
       (event.provider === "paddle" &&
         options.action === "subscription_updated" &&
         existing != null &&
-        resolved.offerId != null &&
-        existing.offerId !== resolved.offerId);
-    const preservedAllowanceAnchor =
-      isPlanChange && this.provisioning !== null
-        ? ((await this.provisioning.getUserPlan(uid))?.planAssignedAt ?? null)
-        : null;
-    const pending = isPlanChange
-      ? await this.store.getOpenBillingSubscriptionChange(
-          event.provider,
-          event.subscription.providerSubscriptionId,
-        )
-      : null;
-    const metadata = isPlanChange
-      ? {
-          ...(existing?.metadata ?? {}),
-          ...(event.metadata ?? {}),
-          pendingPlanChange: null,
-        }
-      : undefined;
+        resolved.offerKey != null &&
+        existing.offerKey !== resolved.offerKey);
     const stateOverrides: SubscriptionStateOverrides = {
       status: options.status,
       cancelAtPeriodEnd: options.cancelAtPeriodEnd,
@@ -537,25 +467,28 @@ export class BillingEventHandlers {
       plan: resolved.plan ?? existing?.plan ?? null,
       interval: resolved.offer?.interval,
       intervalCount: resolved.offer?.intervalCount,
-      metadata,
     };
-    if (options.graceEndsAt !== undefined) stateOverrides.graceEndsAt = options.graceEndsAt;
-    if (options.graceExpiredAt !== undefined) {
-      stateOverrides.graceExpiredAt = options.graceExpiredAt;
-    }
     const subscriptionState = this.buildSubscriptionState(event, uid, existing, stateOverrides);
     await this.store.upsertBillingSubscription(subscriptionState);
-    const outcome = await this.reconcileSubscriptionEvent(uid, event, subscriptionState, {
-      preserveAllowanceAnchor: isPlanChange,
-      preservedAllowanceAnchor,
-    });
+    const outcome = await this.reconcileSubscriptionEvent(uid, event, subscriptionState);
     if (outcome === "stale") return { handled: true, action: "stale_subscription_event" };
-    if (pending && (event.provider !== "paddle" || pending.toOfferId === resolved.offerId)) {
+    if (subscriptionState.status === "incomplete_expired")
+      await this.updateCheckoutIntentFromEvent(event, "failed");
+    await this.applyResolvedChange(event, resolved.offerKey);
+    return { handled: true, action: isPlanChange ? "subscription_plan_changed" : options.action };
+  }
+
+  private async applyResolvedChange(event: BillingEvent, offerKey: string | null): Promise<void> {
+    if (!offerKey || !event.subscription) return;
+    const pending = await this.store.getOpenBillingSubscriptionChange(
+      event.provider,
+      event.subscription.providerSubscriptionId,
+    );
+    if (pending && pending.toOffer.offerKey === offerKey) {
       await this.store.updateBillingSubscriptionChange(pending.id, {
         state: "applied",
       });
     }
-    return { handled: true, action: isPlanChange ? "subscription_plan_changed" : options.action };
   }
 
   private async recordSubscriptionConflict(
@@ -637,6 +570,10 @@ export class BillingEventHandlers {
       return { handled: false, error: "subscription_conflict" };
     }
     const outcome = await this.reconcileSubscriptionEvent(uid, event, subscriptionState);
+    const status = event.subscription.status;
+    if (["active", "trialing"].includes(status ?? "")) {
+      await this.updateCheckoutIntentFromEvent(event, "completed");
+    }
     if (outcome === "stale") {
       return {
         handled: true,
@@ -644,10 +581,7 @@ export class BillingEventHandlers {
         subscriptionId,
       };
     }
-    const status = event.subscription.status;
-    if (["active", "trialing"].includes(status ?? "")) {
-      await this.updateCheckoutIntentFromEvent(event, "completed");
-    }
+    await this.applyResolvedChange(event, offerKey);
     return { handled: true, action: "subscription_created", subscriptionId };
   }
 
@@ -677,9 +611,10 @@ export class BillingEventHandlers {
 
   private async handleSubscriptionRenewed(event: BillingEvent): Promise<BillingEventResult> {
     const existing = await this.getExistingSubscription(event);
+    const status = trialState(event, existing, renewalStatus(event)).status;
     const result = await this.applySubscriptionEvent(event, {
       action: "subscription_renewed",
-      status: "active",
+      status,
     });
     const financialGrant =
       (event.provider === "stripe" && event.eventType === BillingEventType.INVOICE_PAID) ||
@@ -689,6 +624,7 @@ export class BillingEventHandlers {
     if (
       result.handled &&
       financialGrant &&
+      status !== "trialing" &&
       (result.action !== "stale_subscription_event" || event.payment || event.invoice)
     ) {
       const { offer } = await this.resolveOfferAndKeys(event, !existing);
@@ -778,7 +714,7 @@ export class BillingEventHandlers {
   private async handleSubscriptionResumed(event: BillingEvent): Promise<BillingEventResult> {
     return this.applySubscriptionEvent(event, {
       action: "subscription_resumed",
-      status: "active",
+      status: renewalStatus(event),
       cancelAtPeriodEnd: false,
     });
   }
@@ -808,6 +744,7 @@ export class BillingEventHandlers {
         },
       });
     }
+    if (subscription.status === "trialing") return;
     if (!offer && subscription.cycleGrantCredits === undefined) {
       throw new StoreError("subscription offer could not be resolved", { retryable: true });
     }
@@ -830,18 +767,5 @@ export class BillingEventHandlers {
     });
     if (posting.errorCode)
       throw new StoreError(`subscription cycle grant failed: ${posting.errorCode}`);
-  }
-
-  private async revokeCustomerAccess(uid: string): Promise<void> {
-    if (!this.provisioning) return;
-    const raw = await this.store.getActiveCatalogDocument();
-    const terminalPlan = raw
-      ? loadConfigFromDict(raw, this.store.providerEnvironment).catalog.subscriptionEndPlan
-      : undefined;
-    if (terminalPlan) {
-      await this.provisioning.setUserPlan(uid, terminalPlan);
-      return;
-    }
-    await this.provisioning.unsetUserPlan(uid);
   }
 }

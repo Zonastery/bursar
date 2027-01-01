@@ -13,7 +13,6 @@ import {
 } from "./parse-utils.js";
 import type { JsonValue } from "../shared/json.js";
 import type {
-  AdmissionPolicy,
   CreditsConfig,
   EntitlementsConfig,
   FeatureValue,
@@ -81,13 +80,11 @@ export function parsePlans(
   pricing: PricingConfig | undefined,
   credits: CreditsConfig,
   entitlements: EntitlementsConfig,
-  admission: { policies: Record<string, AdmissionPolicy> },
   subscriptionPlans: Set<string>,
 ): PlanCatalog {
   const raw = asObject(value ?? {});
   validateIdentifiers(raw, "plans");
   const plans: PlanCatalog = {};
-  let bucketPriorities: Set<number> | undefined;
 
   for (const [planKey, input] of Object.entries(raw)) {
     const plan = asObject(input);
@@ -99,11 +96,6 @@ export function parsePlans(
       semanticError(`plans.${planKey}.evolution.default_rollout is invalid`);
     }
     const defaultRollout: PlanRolloutStrategy = parsedRollout.data;
-    if (defaultRollout === "next_renewal" && !subscriptionPlans.has(planKey)) {
-      semanticError(
-        `plans.${planKey}.evolution.default_rollout=next_renewal requires a subscription offer`,
-      );
-    }
     const rateCard = plan.rate_card == null ? undefined : asString(plan.rate_card);
     const access = plan.allowed_operations ?? "none";
     const allowedOperations =
@@ -181,14 +173,18 @@ export function parsePlans(
       };
     }
 
-    const creditPolicy = plan.credit_policy == null ? undefined : asString(plan.credit_policy);
-    if (creditPolicy != null && !Object.hasOwn(credits.policies, creditPolicy)) {
-      semanticError(`plans.${planKey}.credit_policy references unknown policy`);
-    }
-    const admissionPolicy =
-      plan.admission_policy == null ? undefined : asString(plan.admission_policy);
-    if (admissionPolicy != null && !Object.hasOwn(admission.policies, admissionPolicy)) {
-      semanticError(`plans.${planKey}.admission_policy references unknown policy`);
+    const creditLine =
+      plan.credit_line == null
+        ? undefined
+        : storedCredit(plan.credit_line, `plans.${planKey}.credit_line`, true);
+    const concurrencyRaw = plan.concurrency == null ? undefined : asObject(plan.concurrency);
+    const operationsRaw = asObject(concurrencyRaw?.operations ?? {});
+    validateIdentifiers(operationsRaw, `plans.${planKey}.concurrency.operations`);
+    for (const operation of Object.keys(operationsRaw)) {
+      if (!Object.hasOwn(pricing?.operations ?? {}, operation))
+        semanticError(
+          `plans.${planKey}.concurrency.operations references unknown operation '${operation}'`,
+        );
     }
     let creditAllowance: PlanDefinition["creditAllowance"];
     if (plan.credit_allowance != null) {
@@ -196,23 +192,16 @@ export function parsePlans(
       const path = `plans.${planKey}.credit_allowance`;
       creditAllowance = {
         amount: storedCredit(allowance.amount, `${path}.amount`),
-        priority: asInteger(allowance.priority),
+        priority: asInteger(allowance.priority ?? 0),
         window: parseWindow(allowance.window, `${path}.window`),
       };
       if (creditAllowance.priority < 0) semanticError(`${path}.priority must be non-negative`);
-      bucketPriorities ??= new Set(Object.values(credits.buckets).map((bucket) => bucket.priority));
-      if (bucketPriorities.has(creditAllowance.priority)) {
-        semanticError(
-          `${path}.priority conflicts with credit bucket priority ${creditAllowance.priority}`,
-        );
-      }
       if (credits.defaultBucket == null) semanticError(`${path} requires credits.default_bucket`);
     }
 
     const parsedPlan: PlanDefinition = {
       displayName: asString(plan.display_name),
       rank: asInteger(plan.rank ?? 0),
-      tier: asInteger(plan.tier ?? 0),
       allowedOperations,
       features,
       quotas,
@@ -221,8 +210,16 @@ export function parsePlans(
     if (plan.description != null) parsedPlan.description = asString(plan.description);
     if (rateCard != null) parsedPlan.rateCard = rateCard;
     if (creditAllowance != null) parsedPlan.creditAllowance = creditAllowance;
-    if (creditPolicy != null) parsedPlan.creditPolicy = creditPolicy;
-    if (admissionPolicy != null) parsedPlan.admissionPolicy = admissionPolicy;
+    if (creditLine != null) parsedPlan.creditLine = creditLine;
+    if (concurrencyRaw != null) {
+      parsedPlan.concurrency = {
+        operations: Object.fromEntries(
+          Object.entries(operationsRaw).map(([key, value]) => [key, asInteger(value)]),
+        ),
+      };
+      if (concurrencyRaw.max_in_flight != null)
+        parsedPlan.concurrency.maxInFlight = asInteger(concurrencyRaw.max_in_flight);
+    }
     plans[planKey] = parsedPlan;
   }
   return plans;

@@ -38,14 +38,13 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "aggregate_stats",
         "begin_billed_operation",
         "can_afford",
-        "cancel_missing_charge",
+        "can_afford_many",
         "check_allowance",
         "check_feature",
         "daily_spend",
         "deduct",
         "deduct_credits",
         "deduct_flat_job",
-        "deduct_team",
         "execute_grant_program",
         "get_available",
         "get_balance",
@@ -55,18 +54,18 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "get_quota_state",
         "get_user_plan",
         "grant_subscription_cycle",
+        "hold_job",
         "list_ledger_entries",
         "list_quota_events",
         "list_usage_charges",
         "list_usage_charges_by_reference",
         "list_usage_entries",
-        "migrate_plan_batch",
+        "move_plan_accounts",
         "record_usage",
-        "recover_fixed_job",
         "refund_credits",
-        "refund_fixed_job",
         "reverse_usage_charge",
         "release",
+        "release_job",
         "renew",
         "reserve",
         "revoke_credits_by_entry_type",
@@ -75,9 +74,9 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
         "resume_billed_operation",
         "set_user_plan",
         "settle",
+        "settle_job",
         "spend_by_model",
         "spend_by_user",
-        "start_plan_migration",
         "sweep_expired_credits",
         "top_users",
         "unset_user_plan",
@@ -87,9 +86,6 @@ def test_bursar_credits_exposes_only_the_curated_capability() -> None:
     assert {
         name for name, value in CreditsCapability.__dict__.items() if callable(value) and not name.startswith("_")
     } == (expected_operations)
-    credits = Bursar(credit_store=Mock(spec=CreditStore)).credits
-    for name in ("cancel_missing_charge", "recover_fixed_job", "refund_fixed_job"):
-        assert callable(getattr(credits, name))
 
 
 def test_catalog_owns_history_and_shares_the_credits_cache():
@@ -98,15 +94,12 @@ def test_catalog_owns_history_and_shares_the_credits_cache():
     store.get_active_catalog.return_value = revision
     store.get_catalog_revision.return_value = revision
     store.get_catalog_history.return_value = [revision]
-    store.apply_due_plan_changes.return_value = 7
     sdk = Bursar(credit_store=store)
 
     assert sdk.catalog is sdk.credits.catalog
     assert sdk.catalog.get_active() is revision
     assert sdk.catalog.get_revision(1) is revision
     assert sdk.catalog.get_history() == [revision]
-    assert sdk.catalog.apply_due_changes(7) == 7
-    store.apply_due_plan_changes.assert_called_once_with(7)
     store.get_catalog_revision.assert_called_once_with(1)
 
 
@@ -287,11 +280,9 @@ def test_custom_store_scope_is_checked_against_billing_when_credit_store_is_unsc
         )
 
 
-def test_billing_options_cannot_override_owned_provisioning_or_use_infinite_grace() -> None:
+def test_billing_options_cannot_override_owned_provisioning() -> None:
     with pytest.raises(ValueError, match="provisioning"):
         BillingServiceOptions.model_validate({"provisioning": object()})
-    with pytest.raises(ValueError, match="past_due_grace_period_ms"):
-        BillingServiceOptions(past_due_grace_period_ms=float("inf"))
 
 
 def test_usage_reversal_validates_success_and_conflict() -> None:

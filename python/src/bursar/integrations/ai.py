@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from bursar.credits.types import CreditMetadata
-from bursar.metrics import UsageMetrics
 
 
 class ProviderReceipt(BaseModel):
@@ -21,18 +21,28 @@ class ProviderReceipt(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    metrics: UsageMetrics
+    measures: dict[str, Decimal]
+    dimensions: dict[str, str | Decimal | bool] = Field(default_factory=dict)
     metadata: CreditMetadata | None = None
+
+
+class ProviderCall(Protocol):
+    """One provider call, including calls that failed or were interrupted."""
+
+    async def receipt(self) -> ProviderReceipt | None:
+        """Return the provider's charge after completion, interruption, or failure.
+
+        Called once; may look up the call remotely. Return None if the provider
+        was not reached or does not know the charge.
+        """
 
 
 class ProviderReceiptSource(Protocol):
     """Request-local bridge to an authoritative provider response."""
 
-    def begin(self) -> None:
+    def begin(self) -> ProviderCall:
         """Start capturing the provider call in the current execution context."""
-
-    def finish(self) -> ProviderReceipt | None:
-        """Finish capture and return the provider receipt when one exists."""
+        ...
 
 
-__all__ = ["ProviderReceipt", "ProviderReceiptSource"]
+__all__ = ["ProviderCall", "ProviderReceipt", "ProviderReceiptSource"]

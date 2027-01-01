@@ -28,9 +28,11 @@ const SUBSCRIPTION_EVENTS = new Map<
   ["subscription.renewed", ["subscription.renewed", "active"]],
   ["subscription.cancelled", ["subscription.canceled", "canceled"]],
   ["subscription.expired", ["subscription.expired", "expired"]],
-  ["subscription.failed", ["subscription.updated", "past_due"]],
+  ["subscription.failed", ["subscription.updated", "incomplete_expired"]],
+  ["subscription.past_due", ["subscription.updated", "past_due"]],
   ["subscription.on_hold", ["subscription.updated", "past_due"]],
   ["subscription.paused", ["subscription.paused", "paused"]],
+  ["subscription.unpaused", ["subscription.resumed", "active"]],
   ["subscription.updated", ["subscription.updated", null]],
   ["subscription.plan_changed", ["subscription.plan_changed", "active"]],
 ]);
@@ -57,8 +59,9 @@ const DODO_SUBSCRIPTION_STATUS = new Map<string, BillingSubscriptionStatus>([
   ["active", "active"],
   ["paused", "paused"],
   ["on_hold", "past_due"],
+  ["past_due", "past_due"],
   ["cancelled", "canceled"],
-  ["failed", "past_due"],
+  ["failed", "incomplete_expired"],
   ["expired", "expired"],
 ]);
 
@@ -89,19 +92,8 @@ export function normalizeDate(raw: DodoDateInput): string | null {
   if (instant) {
     try {
       const fraction = instant[2] ?? "";
-      let micros = Number(fraction.slice(0, 6).padEnd(6, "0"));
-      const remainder = fraction.slice(6);
-      if (
-        remainder &&
-        (remainder[0]! > "5" ||
-          (remainder[0] === "5" && (/[1-9]/.test(remainder.slice(1)) || micros % 2 === 1)))
-      )
-        micros += 1;
-      let second = utcTimestamp(`${instant[1]}${instant[3]}`);
-      if (micros === 1_000_000) {
-        second = new Date(new Date(second).getTime() + 1_000).toISOString();
-        micros = 0;
-      }
+      const micros = Number(fraction.slice(0, 6).padEnd(6, "0"));
+      const second = utcTimestamp(`${instant[1]}${instant[3]}`);
       const digits = String(micros).padStart(6, "0");
       return `${second.slice(0, 19)}.${micros % 1_000 === 0 ? digits.slice(0, 3) : digits}Z`;
     } catch {
@@ -144,34 +136,10 @@ export function dodoBillingEventId<TData>(payload: DodoWebhookEnvelope<TData>): 
           : "id";
   const sourceId = data[resourceKey] ?? data.id;
   const objectId = requireProviderString(sourceId, "Dodo webhook object identifier");
-  const occurredAt = dodoExactIdentity(payload.timestamp).idTimestamp;
+  const occurredAt = requireDate(payload.timestamp, "Dodo webhook timestamp");
   const eventId = `dodo:${payload.type}:${objectId}:${occurredAt}`;
   if (eventId.length > 255) throw new RangeError("Dodo webhook event ID exceeds 255 characters");
   return eventId;
-}
-
-interface DodoExactIdentity {
-  idTimestamp: string;
-  version?: 2 | 3;
-}
-
-function dodoExactIdentity(raw: DodoDateInput): DodoExactIdentity {
-  const normalized = requireDate(raw, "Dodo webhook timestamp");
-  if (typeof raw !== "string") return { idTimestamp: normalized };
-  const match = DODO_ISO_INSTANT.exec(raw.trim());
-  if (!match) return { idTimestamp: normalized };
-  const fractionDigits = match[2] ?? "";
-  let fractionLength = fractionDigits.length;
-  while (fractionLength > 0 && fractionDigits.charCodeAt(fractionLength - 1) === 48) {
-    fractionLength -= 1;
-  }
-  const fraction = fractionDigits.slice(0, fractionLength);
-  if (fraction.length <= 6) return { idTimestamp: normalized, version: 3 };
-  const second = utcTimestamp(`${match[1]}${match[3]}`);
-  return {
-    idTimestamp: `${second.slice(0, 19)}.${fraction}Z`,
-    version: 2,
-  };
 }
 
 function objectValue<T>(value: T): (T & ExternalObject) | undefined {
@@ -344,13 +312,34 @@ function subscriptionStatus(
   return status ?? null;
 }
 
+function subscriptionTrialEnd(
+  data: ExternalObject,
+  timestamp: ExternalValue,
+): { end: string; nominalTrialing: boolean } | null {
+  if (data.trial_period_days == null) return null;
+  const days = requireMinorUnits(data.trial_period_days, "Dodo subscription.trial_period_days");
+  if (!days) return null;
+  const created = optionalDate(data.created_at, "Dodo subscription.created_at");
+  if (!created) throw new TypeError("Dodo subscription.created_at is required for a trial");
+  const nominal = new Date(Date.parse(created) + days * 86_400_000);
+  if (Number.isNaN(nominal.getTime()))
+    throw new RangeError("Dodo subscription trial end is out of range");
+  return {
+    end:
+      optionalDate(data.next_billing_date, "Dodo subscription.next_billing_date") ??
+      nominal.toISOString(),
+    nominalTrialing:
+      Date.parse(requireDate(timestamp, "Dodo webhook timestamp")) < nominal.getTime(),
+  };
+}
+
 export async function handleDodoBillingEvent<TData>(
   payload: DodoWebhookEnvelope<TData>,
   accountId: string | null,
   metadata: Record<string, string>,
   sink: BillingEventSink,
+  eventId: string,
   logger?: ProviderLogger | null,
-  exactRawTimestamp = false,
 ): Promise<void> {
   const log = normalizeProviderLogger(logger);
   const data = objectValue(payload.data);
@@ -361,12 +350,10 @@ export async function handleDodoBillingEvent<TData>(
   function baseEvent(eventType: BillingEvent["eventType"]): BillingEvent {
     const event: BillingEvent = {
       provider: "dodo",
-      eventId: dodoBillingEventId(payload),
+      eventId: requireProviderString(eventId, "Dodo webhook-id"),
       eventType,
       occurredAt: requireDate(payload.timestamp, "Dodo webhook timestamp"),
     };
-    const identity = dodoExactIdentity(payload.timestamp);
-    if (exactRawTimestamp && identity.version) event.dodoIdentityVersion = identity.version;
     if (accountId) event.accountId = accountId;
     if (customerInfo.providerCustomerId) event.customer = customerInfo;
     if (Object.keys(metadata).length) event.metadata = metadata;
@@ -399,6 +386,13 @@ export async function handleDodoBillingEvent<TData>(
       data.status != null
     ) {
       subscription.status = subscriptionStatus(data.status, log);
+    }
+    const trialEnd = subscriptionTrialEnd(data, payload.timestamp);
+    if (trialEnd) {
+      subscription.trialEnd = trialEnd.end;
+      subscription.trialReported = subscription.status === "trialing";
+      if (subscription.status === "active" && trialEnd.nominalTrialing)
+        subscription.status = "trialing";
     }
     if (
       type === "subscription.active" ||
@@ -437,6 +431,7 @@ export async function handleDodoBillingEvent<TData>(
           data.subscription_status == null
             ? "active"
             : subscriptionStatus(data.subscription_status, log);
+        subscription.trialReported = subscription.status !== "active";
         subscription.periodStart = optionalDate(
           data.previous_billing_date,
           "Dodo payment.previous_billing_date",

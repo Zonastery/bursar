@@ -124,7 +124,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "bun run clean && tsc && node scripts/package-starter.mjs && bun run check:browser",
     "check:browser": "bun build tests/browser-entry-smoke.ts --target=browser --outfile=dist/.browser-entry-smoke.js --reject-unresolved && node -e \"require('node:fs').rmSync('dist/.browser-entry-smoke.js', { force: true })\"",
-    "generate:config-types": "json2ts -i src/generated/pricing-config.schema.json -o src/generated/pricing-config.types.ts --unknownAny && oxfmt --config .oxfmtrc.json --write src/generated/pricing-config.types.ts",
+    "generate:config-types": "json2ts -i src/generated/pricing-config.schema.json -o src/generated/pricing-config.types.ts --unknownAny && json2ts -i src/generated/canonical-config.schema.json -o src/generated/canonical-config.types.ts --unknownAny && oxfmt --config .oxfmtrc.json --write src/generated/pricing-config.types.ts src/generated/canonical-config.types.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "vitest run --maxWorkers=1",
     "test:unit": "vitest run --config vitest.unit.config.ts",
@@ -141,7 +141,6 @@
     "test:cli": "vitest run --maxWorkers=1 tests/cli-package.test.ts"
   },
   "dependencies": {
-    "@js-temporal/polyfill": "^0.5.1",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "decimal.js": "^10.6.0",

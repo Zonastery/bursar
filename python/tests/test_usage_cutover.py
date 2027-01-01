@@ -28,7 +28,6 @@ def _usage_row():
         "metadata": {"x": "y"},
         "requested": "1.000000",
         "charged": "0",
-        "allowance_requested": "0",
         "allowance_covered": "0",
         "billing_disposition": "record_only",
         "catalog_revision_id": None,

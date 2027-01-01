@@ -4,14 +4,12 @@ version: 1
 catalog:
   default_plan: free
 credits:
-  on_signup: "20"
+  on_signup: 20
 pricing:
   operations:
-    export_report:
-      charge:
-        type: flat
-        amount: "2"
+    export_report: { charge: 2 }
 plans:
   free:
     display_name: Free
     allowed_operations: [export_report]
+    # Optional: add credit_line: "100" or concurrency: 6 here.

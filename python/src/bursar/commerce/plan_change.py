@@ -18,21 +18,22 @@ class ClassifiedSubscriptionChange(BaseModel):
 
     classification: PlanChangeClassification
     target_interval: Literal["day", "week", "month", "year"]
+    shorter_interval: bool
     policy: SubscriptionChangePolicy | None = None
 
 
 def classify_subscription_change(
     config: BursarConfig,
     current_plan: str,
+    current_rank: int,
     current_interval_value: str | None,
     target_offer: SubscriptionOffer,
     current_interval_count: int | None = 1,
     same_offer: bool = True,
 ) -> ClassifiedSubscriptionChange:
-    current_definition = config.plans.get(current_plan)
     target_definition = config.plans.get(target_offer.plan)
-    if current_definition is None or target_definition is None:
-        raise CommerceResourceNotFoundError("Subscription plan is absent from the catalog")
+    if target_definition is None:
+        raise CommerceResourceNotFoundError("Target plan is absent from the catalog")
     current_interval = (
         current_interval_value.lower()
         if current_interval_value and current_interval_value.lower() in {"day", "week", "month", "year"}
@@ -42,6 +43,10 @@ def classify_subscription_change(
     if current_interval is None or target_interval_value not in {"day", "week", "month", "year"}:
         raise CommerceResourceNotFoundError("Subscription cadence is unknown")
     target_interval = cast(Literal["day", "week", "month", "year"], target_interval_value)
+    interval_days = {"day": 1, "week": 7, "month": 30.4375, "year": 365.25}
+    shorter_interval = interval_days[target_interval] * target_offer.billing_interval.count < interval_days[
+        current_interval
+    ] * (current_interval_count or 1)
 
     classification: PlanChangeClassification
     if (
@@ -50,9 +55,9 @@ def classify_subscription_change(
         and target_offer.billing_interval.count == (current_interval_count or 1)
     ):
         classification = "unchanged" if same_offer else "lateral"
-    elif target_definition.tier > current_definition.tier:
+    elif target_definition.rank > current_rank:
         classification = "upgrade"
-    elif target_definition.tier < current_definition.tier:
+    elif target_definition.rank < current_rank:
         classification = "downgrade"
     elif target_offer.plan != current_plan:
         classification = "lateral"
@@ -68,5 +73,6 @@ def classify_subscription_change(
     return ClassifiedSubscriptionChange(
         classification=classification,
         target_interval=target_interval,
+        shorter_interval=shorter_interval,
         policy=policy,
     )

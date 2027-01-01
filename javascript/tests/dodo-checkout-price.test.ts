@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { dodoSubscriptionPriceMatches } from "../src/providers/dodo/checkout-price.js";
-import type { SubscriptionOffer } from "../src/config/types.js";
+import {
+  dodoSubscriptionPriceMatches,
+  dodoTopupPriceMatches,
+} from "../src/providers/dodo/checkout-price.js";
+import type { SubscriptionOffer, TopupOffer } from "../src/config/types.js";
 import type DodoPayments from "dodopayments";
+import Decimal from "decimal.js";
 
 type Price = Awaited<ReturnType<DodoPayments["products"]["retrieve"]>>["price"];
 const price: Price = {
@@ -23,6 +27,47 @@ const offer: SubscriptionOffer = {
   billingInterval: { count: 1, unit: "month" },
   providers: {},
 };
+
+describe("dodoTopupPriceMatches", () => {
+  const topup: TopupOffer = {
+    type: "topup",
+    displayName: "Credits",
+    sortOrder: 0,
+    providers: {},
+    price: { amountMinor: 500, currency: "USD", taxBehavior: "exclusive" },
+    creditsPerUnit: new Decimal(1),
+    quantity: { minimum: 1, maximum: 5, default: 1 },
+    bucket: "credits",
+    extendsPrevious: false,
+  };
+  const fixed = {
+    type: "one_time_price",
+    price: 500,
+    currency: "USD",
+    tax_inclusive: false,
+  } as const;
+  it("accepts matching fixed price and unspecified tax", () => {
+    expect(dodoTopupPriceMatches(fixed, topup)).toBe(true);
+    expect(
+      dodoTopupPriceMatches(
+        { ...fixed, tax_inclusive: true },
+        { ...topup, price: { ...topup.price, taxBehavior: "unspecified" } },
+      ),
+    ).toBe(true);
+  });
+  it.each([
+    { price: 501 },
+    { currency: "EUR" },
+    { discount_bps: 1 },
+    { discount: 1 },
+    { purchasing_power_parity: true },
+    { pay_what_you_want: true },
+    { tax_inclusive: true },
+  ])("rejects differing fixed price terms %o", (diff) => {
+    // SAFETY: Each case overrides fields on the one-time price fixture.
+    expect(dodoTopupPriceMatches({ ...fixed, ...diff } as Price, topup)).toBe(false);
+  });
+});
 
 describe("dodoSubscriptionPriceMatches", () => {
   it("accepts matching prices and honors an explicitly overridden trial", () => {

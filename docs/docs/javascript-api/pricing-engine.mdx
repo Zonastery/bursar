@@ -50,7 +50,7 @@ directly to `new PricingEngine(config)`.
 ## Rate cards and batches
 
 `calculate(metrics, { rateCard })` prices one event. The optional `rateCard`
-key is required when the config contains more than one rate card and the
+key is required when multiple cards exist without `standard` and the
 caller has not otherwise selected one (via `getRateCardForPlan`).
 
 `calculateBatch(metrics, { rateCard })` evaluates an array of `UsageMetrics`
@@ -70,9 +70,10 @@ plan is known.
 | `operation`  | `string`                                      | A key declared in `pricing.operations`                     |
 | `measures`   | `Record<string, number \| string \| Decimal>` | Non-negative billable quantities declared by the operation |
 | `dimensions` | `Record<string, Decimal.Value \| boolean>`    | Typed values used to select the first matching rate rule   |
-| `metadata`   | `Record<string, unknown>`                     | Caller metadata; it does not participate in pricing        |
 
-Declared measures and dimensions are required by default. A missing measure counts as zero only if its definition specifies `required: false`. The engine rejects undeclared inputs.
+Declared measures without a default and required dimensions must be supplied.
+Extra observations are retained. Supply metadata in command options, not
+`UsageMetrics`.
 
 ## CostBreakdown
 
@@ -84,6 +85,6 @@ Declared measures and dimensions are required by default. A missing measure coun
 | `total`     | `Decimal`                 |
 | `breakdown` | `Record<string, unknown>` |
 
-See [Pricing](/docs/concepts/pricing) for how rate cards, rules, and unmatched
-actions compose, and [Expressions](/docs/concepts/expressions) for the
+See [Pricing](/docs/concepts/pricing) for how rate cards, rules, and fallback
+charges compose, and [Expressions](/docs/concepts/expressions) for the
 supported expression operators and functions.

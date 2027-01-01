@@ -13,7 +13,7 @@ import {
   parseRegions,
 } from "./parse-utils.js";
 import type { JsonValue } from "../shared/json.js";
-import type { CreditPolicy, CreditsConfig, GrantProgram } from "./types.js";
+import type { CreditsConfig, GrantProgram } from "./types.js";
 import { z } from "zod";
 
 const grantTriggerSchema = z.enum([
@@ -28,11 +28,9 @@ const idempotencyScopeSchema = z.enum(["subject", "event"]);
 export function parseCredits(value: JsonValue): CreditsConfig {
   const raw = asObject(value);
   const bucketsRaw = asObject(raw.buckets ?? {});
-  const policiesRaw = asObject(raw.policies ?? {});
   const programsRaw = asObject(raw.grant_programs ?? {});
   const displayRaw = raw.display == null ? null : asObject(raw.display);
   validateIdentifiers(bucketsRaw, "credits.buckets");
-  validateIdentifiers(policiesRaw, "credits.policies");
   validateIdentifiers(programsRaw, "credits.grant_programs");
 
   const buckets = Object.fromEntries(
@@ -55,18 +53,6 @@ export function parseCredits(value: JsonValue): CreditsConfig {
   const defaultBucket = raw.default_bucket == null ? undefined : asString(raw.default_bucket);
   if (defaultBucket != null && !Object.hasOwn(buckets, defaultBucket)) {
     semanticError("credits.default_bucket references an unknown bucket");
-  }
-
-  const policies: Record<string, CreditPolicy> = {};
-  for (const [key, input] of Object.entries(policiesRaw)) {
-    const policy = asObject(input);
-    policies[key] =
-      policy.type === "credit_line"
-        ? {
-            type: "credit_line",
-            limit: storedCredit(policy.limit, `credits.policies.${key}.limit`, true),
-          }
-        : { type: "prepaid" };
   }
 
   const grantPrograms: Record<string, GrantProgram> = {};
@@ -117,7 +103,6 @@ export function parseCredits(value: JsonValue): CreditsConfig {
 
   const result: CreditsConfig = {
     buckets,
-    policies,
     grantPrograms,
   };
   if (defaultBucket != null) result.defaultBucket = defaultBucket;

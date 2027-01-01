@@ -7,9 +7,8 @@ description: Meter Google ADK model calls and use Python settlement receipts to 
 # Meter Google ADK model calls
 
 Use Bursar's Google ADK plugin when each model call is a dynamically priced
-operation. The plugin reserves an estimated amount before provider transport,
-settles the lease from final usage, and releases the hold when a call fails
-before the provider completes it.
+operation. The plugin reserves before provider transport, settles the lease
+from observed usage or a provider receipt, and releases an unused hold.
 
 Operational observability stays in ADK's OpenTelemetry pipeline. Export those
 spans to Langfuse or another tracing backend for latency, retries, prompts,
@@ -24,28 +23,16 @@ dimensions, provider request ID, and trace correlation needed for accounting.
 pip install "bursar[google-adk,postgres]"
 ```
 
-The Python integration is tested against Google ADK 2.7. It is an optional
-extra, so
+The Python integration is an optional extra, so
 applications that do not use ADK do not install ADK transitively.
-
-### Go
-
-```bash
-go get github.com/Zonastery/bursar/golang/integrations/googleadk/v3
-```
-
-The Go integration is a separate optional module tested against Google ADK Go
-v2.1.0. Both the integration and core
-`github.com/Zonastery/bursar/golang/v3` module require Go 1.27.4 or newer.
-The separate integration module keeps ADK optional.
 
 ## Register the plugin
 
 ### Python
 
-Declare the largest usage you are willing to admit for one model call. The
-measure and dimension names also form an allow-list: undeclared provider
-telemetry is not copied into financial records.
+Optionally provide a callback estimating usage for admission. The configured
+operation defines the pricing inputs; observed additional measures and
+dimensions can still be recorded.
 
 ```python
 from bursar import UsageMetrics
@@ -72,13 +59,11 @@ app = App(
     plugins=[
         BursarPlugin(
             bursar.credits,
-            estimate=estimate,
-            operation_type="completion",
+            estimate=lambda context, request: estimate,
+            operation="completion",
             feature="agent_chat",
             provider="openrouter",
             reference_type="chat",
-            operation_key_prefix="chat",
-            state_namespace="support",
         )
     ],
 )
@@ -90,76 +75,13 @@ lifecycle at the application boundary instead of duplicating it in every
 agent.
 
 Register the Bursar plugin before plugins that may short-circuit a model call.
-This makes credit admission the first gate. Its run and agent error hooks clean
-up a reservation if a later plugin or agent callback exits early.
-
-### Go
-
-Create the Bursar plugin and register it through ADK's official
-`runner.PluginConfig`. The estimate is both the admission ceiling and the
-allow-list for measures and pricing dimensions copied into Bursar.
-
-```go
-import (
-	bursar "github.com/Zonastery/bursar/golang/v3"
-	bursaradk "github.com/Zonastery/bursar/golang/integrations/googleadk/v3"
-	"google.golang.org/adk/v2/plugin"
-	"google.golang.org/adk/v2/runner"
-)
-
-billingPlugin, err := bursaradk.NewPlugin(sdk.Credits, bursaradk.Options{
-	Estimate: bursar.UsageMetrics{
-		Operation: "completion",
-		Measures: map[string]bursar.Amount{
-			"calls":             bursar.MustAmount("1"),
-			"input_tokens":      bursar.MustAmount("8000"),
-			"output_tokens":     bursar.MustAmount("4096"),
-			"total_tokens":      bursar.MustAmount("12096"),
-			"cache_read_tokens": bursar.DecimalZero,
-			"reasoning_tokens":  bursar.DecimalZero,
-			"tool_calls":        bursar.DecimalZero,
-		},
-		Dimensions: map[string]any{
-			"model": "configured-model", "provider": "openrouter",
-		},
-	},
-	OperationType:      "completion",
-	Feature:            "agent_chat",
-	Provider:           "openrouter",
-	ReferenceType:      "chat",
-	OperationKeyPrefix: "chat",
-	StateNamespace:     "support",
-})
-if err != nil {
-	return err
-}
-
-adkRunner, err := runner.New(runner.Config{
-	AppName:        "support_agent",
-	Agent:          rootAgent,
-	SessionService: sessionService,
-	PluginConfig: runner.PluginConfig{
-		Plugins: []*plugin.Plugin{billingPlugin},
-	},
-})
-if err != nil {
-	return err
-}
-defer adkRunner.Close()
-```
-
-Put the Bursar plugin first when registering several plugins. The adapter uses
-ADK's before/after/error model callbacks, stores unresolved lease state under
-`_bursar_model_leases:<namespace>:` in durable session state, and creates a
-distinct replay-safe operation key for each model call in an invocation.
+This makes credit admission the first gate. Model and run callbacks initiate
+cleanup of unresolved reservations.
 
 ## Subject and invocation attribution
 
 By default, the account is ADK's `user_id`. Override `subject_resolver` when
 your Bursar account identifier comes from another trusted context field.
-
-In Go, set `Options.SubjectResolver`; the remaining configuration equivalents
-are `ShouldBill`, `MetadataFactory`, `AdmissionMessage`, and `Retry`.
 
 ADK supplies the invocation ID; callers do not need to create a job ID. Bursar
 uses that invocation as the financial reference and creates a distinct,
@@ -167,9 +89,7 @@ idempotent operation key for every model call. A tool-using turn with several
 model calls therefore produces several independently replayable usage charges
 under one ADK invocation.
 
-The plugin keeps unresolved lease state in ADK's durable session state. Its
-keys start with `_bursar_model_leases:` and should remain server-managed rather
-than being accepted from or returned to an untrusted client.
+The plugin tracks active calls in memory by invocation, branch and agent.
 
 ## Show costs in assistant-ui
 
@@ -180,8 +100,7 @@ events, so the browser needs no billing credentials or separate cost request.
 ### Publish settled costs
 
 Add `publish_costs=True` to the Python `BursarPlugin` registration above.
-Publication is off by default. Declare `input_tokens` and `output_tokens` in
-the estimate's measures and `model` in its dimensions. The plugin needs an
+Publication is off by default. The plugin needs an
 observed model and both token counts from ADK or a
 [provider receipt](#authoritative-provider-receipts). A reservation or an
 estimate alone cannot produce a cost receipt.
@@ -242,8 +161,11 @@ def public_cost_delta(event):
     return result
 ```
 
-Replaying a settlement writes the same charge key. A late settlement adds
-to the session total without moving `bursar:latest` back to an older turn.
+The model callback publishes a receipt only if settlement completes within its
+five-second wait. A detached settlement that completes later does not publish
+into that callback's state; use `restore_cost_state` on subsequent history
+loads to recover the charge and select the latest invocation in conversation
+order.
 
 ### Restore conversation history
 
@@ -335,50 +257,59 @@ cache-write tokens, or a generation ID—only on the provider SDK response. Pass
 a framework-neutral `ProviderReceiptSource` when those fields affect pricing:
 
 ```python
-from bursar.integrations import ProviderReceipt, ProviderReceiptSource
+from bursar.integrations import ProviderReceipt
 
-class RouterReceiptSource(ProviderReceiptSource):
-    def begin(self) -> None:
+class RouterCall:
+    async def receipt(self) -> ProviderReceipt | None:
+        # Obtain the actual charge from this call's provider response or API.
+        ...
+
+class RouterReceiptSource:
+    def begin(self) -> RouterCall:
         # Start request-local capture through the provider SDK's supported hook.
-        ...
-
-    def finish(self) -> ProviderReceipt | None:
-        # Return normalized UsageMetrics plus optional CreditMetadata.
-        ...
+        return RouterCall()
 
 plugin = BursarPlugin(
     bursar.credits,
-    estimate=estimate,
+    estimate=lambda context, request: estimate,
     receipt_source=RouterReceiptSource(),
 )
 ```
 
 Use the provider SDK's official callback or middleware surface. Do not parse
-logs or put unbounded response payloads in Bursar metadata. Fields absent from
-the estimate are intentionally discarded; they belong in OpenTelemetry.
+logs or put unbounded response payloads in Bursar metadata. A receipt contains
+observed measures, dimensions and optional metadata; it is not the estimate.
+`begin()` returns a call-specific object, whose asynchronous `receipt()` is
+called once even after interruption or failure. Return `None` if no charge is
+known.
 
-The Go module accepts the same framework-neutral contract through
-`bursaradk.Options.ReceiptSource`, using `bursar.ProviderReceiptSource` from the
-core SDK.
+Calls are tracked by invocation, branch and agent. The plugin uses observed
+usage, including thinking tokens, and detached finish tasks to survive callback
+cancellation. Callback waiting is bounded; call `await plugin.close()` during
+shutdown to drain outstanding tasks. Recovery is best effort if the process is
+terminated, so retain logs for reconciliation. Admission errors expose their
+specific Bursar denial codes, including `INSUFFICIENT_CREDITS`,
+`QUOTA_EXCEEDED`, `FEATURE_NOT_ENTITLED`, `OPERATION_NOT_ALLOWED`, and
+`CONCURRENCY_LIMIT_REACHED`; unexpected errors use `BILLING_UNAVAILABLE`.
 
 ## Fixed-price parent jobs
 
 Do not attach child model charges merely because a fixed-price batch workflow
-uses ADK internally. Bill the parent job explicitly with
-`run_billed_async`/`begin_billed_operation`, and let ADK telemetry describe its
-internal calls. Enable this plugin for those child calls only when your product
-actually prices both the parent and the inferences.
+uses ADK internally. For durable fixed-price work, reserve with `hold_job`,
+then settle in the host transaction that records delivery; release the hold
+on failure. See [durable job settlement](./financial-safety.mdx#handle-work-and-settlement-failures-separately).
+Let ADK telemetry describe internal calls. Enable this plugin for child calls
+only when your product actually prices both parent and inference.
 
 ## Other agent frameworks
 
 The financial lifecycle is not coupled to Google ADK. `ProviderReceipt` and
-`ProviderReceiptSource` live in Python's `bursar.integrations` and at the Go
-core package root, while reservation, settlement, and replay live in
+`ProviderReceiptSource` live in Python's `bursar.integrations`, while
+reservation, settlement, and replay live in
 `CreditsService`. An adapter for another agent framework only needs to map that
 framework's before/after/error hooks onto the same contracts. Installing
-`bursar[google-adk]` or the optional Go module is therefore an adapter choice,
+`bursar[google-adk]` is therefore an adapter choice,
 not a requirement for Bursar itself.
 
-For receipt-priced usage, set `estimated_amount` (Python) or `EstimatedAmount` (Go) to an explicit non-negative credit amount when creating the plugin. The token estimates still enforce quotas. The monetary estimate sets a minimum reservation alongside the catalog-priced estimate. Final charges use observed usage and receipt values, with unreported measures set to zero. Without an override, the configured pricing formula prices the estimated measures as before.
-
-When a successful call omits both usage metadata and a provider receipt, the plugin records one call if `calls` is declared and sets unobserved measures to zero. It never settles the estimate or minimum hold as actual usage. If `provider_cost_usd_micros` is declared but missing from the receipt, the plugin logs `adk_billing_provider_cost_missing`. Monitor this warning and reconcile missing provider charges in your application.
+Without an estimate, admission treats cost as unknown, not zero. The plugin
+never substitutes an estimate for observed usage.

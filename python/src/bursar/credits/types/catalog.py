@@ -33,22 +33,8 @@ class PlanAllowancePolicy(BaseModel):
     reset_timezone: str
 
 
-class PlanCreditPolicy(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    type: Literal["prepaid", "credit_line"]
-    credit_limit: Decimal | None
-
-
-class _PlanAdmissionOperation(BaseModel):
+class PlanConcurrencyPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_in_flight: int | None = Field(default=None, gt=0)
-
-
-class PlanAdmissionPolicy(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    max_in_flight: int | None = Field(default=None, gt=0)
-    operations: dict[str, _PlanAdmissionOperation]
-    deferred_settlement: dict[str, str] = Field(default_factory=dict)
+    operations: dict[str, int] = Field(default_factory=dict)

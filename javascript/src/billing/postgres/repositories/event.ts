@@ -13,7 +13,7 @@ const BillingEventRowSchema = z.discriminatedUnion("result", [
   z.object({ result: z.literal("claimed"), event_id: postgresUuid, claim_token: postgresUuid }),
   z.object({ result: z.literal("invalid_request"), event_id: z.null(), claim_token: z.null() }),
   z.object({
-    result: z.enum(["duplicate", "busy", "idempotency_conflict", "max_retries_exceeded"]),
+    result: z.enum(["duplicate", "busy"]),
     event_id: postgresUuid,
     claim_token: z.null(),
   }),
@@ -43,9 +43,6 @@ export class BillingEventRepository {
     const status = row.result;
     if (status === "claimed")
       return { status, claimToken: row.claim_token, billingEventId: row.event_id };
-    if (status === "idempotency_conflict" || status === "max_retries_exceeded") {
-      return { status, billingEventId: row.event_id };
-    }
     return { status };
   }
 

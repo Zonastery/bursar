@@ -5,10 +5,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from bursar.billing.contracts import (
-    AutoRechargeAttemptClaim,
     AutoRechargeAttemptUpdate,
-    AutoRechargeOperationalWindow,
-    AutoRechargeProviderPaymentUpdate,
     BillingCreditGrantCreate,
     BillingDisputeUpsert,
     BillingInvoiceUpsert,
@@ -20,8 +17,9 @@ from bursar.billing.contracts import (
     CheckoutIntentUpdate,
 )
 from bursar.billing.types import (
+    AutoRechargeDecision,
     BillingAutoRechargeAttempt,
-    BillingAutoRechargeProfile,
+    BillingAutoRechargeStatus,
     BillingCreditPostingResult,
     BillingCustomerRecord,
     BillingEventClaim,
@@ -29,7 +27,6 @@ from bursar.billing.types import (
     BillingInvoicePage,
     BillingOfferResult,
     BillingPaymentRecord,
-    BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionChangeInput,
     BillingSubscriptionState,
@@ -229,7 +226,7 @@ class BillingStore(ABC):
     def upsert_billing_dispute(
         self,
         input: BillingDisputeUpsert,
-    ) -> None: ...
+    ) -> str: ...
 
     @abstractmethod
     def get_billing_payment(
@@ -242,28 +239,39 @@ class BillingStore(ABC):
     def get_user_subscriptions(self, user_id: str) -> list[BillingSubscriptionState]: ...
 
     @abstractmethod
-    def get_billing_preferences(self, user_id: str) -> BillingPreferences | None: ...
+    def auto_recharge_decision(self, user_id: str) -> AutoRechargeDecision: ...
 
     @abstractmethod
-    def upsert_billing_preferences(self, prefs: BillingPreferences) -> None: ...
-
-    @abstractmethod
-    def get_auto_recharge_profile(self, user_id: str) -> BillingAutoRechargeProfile | None: ...
-
-    @abstractmethod
-    def upsert_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> None: ...
+    def get_auto_recharge_status(self, user_id: str, provider: str | None) -> BillingAutoRechargeStatus | None: ...
 
     @abstractmethod
     def claim_auto_recharge_attempt(
         self,
-        input: AutoRechargeAttemptClaim,
+        user_id: str,
     ) -> BillingAutoRechargeAttempt | None: ...
+
+    @abstractmethod
+    def enable_auto_recharge(
+        self, user_id: str, provider: str, topup_key: str | None, quantity: int | None, threshold: Decimal | None
+    ) -> str: ...
+
+    @abstractmethod
+    def disable_auto_recharge(self, user_id: str) -> bool: ...
+
+    @abstractmethod
+    def pause_auto_recharge(self, user_id: str, reason: str) -> bool: ...
+
+    @abstractmethod
+    def resume_auto_recharge(self, user_id: str) -> bool: ...
+
+    @abstractmethod
+    def list_due_auto_recharges(self, after: str | None, limit: int) -> list[str]: ...
 
     @abstractmethod
     def update_auto_recharge_attempt(
         self,
         input: AutoRechargeAttemptUpdate,
-    ) -> None: ...
+    ) -> bool: ...
 
     @abstractmethod
     def get_billing_customer_by_user_id(
@@ -280,13 +288,6 @@ class BillingStore(ABC):
         self, subject_id: str, operation_key: str, provider: str | None = None
     ) -> tuple[CheckoutIntent, dict] | None:
         raise NotImplementedError
-
-    @abstractmethod
-    def list_expired_grace_subscriptions(
-        self,
-        now: datetime,
-        limit: int = 100,
-    ) -> list[BillingSubscriptionState]: ...
 
     @abstractmethod
     def reconcile_subscription_entitlement(
@@ -321,24 +322,3 @@ class BillingStore(ABC):
 
     @abstractmethod
     def pseudonymize_financial_subject(self, user_id: str) -> bool: ...
-
-    @abstractmethod
-    def update_auto_recharge_attempt_by_provider_payment(
-        self,
-        input: AutoRechargeProviderPaymentUpdate,
-    ) -> None: ...
-
-    @abstractmethod
-    def resume_auto_recharge_profile(self, profile: BillingAutoRechargeProfile) -> bool:
-        raise NotImplementedError
-
-    @abstractmethod
-    def get_auto_recharge_operational_window(self, user_id: str) -> AutoRechargeOperationalWindow | None:
-        raise NotImplementedError
-
-    @abstractmethod
-    def count_auto_recharge_attempts(
-        self,
-        user_id: str,
-        since: str | datetime,
-    ) -> int: ...

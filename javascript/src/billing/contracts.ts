@@ -108,29 +108,11 @@ export interface BillingDisputeUpsert {
   providerUpdatedAt: string;
 }
 
-export interface AutoRechargeAttemptClaim {
-  userId: string;
-  idempotencyKey: string;
-  expectedProductId: string;
-  expectedQuantity: number;
-  expectedTopupKey: string;
-}
-
 export interface AutoRechargeAttemptUpdate {
+  userId: string;
   id: string;
   state: BillingAutoRechargeAttemptState;
   providerAttemptId?: string | null;
-  failureCode?: string | null;
-  failureMessage?: string | null;
-  metadata?: JsonObject;
-}
-
-export interface AutoRechargeProviderPaymentUpdate {
-  provider: string;
-  providerPaymentId: string;
-  expectedAttemptId?: string;
-  expectedUserId?: string;
-  state: BillingAutoRechargeAttemptState;
   failureCode?: string | null;
   failureMessage?: string | null;
 }

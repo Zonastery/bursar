@@ -73,7 +73,6 @@ class PublicCatalogPlan(TypedDict):
     display_name: str
     description: NotRequired[str]
     rank: int
-    tier: int
     features: dict[str, FeatureValue]
     allowance: NotRequired[PublicCatalogAllowance]
     quotas: dict[str, PublicCatalogQuota]
@@ -195,7 +194,6 @@ def project_public_catalog(
             "key": key,
             "display_name": plan.display_name,
             "rank": plan.rank,
-            "tier": plan.tier,
             "features": {
                 **{feature_key: feature.default for feature_key, feature in config.entitlements.features.items()},
                 **plan.features,

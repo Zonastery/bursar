@@ -8,8 +8,10 @@ import psycopg2
 import pytest
 from psycopg2 import sql
 from psycopg2.extensions import make_dsn
+from psycopg2.extras import Json
 
 from bursar.billing.postgres.store import PostgresBillingStore
+from bursar.config import canonical_bursar_config_dict
 from bursar.credits.postgres.store import PostgresStore, run_migrations
 from bursar.credits.store import StoreError
 from bursar.storage import BursarRuntimeOptions, BursarRuntimeStartOptions, create_bursar_runtime
@@ -42,7 +44,7 @@ OPERATOR_FUNCTIONS = (
     "bursar.fail_outbox_event(bigint,uuid,text,integer,integer,uuid)",
     "bursar.run_storage_partition_maintenance(text,timestamptz)",
     "bursar.run_storage_maintenance(timestamptz,boolean)",
-    "bursar.maybe_run_storage_maintenance(timestamptz)",
+    "bursar.run_maintenance(integer)",
     "bursar.secure_tenant_partition(regclass)",
     "bursar.require_outbox_tenant(uuid)",
     "bursar.usage_charge_export_json(bursar.credit_usage_charges,uuid,bursar.usage_charge_payloads,boolean)",
@@ -292,7 +294,8 @@ def test_tenant_aware_host_trigger_assigns_default_plan_and_signup_grants(
             SELECT set_config('bursar.tenant_id', %s, true),
                    set_config('bursar.provider_environment', 'sandbox', true),
                    set_config('bursar.mutation_context', 'host', true),
-                   set_config('bursar.assignment_reason', 'host', true)
+                   set_config('bursar.assignment_reason', 'host', true),
+                   set_config('bursar.usage_backend', 'clickhouse', true)
             """,
             (SECOND_TENANT_ID,),
         )
@@ -304,10 +307,11 @@ def test_tenant_aware_host_trigger_assigns_default_plan_and_signup_grants(
                 SELECT current_setting('bursar.tenant_id'),
                        current_setting('bursar.provider_environment'),
                        current_setting('bursar.mutation_context'),
-                       current_setting('bursar.assignment_reason')
+                       current_setting('bursar.assignment_reason'),
+                       current_setting('bursar.usage_backend')
                 """
             )
-            assert cursor.fetchone() == (SECOND_TENANT_ID, "sandbox", "host", "host")
+            assert cursor.fetchone() == (SECOND_TENANT_ID, "sandbox", "host", "host", "clickhouse")
             cursor.execute("DELETE FROM host_trigger_users WHERE id = %s", (subject_id,))
         cursor.execute(
             """
@@ -321,7 +325,6 @@ def test_tenant_aware_host_trigger_assigns_default_plan_and_signup_grants(
              AND plan.tenant_id = assignment.tenant_id
             WHERE account.tenant_id = %s
               AND account.subject_id = %s
-              AND account.account_kind = 'personal'
             """,
             (TEST_TENANT_ID, subject_id),
         )
@@ -514,7 +517,6 @@ def test_client_reads_only_the_bound_tenant_and_environment(pg_database_url: str
             "SELECT claim_token FROM bursar.billing_events",
             "SELECT metadata FROM bursar.usage_charge_payloads",
             "UPDATE bursar.credit_accounts SET balance = 0",
-            "DELETE FROM bursar.billing_preferences",
         ):
             cursor.execute("SAVEPOINT forbidden")
             with pytest.raises(psycopg2.errors.InsufficientPrivilege):
@@ -525,7 +527,7 @@ def test_client_reads_only_the_bound_tenant_and_environment(pg_database_url: str
         for statement in (
             "SELECT email FROM bursar.billing_customers",
             "SELECT bursar.check_usage_backend('postgres')",
-            "INSERT INTO bursar.credit_plan_migrations (to_plan_id) VALUES (gen_random_uuid())",
+            "SELECT bursar.move_plan_accounts('legacy', 'pro', 100)",
         ):
             cursor.execute("SAVEPOINT wrong_environment")
             with pytest.raises(psycopg2.Error) as invalid:
@@ -584,7 +586,7 @@ def test_tenant_cannot_reference_or_update_another_tenants_subject(pg_database_u
         assert cursor.rowcount == 0
         with pytest.raises(psycopg2.errors.ForeignKeyViolation):
             cursor.execute(
-                "INSERT INTO bursar.credit_accounts (subject_id, account_kind) VALUES (%s, 'personal')",
+                "INSERT INTO bursar.credit_accounts (subject_id) VALUES (%s)",
                 other_subject,
             )
 
@@ -1173,159 +1175,26 @@ def test_catalog_activation_and_plan_migration_are_tenant_scoped(
 
         first_cursor.execute("SET LOCAL ROLE bursar_client")
         second_cursor.execute("SET LOCAL ROLE bursar_client")
-        for column, values in (
-            ("tenant_id", (SECOND_TENANT_ID, second_target)),
-            ("cursor_account_id", (SHARED_SUBJECT_ID, first_target)),
-        ):
-            first_cursor.execute("SAVEPOINT forged_request")
-            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
-                first_cursor.execute(
-                    sql.SQL("INSERT INTO bursar.credit_plan_migrations ({}, to_plan_id) VALUES (%s, %s)").format(
-                        sql.Identifier(column)
-                    ),
-                    values,
-                )
-            first_cursor.execute("ROLLBACK TO SAVEPOINT forged_request")
-
-        for source, target in ((second_assignment.plan_id, first_target), (first_assignment.plan_id, second_target)):
-            first_cursor.execute("SAVEPOINT foreign_plan")
-            with pytest.raises(psycopg2.errors.ForeignKeyViolation):
-                first_cursor.execute(
-                    "INSERT INTO bursar.credit_plan_migrations (from_plan_id, to_plan_id) VALUES (%s, %s)",
-                    (source, target),
-                )
-            first_cursor.execute("ROLLBACK TO SAVEPOINT foreign_plan")
-
-        first_cursor.execute(
-            "SELECT bursar.start_plan_migration(%s::uuid, %s::uuid)",
-            (first_assignment.plan_id, first_target),
-        )
-        first_migration_row = first_cursor.fetchone()
-        assert first_migration_row is not None
-        first_migration = first_migration_row[0]
-        second_cursor.execute(
-            "SELECT bursar.start_plan_migration(%s::uuid, %s::uuid)",
-            (second_assignment.plan_id, second_target),
-        )
-        second_migration_row = second_cursor.fetchone()
-        assert second_migration_row is not None
-        second_migration = second_migration_row[0]
-        assert first_migration != second_migration
-        first_cursor.execute("SELECT id FROM bursar.credit_plan_migrations WHERE id = %s", (second_migration,))
-        assert first_cursor.fetchone() is None
-
-        first_cursor.execute(
-            """
-            SELECT migrated, done, next_cursor::text
-            FROM bursar.migrate_plan_batch(%s::uuid, 100)
-            """,
-            (first_migration,),
-        )
-        first_batch = first_cursor.fetchone()
-        assert first_batch is not None
-        assert first_batch[:2] == (1, True)
-        assert first_batch[2] is not None
-        second_cursor.execute(
-            """
-            SELECT migrated, done, next_cursor::text
-            FROM bursar.migrate_plan_batch(%s::uuid, 100)
-            """,
-            (second_migration,),
-        )
-        second_batch = second_cursor.fetchone()
-        assert second_batch is not None
-        assert second_batch[:2] == (1, True)
-        assert second_batch[2] is not None
-        assert first_batch[2] != second_batch[2]
+        first_cursor.execute("SELECT bursar.move_plan_accounts('legacy', 'pro', 100)")
+        assert first_cursor.fetchone() == (1,)
+        first_cursor.execute("SELECT bursar.move_plan_accounts('legacy', 'pro', 100)")
+        assert first_cursor.fetchone() == (0,)
+        second_cursor.execute("SELECT plan_key FROM bursar.account_plan_assignments")
+        assert second_cursor.fetchone() == ("legacy",)
+        second_cursor.execute("SELECT bursar.move_plan_accounts('legacy', 'pro', 100)")
+        assert second_cursor.fetchone() == (1,)
 
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
-            """
-            SELECT
-                account.tenant_id::text,
-                account.subject_id::text,
-                account.id::text,
-                assignment.plan_id::text,
-                assignment.source_type
-            FROM bursar.account_plan_assignments AS assignment
-            JOIN bursar.credit_accounts AS account
-              ON account.id = assignment.account_id
-            WHERE account.subject_id = %s::uuid
-            ORDER BY account.tenant_id
-            """,
+            "SELECT account.tenant_id::text, assignment.plan_id::text, assignment.subscription_id "
+            "FROM bursar.account_plan_assignments assignment JOIN bursar.credit_accounts account "
+            "ON account.id = assignment.account_id WHERE account.subject_id = %s ORDER BY account.tenant_id",
             (SHARED_SUBJECT_ID,),
         )
         assert cursor.fetchall() == [
-            (
-                TEST_TENANT_ID,
-                SHARED_SUBJECT_ID,
-                first_batch[2],
-                str(first_target),
-                "migration",
-            ),
-            (
-                SECOND_TENANT_ID,
-                SHARED_SUBJECT_ID,
-                second_batch[2],
-                str(second_target),
-                "migration",
-            ),
+            (TEST_TENANT_ID, str(first_target), None),
+            (SECOND_TENANT_ID, str(second_target), None),
         ]
-
-        cursor.execute(
-            """
-            SELECT
-                tenant_id::text,
-                id::text,
-                from_plan_id::text,
-                to_plan_id::text,
-                cursor_account_id::text,
-                migrated_count,
-                status
-            FROM bursar.credit_plan_migrations
-            WHERE id IN (%s::uuid, %s::uuid)
-            ORDER BY tenant_id
-            """,
-            (first_migration, second_migration),
-        )
-        assert cursor.fetchall() == [
-            (
-                TEST_TENANT_ID,
-                str(first_migration),
-                first_assignment.plan_id,
-                str(first_target),
-                first_batch[2],
-                1,
-                "completed",
-            ),
-            (
-                SECOND_TENANT_ID,
-                str(second_migration),
-                second_assignment.plan_id,
-                str(second_target),
-                second_batch[2],
-                1,
-                "completed",
-            ),
-        ]
-
-    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
-        cursor.execute("SET LOCAL ROLE bursar_client")
-        cursor.execute(
-            "SELECT set_config('bursar.tenant_id', %s, true), set_config('bursar.provider_environment', 'test', true)",
-            (TEST_TENANT_ID,),
-        )
-        cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
-        with pytest.raises(
-            psycopg2.errors.InvalidParameterValue,
-            match="unknown plan migration",
-        ) as exc_info:
-            cursor.execute(
-                "SELECT * FROM bursar.migrate_plan_batch(%s::uuid, 100)",
-                (second_migration,),
-            )
-        assert exc_info.value.pgcode == "22023"
-        connection.rollback()
 
 
 def test_same_revision_uuid_can_be_activated_independently_in_two_tenants(pg_database_url: str) -> None:
@@ -1338,9 +1207,9 @@ def test_same_revision_uuid_can_be_activated_independently_in_two_tenants(pg_dat
             cursor.execute(
                 """
                 INSERT INTO bursar.catalog_revisions (id, yaml_schema_version, source_document, digest, label)
-                VALUES (%s, 1, '{"version":1}', pg_catalog.sha256(convert_to('{"version":1}', 'UTF8')), %s)
+                VALUES (%s, 1, %s, pg_catalog.sha256(convert_to('test', 'UTF8')), %s)
                 """,
-                (shared_revision, tenant),
+                (shared_revision, Json(canonical_bursar_config_dict({"version": 1})), tenant),
             )
             cursor.execute("UPDATE bursar.catalog_revisions SET status = 'published' WHERE tenant_id = %s", (tenant,))
 

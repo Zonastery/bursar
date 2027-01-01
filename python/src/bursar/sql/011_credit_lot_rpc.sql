@@ -3,12 +3,12 @@
 -- Depends on: Lot/ledger schema through 007_indexes.sql plus 008_catalog_rpc.sql
 --   and 009_credit_account_rpc.sql.
 -- Security: SECURITY DEFINER RPCs remain tenant-bound, acquire account locks
---   before lot/source locks, and use transaction-local internal mutation context.
+--   before lot locks, and use transaction-local internal mutation context.
 
 -- Mutate credit lots, revoke sources, and restore refunds.
 
--- Lock the tenant account before the selected lot and its source rows, then post
--- one exact debit and allocation chain under internal mutation context. The
+-- Lock the tenant account before the selected lot, then post one exact debit
+-- and allocation under internal mutation context. The
 -- idempotency digest makes an identical retry return the original ledger entry
 -- while a divergent request fails before any balance mutation.
 
@@ -30,7 +30,6 @@ DECLARE
     v_entry uuid;
     v_old bursar.credit_ledger_entries;
     v_digest bytea;
-    v_allocation_id bigint;
 BEGIN
     p_amount := round(p_amount, 6);
 
@@ -150,19 +149,59 @@ BEGIN
         p_lot_id,
         p_amount,
         p_kind::text
-    )
-    RETURNING id INTO v_allocation_id;
-
-    PERFORM bursar.allocate_lot_sources(p_lot_id, v_allocation_id, p_amount);
+    );
 
     RETURN v_entry;
 END
 $$;
 
--- Claw back one positive source entry while preserving its lot-source lineage.
+-- Account locking also permits reconciliation after subject pseudonymization.
+CREATE FUNCTION bursar.credit_source_clawback_available(p_source_entry_id uuid)
+RETURNS numeric
+LANGUAGE plpgsql SET search_path TO '' AS $$
+DECLARE
+    v_source bursar.credit_ledger_entries;
+    v_available numeric;
+BEGIN
+    SELECT * INTO STRICT v_source
+    FROM bursar.credit_ledger_entries
+    WHERE tenant_id = bursar.require_tenant_id() AND id = p_source_entry_id;
+
+    PERFORM 1 FROM bursar.credit_accounts
+    WHERE tenant_id = v_source.tenant_id AND id = v_source.account_id FOR UPDATE;
+    PERFORM bursar.expire_account_lots(v_source.account_id);
+
+    SELECT GREATEST(v_source.amount
+        - COALESCE((
+            SELECT sum(-entry.amount) FROM bursar.credit_ledger_entries AS entry
+            WHERE entry.tenant_id = v_source.tenant_id
+              AND entry.reference_entry_id = p_source_entry_id AND entry.kind = 'refund_clawback'
+        ), 0)
+        + COALESCE((
+            SELECT sum(restoration.amount)
+            FROM bursar.credit_ledger_entries AS clawback
+            JOIN bursar.credit_ledger_entries AS restoration ON restoration.tenant_id = clawback.tenant_id
+              AND restoration.reference_entry_id = clawback.id
+            WHERE clawback.tenant_id = v_source.tenant_id AND clawback.reference_entry_id = p_source_entry_id
+              AND clawback.kind = 'refund_clawback' AND restoration.kind = 'refund'
+        ), 0)
+        - COALESCE((
+            SELECT sum(allocation.amount)
+            FROM bursar.credit_lots AS lot
+            JOIN bursar.credit_lot_allocations AS allocation ON allocation.tenant_id = lot.tenant_id
+              AND allocation.lot_id = lot.id
+            WHERE lot.tenant_id = v_source.tenant_id AND lot.source_entry_id = p_source_entry_id
+              AND allocation.allocation_kind IN ('expiry', 'revocation')
+        ), 0), 0)
+    INTO v_available;
+    RETURN v_available;
+END
+$$;
+
+-- Claw back one positive source entry while preserving lot lineage.
 -- Account-first locking serializes refunds and spending; exact source limits and
--- request digests yield stable replay, conflict, or over-clawback outcomes, with
--- any excess over the source's remaining credits becoming refund debt.
+-- request digests yield stable replay, conflict, or over-clawback outcomes. Any
+-- remainder after consuming available lots becomes refund debt.
 CREATE FUNCTION bursar.clawback_credit_source(
     p_source_entry_id uuid,
     p_amount numeric,
@@ -181,16 +220,10 @@ AS $$
 DECLARE
     v_source_entry bursar.credit_ledger_entries;
     v_existing bursar.credit_ledger_entries;
-    v_lot_source bursar.credit_lot_sources;
     v_balance numeric;
     v_digest bytea;
     v_entry uuid;
-    v_previously_clawed_back numeric;
-    v_source_consumed numeric;
-    v_source_available numeric := 0;
-    v_lot_available numeric := 0;
-    v_take numeric := 0;
-    v_allocation_id bigint;
+    v_source_available numeric;
 BEGIN
     p_amount := round(p_amount, 6);
 
@@ -263,13 +296,10 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT COALESCE(sum(-entry.amount), 0)
-    INTO v_previously_clawed_back
-    FROM bursar.credit_ledger_entries AS entry
-    WHERE entry.reference_entry_id = p_source_entry_id
-      AND entry.kind = 'refund_clawback';
+    v_source_available := bursar.credit_source_clawback_available(p_source_entry_id);
+    SELECT balance INTO v_balance FROM bursar.credit_accounts WHERE id = v_source_entry.account_id;
 
-    IF v_previously_clawed_back + p_amount > v_source_entry.amount THEN
+    IF p_amount > v_source_available THEN
         RETURN QUERY
         SELECT
             NULL::uuid,
@@ -283,55 +313,6 @@ BEGIN
         RETURN QUERY
         SELECT NULL::uuid, v_balance, false, 'balance_out_of_range';
         RETURN;
-    END IF;
-
-    SELECT source.*
-    INTO v_lot_source
-    FROM bursar.credit_lot_sources AS source
-    WHERE source.ledger_entry_id = p_source_entry_id
-    FOR UPDATE;
-
-    IF FOUND THEN
-        PERFORM 1
-        FROM bursar.credit_lots
-        WHERE id = v_lot_source.lot_id
-        FOR UPDATE;
-
-        -- Avoid multiplying allocations when they have multiple restoration
-        -- rows by calculating the two aggregates independently.
-        SELECT
-            COALESCE((
-                SELECT sum(source_allocation.amount)
-                FROM bursar.credit_lot_source_allocations
-                    AS source_allocation
-                WHERE source_allocation.lot_source_id = v_lot_source.id
-            ), 0)
-            - COALESCE((
-                SELECT sum(source_restoration.amount)
-                FROM bursar.credit_lot_source_restorations
-                    AS source_restoration
-                JOIN bursar.credit_lot_source_allocations
-                    AS source_allocation
-                  ON source_allocation.id =
-                     source_restoration.source_allocation_id
-                WHERE source_allocation.lot_source_id = v_lot_source.id
-            ), 0)
-        INTO v_source_consumed;
-
-        SELECT granted - consumed
-        INTO v_lot_available
-        FROM bursar.credit_lots
-        WHERE id = v_lot_source.lot_id;
-
-        v_source_available := GREATEST(
-            v_lot_source.amount - v_source_consumed,
-            0
-        );
-        v_take := LEAST(
-            p_amount,
-            v_source_available,
-            v_lot_available
-        );
     END IF;
 
     PERFORM set_config('bursar.mutation_context', 'internal', true);
@@ -368,36 +349,9 @@ BEGIN
         version = version + 1
     WHERE id = v_source_entry.account_id;
 
-    IF v_take > 0 THEN
-        UPDATE bursar.credit_lots
-        SET consumed = consumed + v_take
-        WHERE id = v_lot_source.lot_id;
-
-        INSERT INTO bursar.credit_lot_allocations(
-            debit_entry_id,
-            lot_id,
-            amount,
-            allocation_kind
-        )
-        VALUES (
-            v_entry,
-            v_lot_source.lot_id,
-            v_take,
-            'clawback'
-        )
-        RETURNING id INTO v_allocation_id;
-
-        INSERT INTO bursar.credit_lot_source_allocations(
-            lot_allocation_id,
-            lot_source_id,
-            amount
-        )
-        VALUES (
-            v_allocation_id,
-            v_lot_source.id,
-            v_take
-        );
-    END IF;
+    PERFORM bursar.allocate_credit_lots(
+        v_source_entry.account_id, v_entry, p_amount, NULL, p_source_entry_id, 'clawback'
+    );
 
     RETURN QUERY
     SELECT v_entry, v_balance, false, NULL::text;
@@ -453,7 +407,6 @@ BEGIN
                   p_subject_id IS NULL
                   OR (
                       account.subject_id = p_subject_id
-                      AND account.account_kind = 'personal'
                   )
               )
             ORDER BY lot.expires_at, lot.id
@@ -498,7 +451,6 @@ BEGIN
               p_subject_id IS NULL
               OR (
                   account.subject_id = p_subject_id
-                  AND account.account_kind = 'personal'
               )
           )
         ORDER BY lot.expires_at, lot.id
@@ -553,10 +505,10 @@ $$;
 -- 3. Source-preserving refunds
 
 -- Resolve replay and the remaining refundable amount under one account lock.
--- Restore lots and their sources in reverse spend order. Only a full refund
+-- Restore lots in reverse allocation order. Only a full refund
 -- reverses measured quota usage.
 -- Correct the uncorrected quota for a charge once, retaining its original
--- fixed-window identity even when a catalog rollout moves that window.
+-- fixed-window identity recorded by the original event.
 CREATE FUNCTION bursar.reverse_charge_quotas(p_charge_id uuid)
 RETURNS void LANGUAGE plpgsql SET search_path TO '' AS $$
 DECLARE
@@ -632,12 +584,6 @@ DECLARE
     v_revision uuid;
     v_bucket bursar.catalog_buckets;
     v_expiry timestamptz;
-    v_new_lot uuid;
-    v_lot_restoration_id uuid;
-    source_allocation_row record;
-    v_source_restored numeric;
-    v_source_restore numeric;
-    v_restore_remaining numeric;
 BEGIN
     p_amount := round(p_amount, 6);
 
@@ -668,9 +614,8 @@ BEGIN
     FROM bursar.credit_ledger_entries AS entry
     JOIN bursar.credit_accounts AS account ON account.id = entry.account_id
     WHERE entry.id = p_original_entry_id
-      AND account.account_kind = 'personal'
       AND entry.amount < 0
-      AND entry.kind IN ('usage', 'reservation', 'adjustment');
+      AND entry.kind IN ('usage', 'adjustment', 'refund_clawback');
 
     IF NOT FOUND THEN
         RETURN QUERY
@@ -685,7 +630,7 @@ BEGIN
     END IF;
 
     -- Preserve subject-before-account lock order. All postings for this
-    -- personal account serialize here, including concurrent full refunds.
+    -- account serialize here, including concurrent full refunds.
     v_subject_id := v_original.subject_id;
     v_account := bursar.account_for_subject(v_subject_id);
     SELECT account.balance INTO v_balance
@@ -795,7 +740,7 @@ BEGIN
         version = version + 1
     WHERE id = v_account;
 
-    v_remaining := v_refund_amount;
+    v_remaining := LEAST(v_refund_amount, GREATEST(v_balance, 0));
 
     FOR allocation_row IN
         SELECT
@@ -810,6 +755,7 @@ BEGIN
         ORDER BY allocation.id DESC
         FOR UPDATE OF lot
     LOOP
+        EXIT WHEN v_remaining <= 0;
         SELECT COALESCE(sum(restored.amount), 0)
         INTO v_restored
         FROM bursar.credit_lot_restorations AS restored
@@ -845,55 +791,7 @@ BEGIN
             allocation_row.id,
             allocation_row.lot_id,
             v_take
-        )
-        RETURNING id INTO v_lot_restoration_id;
-
-        v_restore_remaining := v_take;
-
-        FOR source_allocation_row IN
-            SELECT
-                source_allocation.id,
-                source_allocation.amount
-            FROM bursar.credit_lot_source_allocations
-                AS source_allocation
-            WHERE source_allocation.lot_allocation_id = allocation_row.id
-            ORDER BY source_allocation.id DESC
-            FOR UPDATE
-        LOOP
-            SELECT COALESCE(sum(restored.amount), 0)
-            INTO v_source_restored
-            FROM bursar.credit_lot_source_restorations AS restored
-            WHERE source_allocation_id = source_allocation_row.id;
-
-            v_source_restore := LEAST(
-                v_restore_remaining,
-                source_allocation_row.amount - v_source_restored
-            );
-
-            IF v_source_restore <= 0 THEN
-                CONTINUE;
-            END IF;
-
-            INSERT INTO bursar.credit_lot_source_restorations(
-                lot_restoration_id,
-                source_allocation_id,
-                amount
-            )
-            VALUES (
-                v_lot_restoration_id,
-                source_allocation_row.id,
-                v_source_restore
-            );
-
-            v_restore_remaining :=
-                v_restore_remaining - v_source_restore;
-            EXIT WHEN v_restore_remaining <= 0;
-        END LOOP;
-
-        IF v_restore_remaining > 0 THEN
-            RAISE EXCEPTION 'lot source restoration state mismatch'
-                USING ERRCODE = '23514';
-        END IF;
+        );
 
         -- One allocation per debit and lot. Re-expire only the restored
         -- portion while the lot is locked, keeping the refund reference.
@@ -912,8 +810,6 @@ BEGIN
     -- The unallocated part of the original debit was credit-line debt. A
     -- refund first repays any current debt; if that debt has since been paid,
     -- the excess becomes a normal default-bucket lot.
-    v_remaining := GREATEST(v_remaining - GREATEST(v_refund_amount - v_balance, 0), 0);
-
     IF v_remaining > 0 THEN
         SELECT bucket.*
         INTO v_bucket
@@ -944,9 +840,7 @@ BEGIN
             bucket_key,
             priority,
             granted,
-            expires_at,
-            expiry_policy_snapshot,
-            source_type
+            expires_at
         )
         VALUES (
             v_account,
@@ -955,16 +849,8 @@ BEGIN
             v_bucket.bucket_key,
             v_bucket.priority,
             v_remaining,
-            v_expiry,
-            v_bucket.expiry_policy,
-            'refund'
-        )
-        RETURNING id INTO v_new_lot;
-
-        INSERT INTO bursar.credit_lot_sources(
-            lot_id,ledger_entry_id,amount,source_type
-        )
-        VALUES(v_new_lot,v_entry,v_remaining,'refund');
+            v_expiry
+        );
     END IF;
 
     -- A partial monetary refund does not erase the work from quota.

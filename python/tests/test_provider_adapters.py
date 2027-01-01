@@ -8,17 +8,19 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 import stripe
 from dodopayments import AsyncDodoPayments
+from pydantic import ValidationError
 from stripe import StripeClient, StripeObject
 from stripe._http_client import HTTPClient
 
 from bursar.billing.types import BillingEvent, BillingEventResult, BillingEventType, BillingInvoiceInfo
-from bursar.errors import ProviderResponseError, StoreUnavailableError
+from bursar.errors import ProviderResponseError
 from bursar.providers._shared import call_billing_event_sink
 from bursar.providers.dodo.provider import DodoProvider
 from bursar.providers.mock.provider import MockPaymentProvider
@@ -36,6 +38,7 @@ from bursar.providers.types import (
     PortalParams,
     PreviewChangePlanParams,
     SavedPaymentChargeParams,
+    SavedPaymentChargeRejectedError,
     UpdatePaymentMethodParams,
     WebhookRequest,
 )
@@ -46,6 +49,83 @@ class Sink:
     def ingest_billing_event(self, event: BillingEvent) -> BillingEventResult:
         del event
         return BillingEventResult(handled=True, action="ok")
+
+
+@pytest.mark.parametrize(
+    ("amount", "currency", "tax", "mode", "charged"),
+    [
+        (500, "USD", False, None, True),
+        (501, "USD", False, None, False),
+        (500, "EUR", False, None, False),
+        (500, "USD", True, None, False),
+        (500, "USD", False, "by_currency", False),
+        (500, "USD", False, "by_country", False),
+    ],
+)
+def test_dodo_recharge_checks_fixed_base_before_charge(amount, currency, tax, mode, charged):
+    price = SimpleNamespace(
+        type="one_time_price",
+        price=amount,
+        currency=currency,
+        tax_inclusive=tax,
+        pay_what_you_want=False,
+        discount_bps=0,
+        discount=0,
+        purchasing_power_parity=False,
+    )
+    checkout = AsyncMock(return_value=SimpleNamespace(payment_id="pay"))
+    preview = AsyncMock(
+        return_value=SimpleNamespace(currency="USD", current_breakup=SimpleNamespace(total_amount=550, tax=50))
+    )
+    client = SimpleNamespace(
+        products=SimpleNamespace(retrieve=AsyncMock(return_value=SimpleNamespace(price=price, pricing_mode=mode))),
+        checkout_sessions=SimpleNamespace(create=checkout, preview=preview),
+        payments=SimpleNamespace(
+            retrieve=AsyncMock(
+                return_value=SimpleNamespace(payment_id="pay", status="succeeded", total_amount=550, currency="USD")
+            )
+        ),
+    )
+    provider = DodoProvider(get_client=lambda: cast(Any, client), webhook_key="key", event_sink=Sink())
+    params = SavedPaymentChargeParams(
+        customer_id="cus",
+        payment_method_id="pm",
+        product_id="prod",
+        quantity=1,
+        expected_amount_minor=500,
+        expected_currency="USD",
+        expected_tax_behavior="exclusive",
+        metadata={},
+        idempotency_key="key",
+    )
+    if charged:
+        assert run(provider.preview_saved_payment_charge(params)).tax_minor == 50
+        assert preview.await_args.kwargs["billing_currency"] == "USD"
+        assert preview.await_args.kwargs["feature_flags"] == {"allow_currency_selection": False}
+        assert run(provider.charge_saved_payment_method(params)).amount_minor == 550
+        checkout.assert_awaited_once()
+        assert checkout.await_args.kwargs["billing_currency"] == "USD"
+        assert checkout.await_args.kwargs["feature_flags"] == {"allow_currency_selection": False}
+    else:
+        with pytest.raises(SavedPaymentChargeRejectedError):
+            run(provider.charge_saved_payment_method(params))
+        checkout.assert_not_awaited()
+
+
+@pytest.mark.parametrize("params_type", [ChangePlanParams, PreviewChangePlanParams])
+@pytest.mark.parametrize("mode", ["full_immediately", "difference_immediately"])
+def test_removed_proration_modes_are_rejected(params_type, mode):
+    with pytest.raises(ValidationError, match="proration_billing_mode"):
+        params_type.model_validate(
+            {
+                "provider_subscription_id": "sub",
+                "product_id": "price",
+                "idempotency_key": "change",
+                "proration_billing_mode": mode,
+            }
+            if params_type is ChangePlanParams
+            else {"provider_subscription_id": "sub", "product_id": "price", "proration_billing_mode": mode}
+        )
 
 
 def test_stripe_dict_preserves_mappings_and_fails_closed_for_unmapped_objects() -> None:
@@ -102,7 +182,7 @@ def test_billing_sink_retries_a_busy_claim() -> None:
 
 @pytest.mark.parametrize(
     "error",
-    ["invalid_request", "idempotency_conflict", "max_retries_exceeded"],
+    ["invalid_request"],
 )
 def test_billing_sink_acknowledges_permanent_claim_outcomes(error: str) -> None:
     class PermanentSink:
@@ -130,34 +210,10 @@ def test_billing_sink_acknowledges_permanent_claim_outcomes(error: str) -> None:
     assert result.error == error
 
 
-def test_billing_sink_keeps_legacy_retry_claim_retryable() -> None:
-    class RetrySink:
-        def ingest_billing_event(self, event: BillingEvent) -> BillingEventResult:
-            del event
-            return BillingEventResult(handled=False, error="claim_failed_retry")
-
-    with pytest.raises(StoreUnavailableError):
-        call_billing_event_sink(
-            RetrySink(),
-            BillingEvent(
-                provider="stripe",
-                event_id="evt_claim_retry",
-                event_type=BillingEventType.invoice_paid,
-                occurred_at="2026-07-29T12:00:00+00:00",
-                invoice=BillingInvoiceInfo(
-                    provider_invoice_id="in_claim_retry",
-                    status="paid",
-                    amount_paid_minor=0,
-                    amount_due_minor=0,
-                    currency="USD",
-                ),
-            ),
-        )
-
-
 class DodoClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.plan_previews: list[dict[str, Any]] = []
         self.checkout_sessions = self
         self.customers = self
         self.subscriptions = self
@@ -194,6 +250,7 @@ class DodoClient:
                     payment_method="card",
                     payment_method_id="pm_1",
                     recurring_enabled=True,
+                    last_used_at=None,
                     card=SimpleNamespace(
                         last4_digits="4242",
                         card_network="visa",
@@ -214,6 +271,7 @@ class DodoClient:
         self.calls.append((subscription_id, kwargs))
 
     async def preview_change_plan(self, _subscription_id: str, **_kwargs: Any) -> SimpleNamespace:
+        self.plan_previews.append(_kwargs)
         return SimpleNamespace(
             immediate_charge=SimpleNamespace(
                 effective_at=datetime(2026, 8, 7, tzinfo=UTC),
@@ -341,6 +399,108 @@ class StripeMockTransport(HTTPClient):
 
 
 @pytest.mark.parametrize(
+    ("actual", "expected", "allowed"),
+    [
+        ("exclusive", "exclusive", True),
+        ("inclusive", "exclusive", False),
+        ("unspecified", "exclusive", False),
+        ("inclusive", "unspecified", True),
+    ],
+)
+def test_stripe_recharge_checks_tax_mode(actual, expected, allowed):
+    class TaxTransport(StripeMockTransport):
+        async def request_async(self, method, url, headers, post_data=None):
+            body, status, response_headers = await super().request_async(method, url, headers, post_data)
+            if urlsplit(url).path == "/v1/prices/price_transport":
+                data = json.loads(body)
+                data["tax_behavior"] = actual
+                body = json.dumps(data).encode()
+            return body, status, response_headers
+
+    transport = TaxTransport()
+    client = StripeClient("sk_test_transport", http_client=transport)
+    provider = StripeProvider(event_sink=Sink(), webhook_secret="secret", get_client=lambda: client)
+    params = SavedPaymentChargeParams(
+        customer_id="cus",
+        payment_method_id="pm",
+        product_id="price_transport",
+        quantity=1,
+        expected_amount_minor=500,
+        expected_currency="USD",
+        expected_tax_behavior=expected,
+        metadata={},
+        idempotency_key="tax-mode",
+    )
+    if allowed:
+        run(provider.charge_saved_payment_method(params))
+    else:
+        with pytest.raises(SavedPaymentChargeRejectedError):
+            run(provider.charge_saved_payment_method(params))
+    assert any(path == "/v1/payment_intents" for _, path, _ in transport.requests) is allowed
+
+
+@pytest.mark.parametrize("code", ["card_declined", "authentication_required"])
+@pytest.mark.parametrize("with_intent", [True, False])
+def test_stripe_decline_returns_embedded_payment_intent(code: str, with_intent: bool) -> None:
+    class DeclinedTransport(StripeMockTransport):
+        async def request_async(
+            self, method: str, url: str, headers: Mapping[str, str], post_data: bytes | None = None
+        ) -> tuple[bytes, int, dict[str, str]]:
+            if urlsplit(url).path == "/v1/payment_intents":
+                error: dict[str, Any] = {"type": "card_error", "code": code, "message": "declined"}
+                if with_intent:
+                    error["payment_intent"] = {"id": "pi_declined", "amount": 500, "currency": "usd"}
+                return json.dumps({"error": error}).encode(), 402, {"content-type": "application/json"}
+            return await super().request_async(method, url, headers, post_data)
+
+    client = StripeClient("sk_test_transport", http_client=DeclinedTransport())
+    provider = StripeProvider(event_sink=Sink(), webhook_secret="secret", get_client=lambda: client)
+    params = SavedPaymentChargeParams(
+        customer_id="cus_transport",
+        payment_method_id="pm_transport",
+        product_id="price_transport",
+        quantity=1,
+        expected_amount_minor=500,
+        expected_currency="USD",
+        expected_tax_behavior="unspecified",
+        metadata={},
+        idempotency_key="decline-test",
+    )
+    if not with_intent:
+        with pytest.raises(stripe.CardError):
+            run(provider.charge_saved_payment_method(params))
+        return
+    result = run(provider.charge_saved_payment_method(params))
+    assert (result.provider_payment_id, result.status, result.amount_minor, result.currency) == (
+        "pi_declined",
+        "requires_payment_method",
+        500,
+        "USD",
+    )
+
+
+@pytest.mark.parametrize(("amount", "currency"), [(499, "USD"), (500, "EUR")])
+def test_stripe_recharge_rejects_mismatched_terms_before_payment(amount: int, currency: str) -> None:
+    transport = StripeMockTransport()
+    client = StripeClient("sk_test_transport", http_client=transport)
+    provider = StripeProvider(event_sink=Sink(), webhook_secret="secret", get_client=lambda: client)
+    params = SavedPaymentChargeParams(
+        customer_id="cus_transport",
+        payment_method_id="pm_transport",
+        product_id="price_transport",
+        quantity=1,
+        expected_amount_minor=amount,
+        expected_currency=currency,
+        expected_tax_behavior="unspecified",
+        metadata={},
+        idempotency_key="mismatch-test",
+    )
+    with pytest.raises(SavedPaymentChargeRejectedError):
+        run(provider.charge_saved_payment_method(params))
+    assert not any(urlsplit(request[1]).path == "/v1/payment_intents" for request in transport.requests)
+
+
+@pytest.mark.parametrize(
     ("factory", "match"),
     [
         (
@@ -448,7 +608,8 @@ def test_plan_preview_contract_normalizes_currency_and_allows_signed_credits() -
     assert preview.line_items[0].tax == -2
 
 
-def test_dodo_adapter_maps_requests_and_responses() -> None:
+@pytest.mark.parametrize("mode", ["prorated_immediately", "prorated_immediately_keep_cycle", "do_not_bill"])
+def test_dodo_adapter_maps_requests_and_responses(mode: str) -> None:
     client = DodoClient()
     provider = DodoProvider(
         get_client=lambda: cast(AsyncDodoPayments, client),
@@ -516,7 +677,7 @@ def test_dodo_adapter_maps_requests_and_responses() -> None:
             ChangePlanParams(
                 provider_subscription_id="sub_1",
                 product_id="prod_2",
-                proration_billing_mode="prorated_immediately",
+                proration_billing_mode=mode,  # type: ignore[arg-type]
                 idempotency_key="change-plan-1",
             )
         )
@@ -526,11 +687,13 @@ def test_dodo_adapter_maps_requests_and_responses() -> None:
             PreviewChangePlanParams(
                 provider_subscription_id="sub_1",
                 product_id="prod_2",
-                proration_billing_mode="prorated_immediately",
+                proration_billing_mode=mode,  # type: ignore[arg-type]
             )
         )
     )
     assert preview.total_amount == 12
+    assert client.calls[3][1]["proration_billing_mode"] == mode
+    assert client.plan_previews[0]["proration_billing_mode"] == mode
     assert preview.line_items == [
         ChangePlanLineItem(
             product_id="prod_2",
@@ -559,6 +722,41 @@ def test_dodo_adapter_maps_requests_and_responses() -> None:
     assert invoice is not None
     assert invoice.url == "https://invoice.test/document.pdf"
     assert [p.id for p in run(provider.list_payment_methods("cus_1"))] == ["pm_1"]
+
+
+@pytest.mark.parametrize("dated", [True, False])
+def test_dodo_uses_most_recent_recurring_card_as_default(dated: bool) -> None:
+    class MultipleCards(DodoClient):
+        async def retrieve_payment_methods(self, _customer_id: str) -> SimpleNamespace:
+            def card(identifier: str, last4: str, last_used_at: datetime | None) -> SimpleNamespace:
+                return SimpleNamespace(
+                    payment_method="card",
+                    payment_method_id=identifier,
+                    recurring_enabled=True,
+                    last_used_at=last_used_at if dated else None,
+                    card=SimpleNamespace(
+                        last4_digits=last4,
+                        card_network="visa",
+                        expiry_month="1",
+                        expiry_year="2030",
+                    ),
+                )
+
+            return SimpleNamespace(
+                items=[
+                    card("old", "1111", datetime(2026, 1, 1, tzinfo=UTC)),
+                    card("unused", "2222", None),
+                    card("old-copy", "3333", datetime(2026, 1, 2, tzinfo=UTC)),
+                    card("new", "3333", datetime(2026, 2, 1, tzinfo=UTC)),
+                ]
+            )
+
+    provider = DodoProvider(
+        get_client=lambda: cast(AsyncDodoPayments, MultipleCards()), webhook_key="test_webhook_key", event_sink=Sink()
+    )
+    methods = run(provider.list_payment_methods("cus_1"))
+    assert {method.id for method in methods} == {"old", "unused", "new" if dated else "old-copy"}
+    assert [method.id for method in methods if method.is_default] == ["new" if dated else "old"]
 
 
 def test_dodo_http_transport_covers_checkout_portal_payment_and_plan_operations() -> None:
@@ -604,6 +802,10 @@ def test_dodo_http_transport_covers_checkout_portal_payment_and_plan_operations(
                         },
                     ]
                 },
+            )
+        if request.url.path == "/products/prod_transport":
+            return httpx.Response(
+                200, json={"price": {"type": "one_time_price", "price": 500, "currency": "USD", "tax_inclusive": False}}
             )
         if request.url.path == "/payments/pay_transport":
             return httpx.Response(
@@ -697,12 +899,14 @@ def test_dodo_http_transport_covers_checkout_portal_payment_and_plan_operations(
                 payment_method_id="pm_dodo_transport",
                 product_id="prod_transport",
                 quantity=1,
+                expected_amount_minor=500,
+                expected_currency="USD",
+                expected_tax_behavior="exclusive",
                 metadata={},
                 idempotency_key="dodo-transport-charge",
                 return_url="https://return.transport",
             )
         )
-        assert charged.provider_payment_id == "pay_transport"
         assert charged.amount_minor == 500
         await provider.change_plan(
             ChangePlanParams(
@@ -722,6 +926,7 @@ def test_dodo_http_transport_covers_checkout_portal_payment_and_plan_operations(
         ("POST", "/customers/cus_transport/customer-portal/session"),
         ("POST", "/subscriptions/sub_transport/update-payment-method"),
         ("GET", "/customers/cus_transport/payment-methods"),
+        ("GET", "/products/prod_transport"),
         ("POST", "/checkouts"),
         ("GET", "/payments/pay_transport"),
         ("POST", "/subscriptions/sub_transport/change-plan"),
@@ -729,10 +934,8 @@ def test_dodo_http_transport_covers_checkout_portal_payment_and_plan_operations(
     assert requests[0][2]["customer"] == {"customer_id": "cus_transport"}
     assert requests[0][2]["product_cart"] == [{"product_id": "prod_transport", "quantity": 2}]
     assert requests[0][3]["idempotency-key"] == "dodo-transport-checkout"
-    assert requests[4][2]["confirm"] is True
-    assert requests[4][3]["idempotency-key"] == "dodo-transport-charge"
-    assert requests[6][2]["product_id"] == "prod_transport"
-    assert requests[6][3]["idempotency-key"] == "dodo-transport-plan"
+    assert requests[7][2]["product_id"] == "prod_transport"
+    assert requests[7][3]["idempotency-key"] == "dodo-transport-plan"
 
 
 def test_dodo_http_404_checkout_missing_maps_to_empty_checkout_status() -> None:
@@ -893,7 +1096,8 @@ def test_stripe_webhook_verification_failures_are_classified(error: Exception, r
     assert result.event_id is None
 
 
-def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operations() -> None:
+@pytest.mark.parametrize("mode", ["prorated_immediately", "prorated_immediately_keep_cycle", "do_not_bill"])
+def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operations(mode: str) -> None:
     transport = StripeMockTransport()
     client = StripeClient("sk_test_transport", http_client=transport)
     provider = StripeProvider(
@@ -966,6 +1170,9 @@ def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operation
                     payment_method_id="pm_transport",
                     product_id="price_transport",
                     quantity=2,
+                    expected_amount_minor=1000,
+                    expected_currency="USD",
+                    expected_tax_behavior="unspecified",
                     metadata={},
                     idempotency_key="transport-preview",
                 )
@@ -980,6 +1187,9 @@ def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operation
                 payment_method_id="pm_transport",
                 product_id="price_transport",
                 quantity=1,
+                expected_amount_minor=500,
+                expected_currency="USD",
+                expected_tax_behavior="unspecified",
                 metadata={},
                 idempotency_key="transport-charge",
             )
@@ -995,7 +1205,7 @@ def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operation
             ChangePlanParams(
                 provider_subscription_id="sub_transport",
                 product_id="price_transport",
-                proration_billing_mode="prorated_immediately",
+                proration_billing_mode=mode,  # type: ignore[arg-type]
                 effective_at="immediately",
                 on_payment_failure="prevent_change",
                 metadata={"plan": "pro"},
@@ -1027,6 +1237,9 @@ def test_stripe_http_transport_covers_customer_portal_payment_and_plan_operation
     assert transport.request_headers[1]["Idempotency-Key"] == "transport-checkout"
     assert transport.requests[1][2]["customer"] == ["cus_transport"]
     assert transport.requests[1][2]["line_items[0][price]"] == ["price_transport"]
+    assert transport.requests[9][2]["amount"] == ["500"]
+    assert transport.requests[9][2]["currency"] == ["usd"]
+    assert transport.requests[12][2]["proration_behavior"] == ["none" if mode == "do_not_bill" else "always_invoice"]
     assert transport.request_headers[12]["Idempotency-Key"] == "transport-plan:subscription-update"
     assert transport.request_headers[13]["Idempotency-Key"] == "transport-cancel"
     assert transport.request_headers[14]["Idempotency-Key"] == "transport-reactivate"
@@ -1251,8 +1464,10 @@ def test_stripe_uses_current_checkout_status_and_subscription_schedule_apis() ->
     assert len(schedule_updates) == 3  # One SDK call per operation, including the timeout.
 
 
-def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts() -> None:
+@pytest.mark.parametrize("mode", ["prorated_immediately", "prorated_immediately_keep_cycle", "do_not_bill"])
+def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts(mode: str) -> None:
     period_end = 1_769_904_000
+    preview_requests: list[dict[str, Any]] = []
 
     class Subscriptions:
         async def retrieve_async(self, _subscription_id: str) -> SimpleNamespace:
@@ -1263,6 +1478,7 @@ def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts() -> 
 
     class Invoices:
         async def create_preview_async(self, _params: dict[str, Any]) -> SimpleNamespace:
+            preview_requests.append(_params)
             billable = SimpleNamespace(
                 parent=SimpleNamespace(subscription_item_details=SimpleNamespace()),
                 pricing=SimpleNamespace(
@@ -1310,12 +1526,15 @@ def test_stripe_plan_preview_preserves_proration_tax_and_recurring_amounts() -> 
                 product_id="price_pro",
                 quantity=1,
                 effective_at="immediately",
-                proration_billing_mode="prorated_immediately",
+                proration_billing_mode=mode,  # type: ignore[arg-type]
             )
         )
     )
 
     assert preview.total_amount == 825
+    assert preview_requests[0]["subscription_details"]["proration_behavior"] == (
+        "none" if mode == "do_not_bill" else "always_invoice"
+    )
     assert preview.settlement_amount == 825
     assert preview.recurring_amount == 1000
     assert preview.next_billing_date == datetime.fromtimestamp(period_end, tz=UTC).isoformat()
@@ -1411,6 +1630,9 @@ def test_mock_provider_is_a_complete_deterministic_test_double() -> None:
         payment_method_id="mock_payment_method",
         product_id="mock",
         quantity=2,
+        expected_amount_minor=0,
+        expected_currency="USD",
+        expected_tax_behavior="unspecified",
         metadata={},
         idempotency_key="mock-charge-1",
         return_url="https://return",

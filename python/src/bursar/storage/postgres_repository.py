@@ -352,11 +352,6 @@ class PostgresStorageRepository:
             metadata=_json_object(row.get("metadata"), "usage charge export.metadata"),
             requested=_required_string(row, "requested", "usage charge export"),
             charged=_required_string(row, "charged", "usage charge export"),
-            allowance_requested=_required_string(
-                row,
-                "allowance_requested",
-                "usage charge export",
-            ),
             allowance_covered=_required_string(
                 row,
                 "allowance_covered",

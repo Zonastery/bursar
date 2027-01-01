@@ -38,7 +38,7 @@ import {
   type BursarRuntimeState,
   type OutboxStatusSnapshot,
 } from "./diagnostics.js";
-import { BursarMaintenance, BursarOperatorMaintenance } from "./maintenance.js";
+import { BursarMaintenance } from "./maintenance.js";
 import { OutboxWorker, type OutboxRunResult, type OutboxWorkerOptions } from "./outbox-worker.js";
 import type {
   BillingEventPayloadExport,
@@ -199,7 +199,7 @@ export class BursarRuntime {
   private readonly ownsOperatorPool: boolean;
   private readonly postgres: PostgresClient | null;
   private readonly query: QueryFn | null;
-  private readonly operatorMaintenanceValue: BursarOperatorMaintenance | null;
+  private readonly tenantMaintenanceClient: PostgresClient | null;
   private readonly outboxRecoveryValue: OutboxRecoveryStore | null;
   private readonly tenantId: string;
   private readonly tenantSlug: string | null;
@@ -367,20 +367,18 @@ export class BursarRuntime {
         billingPayloadBackend: this.s3 ? "s3" : "postgres",
       });
     this.query = this.postgres?.query ?? null;
-    this.maintenance = new BursarMaintenance({
-      expireLeases: (limit) => this.creditStore.expireLeases(limit),
-      expireCredits: async (limit) =>
-        (await this.creditStore.sweepExpiredCredits(false, undefined, limit)).expiredCount,
-      applyDuePlanChanges: (limit) => this.creditStore.applyDuePlanChanges(limit),
-      expirePastDueGracePeriods: this.bursar.billing
-        ? (now) => this.bursar.billing!.expirePastDueGracePeriods(now)
-        : undefined,
-      pastDueGracePeriodLimit: 100,
-      pastDueGracePeriodsUnavailableReason: this.bursar.billing
-        ? undefined
-        : "billing is not configured",
-    });
-    this.operatorMaintenanceValue = this.query ? new BursarOperatorMaintenance(this.query) : null;
+    this.tenantMaintenanceClient = this.query
+      ? null
+      : new PostgresClient(pool, {
+          ...(options.postgresOptions ?? {}),
+          tenantId: this.tenantId,
+          providerEnvironment: this.providerEnvironment,
+          accessRole: "bursar_client",
+        });
+    this.maintenance = new BursarMaintenance(
+      this.query ?? this.tenantMaintenanceClient!.query,
+      this.query !== null,
+    );
     const repository = this.query ? new PostgresStorageRepository(this.query, this.tenantId) : null;
     this.outboxRecoveryValue = repository;
     const handlers = repository ? this.createHandlers(repository) : [];
@@ -412,12 +410,6 @@ export class BursarRuntime {
       this.worker !== null,
     );
     diagnosticsTracker = this.diagnosticsTracker;
-  }
-
-  get operatorMaintenance(): BursarOperatorMaintenance {
-    if (!this.operatorMaintenanceValue)
-      throw new ConfigError("operatorPostgres is required for operator maintenance");
-    return this.operatorMaintenanceValue;
   }
 
   get outboxRecovery(): OutboxRecoveryStore {
@@ -544,6 +536,7 @@ export class BursarRuntime {
       Promise.resolve().then(() => this.creditStore.close()),
       Promise.resolve().then(() => this.billingStore.close()),
       Promise.resolve().then(() => this.postgres?.close()),
+      Promise.resolve().then(() => this.tenantMaintenanceClient?.close()),
     ]);
     for (const result of resources) {
       if (result.status === "rejected") failures.push(result.reason);
@@ -747,7 +740,6 @@ const usageOutboxPayloadSchema = z
     metadata: outboxJsonObjectSchema,
     requested: z.string().min(1),
     charged: z.string().min(1),
-    allowance_requested: z.string().min(1),
     allowance_covered: z.string().min(1),
     billing_disposition: z.enum(["billable", "record_only"]).optional(),
     catalog_revision_id: z.string().nullable().optional(),
@@ -802,7 +794,6 @@ function usageExportFromOutbox(
     metadata: value.metadata,
     requested: value.requested,
     charged: value.charged,
-    allowanceRequested: value.allowance_requested,
     allowanceCovered: value.allowance_covered,
     billingDisposition: value.billing_disposition ?? "billable",
     catalogRevisionId: value.catalog_revision_id ?? null,

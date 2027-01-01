@@ -192,6 +192,7 @@ jobs:
           git diff --exit-code -- \
             docs/pricing-config.schema.json \
             javascript/src/generated/pricing-config.schema.json \
+            javascript/src/generated/canonical-config.schema.json \
             golang/internal/config/pricing-config.schema.json \
             python/src/bursar/sql/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -259,7 +260,7 @@ jobs:
       - working-directory: javascript
         run: |
           bun run generate:config-types
-          git diff --exit-code -- src/generated/pricing-config.types.ts
+          git diff --exit-code -- src/generated/pricing-config.types.ts src/generated/canonical-config.types.ts
           bun run --parallel typecheck lint format knip
 
   go-quality:
@@ -526,13 +527,6 @@ jobs:
           cp "$GITHUB_WORKSPACE"/.github/package-smoke/go-postgres-smoke.go main.go
           go mod tidy
           go run .
-      - name: Verify shared team receipts across installed SDKs
-        run: |
-          cp .github/package-smoke/npm-team-parity.mjs /tmp/bursar-npm-consumer/
-          cp .github/package-smoke/go-team-parity.go /tmp/bursar-go-consumer/main.go
-          (cd /tmp/bursar-go-consumer && go mod tidy && go build -o team-parity .)
-          /tmp/bursar-python-consumer/bin/python .github/package-smoke/team-parity.py \
-            /tmp/bursar-npm-consumer/npm-team-parity.mjs /tmp/bursar-go-consumer/team-parity
       - name: Verify personal receipts across installed SDKs
         run: |
           cp .github/package-smoke/npm-personal-parity.mjs /tmp/bursar-npm-consumer/

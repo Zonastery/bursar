@@ -4,7 +4,6 @@ import { z } from "zod";
 import { BLOCKING_SUBSCRIPTION_STATUSES } from "../billing/types/subscriptions.js";
 import type { BillingCapability, CheckoutIntentCreate } from "../billing/contracts.js";
 import type {
-  BillingPreferences,
   BillingSubscriptionChange,
   BillingSubscriptionChangeInput,
   BillingSubscriptionState,
@@ -55,6 +54,8 @@ import type {
   AccountCommerceOverview,
   AccountSubscriptionSummary,
   AutoRechargeInput,
+  AutoRechargeEnableInput,
+  AutoRechargeSweepResult,
   BillingDocumentRef,
   CommerceAutoRecharge,
   CommerceCheckoutKind,
@@ -70,21 +71,12 @@ import type {
   PlanChangeClassification,
   PlanChangePreviewResult,
   PortalSessionInput,
-  PreferencePatch,
   PreviewPlanChangeInput,
   SubscriptionCommandResult,
   CancelAllSubscriptionsResult,
 } from "./types.js";
 
 const DEFAULT_CHECKOUT_INTENT_TTL_MS = 24 * 60 * 60 * 1_000;
-
-const DEFAULT_PREFERENCES = {
-  autoRecharge: false,
-  overageProtection: true,
-  emailNotifications: true,
-  usageAlerts: true,
-  invoiceReminders: false,
-} as const;
 
 function requireNonEmptyText(value: string, field: string): asserts value is string {
   if (!z.string().trim().min(1).safeParse(value).success) {
@@ -230,10 +222,16 @@ function quoteFingerprint(preview: ChangePlanPreview): string {
 
 function providerPlanChangeParams(
   policy: SubscriptionChangePolicy,
+  shorterInterval: boolean,
 ): Pick<PreviewChangePlanParams, "effectiveAt" | "prorationBillingMode"> {
   return {
     effectiveAt: policy.effective === "renewal" ? "next_billing_date" : "immediately",
-    prorationBillingMode: policy.proration === "none" ? "do_not_bill" : "prorated_immediately",
+    prorationBillingMode:
+      policy.proration === "none"
+        ? "do_not_bill"
+        : policy.effective === "immediate" && !shorterInterval
+          ? "prorated_immediately_keep_cycle"
+          : "prorated_immediately",
   };
 }
 
@@ -264,6 +262,7 @@ interface PlanChangeContext {
   targetProductId: string;
   targetInterval: "day" | "week" | "month" | "year";
   classification: PlanChangeClassification;
+  shorterInterval: boolean;
   policy?: SubscriptionChangePolicy;
 }
 
@@ -286,23 +285,29 @@ class CommerceAutoRechargeService implements CommerceAutoRecharge {
     private readonly providerByName: (name: string) => Promise<PaymentProvider>,
   ) {}
 
+  private async providerForAccount(accountId: string): Promise<PaymentProvider> {
+    const status = await this.commerce.billing.getAutoRechargeStatus(accountId, null);
+    return status?.enabled
+      ? this.providerByName(status.provider)
+      : this.commerce.providerForAccount(accountId);
+  }
+
   async getStatus(input: Pick<AutoRechargeInput, "accountId">) {
-    const provider = await this.commerce.providerForAccount(input.accountId);
+    const provider = await this.providerForAccount(input.accountId);
     return this.commerce.billing.autoRecharge.getStatus({
       userId: input.accountId,
       provider,
     });
   }
 
-  async enable(input: AutoRechargeInput) {
-    const [provider, balance] = await Promise.all([
-      this.commerce.providerForAccount(input.accountId),
-      this.commerce.credits.getBalance(input.accountId),
-    ]);
+  async enable(input: AutoRechargeEnableInput) {
+    const provider = await this.providerForAccount(input.accountId);
     return this.commerce.billing.autoRecharge.enable({
       userId: input.accountId,
       provider,
-      balance: balance.balance,
+      topupKey: input.topupKey,
+      quantity: input.quantity,
+      threshold: input.threshold,
       returnUrl: input.returnUrl,
     });
   }
@@ -312,40 +317,51 @@ class CommerceAutoRechargeService implements CommerceAutoRecharge {
   }
 
   async retry(input: AutoRechargeInput) {
-    const [provider, balance] = await Promise.all([
-      this.commerce.providerForAccount(input.accountId),
-      this.commerce.credits.getBalance(input.accountId),
-    ]);
-    const result = await this.commerce.billing.autoRecharge.retry({
+    const provider = await this.providerForAccount(input.accountId);
+    return this.commerce.billing.autoRecharge.retry({
       userId: input.accountId,
       provider,
-      balance: balance.balance,
       returnUrl: input.returnUrl,
-    });
-    if (result.outcome === "not_configured") return null;
-    return this.commerce.billing.autoRecharge.getStatus({
-      userId: input.accountId,
-      provider,
     });
   }
 
   async processIfNeeded(input: AutoRechargeInput) {
-    const profile = await this.commerce.billing.getAutoRechargeProfile(input.accountId);
-    if (!profile?.enabled || profile.state !== "active") {
-      return { outcome: "disabled" as const };
-    }
-    const [provider, balance] = await Promise.all([
-      profile.provider
-        ? this.providerByName(profile.provider)
-        : this.commerce.providerForAccount(input.accountId),
-      this.commerce.credits.getBalance(input.accountId),
-    ]);
+    const decision = await this.commerce.billing.autoRechargeDecision(input.accountId);
+    if (decision !== "due") return { outcome: decision };
+    const provider = await this.providerForAccount(input.accountId);
     return this.commerce.billing.autoRecharge.processIfNeeded({
       userId: input.accountId,
       provider,
-      balance: balance.balance,
       returnUrl: input.returnUrl,
     });
+  }
+
+  async processDue(batchSize = 100): Promise<AutoRechargeSweepResult> {
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)
+      throw new RangeError("batchSize must be between 1 and 1000");
+    let after: string | null = null;
+    let processed = 0;
+    let errors = 0;
+    const outcomes: Record<string, number> = {};
+    while (true) {
+      const subjects = await this.commerce.billing.listDueAutoRecharges(after, batchSize);
+      if (!subjects.length) break;
+      for (const accountId of subjects) {
+        processed++;
+        try {
+          const result = await this.processIfNeeded({ accountId });
+          outcomes[result.outcome] = (outcomes[result.outcome] ?? 0) + 1;
+        } catch (error) {
+          errors++;
+          this.commerce.logger.warn("auto-recharge sweep failed", {
+            accountId,
+            error: persistedDiagnosticSummary(error, "auto_recharge_sweep_failed"),
+          });
+        }
+      }
+      after = subjects[subjects.length - 1]!;
+    }
+    return { processed, outcomes, errors };
   }
 }
 
@@ -854,7 +870,6 @@ export class CommerceService {
     accountId: string,
     subscription: BillingSubscriptionState | null,
     entitlement: GetUserPlanResult,
-    config: ParsedBursarConfig,
     pending: BillingSubscriptionChange | null,
   ): AccountSubscriptionSummary {
     let pendingChange: AccountSubscriptionSummary["pendingChange"] = null;
@@ -863,7 +878,6 @@ export class CommerceService {
       const interval = pending.toOffer.interval;
       if (
         !planKey ||
-        !config.plans[planKey] ||
         (interval !== "day" &&
           interval !== "week" &&
           interval !== "month" &&
@@ -889,9 +903,6 @@ export class CommerceService {
     const isCurrent = status != null && BLOCKING_SUBSCRIPTION_STATUSES.has(status);
     const isEntitled = entitlement.planKey != null;
     const planKey = entitlement.planKey ?? (isCurrent ? (subscription?.plan ?? null) : null);
-    if (planKey && !config.plans[planKey]) {
-      throw new CoreBillingDataUnavailableError("The account plan is not present in the catalog");
-    }
     const inGrace =
       status === "past_due" &&
       subscription?.graceEndsAt != null &&
@@ -916,10 +927,9 @@ export class CommerceService {
   }
 
   async getAccountSubscriptionSummary(accountId: string): Promise<AccountSubscriptionSummary> {
-    const [subscription, entitlement, config] = await Promise.all([
+    const [subscription, entitlement] = await Promise.all([
       this.billing.getUserSubscription(accountId),
       this.credits.getUserPlan(accountId),
-      this.activeConfig(),
     ]);
     const pending = subscription
       ? await this.billing.getOpenBillingSubscriptionChange(
@@ -927,13 +937,12 @@ export class CommerceService {
           subscription.providerSubscriptionId,
         )
       : null;
-    return this.accountSubscriptionSummary(accountId, subscription, entitlement, config, pending);
+    return this.accountSubscriptionSummary(accountId, subscription, entitlement, pending);
   }
 
   private async planChangeContext(input: PreviewPlanChangeInput): Promise<PlanChangeContext> {
-    const [subscription, entitlement, resolved] = await Promise.all([
+    const [subscription, resolved] = await Promise.all([
       this.billing.getActiveSubscription(input.accountId),
-      this.credits.getUserPlan(input.accountId),
       this.resolveOffer({
         offerKey: input.offerKey,
         type: "subscription",
@@ -985,13 +994,14 @@ export class CommerceService {
     if (!subscription.offerKey) {
       throw new CoreBillingDataUnavailableError("Current subscription offer is unknown");
     }
-    const currentPlan = entitlement.planKey ?? subscription.plan;
-    if (!currentPlan) {
+    const currentPlan = subscription.plan;
+    if (!currentPlan || subscription.planRank == null) {
       throw new CommerceResourceNotFoundError("Current subscription plan is unknown");
     }
-    const { classification, targetInterval, policy } = classifySubscriptionChange(
+    const { classification, targetInterval, policy, shorterInterval } = classifySubscriptionChange(
       resolved.config,
       currentPlan,
+      subscription.planRank,
       subscription.interval,
       resolved.offer,
       subscription.intervalCount,
@@ -1005,6 +1015,7 @@ export class CommerceService {
       targetProductId: externalId(reference, this.options.providerEnvironment),
       targetInterval,
       classification,
+      shorterInterval,
       policy,
     };
   }
@@ -1016,7 +1027,7 @@ export class CommerceService {
     const preview = await context.provider.previewChangePlan({
       providerSubscriptionId: context.subscription.providerSubscriptionId,
       productId: context.targetProductId,
-      ...providerPlanChangeParams(context.policy!),
+      ...providerPlanChangeParams(context.policy!, context.shorterInterval),
     });
     return validatePlanPreview(
       preview,
@@ -1188,7 +1199,7 @@ export class CommerceService {
       const result = await context.provider.changePlan({
         providerSubscriptionId: context.subscription.providerSubscriptionId,
         productId: context.targetProductId,
-        ...providerPlanChangeParams(context.policy!),
+        ...providerPlanChangeParams(context.policy!, context.shorterInterval),
         onPaymentFailure: context.policy!.paymentFailure,
         metadata: {
           bursar_account_id: input.accountId,
@@ -1375,28 +1386,6 @@ export class CommerceService {
     });
   }
 
-  private preferences(accountId: string, current: BillingPreferences | null): BillingPreferences {
-    return {
-      userId: accountId,
-      ...DEFAULT_PREFERENCES,
-      ...(this.options.preferenceDefaults ?? {}),
-      ...(current ?? {}),
-    };
-  }
-
-  async updatePreferences(input: {
-    accountId: string;
-    patch: PreferencePatch;
-  }): Promise<BillingPreferences> {
-    const current = await this.billing.getUserPreferences(input.accountId);
-    const next = {
-      ...this.preferences(input.accountId, current),
-      ...input.patch,
-    };
-    await this.billing.updateUserPreferences(next);
-    return next;
-  }
-
   private ledgerDocument(entry: LedgerEntry): BillingDocumentRef | null {
     const metadata = entry.metadata ?? {};
     const text = z.string();
@@ -1420,25 +1409,16 @@ export class CommerceService {
   async getAccountOverview(accountId: string): Promise<AccountCommerceOverview> {
     let core;
     try {
-      const [
-        balance,
-        available,
-        bucketBalances,
-        entitlement,
-        allowance,
-        subscription,
-        prefs,
-        config,
-      ] = await Promise.all([
-        this.credits.getBalance(accountId),
-        this.credits.getAvailable(accountId),
-        this.credits.getBucketBalances(accountId),
-        this.credits.getUserPlan(accountId),
-        this.credits.checkAllowance(accountId),
-        this.billing.getUserSubscription(accountId),
-        this.billing.getUserPreferences(accountId),
-        this.activeConfig(),
-      ]);
+      const [balance, available, bucketBalances, entitlement, allowance, subscription, config] =
+        await Promise.all([
+          this.credits.getBalance(accountId),
+          this.credits.getAvailable(accountId),
+          this.credits.getBucketBalances(accountId),
+          this.credits.getUserPlan(accountId),
+          this.credits.checkAllowance(accountId),
+          this.billing.getUserSubscription(accountId),
+          this.activeConfig(),
+        ]);
       core = {
         balance,
         available,
@@ -1446,7 +1426,6 @@ export class CommerceService {
         entitlement,
         allowance,
         subscription,
-        preferences: this.preferences(accountId, prefs),
         config,
       };
     } catch (error) {
@@ -1463,7 +1442,6 @@ export class CommerceService {
       accountId,
       core.subscription,
       core.entitlement,
-      core.config,
       pendingChange,
     );
     const [transactionsResult, usageResult, invoicesResult] = await Promise.allSettled([
@@ -1540,10 +1518,6 @@ export class CommerceService {
       });
     }
 
-    const floor =
-      core.entitlement.creditPolicy?.type === "credit_line"
-        ? (core.entitlement.creditPolicy.creditLimit ?? new Decimal(0)).negated()
-        : new Decimal(0);
     const allowanceRemaining = core.allowance?.allowanceRemaining ?? new Decimal(0);
     const spendOrder: CreditSpendSource[] = [
       ...(core.entitlement.allowance
@@ -1572,11 +1546,13 @@ export class CommerceService {
       accountId,
       credits: {
         ledgerBalance: core.balance.balance,
-        effectiveSpendableBalance: core.available.available.plus(allowanceRemaining).minus(floor),
+        effectiveSpendableBalance: core.available.available
+          .plus(allowanceRemaining)
+          .plus(core.entitlement.creditLine ?? 0),
         lifetimePurchases: core.balance.lifetimePurchased,
         allowance: {
           remaining: allowanceRemaining,
-          limit: core.entitlement.allowance?.amount ?? null,
+          limit: core.allowance?.allowanceTotal ?? null,
           periodStart: core.allowance?.periodStart ?? null,
           periodEnd: core.allowance?.periodEnd ?? null,
         },
@@ -1591,7 +1567,6 @@ export class CommerceService {
       subscriptionSummary,
       subscription: core.subscription,
       pendingChange,
-      preferences: core.preferences,
       paymentMethods,
       documents,
       providerInvoices: invoices,

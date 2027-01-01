@@ -23,6 +23,14 @@ import TabItem from "@theme/TabItem";
 package, and the former in-memory and Supabase HTTP stores have been removed.
 All account state lives in PostgreSQL.
 
+Create the runtime before starting it; startup loads the catalog and can be
+retried if it is temporarily unavailable. Keep migration, operator and
+runtime callers separate. Use the unified `bursar.run_maintenance` operator
+sweep or `bursar.run_tenant_maintenance` for a tenant-scoped caller. SQL
+maintenance does not call payment providers; schedule the provider-aware
+auto-recharge sweep separately. Background outbox archival can run in a
+separate worker.
+
 Import `PostgresStore` and the `CreditStore` abstract base from the package
 top level:
 
@@ -231,10 +239,8 @@ SDK-owned table creation.
 
 Tenant-only runtimes can verify the configured slug on the primary
 connection. Omit
-`operatorPostgres` in TypeScript, `operator_postgres` in Python, or both
-`OperatorDatabaseURL` and `OperatorPool` in Go. When an external process
-delivers the outbox, configure `outbox: false`, `outbox=False`, or
-`DisableOutbox: true`, respectively, to use S3 or ClickHouse without the
+`operatorPostgres` in TypeScript or `operator_postgres` in Python. When an external process
+delivers the outbox, configure `outbox: false` or `outbox=False`, respectively, to use S3 or ClickHouse without the
 operator connection. Local outbox delivery, operator maintenance and outbox
 recovery require a separate operator connection. Without it, outbox diagnostics
 report `unsupported` while financial checks use the tenant pool.
@@ -248,12 +254,7 @@ the cadence it chooses:
   <TabItem value="python" label="Python">
 
 ```python
-from bursar.storage import MaintenanceRunOptions, OperatorMaintenanceRunOptions
-
-tenant_result = runtime.maintenance.run_once(MaintenanceRunOptions(limit=100))
-storage_result = runtime.operator_maintenance.run_once(
-    OperatorMaintenanceRunOptions(mode="if_due")
-)
+result = runtime.maintenance.run_once(limit=100)
 diagnostics = runtime.check_dependencies()
 ```
 
@@ -261,10 +262,7 @@ diagnostics = runtime.check_dependencies()
   <TabItem value="ts" label="TypeScript">
 
 ```ts
-const tenantResult = await runtime.maintenance.runOnce({ limit: 100 });
-const storageResult = await runtime.operatorMaintenance.runOnce({
-  mode: "ifDue",
-});
+const result = await runtime.maintenance.runOnce(100);
 const diagnostics = await runtime.checkDependencies();
 ```
 
@@ -279,8 +277,10 @@ Both surfaces distinguish `financialReady` / `financial_ready` from
 `projectionReady` / `projection_ready`. A failed outbox check, stopped local
 worker, or any dead letter makes the optional projection degraded without
 hiding whether PostgreSQL-backed financial operations remain available.
-The maintenance results report counts and `hasMore` so the host can continue
-bounded work without Bursar owning a timer or process lifecycle.
+The maintenance result reports counts and `hasMore` / `has_more` so the host can
+continue bounded work without Bursar owning a timer or process lifecycle. With
+an operator connection it runs the operator sweep; otherwise it runs the
+tenant sweep. Run provider-aware auto-recharge separately.
 
 ## Recover dead letters
 

@@ -18,19 +18,17 @@ application code.
 | --------------------------- | -------------------------------------------------------------------------------- |
 | `display_name`              | Customer-facing label                                                            |
 | `rank`                      | Catalog ordering; lower ranks first (default `0`)                                |
-| `tier`                      | Upgrade and downgrade ordering, independent of display rank                      |
 | `rate_card`                 | The rate card that prices allowed operations                                     |
 | `allowed_operations`        | Operations the plan may run                                                      |
 | `features`                  | Feature values for the plan (`{ voice_mode: true, max_context: 200000 }`)        |
 | `credit_allowance`          | Free credits per window; its `priority` positions them among credit buckets      |
 | `quotas`                    | Per-operation measure limits over a window                                       |
-| `credit_policy`             | Reference to a `prepaid` or `credit_line` policy                                 |
-| `admission_policy`          | Reference to a named concurrency policy                                          |
+| `credit_line`               | Optional credit overdraft limit                                                  |
+| `concurrency`               | Shared and operation-specific lease limits                                       |
 | `evolution.default_rollout` | Default adoption timing (`immediate`, `next_renewal`, or `new_assignments_only`) |
 
-`catalog.default_plan` names the signup plan and is required whenever the
-catalog defines plans. `rank` controls display order only; it never selects an
-implicit default. `tier` determines upgrade and downgrade classification; equal tiers are lateral changes. An omitted tier defaults to zero.
+`catalog.default_plan` names the signup plan. `rank` orders plans and classifies
+subscription upgrades and downgrades; it does not select the signup plan.
 
 ## Allowances
 
@@ -64,14 +62,20 @@ first use), or `plan_assignment` (anchored to when the plan was assigned).
 
 Allowance and bucket priorities use one ordering namespace; lower numbers spend
 first. In the example, promotional credits spend first, then the monthly
-allowance, then purchased credits. Every allowance must declare a priority, and
-that value cannot equal a bucket priority. The allowance remains a plan
+allowance, then purchased credits. If an allowance and bucket have the same
+priority, allowance is consumed first. The allowance remains a plan
 entitlement with its own reset window rather than a synthetic bucket.
 
 `DeductionResult.allowance_consumed` reports how much of a charge the allowance
 covered. `check_allowance(user_id)` returns the current window (`plan_id`,
 `allowance_remaining`, `period_start`, `period_end`) for display and gating.
-`unset_user_plan` pauses the allowance window; reassigning re-anchors it.
+Allowance consumption belongs to the account and period across plan changes;
+switching plans does not reset it. Unlike allowance, subscription cycle grants
+create credit lots that can roll over according to their expiry policy.
+When actual lease usage exceeds what the account can pay within its captured
+credit line, the full excess is recorded as allowance consumption, even above
+the window's limit. The next allowance period starts clean. See
+[settlement and financial safety](../guides/financial-safety.mdx#invariant-checklist).
 
 ## Quotas
 
@@ -116,44 +120,34 @@ entitlements:
 Feature types are `boolean`, `enum` (with `values`), `integer` (with optional
 `minimum`/`maximum`), and `string` (with optional `pattern`). Operations can
 require a feature at charge time: pass `feature="voice_mode"` to
-`deduct`/`reserve`/`settle` and the store rejects the call with
+`deduct` or `reserve` and the store rejects the call with
 `FeatureNotEntitledError` when the plan lacks it. The database, not the
 application, remains the gate.
 
-## Admission policies
+## Admission and credit line
 
-`admission.policies` name reusable concurrency limits — a global
-`max_in_flight` plus per-operation overrides:
-
-```yaml
-admission:
-  policies:
-    default: { max_in_flight: 4 }
-```
-
-A plan references one policy (`pro` uses `default`). `reserve` enforces the
-limit; exceeding it raises `ConcurrencyLimitError` before any hold is taken.
-The same policy can be shared by several plans. The global limit counts all active leases for the account; an operation override also limits leases for that operation.
-
-A policy may opt operations into deferred settlement when the account has a required boolean feature:
+Set concurrency and credit line directly on the plan:
 
 ```yaml
-admission:
-  policies:
-    interactive:
-      deferred_settlement:
-        completion: tutor_chat
+plans:
+  pro:
+    display_name: Pro
+    credit_line: "20"
+    concurrency:
+      max_in_flight: 4
+      operations: { completion: 2 }
 ```
 
-Declare `completion` in `pricing.operations` and `tutor_chat` as a boolean entitlement. The account's effective feature must be true. For an eligible operation, a zero-value hold is admitted only when net availability is positive; settlement charges the final measured usage and can take the balance below its usual floor. Other operations retain their ordinary reservation and settlement behavior. A policy can contain only `deferred_settlement`; concurrency limits are optional.
+`reserve` enforces the appropriate concurrency pool and credit line atomically.
+An operation-specific limit uses a separate pool; other operations share
+`max_in_flight`. A missing credit line means prepaid. Pass `None` / `null` for
+an unknown cost estimate, rather than zero. Settlement uses actual usage.
 
 ### Preview metered access in JavaScript
 
 Use `previewMeteredEntitlements` to show an advisory plan, quota, and credit
-snapshot for caller-defined features. Supply the operation and pricing measures,
-and identify any blocking quota by its key and measure. For a deferred operation,
-set `requireDeferredSettlement` to require the policy's operation-to-feature
-mapping.
+snapshot for caller-defined features. Supply the operation and optional pricing
+measures. Blocking quotas are selected from the plan.
 
 ```ts
 import {
@@ -165,7 +159,6 @@ const preview = await previewMeteredEntitlements(bursar.credits, userId, {
   export: {
     feature: "exports",
     operation: "export_document",
-    quota: { key: "monthly_exports", measure: "jobs", units: 1 },
     metrics: { measures: { jobs: 1 } },
   },
 });
@@ -181,33 +174,25 @@ non-locking previews: balances, quotas, prices, or assignments can change after
 the read. They do not authorize work. Use `deduct` or `reserve` for the actual
 atomic admission decision.
 
-## Credit policies
-
-`credits.policies` name prepaid or credit-line policies:
-
-| Policy        | Behavior                                              |
-| ------------- | ----------------------------------------------------- |
-| `prepaid`     | Floor at zero; structural zero debt                   |
-| `credit_line` | `limit` allows a negative floor — a bounded overdraft |
-
-A plan's `credit_policy` reference applies its floor to deductions. The
-constructor preset (`strict_prepaid` by default) is the fallback for planless
-users.
-
 ## Plan assignment
 
 Account creation assigns the explicit `catalog.default_plan` and applies
 eligible `account_created` grants. Runtime changes update the assignment,
-re-anchor the applicable policy windows, and emit a plan-change event.
+preserve account-period allowance consumption, and emit a plan-change event.
 
-Large installations use resumable, bounded plan-migration batches instead of one unbounded transaction. Use the generated credits-service reference for exact assignment and migration signatures.
+Use `move_plan_accounts` / `movePlanAccounts` for bounded batches of unpinned
+accounts. The CLI's `config move-plan` repeats batches until no accounts
+remain. The subscription link and assignment start are preserved.
 
 ## Catalog rollout
 
 Each plan declares `evolution.default_rollout`. `immediate` moves existing
-assignments when the revision activates, `next_renewal` schedules
-subscription-backed assignments for their next provider renewal, and
-`new_assignments_only` leaves current assignments on their existing revision. When `next_renewal` has no known renewal or assignment end, the account remains on its existing revision and does not block other accounts. Assignments whose plan and shared policy context are unchanged also remain on their existing revision.
+assignments when the revision activates. `next_renewal` schedules an assignment
+at the owning subscription's period end when that end is in the future; all
+other assignments move immediately. `new_assignments_only` leaves current
+assignments on their existing revision. Pinned assignments are excluded.
+Assignments whose plan and shared policy context are unchanged also remain on
+their existing revision.
 
 ```yaml
 plans:
@@ -217,11 +202,15 @@ plans:
       default_rollout: next_renewal
 ```
 
-An activation can override that default for one release with a rollout
-manifest passed to `bursar config set --rollout` or
-`bursar config activate --rollout`. Pinning is account-specific and separate
-from the plan strategy. See the [CLI reference](../cli.mdx#config-lifecycle)
-for the manifest, pin, and due-change commands.
+An activation can override that default with a flat plan-key-to-strategy map,
+or the repeatable CLI flag `--rollout pro=immediate`. Pinning is
+account-specific and excludes the assignment from automatic rollout and
+`move-plan`. A removed plan keeps its existing assignments on their historical
+revision until explicitly moved. Changing or removing the assigned plan key
+cancels pending manual changes. An ordinary renewal preserves a manual plan
+decision; first activation, a provider plan switch, or a return after a lapse
+reconciles the subscription's plan again.
+See the [CLI reference](../cli.mdx#config-lifecycle).
 
 ## Related
 

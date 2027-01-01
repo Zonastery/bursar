@@ -1,0 +1,2499 @@
+{
+  "$defs": {
+    "AfterGrantExpiry": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "after_grant",
+          "title": "Type",
+          "type": "string"
+        },
+        "interval": {
+          "$ref": "#/$defs/BillingInterval"
+        },
+        "timezone": {
+          "default": "UTC",
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "interval",
+        "timezone"
+      ],
+      "title": "AfterGrantExpiry",
+      "type": "object"
+    },
+    "AutoRechargeGuardrails": {
+      "additionalProperties": false,
+      "properties": {
+        "eligible_topups": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Eligible Topups",
+          "type": "array"
+        },
+        "balance_below": {
+          "$ref": "#/$defs/DecimalRange"
+        },
+        "quantity": {
+          "$ref": "#/$defs/IntegerRange"
+        },
+        "limits": {
+          "$ref": "#/$defs/AutoRechargeLimits"
+        }
+      },
+      "required": [
+        "eligible_topups",
+        "balance_below",
+        "quantity",
+        "limits"
+      ],
+      "title": "AutoRechargeGuardrails",
+      "type": "object"
+    },
+    "AutoRechargeLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "max_purchases": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Max Purchases",
+          "type": "integer"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalendarWindow"
+            },
+            {
+              "$ref": "#/$defs/RollingWindow"
+            }
+          ],
+          "title": "Window"
+        },
+        "cooldown": {
+          "$ref": "#/$defs/Duration"
+        },
+        "max_consecutive_failures": {
+          "default": 3,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Max Consecutive Failures",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_purchases",
+        "window",
+        "cooldown",
+        "max_consecutive_failures"
+      ],
+      "title": "AutoRechargeLimits",
+      "type": "object"
+    },
+    "Availability": {
+      "additionalProperties": false,
+      "properties": {
+        "starts_at": {
+          "default": null,
+          "format": "date-time",
+          "title": "Starts At",
+          "type": "string"
+        },
+        "ends_at": {
+          "default": null,
+          "format": "date-time",
+          "title": "Ends At",
+          "type": "string"
+        },
+        "regions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Regions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "regions"
+      ],
+      "title": "Availability",
+      "type": "object"
+    },
+    "BillingInterval": {
+      "additionalProperties": false,
+      "properties": {
+        "unit": {
+          "enum": [
+            "day",
+            "week",
+            "month",
+            "year"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "count": {
+          "default": 1,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "unit",
+        "count"
+      ],
+      "title": "BillingInterval",
+      "type": "object"
+    },
+    "BooleanFeature": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "boolean",
+          "title": "Type",
+          "type": "string"
+        },
+        "default": {
+          "type": "boolean",
+          "title": "Default"
+        }
+      },
+      "required": [
+        "type",
+        "default"
+      ],
+      "title": "BooleanFeature",
+      "type": "object"
+    },
+    "BucketDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "priority": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "expiry": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/NeverExpiry"
+            },
+            {
+              "$ref": "#/$defs/AfterGrantExpiry"
+            },
+            {
+              "$ref": "#/$defs/EndOfWindowExpiry"
+            },
+            {
+              "$ref": "#/$defs/FixedExpiry"
+            },
+            {
+              "$ref": "#/$defs/SubscriptionEndExpiry"
+            }
+          ],
+          "title": "Expiry"
+        }
+      },
+      "required": [
+        "priority",
+        "expiry"
+      ],
+      "title": "BucketDefinition",
+      "type": "object"
+    },
+    "CalendarWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "calendar",
+          "title": "Type",
+          "type": "string"
+        },
+        "unit": {
+          "enum": [
+            "day",
+            "week",
+            "month",
+            "year"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "count": {
+          "default": 1,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        },
+        "timezone": {
+          "default": "UTC",
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "unit",
+        "count",
+        "timezone"
+      ],
+      "title": "CalendarWindow",
+      "type": "object"
+    },
+    "CatalogConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "default_plan": {
+          "default": null,
+          "title": "Default Plan",
+          "type": "string"
+        },
+        "past_due_grace": {
+          "$ref": "#/$defs/Duration",
+          "description": "How long a subscriber keeps the plan after a failed renewal."
+        },
+        "subscription_end_plan": {
+          "default": null,
+          "description": "Plan assigned when a subscription ends; defaults to the default plan.",
+          "title": "Subscription End Plan",
+          "type": "string"
+        }
+      },
+      "required": [
+        "past_due_grace"
+      ],
+      "title": "CatalogConfig",
+      "type": "object"
+    },
+    "CommerceConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "providers": {
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/StripeProvider"
+              },
+              {
+                "$ref": "#/$defs/DodoProvider"
+              },
+              {
+                "$ref": "#/$defs/PaddleProvider"
+              },
+              {
+                "$ref": "#/$defs/CustomProvider"
+              }
+            ]
+          },
+          "title": "Providers",
+          "type": "object"
+        },
+        "offers": {
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SubscriptionOffer"
+              },
+              {
+                "$ref": "#/$defs/TopupOffer"
+              }
+            ]
+          },
+          "title": "Offers",
+          "type": "object"
+        },
+        "subscription_changes": {
+          "$ref": "#/$defs/SubscriptionChanges",
+          "default": null,
+          "description": "When a plan change takes effect. By default upgrades and changes between equal plans apply at once with proration, downgrades and new billing intervals at the renewal. Paddle cannot wait for the renewal, so there every change applies at once."
+        },
+        "auto_recharge": {
+          "$ref": "#/$defs/AutoRechargeGuardrails",
+          "default": null
+        }
+      },
+      "required": [
+        "providers",
+        "offers"
+      ],
+      "title": "CommerceConfig",
+      "type": "object"
+    },
+    "CreditAllowance": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Amount",
+          "type": "string"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Spend priority shared with credit buckets. Lower values are used first.",
+          "maximum": 2147483647,
+          "minimum": 0,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "window": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CalendarWindow"
+            },
+            {
+              "$ref": "#/$defs/RollingWindow"
+            },
+            {
+              "$ref": "#/$defs/PlanAssignmentWindow"
+            }
+          ],
+          "title": "Window"
+        }
+      },
+      "required": [
+        "amount",
+        "priority",
+        "window"
+      ],
+      "title": "CreditAllowance",
+      "type": "object"
+    },
+    "CreditDisplay": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "pattern": "^[A-Z]{3}$",
+          "title": "Currency",
+          "type": "string"
+        },
+        "units_per_major": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Units Per Major",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        }
+      },
+      "required": [
+        "currency",
+        "units_per_major"
+      ],
+      "title": "CreditDisplay",
+      "type": "object"
+    },
+    "CreditsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "buckets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/BucketDefinition"
+          },
+          "title": "Buckets",
+          "type": "object"
+        },
+        "default_bucket": {
+          "default": null,
+          "title": "Default Bucket",
+          "type": "string"
+        },
+        "grant_programs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GrantProgram"
+          },
+          "title": "Grant Programs",
+          "type": "object"
+        },
+        "display": {
+          "$ref": "#/$defs/CreditDisplay",
+          "default": null
+        }
+      },
+      "required": [
+        "buckets",
+        "grant_programs"
+      ],
+      "title": "CreditsConfig",
+      "type": "object"
+    },
+    "CustomObjectReference": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "custom_object",
+          "title": "Type",
+          "type": "string"
+        },
+        "object_kind": {
+          "enum": [
+            "subscription",
+            "one_time"
+          ],
+          "title": "Object Kind",
+          "type": "string"
+        },
+        "external_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "test",
+                  "live",
+                  "sandbox"
+                ]
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.",
+          "title": "External Id"
+        }
+      },
+      "required": [
+        "type",
+        "object_kind",
+        "external_id"
+      ],
+      "title": "CustomObjectReference",
+      "type": "object"
+    },
+    "CustomProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "custom",
+          "title": "Type",
+          "type": "string"
+        },
+        "adapter": {
+          "minLength": 1,
+          "title": "Adapter",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "adapter"
+      ],
+      "title": "CustomProvider",
+      "type": "object"
+    },
+    "CycleGrant": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Amount",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "renewal": {
+          "enum": [
+            "replace_previous",
+            "accumulate"
+          ],
+          "title": "Renewal",
+          "type": "string"
+        },
+        "expiry": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/NeverExpiry"
+            },
+            {
+              "$ref": "#/$defs/AfterGrantExpiry"
+            },
+            {
+              "$ref": "#/$defs/EndOfWindowExpiry"
+            },
+            {
+              "$ref": "#/$defs/FixedExpiry"
+            },
+            {
+              "$ref": "#/$defs/SubscriptionEndExpiry"
+            }
+          ],
+          "title": "Expiry"
+        }
+      },
+      "required": [
+        "amount",
+        "bucket",
+        "renewal",
+        "expiry"
+      ],
+      "title": "CycleGrant",
+      "type": "object"
+    },
+    "DecimalRange": {
+      "additionalProperties": false,
+      "properties": {
+        "minimum": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Minimum",
+          "type": "string"
+        },
+        "maximum": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Maximum",
+          "type": "string"
+        },
+        "default": {
+          "type": "string",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "examples": [
+            "10.5"
+          ],
+          "title": "Default"
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum",
+        "default"
+      ],
+      "title": "DecimalRange",
+      "type": "object"
+    },
+    "DimensionDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "string",
+            "number",
+            "boolean"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "required"
+      ],
+      "title": "DimensionDefinition",
+      "type": "object"
+    },
+    "DodoProductReference": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "dodo_product",
+          "default": "dodo_product",
+          "title": "Type",
+          "type": "string"
+        },
+        "product_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "test",
+                  "live",
+                  "sandbox"
+                ]
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.",
+          "title": "Product Id"
+        }
+      },
+      "required": [
+        "type",
+        "product_id"
+      ],
+      "title": "DodoProductReference",
+      "type": "object"
+    },
+    "DodoProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "dodo",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "DodoProvider",
+      "type": "object"
+    },
+    "Duration": {
+      "additionalProperties": false,
+      "properties": {
+        "unit": {
+          "enum": [
+            "second",
+            "minute",
+            "hour",
+            "day",
+            "week"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "count": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "unit",
+        "count"
+      ],
+      "title": "Duration",
+      "type": "object"
+    },
+    "EndOfWindowExpiry": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "end_of_window",
+          "title": "Type",
+          "type": "string"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalendarWindow"
+            },
+            {
+              "$ref": "#/$defs/PlanAssignmentWindow"
+            }
+          ],
+          "title": "Window"
+        }
+      },
+      "required": [
+        "type",
+        "window"
+      ],
+      "title": "EndOfWindowExpiry",
+      "type": "object"
+    },
+    "EntitlementsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "features": {
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/BooleanFeature"
+              },
+              {
+                "$ref": "#/$defs/EnumFeature"
+              },
+              {
+                "$ref": "#/$defs/IntegerFeature"
+              },
+              {
+                "$ref": "#/$defs/StringFeature"
+              }
+            ]
+          },
+          "title": "Features",
+          "type": "object"
+        }
+      },
+      "required": [
+        "features"
+      ],
+      "title": "EntitlementsConfig",
+      "type": "object"
+    },
+    "EnumFeature": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "enum",
+          "title": "Type",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Values",
+          "type": "array"
+        },
+        "default": {
+          "type": "string",
+          "title": "Default"
+        }
+      },
+      "required": [
+        "type",
+        "values",
+        "default"
+      ],
+      "title": "EnumFeature",
+      "type": "object"
+    },
+    "EqualMatcher": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "eq",
+          "title": "Op",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "title": "Value"
+        }
+      },
+      "required": [
+        "op",
+        "value"
+      ],
+      "title": "EqualMatcher",
+      "type": "object"
+    },
+    "ExpressionCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "expression",
+          "title": "Type",
+          "type": "string"
+        },
+        "formula": {
+          "minLength": 1,
+          "title": "Formula",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "formula"
+      ],
+      "title": "ExpressionCharge",
+      "type": "object"
+    },
+    "FixedExpiry": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "fixed_at",
+          "title": "Type",
+          "type": "string"
+        },
+        "at": {
+          "format": "date-time",
+          "title": "At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "at"
+      ],
+      "title": "FixedExpiry",
+      "type": "object"
+    },
+    "FlatCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "flat",
+          "title": "Type",
+          "type": "string"
+        },
+        "amount": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Amount",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "amount"
+      ],
+      "title": "FlatCharge",
+      "type": "object"
+    },
+    "GraduatedCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "graduated",
+          "title": "Type",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "tiers": {
+          "items": {
+            "$ref": "#/$defs/GraduatedTier"
+          },
+          "minItems": 1,
+          "title": "Tiers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "measure",
+        "tiers"
+      ],
+      "title": "GraduatedCharge",
+      "type": "object"
+    },
+    "GraduatedTier": {
+      "additionalProperties": false,
+      "properties": {
+        "up_to": {
+          "default": null,
+          "examples": [
+            "10.5"
+          ],
+          "gt": 0,
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Up To",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "rate": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Rate",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rate"
+      ],
+      "title": "GraduatedTier",
+      "type": "object"
+    },
+    "GrantAward": {
+      "additionalProperties": false,
+      "properties": {
+        "recipient": {
+          "default": "subject",
+          "enum": [
+            "subject",
+            "referrer"
+          ],
+          "title": "Recipient",
+          "type": "string"
+        },
+        "amount": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Amount",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "expiry": {
+          "default": null,
+          "oneOf": [
+            {
+              "$ref": "#/$defs/NeverExpiry"
+            },
+            {
+              "$ref": "#/$defs/AfterGrantExpiry"
+            },
+            {
+              "$ref": "#/$defs/EndOfWindowExpiry"
+            },
+            {
+              "$ref": "#/$defs/FixedExpiry"
+            },
+            {
+              "$ref": "#/$defs/SubscriptionEndExpiry"
+            }
+          ],
+          "title": "Expiry"
+        }
+      },
+      "required": [
+        "recipient",
+        "amount",
+        "bucket"
+      ],
+      "title": "GrantAward",
+      "type": "object"
+    },
+    "GrantEligibility": {
+      "additionalProperties": false,
+      "properties": {
+        "plans": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Plans",
+          "type": "array"
+        },
+        "regions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Regions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "plans",
+        "regions"
+      ],
+      "title": "GrantEligibility",
+      "type": "object"
+    },
+    "GrantProgram": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "trigger": {
+            "const": "account_created"
+          }
+        },
+        "required": [
+          "trigger"
+        ]
+      },
+      "properties": {
+        "trigger": {
+          "enum": [
+            "account_created",
+            "referral_completed",
+            "promo_code_redeemed",
+            "manual"
+          ],
+          "title": "Trigger",
+          "type": "string"
+        },
+        "awards": {
+          "items": {
+            "$ref": "#/$defs/GrantAward"
+          },
+          "minItems": 1,
+          "title": "Awards",
+          "type": "array"
+        },
+        "availability": {
+          "$ref": "#/$defs/Availability",
+          "default": null
+        },
+        "eligibility": {
+          "$ref": "#/$defs/GrantEligibility"
+        },
+        "max_awards_per_subject": {
+          "default": 1,
+          "description": "Account-created programs must award at most once per subject.",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Max Awards Per Subject",
+          "type": "integer"
+        },
+        "idempotency_scope": {
+          "default": "subject",
+          "description": "Account-created programs must use subject scope.",
+          "enum": [
+            "subject",
+            "event"
+          ],
+          "title": "Idempotency Scope",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trigger",
+        "awards",
+        "eligibility",
+        "max_awards_per_subject",
+        "idempotency_scope"
+      ],
+      "then": {
+        "properties": {
+          "idempotency_scope": {
+            "const": "subject"
+          },
+          "max_awards_per_subject": {
+            "const": 1
+          }
+        }
+      },
+      "title": "GrantProgram",
+      "type": "object"
+    },
+    "InMatcher": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "in",
+          "title": "Op",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "minItems": 1,
+          "title": "Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "values"
+      ],
+      "title": "InMatcher",
+      "type": "object"
+    },
+    "IntegerFeature": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "integer",
+          "title": "Type",
+          "type": "string"
+        },
+        "default": {
+          "type": "integer",
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
+          "title": "Default"
+        },
+        "minimum": {
+          "default": null,
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
+          "title": "Minimum",
+          "type": "integer"
+        },
+        "maximum": {
+          "default": null,
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
+          "title": "Maximum",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "default"
+      ],
+      "title": "IntegerFeature",
+      "type": "object"
+    },
+    "IntegerRange": {
+      "additionalProperties": false,
+      "properties": {
+        "minimum": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Minimum",
+          "type": "integer"
+        },
+        "maximum": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Maximum",
+          "type": "integer"
+        },
+        "default": {
+          "type": "integer",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Default"
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum",
+        "default"
+      ],
+      "title": "IntegerRange",
+      "type": "object"
+    },
+    "MeasureDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "unit": {
+          "title": "Unit",
+          "type": "string"
+        },
+        "default": {
+          "type": "string",
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "examples": [
+            "10.5"
+          ],
+          "ge": 0,
+          "default": null,
+          "title": "Default"
+        }
+      },
+      "required": [
+        "unit"
+      ],
+      "title": "MeasureDefinition",
+      "type": "object"
+    },
+    "NeverExpiry": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "never",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "NeverExpiry",
+      "type": "object"
+    },
+    "NotInMatcher": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "not_in",
+          "title": "Op",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "minItems": 1,
+          "title": "Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "values"
+      ],
+      "title": "NotInMatcher",
+      "type": "object"
+    },
+    "OfferPrice": {
+      "additionalProperties": false,
+      "properties": {
+        "amount_minor": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Amount Minor",
+          "type": "integer"
+        },
+        "currency": {
+          "title": "Currency",
+          "type": "string"
+        },
+        "tax_behavior": {
+          "default": "unspecified",
+          "enum": [
+            "inclusive",
+            "exclusive",
+            "unspecified"
+          ],
+          "title": "Tax Behavior",
+          "type": "string"
+        }
+      },
+      "required": [
+        "amount_minor",
+        "currency",
+        "tax_behavior"
+      ],
+      "title": "OfferPrice",
+      "type": "object"
+    },
+    "OperationDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "measures": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MeasureDefinition"
+          },
+          "title": "Measures",
+          "type": "object"
+        },
+        "dimensions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DimensionDefinition"
+          },
+          "title": "Dimensions",
+          "type": "object"
+        }
+      },
+      "required": [
+        "measures",
+        "dimensions"
+      ],
+      "title": "OperationDefinition",
+      "type": "object"
+    },
+    "OperationPricing": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "charge": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "charge"
+          ]
+        },
+        {
+          "properties": {
+            "rules": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "rules"
+          ]
+        }
+      ],
+      "properties": {
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/PriceRule"
+          },
+          "title": "Rules",
+          "type": "array"
+        },
+        "charge": {
+          "default": null,
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FlatCharge"
+            },
+            {
+              "$ref": "#/$defs/PerUnitCharge"
+            },
+            {
+              "$ref": "#/$defs/PackageCharge"
+            },
+            {
+              "$ref": "#/$defs/GraduatedCharge"
+            },
+            {
+              "$ref": "#/$defs/VolumeCharge"
+            },
+            {
+              "$ref": "#/$defs/ExpressionCharge"
+            },
+            {
+              "$ref": "#/$defs/SumCharge"
+            }
+          ],
+          "title": "Charge"
+        }
+      },
+      "required": [
+        "rules"
+      ],
+      "title": "OperationPricing",
+      "type": "object"
+    },
+    "PackageCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "package",
+          "title": "Type",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "units": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Units",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "amount": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Amount",
+          "type": "string"
+        },
+        "rounding": {
+          "default": "ceil",
+          "enum": [
+            "ceil",
+            "floor",
+            "nearest"
+          ],
+          "title": "Rounding",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "measure",
+        "units",
+        "amount",
+        "rounding"
+      ],
+      "title": "PackageCharge",
+      "type": "object"
+    },
+    "PaddlePriceReference": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "paddle_price",
+          "default": "paddle_price",
+          "title": "Type",
+          "type": "string"
+        },
+        "price_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "test",
+                  "live",
+                  "sandbox"
+                ]
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.",
+          "title": "Price Id"
+        }
+      },
+      "required": [
+        "type",
+        "price_id"
+      ],
+      "title": "PaddlePriceReference",
+      "type": "object"
+    },
+    "PaddleProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "paddle",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "PaddleProvider",
+      "type": "object"
+    },
+    "PerUnitCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "per_unit",
+          "title": "Type",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "rate": {
+          "description": "Credits charged for each unit_size units of the selected measure.",
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Rate",
+          "type": "string"
+        },
+        "unit_size": {
+          "default": "1",
+          "description": "Number of measure units represented by one rate unit; use 1000000 for per-million-token rates.",
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d*)(?:\\.\\d+)?)$",
+          "title": "Unit Size",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "measure",
+        "rate",
+        "unit_size"
+      ],
+      "title": "PerUnitCharge",
+      "type": "object"
+    },
+    "PlanAssignmentWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "plan_assignment",
+          "title": "Type",
+          "type": "string"
+        },
+        "interval": {
+          "$ref": "#/$defs/BillingInterval"
+        },
+        "timezone": {
+          "default": "UTC",
+          "title": "Timezone",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "interval",
+        "timezone"
+      ],
+      "title": "PlanAssignmentWindow",
+      "type": "object"
+    },
+    "PlanConcurrency": {
+      "additionalProperties": false,
+      "properties": {
+        "max_in_flight": {
+          "default": null,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Max In Flight",
+          "type": "integer"
+        },
+        "operations": {
+          "additionalProperties": {
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "title": "Operations",
+          "type": "object"
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "title": "PlanConcurrency",
+      "type": "object"
+    },
+    "PlanDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "display_name": {
+          "minLength": 1,
+          "title": "Display Name",
+          "type": "string"
+        },
+        "rank": {
+          "default": 0,
+          "description": "Public catalog ordering. Lower ranks appear first; ties are ordered by plan key.",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Rank",
+          "type": "integer"
+        },
+        "description": {
+          "default": null,
+          "title": "Description",
+          "type": "string"
+        },
+        "rate_card": {
+          "default": null,
+          "title": "Rate Card",
+          "type": "string"
+        },
+        "allowed_operations": {
+          "anyOf": [
+            {
+              "enum": [
+                "all",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "default": "none",
+          "description": "Allow all, none, or a nonempty list of operations; omission denies all.",
+          "title": "Allowed Operations"
+        },
+        "features": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Features",
+          "type": "object"
+        },
+        "credit_allowance": {
+          "$ref": "#/$defs/CreditAllowance",
+          "default": null
+        },
+        "quotas": {
+          "additionalProperties": {
+            "$ref": "#/$defs/QuotaDefinition"
+          },
+          "title": "Quotas",
+          "type": "object"
+        },
+        "credit_line": {
+          "default": null,
+          "description": "Maximum credits available below zero; omission requires prepaid spending.",
+          "examples": [
+            "10.5"
+          ],
+          "gt": 0,
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Credit Line",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "concurrency": {
+          "$ref": "#/$defs/PlanConcurrency",
+          "default": null,
+          "description": "Concurrent lease limits: operation-specific pools are separate from the shared pool."
+        },
+        "evolution": {
+          "$ref": "#/$defs/PlanEvolution",
+          "default": null,
+          "description": "Catalog evolution defaults. When omitted, subscription-backed plans use next_renewal and other plans use immediate; canonical output materializes the default."
+        }
+      },
+      "required": [
+        "display_name",
+        "rank",
+        "allowed_operations",
+        "features",
+        "quotas"
+      ],
+      "title": "PlanDefinition",
+      "type": "object"
+    },
+    "PlanEvolution": {
+      "additionalProperties": false,
+      "properties": {
+        "default_rollout": {
+          "description": "Default adoption timing for existing assignments when a newer catalog revision changes this plan. A catalog activation may override it for one release.",
+          "enum": [
+            "immediate",
+            "next_renewal",
+            "new_assignments_only"
+          ],
+          "title": "Default Rollout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "default_rollout"
+      ],
+      "title": "PlanEvolution",
+      "type": "object"
+    },
+    "PrefixMatcher": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "prefix",
+          "title": "Op",
+          "type": "string"
+        },
+        "value": {
+          "minLength": 1,
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "value"
+      ],
+      "title": "PrefixMatcher",
+      "type": "object"
+    },
+    "PriceRule": {
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/EqualMatcher"
+              },
+              {
+                "$ref": "#/$defs/InMatcher"
+              },
+              {
+                "$ref": "#/$defs/NotInMatcher"
+              },
+              {
+                "$ref": "#/$defs/PrefixMatcher"
+              },
+              {
+                "$ref": "#/$defs/RangeMatcher"
+              }
+            ]
+          },
+          "minProperties": 1,
+          "title": "When",
+          "type": "object"
+        },
+        "charge": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FlatCharge"
+            },
+            {
+              "$ref": "#/$defs/PerUnitCharge"
+            },
+            {
+              "$ref": "#/$defs/PackageCharge"
+            },
+            {
+              "$ref": "#/$defs/GraduatedCharge"
+            },
+            {
+              "$ref": "#/$defs/VolumeCharge"
+            },
+            {
+              "$ref": "#/$defs/ExpressionCharge"
+            },
+            {
+              "$ref": "#/$defs/SumCharge"
+            }
+          ],
+          "title": "Charge"
+        }
+      },
+      "required": [
+        "when",
+        "charge"
+      ],
+      "title": "PriceRule",
+      "type": "object"
+    },
+    "PricingConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "operations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OperationDefinition"
+          },
+          "title": "Operations",
+          "type": "object"
+        },
+        "rate_cards": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RateCard"
+          },
+          "title": "Rate Cards",
+          "type": "object"
+        }
+      },
+      "required": [
+        "operations",
+        "rate_cards"
+      ],
+      "title": "PricingConfig",
+      "type": "object"
+    },
+    "QuantityBounds": {
+      "additionalProperties": false,
+      "properties": {
+        "minimum": {
+          "default": 1,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Minimum",
+          "type": "integer"
+        },
+        "maximum": {
+          "default": 1,
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Maximum",
+          "type": "integer"
+        },
+        "default": {
+          "type": "integer",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "default": 1,
+          "title": "Default"
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum",
+        "default"
+      ],
+      "title": "QuantityBounds",
+      "type": "object"
+    },
+    "QuotaDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "title": "Operation",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "limit": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Limit",
+          "type": "string"
+        },
+        "window": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CalendarWindow"
+            },
+            {
+              "$ref": "#/$defs/RollingWindow"
+            },
+            {
+              "$ref": "#/$defs/PlanAssignmentWindow"
+            }
+          ],
+          "title": "Window"
+        },
+        "enforcement": {
+          "enum": [
+            "block",
+            "allow"
+          ],
+          "title": "Enforcement",
+          "type": "string"
+        },
+        "emit_at_percent": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Emit At Percent",
+          "type": "array"
+        }
+      },
+      "required": [
+        "operation",
+        "measure",
+        "limit",
+        "window",
+        "enforcement",
+        "emit_at_percent"
+      ],
+      "title": "QuotaDefinition",
+      "type": "object"
+    },
+    "RangeMatcher": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "range",
+          "title": "Op",
+          "type": "string"
+        },
+        "gt": {
+          "default": null,
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "title": "Gt",
+          "type": "string"
+        },
+        "gte": {
+          "default": null,
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "title": "Gte",
+          "type": "string"
+        },
+        "lt": {
+          "default": null,
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "title": "Lt",
+          "type": "string"
+        },
+        "lte": {
+          "default": null,
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+          "title": "Lte",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "title": "RangeMatcher",
+      "type": "object"
+    },
+    "RateCard": {
+      "additionalProperties": false,
+      "properties": {
+        "extends": {
+          "default": null,
+          "title": "Extends",
+          "type": "string"
+        },
+        "operations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/OperationPricing"
+          },
+          "title": "Operations",
+          "type": "object"
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "title": "RateCard",
+      "type": "object"
+    },
+    "RollingWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "rolling",
+          "title": "Type",
+          "type": "string"
+        },
+        "duration": {
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "required": [
+        "type",
+        "duration"
+      ],
+      "title": "RollingWindow",
+      "type": "object"
+    },
+    "StringFeature": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "string",
+          "title": "Type",
+          "type": "string"
+        },
+        "default": {
+          "type": "string",
+          "title": "Default"
+        },
+        "pattern": {
+          "default": null,
+          "title": "Pattern",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "default"
+      ],
+      "title": "StringFeature",
+      "type": "object"
+    },
+    "StripePriceReference": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "stripe_price",
+          "default": "stripe_price",
+          "title": "Type",
+          "type": "string"
+        },
+        "price_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "test",
+                  "live",
+                  "sandbox"
+                ]
+              },
+              "type": "object"
+            }
+          ],
+          "description": "Provider ID or test/live/sandbox mapping; resolved when using a provider in that environment.",
+          "title": "Price Id"
+        }
+      },
+      "required": [
+        "type",
+        "price_id"
+      ],
+      "title": "StripePriceReference",
+      "type": "object"
+    },
+    "StripeProvider": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "stripe",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "StripeProvider",
+      "type": "object"
+    },
+    "SubscriptionChangePolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "effective": {
+          "enum": [
+            "immediate",
+            "renewal"
+          ],
+          "title": "Effective",
+          "type": "string"
+        },
+        "proration": {
+          "enum": [
+            "prorated",
+            "none"
+          ],
+          "title": "Proration",
+          "type": "string"
+        },
+        "payment_failure": {
+          "default": "prevent_change",
+          "enum": [
+            "prevent_change",
+            "apply_change"
+          ],
+          "title": "Payment Failure",
+          "type": "string"
+        }
+      },
+      "required": [
+        "effective",
+        "proration",
+        "payment_failure"
+      ],
+      "title": "SubscriptionChangePolicy",
+      "type": "object"
+    },
+    "SubscriptionChanges": {
+      "additionalProperties": false,
+      "properties": {
+        "upgrade": {
+          "$ref": "#/$defs/SubscriptionChangePolicy",
+          "default": null
+        },
+        "downgrade": {
+          "$ref": "#/$defs/SubscriptionChangePolicy",
+          "default": null
+        },
+        "lateral": {
+          "$ref": "#/$defs/SubscriptionChangePolicy",
+          "default": null
+        },
+        "cadence_change": {
+          "$ref": "#/$defs/SubscriptionChangePolicy",
+          "default": null
+        }
+      },
+      "title": "SubscriptionChanges",
+      "type": "object"
+    },
+    "SubscriptionEndExpiry": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "subscription_end",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "SubscriptionEndExpiry",
+      "type": "object"
+    },
+    "SubscriptionOffer": {
+      "additionalProperties": false,
+      "properties": {
+        "display_name": {
+          "minLength": 1,
+          "title": "Display Name",
+          "type": "string"
+        },
+        "description": {
+          "default": null,
+          "title": "Description",
+          "type": "string"
+        },
+        "sort_order": {
+          "default": 0,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "title": "Sort Order",
+          "type": "integer"
+        },
+        "availability": {
+          "$ref": "#/$defs/Availability",
+          "default": null
+        },
+        "price": {
+          "$ref": "#/$defs/OfferPrice"
+        },
+        "providers": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StripePriceReference"
+              },
+              {
+                "$ref": "#/$defs/DodoProductReference"
+              },
+              {
+                "$ref": "#/$defs/PaddlePriceReference"
+              },
+              {
+                "$ref": "#/$defs/CustomObjectReference"
+              }
+            ]
+          },
+          "minProperties": 1,
+          "title": "Providers",
+          "type": "object"
+        },
+        "type": {
+          "const": "subscription",
+          "title": "Type",
+          "type": "string"
+        },
+        "plan": {
+          "title": "Plan",
+          "type": "string"
+        },
+        "billing_interval": {
+          "$ref": "#/$defs/BillingInterval"
+        },
+        "trial": {
+          "$ref": "#/$defs/BillingInterval",
+          "default": null
+        },
+        "cycle_grant": {
+          "$ref": "#/$defs/CycleGrant",
+          "default": null
+        }
+      },
+      "required": [
+        "display_name",
+        "sort_order",
+        "price",
+        "providers",
+        "type",
+        "plan",
+        "billing_interval"
+      ],
+      "title": "SubscriptionOffer",
+      "type": "object"
+    },
+    "SumCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "sum",
+          "title": "Type",
+          "type": "string"
+        },
+        "components": {
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/FlatCharge"
+              },
+              {
+                "$ref": "#/$defs/PerUnitCharge"
+              },
+              {
+                "$ref": "#/$defs/PackageCharge"
+              },
+              {
+                "$ref": "#/$defs/GraduatedCharge"
+              },
+              {
+                "$ref": "#/$defs/VolumeCharge"
+              },
+              {
+                "$ref": "#/$defs/ExpressionCharge"
+              },
+              {
+                "$ref": "#/$defs/SumCharge"
+              }
+            ]
+          },
+          "minItems": 1,
+          "title": "Components",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "components"
+      ],
+      "title": "SumCharge",
+      "type": "object"
+    },
+    "TopupOffer": {
+      "additionalProperties": false,
+      "properties": {
+        "display_name": {
+          "minLength": 1,
+          "title": "Display Name",
+          "type": "string"
+        },
+        "description": {
+          "default": null,
+          "title": "Description",
+          "type": "string"
+        },
+        "sort_order": {
+          "default": 0,
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "title": "Sort Order",
+          "type": "integer"
+        },
+        "availability": {
+          "$ref": "#/$defs/Availability",
+          "default": null
+        },
+        "price": {
+          "$ref": "#/$defs/OfferPrice"
+        },
+        "providers": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StripePriceReference"
+              },
+              {
+                "$ref": "#/$defs/DodoProductReference"
+              },
+              {
+                "$ref": "#/$defs/PaddlePriceReference"
+              },
+              {
+                "$ref": "#/$defs/CustomObjectReference"
+              }
+            ]
+          },
+          "minProperties": 1,
+          "title": "Providers",
+          "type": "object"
+        },
+        "type": {
+          "const": "topup",
+          "title": "Type",
+          "type": "string"
+        },
+        "credits_per_unit": {
+          "examples": [
+            "10.5"
+          ],
+          "pattern": "^(?:-0(?:\\.0+)?|(?:0|[1-9]\\d{0,13})(?:\\.\\d{1,6}0*)?)$",
+          "title": "Credits Per Unit",
+          "type": "string",
+          "not": {
+            "pattern": "^-?0(?:\\.0+)?$"
+          }
+        },
+        "quantity": {
+          "$ref": "#/$defs/QuantityBounds"
+        },
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "expiry": {
+          "default": null,
+          "oneOf": [
+            {
+              "$ref": "#/$defs/NeverExpiry"
+            },
+            {
+              "$ref": "#/$defs/AfterGrantExpiry"
+            },
+            {
+              "$ref": "#/$defs/EndOfWindowExpiry"
+            },
+            {
+              "$ref": "#/$defs/FixedExpiry"
+            },
+            {
+              "$ref": "#/$defs/SubscriptionEndExpiry"
+            }
+          ],
+          "title": "Expiry"
+        },
+        "extends_previous": {
+          "default": false,
+          "title": "Extends Previous",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "display_name",
+        "sort_order",
+        "price",
+        "providers",
+        "type",
+        "credits_per_unit",
+        "quantity",
+        "bucket",
+        "extends_previous"
+      ],
+      "title": "TopupOffer",
+      "type": "object"
+    },
+    "VolumeCharge": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "volume",
+          "title": "Type",
+          "type": "string"
+        },
+        "measure": {
+          "title": "Measure",
+          "type": "string"
+        },
+        "tiers": {
+          "items": {
+            "$ref": "#/$defs/GraduatedTier"
+          },
+          "minItems": 1,
+          "title": "Tiers",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "measure",
+        "tiers"
+      ],
+      "title": "VolumeCharge",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "catalog": {
+      "$ref": "#/$defs/CatalogConfig",
+      "description": "Catalog-wide publication settings such as the default signup plan."
+    },
+    "pricing": {
+      "$ref": "#/$defs/PricingConfig",
+      "default": null,
+      "description": "Usage operations, their measures and dimensions, and reusable rate cards."
+    },
+    "credits": {
+      "$ref": "#/$defs/CreditsConfig",
+      "description": "Credit buckets, grants, and optional display conversion."
+    },
+    "entitlements": {
+      "$ref": "#/$defs/EntitlementsConfig",
+      "description": "Typed feature definitions referenced by plan feature values."
+    },
+    "plans": {
+      "additionalProperties": {
+        "$ref": "#/$defs/PlanDefinition"
+      },
+      "description": "Product plans keyed by stable snake_case identifiers.",
+      "title": "Plans",
+      "type": "object"
+    },
+    "commerce": {
+      "$ref": "#/$defs/CommerceConfig",
+      "description": "Payment providers, subscription and top-up offers, and purchase guardrails."
+    }
+  },
+  "required": [
+    "version",
+    "catalog",
+    "credits",
+    "entitlements",
+    "plans",
+    "commerce"
+  ],
+  "title": "BursarConfig",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zonastery.github.io/bursar/pricing-config.schema.json",
+  "$comment": "Structural schema. Run `bursar config validate` for cross-reference and pricing semantics."
+}

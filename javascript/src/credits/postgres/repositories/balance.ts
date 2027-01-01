@@ -178,7 +178,6 @@ export class BalanceRepository {
       bucket,
       null,
       expiresAt,
-      "0",
     ]);
     const row = requireRecordRow(rows, "BalanceRepository.addCredits");
     return safeParse(

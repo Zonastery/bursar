@@ -1,60 +1,42 @@
 import type { Decimal } from "decimal.js";
-import type { JsonObject } from "../../shared/json.js";
 
 export const AUTO_RECHARGE_STATES = ["disabled", "active", "paused"] as const;
 export type BillingAutoRechargeState = (typeof AUTO_RECHARGE_STATES)[number];
-
 export type BillingAutoRechargeAttemptState =
   | "claimed"
-  | "submitted"
   | "processing"
   | "unknown"
   | "succeeded"
   | "failed"
   | "action_required";
-
-/** Policy fields describe the enrollment revision; status uses the active policy. */
-export interface BillingAutoRechargeProfile {
-  userId: string;
-  enabled: boolean;
-  state: BillingAutoRechargeState;
-  armed?: boolean;
-  provider: string | null;
-  topupId: string | null;
-  topupKey?: string | null;
-  quantity: number;
-  threshold: Decimal;
-  maxChargesPerWindow: number | null;
-  windowUnit: "second" | "minute" | "hour" | "day" | "week" | "month" | "year";
-  windowCount: number;
-  windowAnchor: "calendar" | "rolling";
-  windowTimezone: string;
-  updatedAt?: string | null;
-}
+export type AutoRechargeDecision =
+  | "disabled"
+  | "paused"
+  | "terms_changed"
+  | "already_processing"
+  | "above_threshold"
+  | "cooling_down"
+  | "limit_reached"
+  | "due";
 
 export interface BillingAutoRechargeAttempt {
   id: string;
   userId: string;
   provider: string;
-  idempotencyKey: string;
-  providerAttemptId: string | null;
-  topupId: string;
+  providerProductId: string;
   quantity: number;
-  state: BillingAutoRechargeAttemptState;
-  windowStart: string;
-  windowEnd: string;
-  quotedAmountMinor: number | null;
-  currency: string | null;
-  failureCode: string | null;
-  failureMessage: string | null;
-  metadata: JsonObject;
-  createdAt: string;
-  updatedAt: string;
+  quotedAmountMinor: number;
+  taxBehavior: "inclusive" | "exclusive" | "unspecified";
+  currency: string;
 }
 
 export interface BillingAutoRechargeStatus {
   enabled: boolean;
   state: BillingAutoRechargeState;
+  /** Database decision describing whether a recharge is due or blocked. */
+  decision: AutoRechargeDecision;
+  provider: string;
+  providerProductId: string;
   thresholdCredits: Decimal;
   topupKey: string;
   quantity: number;
@@ -62,11 +44,7 @@ export interface BillingAutoRechargeStatus {
   windowStart: string;
   windowEnd: string;
   rechargesInWindow: number;
-  paymentMethodId: string | null;
-  paymentMethodLast4: string | null;
-  paymentMethodBrand: string | null;
+  /** Pause reason, or terms_changed when the enrollment no longer matches the catalog. */
   suspendedReason: string | null;
   pendingAttemptId: string | null;
-  quoteAmountMinor: number | null;
-  quoteCurrency: string | null;
 }

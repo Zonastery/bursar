@@ -25,7 +25,7 @@ CREATE TYPE bursar.catalog_revision_status AS ENUM (
 );
 
 -- Ledger kinds encode why exact credits moved so downstream reconciliation can
--- distinguish issuance, consumption, reservation, and corrective entries.
+-- distinguish issuance, consumption, and corrective entries.
 CREATE TYPE bursar.ledger_entry_kind AS ENUM (
     'grant',
     'purchase',
@@ -34,9 +34,7 @@ CREATE TYPE bursar.ledger_entry_kind AS ENUM (
     'revocation',
     'refund',
     'refund_clawback',
-    'adjustment',
-    'reservation',
-    'release'
+    'adjustment'
 );
 
 -- Lease states separate spend authorization from terminal settlement/release,
@@ -49,30 +47,28 @@ CREATE TYPE bursar.lease_status AS ENUM (
     'expired'
 );
 
--- Payment states retain provider lifecycle detail needed to validate monotonic
--- transitions and distinguish reversible success from terminal failure.
+-- Lifecycle order decides between payment events with the same timestamp.
 CREATE TYPE bursar.billing_payment_status AS ENUM (
     'pending',
     'requires_action',
-    'succeeded',
     'failed',
     'canceled',
-    'refunded',
+    'succeeded',
     'partially_refunded',
+    'refunded',
     'disputed'
 );
 
--- Subscription states preserve provider distinctions that affect entitlement
--- eligibility and stale-event conflict resolution.
+-- Lifecycle order decides between subscription events with the same timestamp.
 CREATE TYPE bursar.billing_subscription_status AS ENUM (
     'incomplete',
-    'incomplete_expired',
     'trialing',
     'active',
     'past_due',
-    'paused',
-    'canceled',
     'unpaid',
+    'paused',
+    'incomplete_expired',
+    'canceled',
     'expired'
 );
 
@@ -81,22 +77,18 @@ CREATE TYPE bursar.billing_subscription_status AS ENUM (
 CREATE TYPE bursar.billing_event_status AS ENUM (
     'processing',
     'completed',
-    'failed',
-    'ignored',
-    'dead_letter'
+    'failed'
 );
 
 -- Recharge attempts model asynchronous provider uncertainty explicitly so an
 -- unknown charge is reconciled instead of being blindly retried.
 CREATE TYPE bursar.recharge_attempt_status AS ENUM (
     'claimed',
-    'submitted',
     'processing',
     'succeeded',
     'failed',
     'unknown',
-    'action_required',
-    'canceled'
+    'action_required'
 );
 
 -- 2. Storage retention configuration
@@ -135,6 +127,9 @@ CREATE TABLE bursar.storage_settings (
     CHECK (maintenance_lock_timeout_ms BETWEEN 1 AND 5000),
     last_maintenance_at timestamptz CHECK (
         last_maintenance_at IS null OR pg_catalog.isfinite(last_maintenance_at)
+    ),
+    last_partition_maintenance_at timestamptz CHECK (
+        last_partition_maintenance_at IS null OR pg_catalog.isfinite(last_partition_maintenance_at)
     ),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
@@ -273,50 +268,6 @@ CREATE TABLE bursar.catalog_buckets (
     REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
--- Keep prepaid and bounded credit-line behavior revision-pinned, with exact
--- positive limits only where overdraft policy actually permits debt.
-CREATE TABLE bursar.catalog_credit_policies (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    catalog_revision_id uuid NOT NULL,
-    policy_key text NOT NULL
-    CHECK (bursar.is_nonempty_bounded_text(policy_key, 255)),
-    policy_type text NOT NULL CHECK (policy_type IN ('prepaid', 'credit_line')),
-    credit_limit bursar.credit_numeric,
-    PRIMARY KEY (tenant_id, catalog_revision_id, policy_key),
-    CHECK (
-        (policy_type = 'prepaid' AND credit_limit IS null)
-        OR
-        (
-            policy_type = 'credit_line'
-            AND credit_limit IS NOT null
-            AND credit_limit > 0
-        )
-    ),
-    FOREIGN KEY (tenant_id, catalog_revision_id)
-    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
-);
-
--- Resolve the global limit and its operation overrides from one policy row.
-CREATE TABLE bursar.catalog_admission_policies (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    catalog_revision_id uuid NOT NULL,
-    policy_key text NOT NULL
-    CHECK (bursar.is_nonempty_bounded_text(policy_key, 255)),
-    definition jsonb NOT NULL
-    CHECK (
-        bursar.is_bounded_json_object(definition, 262144)
-        AND bursar.matches_catalog_definitions(
-            definition,
-            'AdmissionPolicy'
-        )
-    ),
-    max_in_flight integer GENERATED ALWAYS AS ((definition ->> 'max_in_flight')::integer) STORED
-    CHECK (max_in_flight > 0),
-    PRIMARY KEY (tenant_id, catalog_revision_id, policy_key),
-    FOREIGN KEY (tenant_id, catalog_revision_id)
-    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
-);
-
 -- Project feature type/default metadata for revision-aware entitlement reads;
 -- later validation checks plan values against the declared feature contract.
 CREATE TABLE bursar.catalog_entitlement_features (
@@ -376,21 +327,13 @@ CREATE TABLE bursar.catalog_plans (
         1000,
         255
     )),
-    credit_policy_key text CHECK (
-        credit_policy_key IS null
-        OR bursar.is_nonempty_bounded_text(credit_policy_key, 255)
-    ),
-    admission_policy_key text CHECK (
-        admission_policy_key IS null
-        OR bursar.is_nonempty_bounded_text(admission_policy_key, 255)
-    ),
+    credit_line bursar.credit_numeric CHECK (credit_line > 0),
     default_rollout text NOT NULL DEFAULT 'immediate'
     CHECK (default_rollout IN (
         'immediate', 'next_renewal', 'new_assignments_only'
     )),
     credit_allowance_amount bursar.credit_numeric CHECK (credit_allowance_amount >= 0),
     credit_allowance_priority integer CHECK (credit_allowance_priority >= 0),
-    credit_allowance_bucket text,
     credit_allowance_reset_unit text
     CHECK (credit_allowance_reset_unit IN (
         'second', 'minute', 'hour', 'day', 'week', 'month', 'year'
@@ -415,22 +358,16 @@ CREATE TABLE bursar.catalog_plans (
     UNIQUE (tenant_id, catalog_revision_id, plan_key),
     CHECK (
         num_nonnulls(
-            credit_allowance_amount, credit_allowance_priority, credit_allowance_bucket,
+            credit_allowance_amount, credit_allowance_priority,
             credit_allowance_reset_unit, credit_allowance_reset_count,
             credit_allowance_reset_anchor, credit_allowance_reset_timezone
-        ) IN (0, 7)
+        ) IN (0, 6)
     ),
     UNIQUE (tenant_id, id, catalog_revision_id),
     UNIQUE (tenant_id, id, catalog_revision_id, plan_key),
     PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, catalog_revision_id, admission_policy_key)
-    REFERENCES bursar.catalog_admission_policies (tenant_id, catalog_revision_id, policy_key),
     FOREIGN KEY (tenant_id, catalog_revision_id)
-    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, catalog_revision_id, credit_allowance_bucket)
-    REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
-    FOREIGN KEY (tenant_id, catalog_revision_id, credit_policy_key)
-    REFERENCES bursar.catalog_credit_policies (tenant_id, catalog_revision_id, policy_key)
+    REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Store typed plan feature values as a revision-local join so plan resolution
@@ -715,8 +652,7 @@ CREATE TABLE bursar.catalog_topups (
             )
         )
     ),
-    lot_behavior text NOT NULL DEFAULT 'separate_lots'
-    CHECK (lot_behavior IN ('separate_lots', 'merge_and_refresh')),
+    extends_previous boolean NOT NULL DEFAULT false,
     definition jsonb NOT NULL
     CHECK (
         bursar.is_bounded_json_object(definition, 262144)
@@ -772,14 +708,13 @@ CREATE TABLE bursar.credit_accounts (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
     subject_id uuid NOT NULL,
-    account_kind text NOT NULL CHECK (account_kind IN ('personal', 'team')),
     balance bursar.credit_numeric NOT NULL DEFAULT 0,
     lifetime_purchased bursar.credit_total NOT NULL DEFAULT 0,
     signup_receipt jsonb CHECK (signup_receipt IS null OR jsonb_typeof(signup_receipt) = 'object'),
     version bigint NOT NULL DEFAULT 0 CHECK (version >= 0),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
-    UNIQUE (tenant_id, subject_id, account_kind),
+    UNIQUE (tenant_id, subject_id),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id)

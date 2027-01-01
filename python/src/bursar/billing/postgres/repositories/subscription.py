@@ -27,7 +27,7 @@ from bursar.errors import StoreError
 def _subscription_with_offer(source: str) -> str:
     # Sources are fixed internal RPC expressions, never caller input.
     return (
-        "SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, "  # noqa: S608
+        "SELECT s.*, offer.offer_key, offer.plan_id, offer.plan_key, offer.plan_rank, offer.billing_unit, "  # noqa: S608
         "offer.billing_count, offer.cycle_grant_amount FROM " + source + " s "
         "LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)"
     )
@@ -44,7 +44,7 @@ class BillingSubscriptionRepository:
         rows = self._execute(
             "SELECT bursar.upsert_billing_subscription("
             "%s::uuid,%s,%s,%s,%s::uuid,%s::bursar.billing_subscription_status,"
-            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s::uuid,%s) AS id",
+            "%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s::uuid,%s) AS id",
             [
                 state.user_id,
                 state.provider,
@@ -60,7 +60,6 @@ class BillingSubscriptionRepository:
                 state.cancel_at,
                 state.ended_at,
                 state.provider_updated_at,
-                state.grace_ends_at,
                 state.billing_event_id,
                 state.offer_key,
             ],
@@ -111,16 +110,6 @@ class BillingSubscriptionRepository:
         )
         if any(not isinstance(row, dict) for row in rows):
             raise StoreError("BillingSubscriptionRepository.get_user_subscriptions: expected object rows")
-        return [self._parse(row) for row in rows]
-
-    def list_expired_grace_subscriptions(self, now: datetime, limit: int = 100) -> list[SubscriptionRow]:
-        rows = self._execute(
-            _subscription_with_offer("bursar.list_expired_grace_subscriptions(%s::timestamptz,%s)")
-            + " ORDER BY s.grace_ends_at, s.id",
-            [now, limit],
-        )
-        if any(not isinstance(row, dict) for row in rows):
-            raise StoreError("BillingSubscriptionRepository.list_expired_grace_subscriptions: expected object rows")
         return [self._parse(row) for row in rows]
 
     def reconcile_entitlement(

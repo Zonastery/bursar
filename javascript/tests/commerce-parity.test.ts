@@ -75,6 +75,7 @@ describe("shared commerce parity fixture", () => {
       const result = classifySubscriptionChange(
         config,
         transition.current_plan,
+        config.plans[transition.current_plan]!.rank,
         transition.current_interval,
         offer,
       );
@@ -84,7 +85,7 @@ describe("shared commerce parity fixture", () => {
     }
   });
 
-  it("compares full cadence and uses tier independently of display rank", () => {
+  it("compares full cadence using plan rank", () => {
     const config = loadConfigFromDict(fixture.catalog);
     const entry = Object.values(config.commerce.offers).find(
       (offer) => offer.type === "subscription",
@@ -94,19 +95,57 @@ describe("shared commerce parity fixture", () => {
       ...entry,
       billingInterval: { unit: "month" as const, count: 3 },
     };
-    expect(classifySubscriptionChange(config, target.plan, "month", target, 1).classification).toBe(
-      "cadence_change",
-    );
-    expect(classifySubscriptionChange(config, target.plan, "month", target, 3).classification).toBe(
-      "unchanged",
-    );
+    expect(
+      classifySubscriptionChange(
+        config,
+        target.plan,
+        config.plans[target.plan]!.rank,
+        "month",
+        target,
+        1,
+      ).classification,
+    ).toBe("cadence_change");
+    expect(
+      classifySubscriptionChange(
+        config,
+        target.plan,
+        config.plans[target.plan]!.rank,
+        "month",
+        target,
+        3,
+      ).classification,
+    ).toBe("unchanged");
     const weekly = {
       ...target,
       billingInterval: { unit: "week" as const, count: 1 },
     };
-    expect(classifySubscriptionChange(config, target.plan, "week", weekly, 1).classification).toBe(
-      "unchanged",
+    expect(
+      classifySubscriptionChange(
+        config,
+        target.plan,
+        config.plans[target.plan]!.rank,
+        "week",
+        weekly,
+        1,
+      ).classification,
+    ).toBe("unchanged");
+  });
+
+  it("classifies a removed current plan using its persisted rank", () => {
+    const config = loadConfigFromDict(fixture.catalog);
+    const offer = Object.values(config.commerce.offers).find(
+      (candidate) => candidate.type === "subscription",
     );
+    if (!offer || offer.type !== "subscription") throw new Error("missing fixture offer");
+    const targetRank = config.plans[offer.plan]!.rank;
+    expect(
+      classifySubscriptionChange(config, "removed_plan", targetRank - 1, "month", offer)
+        .classification,
+    ).toBe("upgrade");
+    expect(
+      classifySubscriptionChange(config, "removed_plan", targetRank + 1, "month", offer)
+        .classification,
+    ).toBe("downgrade");
   });
 
   it("keeps stable error codes and a provider-agnostic public contract", () => {

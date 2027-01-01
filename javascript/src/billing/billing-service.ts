@@ -2,12 +2,12 @@ import { StoreError } from "../errors.js";
 import type { BillingStore } from "./billing-store.js";
 import type {
   BillingAutoRechargeAttempt,
-  BillingAutoRechargeProfile,
+  BillingAutoRechargeStatus,
+  AutoRechargeDecision,
   BillingCustomerRecord,
   BillingEvent,
   BillingEventResult,
   BillingOfferResult,
-  BillingPreferences,
   BillingSubscriptionChange,
   BillingSubscriptionChangeInput,
   BillingSubscriptionState,
@@ -20,9 +20,7 @@ import { BLOCKING_SUBSCRIPTION_STATUSES, SUBSCRIPTION_STATUS } from "./types/ind
 import { AutoRechargeService } from "./auto-recharge-service.js";
 import { BillingEventProcessor } from "./event-processor.js";
 import type {
-  AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
-  AutoRechargeProviderPaymentUpdate,
   BillingSubscriptionChangeUpdate,
   BillingSubscriptionConflictCreate,
   CheckoutIntentCreate,
@@ -30,6 +28,7 @@ import type {
 } from "./contracts.js";
 import type { BillingServiceOptions } from "./service-types.js";
 import type { JsonObject } from "../shared/json.js";
+import type { Decimal } from "decimal.js";
 export type { BillingProvisioningPort, BillingServiceOptions } from "./service-types.js";
 
 const CANCELLABLE_STATUSES = new Set<BillingSubscriptionStatus>([
@@ -85,10 +84,6 @@ export class BillingService {
       SUBSCRIPTION_STATUS.ACTIVE,
       SUBSCRIPTION_STATUS.TRIALING,
     ]);
-  }
-
-  getUserPreferences(userId: string): Promise<BillingPreferences | null> {
-    return this.store.getBillingPreferences(userId);
   }
 
   listBillingInvoices(userId: string, options?: ListBillingInvoicesOptions) {
@@ -162,14 +157,6 @@ export class BillingService {
     return this.store.recordSubscriptionConflict(input);
   }
 
-  updateUserPreferences(preferences: BillingPreferences): Promise<void> {
-    return this.store.upsertBillingPreferences(preferences);
-  }
-
-  getAutoRechargeProfile(userId: string): Promise<BillingAutoRechargeProfile | null> {
-    return this.store.getAutoRechargeProfile(userId);
-  }
-
   getActiveCatalogRevision(): Promise<{
     id: string;
     config: JsonObject;
@@ -200,34 +187,49 @@ export class BillingService {
     await this.store.pseudonymizeFinancialSubject(userId);
   }
 
-  upsertAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<void> {
-    return this.store.upsertAutoRechargeProfile(profile);
+  autoRechargeDecision(userId: string): Promise<AutoRechargeDecision> {
+    return this.store.autoRechargeDecision(userId);
   }
 
-  claimAutoRechargeAttempt(
-    input: AutoRechargeAttemptClaim,
-  ): Promise<BillingAutoRechargeAttempt | null> {
-    return this.store.claimAutoRechargeAttempt(input);
+  getAutoRechargeStatus(
+    userId: string,
+    provider: string | null,
+  ): Promise<BillingAutoRechargeStatus | null> {
+    return this.store.getAutoRechargeStatus(userId, provider);
   }
 
-  /**
-   * Advance a recharge attempt. To reconcile an unknown provider outcome,
-   * first independently verify the provider payment and its attempt, subject,
-   * amount and currency; bind its ID with state `processing`, then replay the
-   * verified payment webhook. Never infer the payment solely from metadata.
-   */
-  updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<void> {
+  enableAutoRecharge(
+    userId: string,
+    provider: string,
+    topupKey: string | null,
+    quantity: number | null,
+    threshold: Decimal | null,
+  ): Promise<string> {
+    return this.store.enableAutoRecharge(userId, provider, topupKey, quantity, threshold);
+  }
+
+  disableAutoRecharge(userId: string): Promise<boolean> {
+    return this.store.disableAutoRecharge(userId);
+  }
+
+  pauseAutoRecharge(userId: string, reason: string): Promise<boolean> {
+    return this.store.pauseAutoRecharge(userId, reason);
+  }
+
+  resumeAutoRecharge(userId: string): Promise<boolean> {
+    return this.store.resumeAutoRecharge(userId);
+  }
+
+  listDueAutoRecharges(after: string | null, limit: number): Promise<string[]> {
+    return this.store.listDueAutoRecharges(after, limit);
+  }
+
+  claimAutoRechargeAttempt(userId: string): Promise<BillingAutoRechargeAttempt | null> {
+    return this.store.claimAutoRechargeAttempt(userId);
+  }
+
+  updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<boolean> {
     return this.store.updateAutoRechargeAttempt(input);
-  }
-
-  updateAutoRechargeAttemptByProviderPayment(
-    input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<boolean> {
-    return this.store.updateAutoRechargeAttemptByProviderPayment(input);
-  }
-
-  countAutoRechargeAttempts(userId: string, since: string | Date): Promise<number> {
-    return this.store.countAutoRechargeAttempts(userId, since);
   }
 
   getCustomerByUserId(
@@ -288,27 +290,6 @@ export class BillingService {
     return this.expireGraceIfNeeded(subscription);
   }
 
-  async expirePastDueGracePeriods(now = new Date()): Promise<number> {
-    if (!this.events.hasProvisioning) return 0;
-    const asOf = now.toISOString();
-    const candidates = await this.store.listExpiredGraceSubscriptions(asOf);
-    let expiredCount = 0;
-    for (const candidate of candidates) {
-      if (!candidate.subscriptionId || !candidate.graceEndsAt) continue;
-      if (
-        await this.store.expireSubscriptionGracePeriod(
-          candidate.userId,
-          candidate.subscriptionId,
-          candidate.graceEndsAt,
-          asOf,
-        )
-      ) {
-        expiredCount += 1;
-      }
-    }
-    return expiredCount;
-  }
-
   private async expireGraceIfNeeded(
     subscription: BillingSubscriptionState | null,
   ): Promise<BillingSubscriptionState | null> {
@@ -332,11 +313,6 @@ export class BillingService {
       expiredAt,
     );
     return marked ? { ...subscription, graceExpiredAt: expiredAt } : subscription;
-  }
-
-  /** Invalidate cached provider offer resolution. */
-  invalidateOfferCache(): void {
-    this.events.invalidateOfferCache();
   }
 
   ingestBillingEvent(event: BillingEvent): Promise<BillingEventResult> {

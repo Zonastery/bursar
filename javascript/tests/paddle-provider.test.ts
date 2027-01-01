@@ -338,7 +338,10 @@ describe("Paddle Billing via the official Node SDK", () => {
       recurring_transaction_details: data.details,
       next_billed_at: paddlePeriod.ends_at,
     });
-    const quote = await provider.previewChangePlan(plan);
+    const quote = await provider.previewChangePlan({
+      ...plan,
+      prorationBillingMode: "prorated_immediately_keep_cycle",
+    });
     expect(quote).toMatchObject({
       totalAmount: 1200,
       settlementAmount: 900,
@@ -372,6 +375,7 @@ describe("Paddle Billing via the official Node SDK", () => {
     });
     await provider.changePlan({
       ...plan,
+      prorationBillingMode: "prorated_immediately_keep_cycle",
       idempotencyKey: "update",
       metadata: { plan_slug: "new" },
     });

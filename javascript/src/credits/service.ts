@@ -1,11 +1,9 @@
 import { Decimal } from "decimal.js";
 import { type NormalizedLogger, normalizeLogger } from "../shared/logger.js";
 import {
-  CapReachedError,
   ConfigError,
   IdempotencyConflictError,
-  InsufficientCreditsError,
-  OperationNotAllowedError,
+  LeaseNotFoundError,
   RefundError,
   StoreError,
 } from "../errors.js";
@@ -34,8 +32,6 @@ import type {
   ListQuotaEventsOptions,
   ListUsageChargesOptions,
   ListUsageEntriesOptions,
-  PlanMigrationBatchResult,
-  PlanMigrationStartResult,
   QuotaEvent,
   QuotaState,
   RefundSuccess,
@@ -46,7 +42,6 @@ import type {
   SpendByModelRow,
   SpendByUserRow,
   SweepResult,
-  TeamDeductionSuccess,
   TopUserRow,
   UsageChargePage,
   UsageAnalyticsStore,
@@ -58,7 +53,7 @@ import type {
 import type { CreditStore } from "./store.js";
 import type { CreditEventEmitter, CreditEventType } from "./events.js";
 import type { UsageMetrics } from "../metrics.js";
-import { raiseDeductError } from "./service-errors.js";
+import { raiseOperationError } from "./service-errors.js";
 import { LowBalanceMonitor } from "./low-balance-monitor.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
 import { toDecimal } from "./amount.js";
@@ -72,15 +67,15 @@ import type {
   BeginBilledOperationOptions,
   BilledOperation,
   CanAffordOptions,
+  CanAffordRequest,
+  HoldJobOptions,
   CreditsServiceOptions,
   DeductCreditsOptions,
   DeductFlatJobOptions,
   DeductOptions,
-  DeductTeamOptions,
   ExactAmount,
   GrantSubscriptionCycleOptions,
   MetricsOrAmount,
-  PolicyPreset,
   PostDeductionContext,
   RecordUsageOptions,
   RefundCreditsOptions,
@@ -102,8 +97,6 @@ interface CreditsServiceSettings {
 
 const DEFAULT_LEASE_TTL_SECONDS = 600;
 
-const POLICY_PRESETS = new Set<PolicyPreset>(["strict_prepaid", "overdraft"]);
-
 function positiveAmount(value: ExactAmount, operation: string): Decimal {
   const amount = toDecimal(value);
   if (!amount.isFinite() || !amount.gt(0)) {
@@ -121,7 +114,6 @@ export class CreditsService {
   private readonly leases: CreditLeaseWorkflow;
   private readonly emitter?: CreditEventEmitter;
   private readonly balanceMonitor: LowBalanceMonitor;
-  private readonly lazyExpiry: boolean;
   private readonly logger: NormalizedLogger;
   private readonly instrumentation: Instrumentation;
   private readonly postDeductionHooks = new Set<
@@ -135,12 +127,6 @@ export class CreditsService {
     this.instrumentation = options?.instrumentation ?? getDefaultInstrumentation();
     this.analytics = options?.analytics ?? store;
     this.usageStore = options?.usageStore ?? store;
-    const policy = options?.policy ?? "strict_prepaid";
-    if (!POLICY_PRESETS.has(policy)) {
-      throw new ConfigError(
-        `unknown policy preset '${policy}'; expected one of ${[...POLICY_PRESETS].sort().join(", ")}`,
-      );
-    }
     this.emitter = emitter;
     this.logger = normalizeLogger(options?.logger);
     if (options?.postDeduction) this.postDeductionHooks.add(options.postDeduction);
@@ -156,21 +142,16 @@ export class CreditsService {
       (type, userId, data) => this.emit(type, userId, data),
       this.logger,
     );
-    this.lazyExpiry = options?.lazyExpiry ?? false;
     this.leases = new CreditLeaseWorkflow(
       store,
       this.catalogRuntime,
       this.logger,
       {
-        preset: policy,
-        overdraftFloor: options?.overdraftFloor != null ? toDecimal(options.overdraftFloor) : null,
-        maxConcurrent: options?.maxConcurrent ?? null,
         ttlSeconds: options?.defaultTtlSeconds ?? DEFAULT_LEASE_TTL_SECONDS,
       },
       {
         emit: (type, userId, data) => this.emit(type, userId, data),
         emitQuotaEvents: (userId, idempotencyKey) => this.emitQuotaEvents(userId, idempotencyKey),
-        maybeLazyExpire: (userId) => this.maybeLazyExpire(userId),
         afterSettlement: (userId, key, result) => this.afterCharge(userId, key, "settle", result),
       },
     );
@@ -244,11 +225,6 @@ export class CreditsService {
     return this.store.getOperationReceipt(userId, requireStableKey(key), kind);
   }
 
-  /** Atomically cancel an absent charge key or report that a charge already exists. */
-  async cancelMissingCharge(userId: string, key: string): Promise<"recorded" | "cancelled"> {
-    return this.store.cancelMissingCharge(userId, requireStableKey(key));
-  }
-
   getUserPlan(userId: string): Promise<GetUserPlanResult> {
     return this.store.getUserPlan(userId);
   }
@@ -265,15 +241,12 @@ export class CreditsService {
     return this.store.listQuotaEvents(userId, options);
   }
 
-  startPlanMigration(
-    fromPlanId: string | null,
-    toPlanId: string,
-  ): Promise<PlanMigrationStartResult> {
-    return this.store.startPlanMigration(fromPlanId, toPlanId);
-  }
-
-  migratePlanBatch(migrationId: string, batchSize?: number): Promise<PlanMigrationBatchResult> {
-    return this.store.migratePlanBatch(migrationId, batchSize);
+  movePlanAccounts(
+    fromPlan: string,
+    toPlan: string,
+    options?: { limit?: number },
+  ): Promise<number> {
+    return this.store.movePlanAccounts(fromPlan, toPlan, options);
   }
 
   async revokeCreditsByEntryType(userId: string, entryType: string): Promise<RevokeCreditsResult> {
@@ -422,14 +395,7 @@ export class CreditsService {
     return result;
   }
 
-  /** Sweep this user's expired lots when lazy expiry is enabled. */
-  private async maybeLazyExpire(userId: string): Promise<void> {
-    if (!this.lazyExpiry) return;
-    await this.runSweep(false, userId);
-  }
-
   async getBalance(userId: string): Promise<BalanceResult> {
-    await this.maybeLazyExpire(userId);
     return await this.store.getBalance(userId);
   }
 
@@ -598,9 +564,13 @@ export class CreditsService {
 
   // ── Lease lifecycle: atomic admission ───────────────────────────────
 
+  /**
+   * Atomically reserve a known estimate or an unknown cost. A null estimate
+   * requires `operationType`; a key already settled raises `LeaseSettledError`.
+   */
   async reserve(
     userId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null,
     options: ReserveOptions,
   ): Promise<LeaseSuccess> {
     return this.instrumentation.run("credits.reserve", undefined, () =>
@@ -608,10 +578,11 @@ export class CreditsService {
     );
   }
 
+  /** Settle even after expiry; omit the actual amount to charge the held amount. */
   async settle(
     userId: string,
     leaseId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null = null,
     options?: SettleOptions,
   ): Promise<DeductionSuccess> {
     return this.instrumentation.run("credits.settle", undefined, () =>
@@ -629,20 +600,18 @@ export class CreditsService {
     return this.leases.renew(userId, leaseId, ttl);
   }
 
+  /** Preview one admission for display; the result can become stale before reservation. */
   canAfford(
     userId: string,
-    metricsOrAmount: MetricsOrAmount,
+    metricsOrAmount: MetricsOrAmount | null,
     options?: CanAffordOptions,
   ): Promise<CanAffordResult> {
     return this.leases.canAfford(userId, metricsOrAmount, options);
   }
 
-  canAffordMany(
-    userId: string,
-    requests: readonly { metricsOrAmount: MetricsOrAmount; options?: CanAffordOptions }[],
-    planSnapshot?: GetUserPlanResult,
-  ): Promise<CanAffordResult[]> {
-    return this.leases.canAffordMany(userId, requests, planSnapshot);
+  /** Preview 1–100 independent admissions for display, not authorization. */
+  canAffordMany(userId: string, requests: readonly CanAffordRequest[]): Promise<CanAffordResult[]> {
+    return this.leases.canAffordMany(userId, requests);
   }
 
   getBucketBalances(userId: string): Promise<BucketBalancesResult> {
@@ -676,20 +645,19 @@ export class CreditsService {
     return this.leases.resumeBilledOperation(userId, leaseId, options);
   }
 
-  /** Price each charge against one plan snapshot, including record-only and team usage. */
+  /** Price each charge against one plan snapshot, including record-only usage. */
   private async quoteUsage(
     userId: string,
     metrics: UsageMetrics,
     metadata: CreditMetadata | null | undefined,
-    flatJob = false,
   ) {
     const plan = await this.store.getUserPlan(userId);
     const engine = await this.catalogRuntime.engineForPlan(plan);
-    if (flatJob && engine.hasMeasure(metrics.operation, "jobs")) {
-      metrics = { ...metrics, measures: { jobs: 1 } };
-    }
-    const { total } = engine.calculate(metrics, { rateCard: plan.rateCard ?? undefined });
-    const measures = ratedMeasures(metrics.measures);
+    const { total, breakdown } = engine.calculate(metrics, {
+      rateCard: plan.rateCard ?? undefined,
+    });
+    // SAFETY: PricingEngine.calculate always emits string-valued completed measures.
+    const measures = ratedMeasures(breakdown.measures as Record<string, string>);
     const dimensions = ratedDimensions(metrics.dimensions);
     return {
       amount: total,
@@ -712,14 +680,8 @@ export class CreditsService {
     metrics: UsageMetrics,
     idempotencyKey: string,
     caller: CreditMetadata | null | undefined,
-    flatJob = false,
   ) {
-    const { amount, expectedPricing, metadata } = await this.quoteUsage(
-      userId,
-      metrics,
-      caller,
-      flatJob,
-    );
+    const { amount, expectedPricing, metadata } = await this.quoteUsage(userId, metrics, caller);
     const { model, region } = metrics.dimensions ?? {};
     return {
       amount,
@@ -731,7 +693,7 @@ export class CreditsService {
         region: typeof region === "string" ? region : null,
         measures: metadata.measures,
         dimensions: metadata.dimensions,
-        metadata: { ...metadata, idempotency_key: idempotencyKey },
+        metadata,
       },
     };
   }
@@ -751,16 +713,13 @@ export class CreditsService {
     userId: string,
     metrics: UsageMetrics,
     options: DeductOptions,
-    flatJob = false,
   ): Promise<DeductionSuccess> {
     const key = requireStableKey(options?.idempotencyKey);
-    await this.maybeLazyExpire(userId);
     const { amount: cost, request } = await this.usageRequest(
       userId,
       metrics,
       key,
       options.metadata,
-      flatJob,
     );
     // Zero-cost usage must still pass authorization and quota checks.
     const result = await this.store.deductWithAllowance(userId, cost, {
@@ -783,7 +742,7 @@ export class CreditsService {
         amount: cost,
         model: metrics.dimensions?.model ?? null,
       });
-      raiseDeductError(result.error, userId, cost);
+      raiseOperationError(result.error, userId, cost);
     }
 
     this.emit("credits.deducted", userId, {
@@ -809,7 +768,7 @@ export class CreditsService {
     return this.catalogRuntime.withFreshQuote(async () => {
       const { amount, request } = await this.usageRequest(userId, metrics, key, options.metadata);
       const result = await this.store.recordUsage(userId, request.operation, amount, request);
-      if (result.error !== null) raiseDeductError(result.error, userId, amount);
+      if (result.error !== null) raiseOperationError(result.error, userId, amount);
       return result;
     });
   }
@@ -822,9 +781,63 @@ export class CreditsService {
   ): Promise<DeductionSuccess> {
     return this.instrumentation.run("credits.deduct", undefined, () =>
       this.catalogRuntime.withFreshQuote(() =>
-        this.deductUninstrumented(userId, { operation: jobName }, options, true),
+        this.deductUninstrumented(userId, { operation: jobName }, options),
       ),
     );
+  }
+
+  /**
+   * Hold the configured price for one job, identified by its stable job key.
+   * Repeating an active key returns the same hold; released or expired keys can
+   * be held again. A settled key returns `status: "settled"` instead of throwing.
+   * Holds last 24 hours by default. The key does not deduplicate the job's work.
+   */
+  async holdJob(userId: string, jobName: string, options: HoldJobOptions): Promise<LeaseSuccess> {
+    return this.instrumentation.run("credits.reserve", undefined, () => {
+      const key = requireStableKey(options.jobKey, "jobKey");
+      return this.catalogRuntime.withFreshQuote(async () => {
+        const plan = await this.store.getUserPlan(userId);
+        const metrics = { operation: jobName };
+        return this.leases.reserveOnce(
+          userId,
+          metrics,
+          {
+            idempotencyKey: key,
+            ttl: options.ttl ?? 86_400,
+            feature: options.feature,
+            metadata: options.metadata,
+          },
+          true,
+          plan,
+        );
+      });
+    });
+  }
+
+  /** Settle a job by key, even after expiry; omit actual to charge the hold. */
+  async settleJob(
+    userId: string,
+    jobKey: string,
+    actual: MetricsOrAmount | null = null,
+    options?: { metadata?: CreditMetadata | null },
+  ): Promise<DeductionSuccess> {
+    const receipt = await this.getOperationReceipt(
+      userId,
+      requireStableKey(jobKey, "jobKey"),
+      "lease",
+    );
+    if (!receipt) throw new LeaseNotFoundError(`Job lease not found. user=${userId}`);
+    return this.settle(userId, receipt.receiptId, actual, options);
+  }
+
+  /** Release a job by key after failed work; returns null if the key is unknown. */
+  async releaseJob(userId: string, jobKey: string): Promise<ReleaseResult | null> {
+    const receipt = await this.getOperationReceipt(
+      userId,
+      requireStableKey(jobKey, "jobKey"),
+      "lease",
+    );
+    return receipt ? this.release(userId, receipt.receiptId) : null;
   }
 
   /** Refund a committed debit, raising a typed error for invalid or duplicate refunds. */
@@ -877,81 +890,6 @@ export class CreditsService {
     return result;
   }
 
-  /**
-   * Deduct from a team's shared balance pool.
-   *
-   * Calculates the cost via the pricing engine (exact `Decimal`, no truncation),
-   * then debits the team balance. Threads a required ``idempotencyKey`` through
-   * to the store so retried team charges are not double-counted.
-   */
-  async deductTeam(
-    teamId: string,
-    userId: string,
-    metrics: UsageMetrics,
-    options: DeductTeamOptions,
-  ): Promise<TeamDeductionSuccess> {
-    const idempotencyKey = requireStableKey(options?.idempotencyKey);
-    return this.catalogRuntime.withFreshQuote(async () => {
-      await this.maybeLazyExpire(userId);
-      const {
-        amount: cost,
-        expectedPricing,
-        metadata,
-      } = await this.quoteUsage(userId, metrics, options.metadata);
-      const result = await this.store.deductTeam(teamId, userId, cost, {
-        metadata,
-        idempotencyKey,
-        expectedPricing,
-      });
-      if (result.error !== null) {
-        this.emit("credits.deduct_failed", userId, {
-          error: result.error,
-          amount: cost,
-          teamId,
-          deductType: "team",
-        });
-        if (result.error === "member_spend_cap_exceeded") {
-          throw new CapReachedError(
-            `Team member spend cap exceeded. Team=${teamId}, user=${userId}, requested=${cost}`,
-          );
-        }
-        if (result.error === "idempotency_conflict") {
-          throw new IdempotencyConflictError(
-            `Team idempotency key conflicts with a prior request. Team=${teamId}`,
-          );
-        }
-        if (result.error === "not_team_member") {
-          throw new OperationNotAllowedError(
-            `Active team membership is required. Team=${teamId}, user=${userId}`,
-          );
-        }
-        if (result.error === "insufficient_credits" || result.error === "insufficient_headroom") {
-          throw new InsufficientCreditsError(
-            `Insufficient team credits. Team=${teamId}, user=${userId}, requested=${cost}`,
-          );
-        }
-        throw new StoreError(
-          `Team deduction failed: ${result.error}. Team=${teamId}, user=${userId}`,
-        );
-      }
-      this.emit("credits.deducted", userId, {
-        entryId: result.entryId,
-        amount: result.amount,
-        teamBalanceAfter: result.teamBalanceAfter,
-        teamId,
-        deductType: "team",
-      });
-      if (!result.idempotent) {
-        await this.balanceMonitor.signalCrossing(
-          userId,
-          result.teamBalanceAfter.plus(result.amount),
-          result.teamBalanceAfter,
-          { teamId },
-        );
-      }
-      return result;
-    });
-  }
   private async runSweep(dryRun: boolean, userId?: string): Promise<SweepResult> {
     const result = await this.store.sweepExpiredCredits(dryRun, userId);
     if (!dryRun && result.expiredCount > 0) {

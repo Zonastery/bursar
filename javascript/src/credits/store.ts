@@ -5,15 +5,12 @@ import type {
   AccountCreatedInput,
   AccountCreatedResult,
   AddCreditsResult,
-  AddTeamMemberResult,
   AggregateStats,
   AllowanceResult,
   AvailableResult,
   BalanceResult,
-  BillingMode,
   BucketBalancesResult,
   CheckFeatureResult,
-  CreateTeamResult,
   CreditMetadata,
   DailySpendRow,
   DeductionResult,
@@ -23,8 +20,6 @@ import type {
   GrantProgramAwardResult,
   GetUserPlanResult,
   ListQuotaEventsOptions,
-  PlanMigrationBatchResult,
-  PlanMigrationStartResult,
   QuotaEvent,
   QuotaState,
   LeaseResult,
@@ -45,20 +40,16 @@ import type {
   SpendByModelRow,
   SpendByUserRow,
   SweepResult,
-  TeamBalanceResult,
-  TeamDeductionResult,
-  TeamMember,
-  TeamRole,
   TopUserRow,
   LedgerEntry,
   OperationReceipt,
   UsageChargeReversal,
 } from "./types/index.js";
-import type { BursarConfigData, CatalogRollout } from "../config.js";
+import type { BursarConfigData, PlanRolloutStrategy } from "../config.js";
+import type { CatalogRolloutPreview } from "./types/catalog.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
 import type {
   AddCreditsOptions,
-  DeductTeamOptions,
   RefundCreditsOptions,
   ReverseUsageChargeOptions,
 } from "./service-types.js";
@@ -73,37 +64,37 @@ export interface OperationUsageOptions {
 }
 
 /** Options for atomically acquiring a lease. */
-export interface CreateLeaseOptions extends OperationUsageOptions, ExpectedPricingContext {
+export interface CreateLeaseOptions
+  extends
+    Pick<OperationUsageOptions, "feature" | "measures" | "dimensions">,
+    ExpectedPricingContext {
   /**
-   * Replay-safe acquisition key. Supplying the same key with the same request
-   * returns the original lease; conflicting reuse is rejected.
+   * Replay-safe acquisition key. The same operation and feature reuse the
+   * lease; a released or expired lease can be admitted again. Conflicting
+   * operation or feature values are rejected.
    */
   idempotencyKey: string;
-  billingMode?: BillingMode;
-  floor?: Decimal;
-  maxConcurrent?: number | null;
-  overdraftFloor?: Decimal | null;
   ttlSeconds?: number;
   metadata?: CreditMetadata | null;
 }
 
-/** Store-level team debit options, including the optional priced quote guard. */
-export interface DeductTeamStoreOptions extends DeductTeamOptions, ExpectedPricingContext {}
-
-/** Options for replay-safe team creation. */
-export interface CreateTeamOptions {
-  /**
-   * Caller-owned operation key. Reusing it with the same request returns the
-   * original team; changing the owner, name, or balance is rejected.
-   */
-  idempotencyKey: string;
-  initialBalance?: Decimal;
-}
-
 /** Options for charging the actual cost against a lease. */
-export interface SettleLeaseOptions extends OperationUsageOptions {
+export interface SettleLeaseOptions extends Omit<OperationUsageOptions, "feature"> {
   idempotencyKey?: string;
   metadata?: CreditMetadata | null;
+}
+
+export interface PreviewOperation {
+  operation: string;
+  estimate: Decimal | null;
+  feature: string | null;
+  measures: Record<string, string | number | boolean | Decimal.Value>;
+}
+
+export interface PreviewOperationResult {
+  requestIndex: number;
+  errorCode: string | null;
+  spendable: Decimal;
 }
 
 /**
@@ -114,7 +105,7 @@ export interface SettleLeaseOptions extends OperationUsageOptions {
  *    lease lifecycle, bursar-config versioning, plan management,
  *    refunds, and expiry sweeping. Every backend needs these.
  *  - **Optional capabilities** (concrete, default-throwing): usage analytics,
- *    ledger listing, and shared team-balance pools. A custom store that
+ *    and ledger listing. A custom store that
  *    doesn't need these can skip them entirely — the default implementation
  *    throws {@link CapabilityNotSupportedError} instead of forcing a stub.
  */
@@ -132,10 +123,6 @@ export abstract class CreditStore {
     _kind: "charge" | "lease",
   ): Promise<OperationReceipt | null> {
     throw new CapabilityNotSupportedError("getOperationReceipt is not supported by this store");
-  }
-  /** Fence a missing charge against a late post, or report an existing charge. */
-  async cancelMissingCharge(_userId: string, _key: string): Promise<"recorded" | "cancelled"> {
-    throw new CapabilityNotSupportedError("cancelMissingCharge is not supported by this store");
   }
   /** Tenant bound to this store, when the backend partitions data by tenant. */
   readonly tenantId?: string;
@@ -168,17 +155,13 @@ export abstract class CreditStore {
   /**
    * Atomically acquire a lease (hold) — the only authoritative admission control.
    *
-   * Under one critical section the store: (1) ensures the balance row exists;
-   * (2) enforces ``maxConcurrent`` by counting active leases for ``(userId,
-   * operationType)``; (3) enforces plan entitlements and quotas; (4) computes
-   * ``available = balance − Σ active holds`` and rejects with
-   * ``error="insufficient_credits"`` if ``available − amount < floor``; (5) inserts
-   * an ``active`` lease expiring after ``ttlSeconds``. Business failures are
-   * returned via ``LeaseResult.error``; the store never raises domain exceptions.
+   * The store atomically applies the plan's concurrency, entitlement, quota,
+   * allowance and credit-line rules. Business failures are returned via
+   * ``LeaseResult.error``; the store never raises domain exceptions.
    */
   abstract createLease(
     userId: string,
-    amount: Decimal,
+    amount: Decimal | null,
     operationType: string,
     options: CreateLeaseOptions,
   ): Promise<LeaseResult>;
@@ -186,18 +169,25 @@ export abstract class CreditStore {
   /**
    * Charge the actual cost against a lease, then mark it settled.
    *
-   * De-clamped: charges ``amount`` even if it exceeds the lease hold (overdraft)
-   * and never clamps to the reserved ceiling. The balance may go negative in
-   * overdraft. ``amount === 0`` releases the lease without charging.
-   * Lease-state failures (``lease_not_found``/``lease_expired``) are returned via
-   * ``DeductionResult.error``; a replay returns the original result idempotently.
+   * Charges the full actual amount, even above the hold. A null amount charges
+   * the held amount. Business failures are returned via ``DeductionResult.error``;
+   * a replay returns the original result idempotently.
    */
   abstract settleLease(
     userId: string,
     leaseId: string,
-    amount: Decimal,
+    amount: Decimal | null,
     options?: SettleLeaseOptions,
   ): Promise<DeductionResult>;
+
+  async previewOperations(
+    _userId: string,
+    _requests: readonly PreviewOperation[],
+    _expectedPlanId: string | null,
+    _expectedRevisionNo: number | null,
+  ): Promise<PreviewOperationResult[]> {
+    throw new CapabilityNotSupportedError("previewOperations is not supported by this store");
+  }
 
   /** Read the immutable catalog and rate card captured at lease admission. */
   abstract getLeasePricingContext(
@@ -221,11 +211,6 @@ export abstract class CreditStore {
    */
   abstract renewLease(userId: string, leaseId: string, ttlSeconds: number): Promise<LeaseResult>;
 
-  /** Expire a bounded batch of abandoned leases and release their reservations. */
-  async expireLeases(_limit?: number): Promise<number> {
-    throw new CapabilityNotSupportedError("expireLeases is not supported by this store");
-  }
-
   /**
    * Advisory, non-locking read of ``available = balance − Σ active holds``.
    *
@@ -238,7 +223,7 @@ export abstract class CreditStore {
   abstract publishAndActivateCatalog(
     config: BursarConfigData | JsonObject,
     label?: string | null,
-    rollout?: CatalogRollout | null,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
   ): Promise<string>;
   abstract publishCatalogDraft(
     config: BursarConfigData | JsonObject,
@@ -250,10 +235,14 @@ export abstract class CreditStore {
   abstract getCatalogRevision(version: number): Promise<CatalogRevision | null>;
   abstract activateCatalogRevision(
     version: number,
-    rollout?: CatalogRollout | null,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
   ): Promise<string>;
 
   abstract getUserPlan(userId: string): Promise<GetUserPlanResult>;
+  abstract previewCatalogRollout(
+    config: BursarConfigData,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
+  ): Promise<CatalogRolloutPreview[]>;
   abstract setUserPlan(
     userId: string,
     planKey: string,
@@ -261,15 +250,11 @@ export abstract class CreditStore {
   ): Promise<SetUserPlanResult>;
   abstract unsetUserPlan(userId: string): Promise<UnsetUserPlanResult>;
   abstract setPlanRevisionPin(userId: string, pinned: boolean): Promise<boolean>;
-  abstract applyDuePlanChanges(limit?: number): Promise<number>;
-  abstract startPlanMigration(
-    fromPlanId: string | null,
-    toPlanId: string,
-  ): Promise<PlanMigrationStartResult>;
-  abstract migratePlanBatch(
-    migrationId: string,
-    batchSize?: number,
-  ): Promise<PlanMigrationBatchResult>;
+  abstract movePlanAccounts(
+    fromPlan: string,
+    toPlan: string,
+    options?: { limit?: number },
+  ): Promise<number>;
   abstract checkFeature(userId: string, feature: string): Promise<CheckFeatureResult>;
   abstract getQuotaState(userId: string, quotaKey?: string | null): Promise<QuotaState[]>;
   abstract listQuotaEvents(userId: string, options?: ListQuotaEventsOptions): Promise<QuotaEvent[]>;
@@ -371,39 +356,5 @@ export abstract class CreditStore {
    */
   async getLedgerEntry(_userId: string, _entryId: string): Promise<LedgerEntry | null> {
     throw new CapabilityNotSupportedError("getLedgerEntry is not supported by this store");
-  }
-
-  // ── Team/shared balance pools (optional capability) ──────────────────
-  async createTeam(
-    _ownerSubjectId: string,
-    _name: string,
-    _options: CreateTeamOptions,
-  ): Promise<CreateTeamResult> {
-    throw new CapabilityNotSupportedError("createTeam is not supported by this store");
-  }
-  async getTeamBalance(_teamId: string): Promise<TeamBalanceResult | null> {
-    throw new CapabilityNotSupportedError("getTeamBalance is not supported by this store");
-  }
-  async addTeamMember(
-    _teamId: string,
-    _userId: string,
-    _role?: TeamRole,
-    _spendCap?: Decimal | null,
-  ): Promise<AddTeamMemberResult> {
-    throw new CapabilityNotSupportedError("addTeamMember is not supported by this store");
-  }
-  async getTeamMembers(_teamId: string): Promise<TeamMember[]> {
-    throw new CapabilityNotSupportedError("getTeamMembers is not supported by this store");
-  }
-  async removeTeamMember(_teamId: string, _userId: string): Promise<boolean> {
-    throw new CapabilityNotSupportedError("removeTeamMember is not supported by this store");
-  }
-  async deductTeam(
-    _teamId: string,
-    _userId: string,
-    _amount: Decimal,
-    _options: DeductTeamStoreOptions,
-  ): Promise<TeamDeductionResult> {
-    throw new CapabilityNotSupportedError("deductTeam is not supported by this store");
   }
 }

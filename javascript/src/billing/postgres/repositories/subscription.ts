@@ -54,6 +54,7 @@ const SubscriptionRowSchema = PersistedSubscriptionRowSchema.extend({
   offer_key: z.string().min(1),
   plan_id: postgresUuid,
   plan_key: z.string().min(1),
+  plan_rank: z.number().int(),
   billing_unit: z.enum(["day", "week", "month", "year"]),
   billing_count: z.number().int().positive(),
   cycle_grant_amount: z.union([z.string(), z.number()]).nullable().optional(),
@@ -95,7 +96,7 @@ function subscriptionWithOfferSql(source: string): string {
     )
     .join(", ");
   return `SELECT s.*, ${exactTimestamps},
-    offer.offer_key, offer.plan_id, offer.plan_key, offer.billing_unit, offer.billing_count, offer.cycle_grant_amount
+    offer.offer_key, offer.plan_id, offer.plan_key, offer.plan_rank, offer.billing_unit, offer.billing_count, offer.cycle_grant_amount
     FROM ${source} s
     LEFT JOIN bursar.catalog_offer_context AS offer USING (offer_id, catalog_revision_id)`;
 }
@@ -118,7 +119,7 @@ export class BillingSubscriptionRepository {
     );
 
     const rows = await this.query(
-      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::uuid,$17) AS id",
+      "SELECT bursar.upsert_billing_subscription($1::uuid,$2,$3,$4,$5::uuid,$6::bursar.billing_subscription_status,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15::uuid,$16) AS id",
       [
         userId,
         provider,
@@ -134,7 +135,6 @@ export class BillingSubscriptionRepository {
         state.cancelAt ?? null,
         state.endedAt ?? null,
         providerUpdatedAt,
-        state.graceEndsAt ?? null,
         state.billingEventId ?? null,
         state.offerKey ?? null,
       ],
@@ -175,14 +175,6 @@ export class BillingSubscriptionRepository {
     const rows = await this.query(
       `${subscriptionWithOfferSql("bursar.list_billing_subscriptions($1::uuid)")} ORDER BY s.created_at, s.id`,
       [userId],
-    );
-    return rows.map(parseSubscription);
-  }
-
-  async listExpiredGraceSubscriptions(now: string, limit = 100): Promise<SubscriptionRow[]> {
-    const rows = await this.query(
-      `${subscriptionWithOfferSql("bursar.list_expired_grace_subscriptions($1, $2)")} ORDER BY s.grace_ends_at, s.id`,
-      [now, limit],
     );
     return rows.map(parseSubscription);
   }

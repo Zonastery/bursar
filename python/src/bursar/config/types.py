@@ -58,7 +58,7 @@ DecimalValue = Annotated[
     Decimal,
     BeforeValidator(_parse_decimal_string),
     PlainSerializer(_canonical_decimal, return_type=str),
-    WithJsonSchema({"type": "string", "pattern": DECIMAL_RE.pattern, "examples": ["10.500000"]}),
+    WithJsonSchema({"type": "string", "pattern": DECIMAL_RE.pattern, "examples": ["10.5"]}),
 ]
 FeatureValue = bool | SafeInteger | str
 
@@ -196,7 +196,7 @@ ExpiryPolicy = Annotated[
 
 class MeasureDefinition(StrictModel):
     unit: str
-    required: bool = Field(default=True, description="Require this usage measure; set false to treat omission as zero.")
+    default: DecimalValue | None = Field(default=None, ge=0)
 
     @field_validator("unit")
     @classmethod
@@ -210,7 +210,7 @@ class DimensionDefinition(StrictModel):
     required: bool = True
 
 
-MatcherScalar = str | Decimal | bool
+MatcherScalar = str | Annotated[Decimal, WithJsonSchema({"type": "string"})] | bool
 
 
 class EqualMatcher(StrictModel):
@@ -340,29 +340,28 @@ class PriceRule(StrictModel):
     charge: Charge
 
 
-class RejectUnmatched(StrictModel):
-    action: Literal["reject"]
-
-
-class ChargeUnmatched(StrictModel):
-    action: Literal["charge"]
-    charge: Charge
-
-
-UnmatchedPolicy = Annotated[RejectUnmatched | ChargeUnmatched, Field(discriminator="action")]
-
-
 class OperationPricing(StrictModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "anyOf": [
+                {"required": ["charge"], "properties": {"charge": {"type": "object"}}},
+                {"required": ["rules"], "properties": {"rules": {"minItems": 1}}},
+            ]
+        }
+    )
+
     rules: list[PriceRule] = Field(default_factory=list)
-    unmatched: UnmatchedPolicy
+    charge: Charge | None = None
+
+    @model_validator(mode="after")
+    def validate_price(self) -> OperationPricing:
+        if not self.rules and self.charge is None:
+            raise ValueError("operation price requires rules or charge")
+        return self
 
 
 class OperationDefinition(StrictModel):
     measures: dict[str, MeasureDefinition] = Field(default_factory=dict)
-    charge: Charge | None = Field(
-        default=None,
-        description="Inline charge for root rate cards; cannot duplicate a root card operation. Null means omitted.",
-    )
     dimensions: dict[str, DimensionDefinition] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -383,18 +382,6 @@ class RateCard(StrictModel):
 class BucketDefinition(StrictModel):
     priority: NonNegativeSafeInteger
     expiry: ExpiryPolicy = Field(default_factory=lambda: NeverExpiry(type="never"))
-
-
-class PrepaidCreditPolicy(StrictModel):
-    type: Literal["prepaid"]
-
-
-class CreditLinePolicy(StrictModel):
-    type: Literal["credit_line"]
-    limit: DecimalValue = Field(gt=0)
-
-
-CreditPolicy = Annotated[PrepaidCreditPolicy | CreditLinePolicy, Field(discriminator="type")]
 
 
 class GrantEligibility(StrictModel):
@@ -459,12 +446,8 @@ class CreditDisplay(StrictModel):
 
 
 class CreditsConfig(StrictModel):
-    on_signup: DecimalValue | None = Field(
-        default=None, description="Grant this amount once per subject on account creation; null means omitted."
-    )
     buckets: dict[str, BucketDefinition] = Field(default_factory=dict)
     default_bucket: str | None = None
-    policies: dict[str, CreditPolicy] = Field(default_factory=dict)
     grant_programs: dict[str, GrantProgram] = Field(default_factory=dict)
     display: CreditDisplay | None = None
 
@@ -534,23 +517,15 @@ class EntitlementsConfig(StrictModel):
     features: dict[str, FeatureDefinition] = Field(default_factory=dict)
 
 
-class OperationAdmission(StrictModel):
-    max_in_flight: PositiveSafeInteger
-
-
-class AdmissionPolicy(StrictModel):
-    deferred_settlement: dict[str, str] | None = None
-    max_in_flight: PositiveSafeInteger | None = None
-    operations: dict[str, OperationAdmission] = Field(default_factory=dict)
-
-
-class AdmissionConfig(StrictModel):
-    policies: dict[str, AdmissionPolicy] = Field(default_factory=dict)
+class PlanConcurrency(StrictModel):
+    max_in_flight: Annotated[int, Field(strict=True, ge=1, le=2147483647)] | None = None
+    operations: dict[str, Annotated[int, Field(strict=True, ge=1, le=2147483647)]] = Field(default_factory=dict)
 
 
 class CreditAllowance(StrictModel):
     amount: DecimalValue = Field(ge=0)
     priority: NonNegativeSafeInteger = Field(
+        default=0,
         description="Spend priority shared with credit buckets. Lower values are used first.",
     )
     window: Window
@@ -586,28 +561,7 @@ class PlanEvolution(StrictModel):
     )
 
 
-class PlanRollout(StrictModel):
-    effective: PlanRolloutStrategy
-    include_pinned: bool = False
-
-
-class CatalogRollout(StrictModel):
-    plans: dict[str, PlanRollout] = Field(default_factory=dict)
-
-    @field_validator("plans")
-    @classmethod
-    def validate_plan_keys(cls, values: dict[str, PlanRollout]) -> dict[str, PlanRollout]:
-        _validate_map_keys(values, "rollout.plans")
-        return values
-
-    def as_database_dict(self) -> dict[str, dict[str, dict[str, str | bool]]]:
-        return self.model_dump(mode="json")
-
-
 class PlanDefinition(StrictModel):
-    tier: NonNegativeSafeInteger = Field(
-        default=0, description="Plan level for subscription changes, distinct from display rank."
-    )
     display_name: str = Field(min_length=1)
     rank: NonNegativeSafeInteger = Field(
         default=0,
@@ -621,8 +575,13 @@ class PlanDefinition(StrictModel):
     features: dict[str, FeatureValue] = Field(default_factory=dict)
     credit_allowance: CreditAllowance | None = None
     quotas: dict[str, QuotaDefinition] = Field(default_factory=dict)
-    credit_policy: str | None = None
-    admission_policy: str | None = None
+    credit_line: DecimalValue | None = Field(
+        default=None, gt=0, description="Maximum credits available below zero; omission requires prepaid spending."
+    )
+    concurrency: PlanConcurrency | None = Field(
+        default=None,
+        description="Concurrent lease limits: operation-specific pools are separate from the shared pool.",
+    )
     evolution: PlanEvolution | None = Field(
         default=None,
         description=(
@@ -750,7 +709,7 @@ class TopupOffer(OfferBase):
     quantity: QuantityBounds = Field(default_factory=QuantityBounds)
     bucket: str
     expiry: ExpiryPolicy | None = None
-    lot_behavior: Literal["separate_lots", "merge_and_refresh"] = "separate_lots"
+    extends_previous: bool = False
 
 
 CommerceOffer = Annotated[SubscriptionOffer | TopupOffer, Field(discriminator="type")]
@@ -783,19 +742,13 @@ class IntegerRange(StrictModel):
 class AutoRechargeLimits(StrictModel):
     max_purchases: PositiveSafeInteger
     window: CalendarWindow | RollingWindow
-    max_charge_minor: PositiveSafeInteger
     cooldown: Duration
     max_consecutive_failures: PositiveSafeInteger = 3
-    failure_action: Literal["pause"] = "pause"
 
 
 class AutoRechargeGuardrails(StrictModel):
     eligible_topups: list[str] = Field(min_length=1)
     balance_below: DecimalRange
-    rearm_above: DecimalValue = Field(
-        gt=0,
-        description="Balance that rearms auto-recharge; it must exceed balance_below.maximum.",
-    )
     quantity: IntegerRange
     limits: AutoRechargeLimits
 
@@ -816,7 +769,14 @@ class SubscriptionChanges(StrictModel):
 class CommerceConfig(StrictModel):
     providers: dict[str, ProviderDefinition] = Field(default_factory=dict)
     offers: dict[str, CommerceOffer] = Field(default_factory=dict)
-    subscription_changes: SubscriptionChanges | None = None
+    subscription_changes: SubscriptionChanges | None = Field(
+        default=None,
+        description=(
+            "When a plan change takes effect. By default upgrades and changes between equal plans apply at once with "
+            "proration, downgrades and new billing intervals at the renewal. Paddle cannot wait for the renewal, so "
+            "there every change applies at once."
+        ),
+    )
     auto_recharge: AutoRechargeGuardrails | None = None
 
 
@@ -828,8 +788,8 @@ class PricingConfig(StrictModel):
     def validate_pricing(self) -> PricingConfig:
         if not self.operations:
             raise ValueError("pricing.operations must not be empty")
-        if not self.rate_cards and not all(operation.charge is not None for operation in self.operations.values()):
-            raise ValueError("pricing.rate_cards must not be empty unless each operation has an inline charge")
+        if not self.rate_cards:
+            raise ValueError("pricing.rate_cards must not be empty")
         _validate_map_keys(self.operations, "pricing.operations")
         _validate_map_keys(self.rate_cards, "pricing.rate_cards")
         return self
@@ -854,12 +814,13 @@ class PricingConfig(StrictModel):
 
 class CatalogConfig(StrictModel):
     default_plan: str | None = None
+    past_due_grace: Duration = Field(
+        default_factory=lambda: Duration(unit="day", count=7),
+        description="How long a subscriber keeps the plan after a failed renewal.",
+    )
     subscription_end_plan: str | None = Field(
         default=None,
-        description=(
-            "Plan assigned when a subscription ends; omission clears the entitlement "
-            "if it still comes from that subscription."
-        ),
+        description=("Plan assigned when a subscription ends; defaults to the default plan."),
     )
 
 
@@ -878,15 +839,11 @@ class BursarConfig(StrictModel):
     )
     credits: CreditsConfig = Field(
         default_factory=CreditsConfig,
-        description="Credit buckets, spending policies, grants, and optional display conversion.",
+        description="Credit buckets, grants, and optional display conversion.",
     )
     entitlements: EntitlementsConfig = Field(
         default_factory=EntitlementsConfig,
         description="Typed feature definitions referenced by plan feature values.",
-    )
-    admission: AdmissionConfig = Field(
-        default_factory=AdmissionConfig,
-        description="Reusable global and per-operation concurrency policies.",
     )
     plans: dict[str, PlanDefinition] = Field(
         default_factory=dict,
@@ -907,14 +864,27 @@ class _StandardJsonSchema(GenerateJsonSchema):
         return result
 
 
-def public_config_json_schema() -> dict[str, Any]:
-    """Return the shared public catalog schema for tools and editors."""
-    schema = BursarConfig.model_json_schema(schema_generator=_StandardJsonSchema)
+class _CanonicalJsonSchema(_StandardJsonSchema):
+    """Defaults are written out; nullable values are omitted instead of null."""
+
+    def field_is_required(
+        self, field: core_schema.ModelField | core_schema.DataclassField | core_schema.TypedDictField, total: bool
+    ) -> bool:
+        schema = field["schema"]
+        has_default = schema["type"] == "default" and (schema.get("default") is not None or "default_factory" in schema)
+        return has_default or super().field_is_required(field, total)
+
+    def nullable_schema(self, schema: core_schema.NullableSchema) -> JsonSchemaValue:
+        return self.generate_inner(schema["schema"])
+
+
+def _config_json_schema(generator: type[GenerateJsonSchema]) -> dict[str, Any]:
+    """Build a catalog schema with the shared storage constraints."""
+    schema = BursarConfig.model_json_schema(schema_generator=generator)
     # These fields are projected to PostgreSQL integer columns. Keep bigint
     # money fields and JSON-only feature/plan integers at their safe-JS limits.
     int4_fields = {
-        "AdmissionPolicy": ("max_in_flight",),
-        "OperationAdmission": ("max_in_flight",),
+        "PlanConcurrency": ("max_in_flight",),
         "BucketDefinition": ("priority",),
         "CreditAllowance": ("priority",),
         "BillingInterval": ("count",),
@@ -934,6 +904,7 @@ def public_config_json_schema() -> dict[str, Any]:
             integer["maximum"] = min(integer.get("maximum", 2147483647), 2147483647)
             integer["minimum"] = max(integer.get("minimum", -2147483648), -2147483648)
     nonnegative_fields = {
+        "MeasureDefinition": ("default",),
         "FlatCharge": ("amount",),
         "PerUnitCharge": ("rate",),
         "PackageCharge": ("amount",),
@@ -946,24 +917,20 @@ def public_config_json_schema() -> dict[str, Any]:
         "PerUnitCharge": ("unit_size",),
         "PackageCharge": ("units",),
         "GraduatedTier": ("up_to",),
-        "CreditLinePolicy": ("limit",),
+        "PlanDefinition": ("credit_line",),
         "GrantAward": ("amount",),
         "CycleGrant": ("amount",),
         "TopupOffer": ("credits_per_unit",),
-        "AutoRechargeGuardrails": ("rearm_above",),
         "CreditDisplay": ("units_per_major",),
-        "CreditsConfig": ("on_signup",),
     }
     stored_credit_fields = {
-        "CreditLinePolicy": ("limit",),
+        "PlanDefinition": ("credit_line",),
         "CreditAllowance": ("amount",),
         "QuotaDefinition": ("limit",),
         "GrantAward": ("amount",),
         "CycleGrant": ("amount",),
         "TopupOffer": ("credits_per_unit",),
         "DecimalRange": ("minimum", "maximum", "default"),
-        "AutoRechargeGuardrails": ("rearm_above",),
-        "CreditsConfig": ("on_signup",),
     }
     for positive, definitions in ((False, nonnegative_fields), (True, positive_fields)):
         for definition, fields in definitions.items():
@@ -980,7 +947,13 @@ def public_config_json_schema() -> dict[str, Any]:
                 string["pattern"] = rf"^(?:-0(?:\.0+)?|{integer}{fraction})$"
                 if positive:
                     string["not"] = {"pattern": r"^-?0(?:\.0+)?$"}
+
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["$id"] = "https://zonastery.github.io/bursar/pricing-config.schema.json"
     schema["$comment"] = "Structural schema. Run `bursar config validate` for cross-reference and pricing semantics."
     return schema
+
+
+def canonical_json_schema() -> dict[str, Any]:
+    """Return the canonical catalog schema."""
+    return _config_json_schema(_CanonicalJsonSchema)

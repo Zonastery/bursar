@@ -35,15 +35,19 @@ def test_lease_expires_inside_an_open_transaction(pg_store: PostgresStore, actio
             assert cursor.fetchone() == ("expired_lease",)
         elif action == "settle":
             cursor.execute("SELECT error_code FROM bursar.settle_lease(%s, %s, 1, 'settle')", (user, lease_id))
-            assert cursor.fetchone() == ("expired_lease",)
+            assert cursor.fetchone() == (None,)
         elif action == "sweep":
             cursor.execute("SELECT expired FROM bursar.expire_leases()")
             assert cursor.fetchone() == (1,)
         else:
             cursor.execute(create, (user,))
-            assert cursor.fetchone() == (lease_id, "expired")
+            assert cursor.fetchone() == (lease_id, "active")
         cursor.execute("SELECT status, usage_charge_id FROM bursar.credit_leases WHERE id = %s", (lease_id,))
-        assert cursor.fetchone() == ("expired", None)
+        row = cursor.fetchone()
+        assert row is not None
+        status, charge_id = row
+        assert status == ("settled" if action == "settle" else "active" if action == "replay" else "expired")
+        assert (charge_id is not None) == (action == "settle")
 
 
 @pytest.mark.parametrize("settle", [False, True], ids=["direct", "settlement"])
@@ -102,7 +106,7 @@ def test_charge_reclaims_expired_allowance_and_quota_holds(pg_store: PostgresSto
     quota = pg_store.get_quota_state(user)[0]
     assert (quota.reserved, quota.consumed) == (0, 2)
     assert [event.event_type for event in pg_store.list_quota_events(user)] == ["threshold"]
-    assert pg_store.expire_leases(10) == 0
+    assert pg_store._client.callproc("bursar.expire_leases", [10])[0] == 0
 
 
 def test_lease_cannot_reference_another_accounts_charge(pg_store: PostgresStore) -> None:
@@ -119,7 +123,8 @@ def test_lease_cannot_reference_another_accounts_charge(pg_store: PostgresStore)
             cursor.execute(
                 """
                 UPDATE bursar.credit_leases
-                SET status = 'settled', usage_charge_id = %s, settlement_request_digest = request_digest
+                SET status = 'settled', usage_charge_id = %s,
+                    settlement_request_digest = decode(repeat('00', 32), 'hex')
                 WHERE id = %s
                 """,
                 (charge.usage_charge_id, lease.lease_id),

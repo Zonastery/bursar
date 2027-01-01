@@ -17,14 +17,14 @@ const CONFIG = {
   catalog: { default_plan: "alpha" },
   pricing: {
     operations: {
-      job: { measures: { jobs: { unit: "job" } }, dimensions: {} },
+      job: { measures: { jobs: { unit: "job", default: "1" } }, dimensions: {} },
     },
     rate_cards: {
       standard: {
         operations: {
           job: {
             rules: [],
-            unmatched: { action: "charge", charge: { type: "flat", amount: "1" } },
+            charge: { type: "flat", amount: "1" },
           },
         },
       },
@@ -33,12 +33,10 @@ const CONFIG = {
   credits: {
     buckets: { general: { priority: 10, expiry: { type: "never" } } },
     default_bucket: "general",
-    policies: { prepaid: { type: "prepaid" } },
     grant_programs: {},
     display: { currency: "USD", units_per_major: "100" },
   },
   entitlements: { features: {} },
-  admission: { policies: {} },
   plans: {
     alpha: {
       display_name: "Alpha",
@@ -56,7 +54,6 @@ const CONFIG = {
           timezone: "UTC",
         },
       },
-      credit_policy: "prepaid",
     },
     zebra: {
       display_name: "Zebra",
@@ -65,7 +62,6 @@ const CONFIG = {
       allowed_operations: ["job"],
       features: {},
       quotas: {},
-      credit_policy: "prepaid",
     },
   },
   commerce: {

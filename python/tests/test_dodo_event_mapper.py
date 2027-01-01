@@ -5,13 +5,12 @@ Mirrors JavaScript tests/dodo-event-mapper.test.ts.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
 
 from bursar.billing.types import BillingEventResult, BillingEventType, BillingSubscriptionStatus
-from bursar.providers.dodo.event_mapper import _base_event, _normalize_date
+from bursar.providers.dodo.event_mapper import _normalize_date
 from tests.dodo_fixtures import (
     DODO_DISPUTE_OPENED,
     DODO_DISPUTE_WON_CLOSED,
@@ -33,33 +32,6 @@ from tests.dodo_fixtures import (
     dodo_event_id,
     map_dodo_event,
 )
-
-
-def test_dodo_precision_marker_excludes_submicrosecond_sources():
-    data = {"payment_id": "pay"}
-    precise = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.123456Z")
-    ambiguous = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.1234567Z")
-    trailing_zeros = _base_event(data, None, "payment.succeeded", "2026-01-01T00:00:00.123456000Z")
-    assert precise["dodo_precise_identity"] is True
-    assert ambiguous["dodo_precise_identity"] is False
-    assert ambiguous["dodo_exact_identity"] is True
-    assert trailing_zeros["dodo_precise_identity"] is True
-
-
-def test_dodo_exact_source_identity_and_rounding():
-    data = {"payment_id": "pay"}
-    first = _base_event(data, None, "payment.succeeded", "2026-09-01T02:00:00.1234567001+02:00")
-    second = _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00.1234567002Z")
-    assert first["event_id"] == "dodo:payment.succeeded:pay:2026-09-01T00:00:00.1234567001Z"
-    assert first["event_id"] != second["event_id"]
-    assert first["occurred_at"] == second["occurred_at"] == "2026-09-01T00:00:00.123457+00:00"
-    carry = _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00.9999999999Z")
-    assert carry["event_id"].endswith("00:00:00.9999999999Z")
-    assert carry["occurred_at"] == "2026-09-01T00:00:01+00:00"
-    unverified = _base_event(data, None, "payment.succeeded", datetime(2026, 9, 1, tzinfo=UTC))
-    assert not unverified["dodo_precise_identity"] and not unverified["dodo_exact_identity"]
-    with pytest.raises(ValueError, match="255 bytes"):
-        _base_event(data, None, "payment.succeeded", "2026-09-01T00:00:00." + "1" * 240 + "Z")
 
 
 @pytest.fixture
@@ -85,35 +57,33 @@ class TestNormalizeDate:
         assert _normalize_date(value) is None
 
 
-# ── Canonical event IDs ─────────────────────────────────────────────
+# ── Provider event IDs ──────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_uses_canonical_payment_event_id(sink):
-    await map_dodo_event("payment.succeeded", DODO_PAYMENT_SUCCEEDED, "user_1", {}, sink)
+async def test_uses_supplied_payment_event_id(sink):
+    await map_dodo_event("payment.succeeded", DODO_PAYMENT_SUCCEEDED, "user_1", {}, sink, event_id="signed-id")
     call = sink.ingest_billing_event.call_args
     assert call is not None
-    assert call[0][0].event_id == dodo_event_id("payment.succeeded", "pay_dodo_success_001")
+    assert call[0][0].event_id == "signed-id"
 
 
 @pytest.mark.asyncio
-async def test_uses_subscription_id_for_subscription_updated(sink):
-    await map_dodo_event("subscription.updated", DODO_SUBSCRIPTION_UPDATED, "user_1", {}, sink)
+async def test_uses_supplied_subscription_event_id(sink):
+    await map_dodo_event("subscription.updated", DODO_SUBSCRIPTION_UPDATED, "user_1", {}, sink, event_id="signed-id")
     call = sink.ingest_billing_event.call_args
     assert call is not None
-    assert call[0][0].event_id == dodo_event_id("subscription.updated", "sub_dodo_updated_001")
+    assert call[0][0].event_id == "signed-id"
 
 
 @pytest.mark.asyncio
-async def test_unique_rawids_for_different_subscriptions_same_type(sink):
-    alpha = {**DODO_SUBSCRIPTION_ACTIVE, "subscription_id": "sub_alpha"}
-    beta = {**DODO_SUBSCRIPTION_ACTIVE, "subscription_id": "sub_beta"}
-    await map_dodo_event("subscription.active", alpha, "user_1", {}, sink)
-    await map_dodo_event("subscription.active", beta, "user_1", {}, sink)
+async def test_distinct_webhook_ids_for_same_resource(sink):
+    await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink, event_id="signed-1")
+    await map_dodo_event("subscription.active", DODO_SUBSCRIPTION_ACTIVE, "user_1", {}, sink, event_id="signed-2")
     assert sink.ingest_billing_event.call_count == 2
     calls = sink.ingest_billing_event.call_args_list
-    assert calls[0][0][0].event_id == dodo_event_id("subscription.active", "sub_alpha")
-    assert calls[1][0][0].event_id == dodo_event_id("subscription.active", "sub_beta")
+    assert calls[0][0][0].event_id == "signed-1"
+    assert calls[1][0][0].event_id == "signed-2"
 
 
 @pytest.mark.asyncio
@@ -163,11 +133,86 @@ async def test_subscription_active_to_subscription_created(sink):
 
 @pytest.mark.asyncio
 async def test_subscription_active_preserves_trialing_status(sink):
-    payload = {**DODO_SUBSCRIPTION_ACTIVE, "status": "trialing"}
+    payload = {
+        **DODO_SUBSCRIPTION_ACTIVE,
+        "status": "trialing",
+        "created_at": "2026-07-10T05:15:24Z",
+        "trial_period_days": 14,
+    }
     await map_dodo_event("subscription.active", payload, "user_1", {}, sink)
     call = sink.ingest_billing_event.call_args
     assert call is not None
     assert call[0][0].subscription.status == BillingSubscriptionStatus.trialing
+    assert call[0][0].subscription.trial_reported is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("created", "days", "next_billing", "expected_status", "expected_end"),
+    [
+        ("2026-07-10T07:15:24+02:00", 14, None, BillingSubscriptionStatus.trialing, "2026-07-24T05:15:24+00:00"),
+        (
+            "2026-07-10T05:15:24Z",
+            14,
+            "2026-08-09T05:15:24Z",
+            BillingSubscriptionStatus.trialing,
+            "2026-08-09T05:15:24+00:00",
+        ),
+        (
+            "2026-07-04T05:15:24Z",
+            14,
+            "2026-08-01T05:15:24Z",
+            BillingSubscriptionStatus.active,
+            "2026-08-01T05:15:24+00:00",
+        ),
+        ("2026-07-01T05:15:24Z", 14, None, BillingSubscriptionStatus.active, "2026-07-15T05:15:24+00:00"),
+        ("2026-07-10T05:15:24Z", 0, None, BillingSubscriptionStatus.active, None),
+    ],
+)
+async def test_trial_status_uses_event_timestamp(sink, created, days, next_billing, expected_status, expected_end):
+    payload = {
+        **DODO_SUBSCRIPTION_ACTIVE,
+        "created_at": created,
+        "trial_period_days": days,
+        "next_billing_date": next_billing,
+    }
+    await map_dodo_event("subscription.active", payload, "user_1", {}, sink)
+    subscription = sink.ingest_billing_event.call_args.args[0].subscription
+    assert (subscription.status, subscription.trial_end) == (expected_status, expected_end)
+    assert subscription.trial_reported is (days == 0)
+    assert ("trial_end" in subscription.model_fields_set) == (expected_end is not None)
+
+
+@pytest.mark.asyncio
+async def test_paused_trial_keeps_terminal_status_and_trial_end(sink):
+    payload = {
+        **DODO_SUBSCRIPTION_ACTIVE,
+        "created_at": "2026-07-10T05:15:24Z",
+        "trial_period_days": 14,
+        "next_billing_date": None,
+    }
+    await map_dodo_event("subscription.paused", payload, "user_1", {}, sink)
+    subscription = sink.ingest_billing_event.call_args.args[0].subscription
+    assert subscription.status == BillingSubscriptionStatus.paused
+    assert subscription.trial_end == "2026-07-24T05:15:24+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trial", [-1, True, 1.5, "invalid", 10**20])
+async def test_invalid_trial_days_are_rejected(sink, trial):
+    payload = {**DODO_SUBSCRIPTION_ACTIVE, "created_at": "2026-07-10T05:15:24Z", "trial_period_days": trial}
+    with pytest.raises(ValueError, match="trial_period_days"):
+        await map_dodo_event("subscription.active", payload, "user_1", {}, sink)
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_trial_requires_creation_instant(sink):
+    with pytest.raises(ValueError, match="created_at"):
+        await map_dodo_event(
+            "subscription.active", {**DODO_SUBSCRIPTION_ACTIVE, "trial_period_days": 14}, "user_1", {}, sink
+        )
+    sink.ingest_billing_event.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -200,12 +245,39 @@ async def test_subscription_expired_to_subscription_expired(sink):
 
 
 @pytest.mark.asyncio
-async def test_subscription_failed_to_updated_with_past_due(sink):
+async def test_subscription_failed_to_updated_with_incomplete_expired(sink):
     await map_dodo_event("subscription.failed", DODO_SUBSCRIPTION_FAILED, None, {}, sink)
     call = sink.ingest_billing_event.call_args
     assert call is not None
     assert call[0][0].event_type == BillingEventType.subscription_updated
-    assert call[0][0].subscription.status.value == "past_due"
+    assert call[0][0].subscription.status.value == "incomplete_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_type", "status", "expected_event", "expected_status"),
+    [
+        (
+            "subscription.updated",
+            "failed",
+            BillingEventType.subscription_updated,
+            BillingSubscriptionStatus.incomplete_expired,
+        ),
+        ("subscription.updated", "past_due", BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
+        (
+            "subscription.past_due",
+            "past_due",
+            BillingEventType.subscription_updated,
+            BillingSubscriptionStatus.past_due,
+        ),
+        ("subscription.unpaused", "active", BillingEventType.subscription_resumed, BillingSubscriptionStatus.active),
+    ],
+)
+async def test_dodo_subscription_lifecycle_mappings(sink, event_type, status, expected_event, expected_status):
+    await map_dodo_event(event_type, {**DODO_SUBSCRIPTION_FAILED, "status": status}, None, {}, sink)
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_type == expected_event
+    assert event.subscription.status == expected_status
 
 
 @pytest.mark.asyncio

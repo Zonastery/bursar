@@ -17,6 +17,7 @@ import { CreditsService } from "../src/credits/service.js";
 import { PostgresStore } from "../src/credits/postgres/store.js";
 import { PostgresBillingStore } from "../src/billing/postgres/store.js";
 import type { CreditStore } from "../src/credits/store.js";
+import type { PricingEngine } from "../src/engine.js";
 import { StoreTimeoutError } from "../src/errors.js";
 import { PostgresClient, type PostgresPool } from "../src/shared/postgres-client.js";
 import {
@@ -69,6 +70,16 @@ class RecordingInstrumentation implements Instrumentation {
 function testMeter<TMeter>(meter: TMeter): Meter {
   // SAFETY: The adapter only calls the counter and histogram factories implemented by this double.
   return meter as Meter;
+}
+
+function testCreditStore<TStore>(store: TStore): CreditStore {
+  // SAFETY: Each fixture implements the store operations exercised by its test.
+  return store as CreditStore;
+}
+
+function testPricingEngine<TEngine>(engine: TEngine): PricingEngine {
+  // SAFETY: Each fixture implements the pricing operations exercised by its test.
+  return engine as PricingEngine;
 }
 
 function makeOpenTelemetryDoubles() {
@@ -132,6 +143,45 @@ function makeOpenTelemetryDoubles() {
 }
 
 describe("vendor-neutral telemetry", () => {
+  it("instruments successful and failed durable job holds as reservations", async () => {
+    const instrumentation = new RecordingInstrumentation();
+    const failure = new Error("admission failed");
+    const createLease = vi
+      .fn()
+      .mockResolvedValueOnce({
+        error: null,
+        status: "active",
+        leaseId: "lease-1",
+        userId: "private-user",
+        amount: new Decimal(2),
+        available: new Decimal(8),
+        reservedTotal: new Decimal(2),
+        minimumBalance: new Decimal(0),
+        expiresAt: "2030-01-01T00:00:00Z",
+      })
+      .mockRejectedValueOnce(failure);
+    const store = testCreditStore({
+      getUserPlan: vi.fn().mockResolvedValue({ planId: null, catalogVersion: null }),
+      createLease,
+    });
+    const engine = testPricingEngine({
+      calculate: () => ({ total: new Decimal(2), breakdown: { measures: { jobs: "1" } } }),
+    });
+    const credits = new CreditsService(store, { engine, options: { instrumentation } });
+
+    await expect(
+      credits.holdJob("private-user", "job", { jobKey: "private-key" }),
+    ).resolves.toMatchObject({ status: "active" });
+    await expect(credits.holdJob("private-user", "job", { jobKey: "other" })).rejects.toBe(failure);
+    await expect(credits.holdJob("private-user", "job", { jobKey: " " })).rejects.toThrow();
+    expect(instrumentation.operations).toEqual([
+      { operation: "credits.reserve" },
+      { operation: "credits.reserve" },
+      { operation: "credits.reserve" },
+    ]);
+    expect(JSON.stringify(instrumentation.operations)).not.toContain("private-key");
+  });
+
   it("never trusts arbitrary error names or codes", () => {
     const failure = Object.assign(new Error("private"), {
       name: "customer_12345",

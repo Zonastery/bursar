@@ -68,7 +68,6 @@ const UsageChargeRowSchema = z
     operation: z.string(),
     requested: decimal,
     charged: decimal,
-    allowance_requested: decimal,
     allowance_covered: decimal,
     billing_disposition: z.enum(["billable", "record_only"]),
     feature: z.string().nullable(),

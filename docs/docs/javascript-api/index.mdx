@@ -33,17 +33,18 @@ const bursar = new Bursar({ creditStore: store });
 - `emitter` receives credit lifecycle events (`CreditEventEmitter`).
 
 Database operations return promises. Local operations such as
-`requireBilling()`, `requireCommerce()`, and `catalog.invalidate()` are
+`requireBilling()` and `requireCommerce()` are
 synchronous. Use `Decimal` or a decimal string for monetary inputs. Results
 use `Decimal`.
 
 ## Catalog
 
-Use `await bursar.catalog.load()` to force a reload. `refresh()` only reads
-when pricing is missing, expired or invalidated. A zero `catalogCacheTtlMs`
-disables time-based expiry. `getHistory()` lists revision summaries and
-`getRevision(version)` retrieves one document. After a successful `activate()`
-or `publishAndActivate()`, the next unpinned quote reloads pricing.
+Use `await bursar.catalog.load()` to load the active catalog.
+`getHistory()` lists revision summaries and `getRevision(version)` retrieves
+one document. Use `previewCatalogRollout` before publication and pass a flat
+plan-key-to-strategy map to `activate` or `publishAndActivate`.
+The active-catalog pricing cache supports `refresh()` and `invalidate()`;
+`catalogCacheTtlMs` controls expiry, with zero disabling time-based expiry.
 
 ## Error and retry contract
 
@@ -110,7 +111,7 @@ BURSAR_MIGRATION_DATABASE_URL=postgres://... bursar migrate
 ## Where to go next
 
 - [Credits service](/docs/javascript-api/credit-manager) — balances, metered
-  charging, leases, plans, ledger, analytics, teams
+  charging, leases, plans, ledger, analytics
 - [PricingEngine](/docs/javascript-api/pricing-engine) — pricing without a database
 - [Stores](/docs/javascript-api/stores) — `PostgresStore`, `PostgresBillingStore`,
   and the `CreditStore` contract

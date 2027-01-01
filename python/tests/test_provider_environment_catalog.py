@@ -85,14 +85,17 @@ def test_tenant_catalog_projects_both_namespaces(pg_database_url):
 
 
 @pytest.mark.integration
-def test_direct_sql_infers_builtin_reference_types(pg_database_url):
+def test_direct_sql_requires_canonical_reference_types(pg_database_url):
     import json
 
     with PostgresStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as store:
         with PostgresBillingStore(pg_database_url, tenant_id=TEST_TENANT_ID, provider_environment="test") as billing:
             document = canonical_bursar_config_dict(CONFIG)
-            for offer in document["commerce"]["offers"].values():
+            incomplete = deepcopy(document)
+            for offer in incomplete["commerce"]["offers"].values():
                 del offer["providers"]["stripe"]["type"]
+            with pytest.raises(StoreError):
+                store._callproc("publish_and_activate_catalog", [1, json.dumps(incomplete), None, True, "{}"])
             rows = store._callproc("publish_and_activate_catalog", [1, json.dumps(document), None, True, "{}"])
             assert rows
             assert billing.resolve_billing_offer("stripe", None, "price_test") is not None

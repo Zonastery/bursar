@@ -156,11 +156,17 @@ async def _subscription(client: Client, subscription_id: str) -> Subscription:
     return current
 
 
+def _proration_mode(mode: str) -> SubscriptionProrationBillingMode:
+    return SubscriptionProrationBillingMode(
+        "prorated_immediately" if mode == "prorated_immediately_keep_cycle" else mode
+    )
+
+
 async def _plan_update(
     client: Client, params: PreviewChangePlanParams | ChangePlanParams
 ) -> tuple[SubscriptionUpdateItem, CustomData | Undefined]:
     # Delaying the invoice in Paddle still changes the items immediately.
-    if params.effective_at == "next_billing_date" or params.proration_billing_mode == "difference_immediately":
+    if params.effective_at == "next_billing_date":
         raise ProviderCapabilityNotSupportedError("paddle", "requested plan change policy")
     current = await _subscription(client, params.provider_subscription_id)
     # Paddle replaces the entire items array. Refuse to remove add-ons or
@@ -394,7 +400,7 @@ class PaddleProvider:
         item, metadata = await _plan_update(client, params)
         operation = UpdateSubscription(
             items=[item],
-            proration_billing_mode=SubscriptionProrationBillingMode(params.proration_billing_mode),
+            proration_billing_mode=_proration_mode(params.proration_billing_mode),
             on_payment_failure=SubscriptionOnPaymentFailure(params.on_payment_failure or "prevent_change"),
             custom_data=metadata,
         )
@@ -413,7 +419,7 @@ class PaddleProvider:
         item, _ = await _plan_update(client, params)
         operation = PreviewUpdateSubscription(
             items=[item],
-            proration_billing_mode=SubscriptionProrationBillingMode(params.proration_billing_mode),
+            proration_billing_mode=_proration_mode(params.proration_billing_mode),
         )
         preview = await asyncio.to_thread(
             client.subscriptions.preview_update, params.provider_subscription_id, operation

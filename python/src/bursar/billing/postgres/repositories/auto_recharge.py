@@ -1,249 +1,114 @@
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal, Self
-from uuid import UUID
+from typing import Any, cast
 
-from pydantic import AwareDatetime, Field, StrictBool, field_validator, model_validator
-
-from bursar.billing.contracts import (
-    AutoRechargeAttemptClaim,
-    AutoRechargeAttemptUpdate,
-    AutoRechargeProviderPaymentUpdate,
-)
-from bursar.billing.postgres.repositories.schemas import ProjectedRow
-from bursar.billing.types import BillingAutoRechargeAttempt, BillingAutoRechargeProfile
+from bursar.billing.contracts import AutoRechargeAttemptUpdate
+from bursar.billing.types import AutoRechargeDecision, BillingAutoRechargeAttempt, BillingAutoRechargeStatus
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
     require_boolean_result,
     require_mapping_row,
-    validate_row,
 )
 from bursar.errors import StoreError
 from bursar.shared.diagnostics import optional_bounded_diagnostic_message
-
-_AttemptState = Literal[
-    "claimed",
-    "submitted",
-    "processing",
-    "unknown",
-    "succeeded",
-    "failed",
-    "action_required",
-]
-
-
-class _ProfileRow(ProjectedRow):
-    subject_id: UUID
-    enabled: StrictBool
-    armed: StrictBool
-    state: Literal["disabled", "active", "paused"]
-    provider: str | None
-    topup_id: UUID | None
-    topup_key: str | None = None
-    quantity: int = Field(gt=0)
-    threshold: Decimal = Field(ge=0)
-    max_charges_per_window: int | None = Field(gt=0)
-    window_unit: Literal["second", "minute", "hour", "day", "week", "month", "year"]
-    window_count: int = Field(gt=0)
-    window_anchor: Literal["calendar", "rolling"]
-    window_timezone: str = Field(min_length=1)
-    updated_at: AwareDatetime
-
-    @field_validator("provider")
-    @classmethod
-    def validate_provider(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("provider must not be empty")
-        return value
-
-    @model_validator(mode="after")
-    def validate_enabled_profile(self) -> Self:
-        if self.enabled != (self.state != "disabled"):
-            raise ValueError("enabled and state are inconsistent")
-        if self.enabled and (self.provider is None or self.topup_id is None):
-            raise ValueError("enabled profile requires provider and topup_id")
-        return self
-
-
-class _AttemptRow(ProjectedRow):
-    id: UUID
-    subject_id: UUID
-    provider: str = Field(min_length=1)
-    idempotency_key: str = Field(min_length=1)
-    provider_attempt_id: str | None = Field(min_length=1)
-    topup_id: UUID
-    quantity: int = Field(gt=0)
-    state: _AttemptState
-    window_start: AwareDatetime
-    window_end: AwareDatetime
-    quoted_amount_minor: int | None = Field(ge=0, le=9_007_199_254_740_991)
-    currency: str | None = Field(pattern=r"^[A-Z]{3}$")
-    failure_code: str | None = Field(min_length=1)
-    failure_message: str | None = Field(min_length=1)
-    metadata: dict[str, Any]
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
-
-    @model_validator(mode="after")
-    def validate_window_and_quote(self) -> Self:
-        if self.window_end <= self.window_start:
-            raise ValueError("window_end must be later than window_start")
-        if (self.quoted_amount_minor is None) != (self.currency is None):
-            raise ValueError("quoted_amount_minor and currency must be present together")
-        return self
-
-
-def _iso(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat()
-
-
-def _profile_from_row(row: dict[str, Any]) -> BillingAutoRechargeProfile:
-    parsed = validate_row(_ProfileRow, row, "BillingAutoRechargeRepository.profile")
-    return BillingAutoRechargeProfile(
-        user_id=str(parsed.subject_id),
-        enabled=parsed.enabled,
-        armed=parsed.armed,
-        state=parsed.state,
-        provider=parsed.provider,
-        topup_id=str(parsed.topup_id) if parsed.topup_id is not None else None,
-        topup_key=parsed.topup_key,
-        quantity=parsed.quantity,
-        threshold=parsed.threshold,
-        max_charges_per_window=parsed.max_charges_per_window,
-        window_unit=parsed.window_unit,
-        window_count=parsed.window_count,
-        window_anchor=parsed.window_anchor,
-        window_timezone=parsed.window_timezone,
-        updated_at=_iso(parsed.updated_at),
-    )
-
-
-def _attempt_from_row(row: dict[str, Any]) -> BillingAutoRechargeAttempt:
-    parsed = validate_row(_AttemptRow, row, "BillingAutoRechargeRepository.attempt")
-    return BillingAutoRechargeAttempt(
-        id=str(parsed.id),
-        user_id=str(parsed.subject_id),
-        provider=parsed.provider,
-        idempotency_key=parsed.idempotency_key,
-        provider_attempt_id=parsed.provider_attempt_id,
-        topup_id=str(parsed.topup_id),
-        quantity=parsed.quantity,
-        state=parsed.state,
-        window_start=_iso(parsed.window_start),
-        window_end=_iso(parsed.window_end),
-        quoted_amount_minor=parsed.quoted_amount_minor,
-        currency=parsed.currency,
-        failure_code=parsed.failure_code,
-        failure_message=parsed.failure_message,
-        metadata=parsed.metadata,
-        created_at=_iso(parsed.created_at),
-        updated_at=_iso(parsed.updated_at),
-    )
 
 
 class BillingAutoRechargeRepository:
     def __init__(self, execute: DbQuery) -> None:
         self._execute = execute
 
-    def get_profile(self, user_id: str) -> BillingAutoRechargeProfile | None:
-        rows = self._execute("SELECT * FROM bursar.get_auto_recharge_profile(%s::uuid)", [user_id])
-        row = optional_mapping_row(rows, "BillingAutoRechargeRepository.get_profile")
-        return None if row is None else _profile_from_row(row)
-
-    def resume_profile(self, profile: BillingAutoRechargeProfile) -> bool:
-        rows = self._execute(
-            "SELECT bursar.resume_auto_recharge_profile(%s::uuid,%s,%s::uuid,%s,%s) AS updated",
-            [profile.user_id, profile.provider, profile.topup_id, profile.quantity, profile.threshold],
+    def decision(self, user_id: str) -> AutoRechargeDecision:
+        row = require_mapping_row(
+            self._execute("SELECT bursar.auto_recharge_decision(%s::uuid) AS decision", [user_id]),
+            "BillingAutoRechargeRepository.decision",
         )
-        return require_boolean_result(rows, "updated", "BillingAutoRechargeRepository.resume_profile")
+        value = row.get("decision")
+        if value not in {
+            "disabled",
+            "paused",
+            "terms_changed",
+            "already_processing",
+            "above_threshold",
+            "cooling_down",
+            "limit_reached",
+            "due",
+        }:
+            raise StoreError("invalid auto-recharge decision")
+        return cast(AutoRechargeDecision, value)
 
-    def upsert_profile(self, profile: BillingAutoRechargeProfile) -> None:
-        rows = self._execute(
-            """SELECT bursar.upsert_auto_recharge_profile(
-                   %s::uuid,%s,%s,%s::uuid,%s,%s,%s,%s,%s,%s,%s,%s,%s
-               ) AS updated""",
-            [
-                profile.user_id,
-                profile.enabled,
-                profile.provider,
-                profile.topup_id,
-                profile.quantity,
-                profile.threshold,
-                profile.max_charges_per_window,
-                profile.window_unit,
-                profile.window_count,
-                profile.window_anchor,
-                profile.window_timezone,
-                profile.armed,
-                profile.state,
-            ],
+    def status(self, user_id: str, provider: str | None) -> BillingAutoRechargeStatus | None:
+        row = optional_mapping_row(
+            self._execute("SELECT * FROM bursar.get_auto_recharge_status(%s::uuid,%s)", [user_id, provider]),
+            "BillingAutoRechargeRepository.status",
         )
-        if not require_boolean_result(rows, "updated", "BillingAutoRechargeRepository.upsert_profile"):
-            raise StoreError(f"auto-recharge profile update rejected: {profile.user_id}")
+        if row is None:
+            return None
+        reason = row.pop("paused_reason")
+        row["suspended_reason"] = reason or ("terms_changed" if row["decision"] == "terms_changed" else None)
+        row["threshold_credits"] = row.pop("threshold")
+        row["window_start"] = cast(datetime, row["window_start"]).isoformat()
+        row["window_end"] = cast(datetime, row["window_end"]).isoformat()
+        if row["pending_attempt_id"] is not None:
+            row["pending_attempt_id"] = str(row["pending_attempt_id"])
+        return BillingAutoRechargeStatus.model_validate(row)
 
-    def claim_attempt(self, input: AutoRechargeAttemptClaim) -> BillingAutoRechargeAttempt | None:
-        rows = self._execute(
-            "SELECT * FROM bursar.claim_auto_recharge_attempt(%s::uuid,%s,%s,%s,%s)",
-            [
-                input.user_id,
-                input.idempotency_key,
-                input.expected_product_id,
-                input.expected_quantity,
-                input.expected_topup_key,
-            ],
+    def enable(
+        self, user_id: str, provider: str, topup_key: str | None, quantity: int | None, threshold: Decimal | None
+    ) -> str:
+        row = require_mapping_row(
+            self._execute(
+                "SELECT bursar.enable_auto_recharge(%s::uuid,%s,%s,%s,%s) AS outcome",
+                [user_id, provider, topup_key, quantity, threshold],
+            ),
+            "BillingAutoRechargeRepository.enable",
         )
-        row = optional_mapping_row(rows, "BillingAutoRechargeRepository.claim_attempt")
-        return None if row is None else _attempt_from_row(row)
+        outcome = row.get("outcome")
+        if outcome not in {"enabled", "not_configured", "out_of_range"}:
+            raise StoreError("invalid auto-recharge enrollment outcome")
+        return cast(str, outcome)
 
-    def update_attempt(self, input: AutoRechargeAttemptUpdate | AutoRechargeProviderPaymentUpdate) -> None:
-        if isinstance(input, AutoRechargeAttemptUpdate):
-            attempt_id, provider, payment_id = input.id, None, input.provider_attempt_id
-            metadata = input.metadata
-        else:
-            attempt_id, provider, payment_id = None, input.provider, input.provider_payment_id
-            metadata = None
+    def _boolean(self, sql: str, args: list[Any]) -> bool:
+        return require_boolean_result(self._execute(sql, args), "updated", "BillingAutoRechargeRepository")
 
+    def disable(self, user_id: str) -> bool:
+        return self._boolean("SELECT bursar.disable_auto_recharge(%s::uuid) AS updated", [user_id])
+
+    def pause(self, user_id: str, reason: str) -> bool:
+        return self._boolean("SELECT bursar.pause_auto_recharge(%s::uuid,%s) AS updated", [user_id, reason])
+
+    def resume(self, user_id: str) -> bool:
+        return self._boolean("SELECT bursar.resume_auto_recharge(%s::uuid) AS updated", [user_id])
+
+    def list_due(self, after: str | None, limit: int) -> list[str]:
+        rows = self._execute("SELECT * FROM bursar.list_due_auto_recharges(%s::uuid,%s)", [after, limit])
+        return [str(row["subject_id"]) for row in rows]
+
+    def claim_attempt(self, user_id: str) -> BillingAutoRechargeAttempt | None:
+        row = optional_mapping_row(
+            self._execute("SELECT * FROM bursar.claim_auto_recharge_attempt(%s::uuid)", [user_id]),
+            "BillingAutoRechargeRepository.claim_attempt",
+        )
+        if row is None:
+            return None
+        row["id"] = str(row["id"])
+        row["user_id"] = str(row.pop("subject_id"))
+        return BillingAutoRechargeAttempt.model_validate(row)
+
+    def update_attempt(self, input: AutoRechargeAttemptUpdate) -> bool:
         rows = self._execute(
             """SELECT bursar.advance_auto_recharge_attempt(
-                   %s::uuid,%s::bursar.recharge_attempt_status,%s,%s,%s,%s::jsonb,%s
-               ) AS outcome""",
+                   %s::uuid,%s::uuid,%s::bursar.recharge_attempt_status,%s,%s,%s
+               ) AS updated""",
             [
-                attempt_id,
+                input.user_id,
+                input.id,
                 input.state,
-                payment_id,
+                input.provider_attempt_id,
                 input.failure_code,
                 optional_bounded_diagnostic_message(input.failure_message),
-                json.dumps(metadata or {}),
-                provider,
             ],
         )
-        outcome = require_mapping_row(rows, "BillingAutoRechargeRepository.update_attempt").get("outcome")
-        if outcome == "advanced":
-            return
-        if outcome == "not_found":
-            if provider is not None:
-                return  # Provider webhooks also cover ordinary, non-recharge payments.
-            raise StoreError(f"auto-recharge attempt not found: {attempt_id}", details={"attempt_id": attempt_id})
-        if outcome == "rejected":
-            raise StoreError(
-                "auto-recharge attempt transition rejected",
-                details={"attempt_id": attempt_id, "requested_state": input.state},
-            )
-        raise StoreError("auto-recharge attempt returned an invalid outcome", indeterminate=True)
-
-    def count_attempts(self, user_id: str, since: str | datetime) -> int:
-        since_date = since if isinstance(since, datetime) else datetime.fromisoformat(since)
-        if since_date.tzinfo is None:
-            raise ValueError("auto-recharge attempt window must include timezone")
-        rows = self._execute(
-            "SELECT bursar.count_auto_recharge_attempts(%s::uuid,%s::timestamptz) AS count",
-            [user_id, since_date.astimezone(UTC).isoformat()],
-        )
-        value = require_mapping_row(rows, "BillingAutoRechargeRepository.count_attempts").get("count")
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise StoreError("auto-recharge attempt count returned a malformed value")
-        return value
+        return require_boolean_result(rows, "updated", "BillingAutoRechargeRepository.update_attempt")

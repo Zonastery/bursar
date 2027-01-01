@@ -13,7 +13,7 @@ import Diagram from "@site/src/components/Diagram";
 
 # What Bursar manages
 
-Bursar is an embedded library for usage pricing, credit accounting, and payment workflows. Python, TypeScript, and Go services use a tenant-bound facade backed by PostgreSQL. A service can grant credits, admit work under a plan, and record the resulting charge against an account.
+Bursar is an embedded library for usage pricing, credit accounting, and payment workflows. Python and TypeScript services use a tenant-bound facade backed by PostgreSQL. A service can grant credits, admit work under a plan, and record the resulting charge against an account.
 
 ## Responsibilities {/* #the-boundary-bursar-owns */}
 
@@ -39,14 +39,15 @@ The optional `billing` and `commerce` capabilities process verified provider eve
 | ------------------------------------- | ------------------- | ----------------------------------------- |
 | Python SDK and command-line interface | Python 3.12–3.15    | `bursar`                                  |
 | TypeScript SDK                        | Node.js 22 or newer | `@zonastery/bursar`                       |
-| Go SDK                                | Go 1.27.4 or newer  | `github.com/Zonastery/bursar/golang/v3`   |
 | Database                              | PostgreSQL 16 or 17 | `pg_partman` 5.x and `pg_jsonschema` 0.3+ |
 
 This site tracks `main`. For an installed release, use the matching [repository tag](https://github.com/Zonastery/bursar/tags).
+The standalone [Go SDK](./go-api/index.mdx) is historical and incompatible with
+the current shared schema.
 
 ## Next steps {/* #choose-the-next-document */}
 
 - Run the disposable Docker example or integrate an SDK with the [quickstart](./quickstart.mdx).
 - Learn how accounting, pricing, and plans fit together in [concepts](./concepts/index.mdx).
 - Find a production task in the [how-to guides](./guides/index.mdx).
-- Look up signatures in the [Python API](./python-api/index.mdx), [TypeScript API](./javascript-api/index.mdx), or [Go API](./go-api/index.mdx).
+- Look up signatures in the [Python API](./python-api/index.mdx) or [TypeScript API](./javascript-api/index.mdx).

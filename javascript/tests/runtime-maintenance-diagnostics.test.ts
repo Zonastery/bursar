@@ -1,135 +1,46 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { PostgresPool } from "../src/shared/postgres-client.js";
+import type { PostgresParams } from "../src/shared/json.js";
 import type { UsageAnalyticsStore, UsageChargeStore } from "../src/credits/types/index.js";
 import type { UsageEventSink } from "../src/storage/ports.js";
 import {
   RuntimeDiagnosticsTracker,
   type OutboxStatusSnapshot,
 } from "../src/storage/diagnostics.js";
-import { BursarMaintenance, BursarOperatorMaintenance } from "../src/storage/maintenance.js";
+import { BursarMaintenance } from "../src/storage/maintenance.js";
 import { PostgresStorageRepository } from "../src/storage/postgres-repository.js";
 import { createBursarRuntime } from "../src/storage/runtime.js";
 
 const TENANT_ID = "00000000-0000-0000-0000-000000000001";
 
 describe("Bursar maintenance", () => {
-  it("runs bounded tenant tasks and reports per-task progress", async () => {
-    const now = new Date("2026-08-10T00:00:00.000Z");
-    const seenLimits: number[] = [];
-    const maintenance = new BursarMaintenance({
-      expireLeases: async (limit) => {
-        seenLimits.push(limit);
-        return limit;
-      },
-      expireCredits: async (limit) => {
-        seenLimits.push(limit);
-        return 2;
-      },
-      applyDuePlanChanges: async (limit) => {
-        seenLimits.push(limit);
-        return 1;
-      },
-      expirePastDueGracePeriods: async (effectiveNow) => {
-        expect(effectiveNow).toBe(now);
-        return 3;
-      },
-      pastDueGracePeriodLimit: 100,
-    });
-
-    const result = await maintenance.runOnce({ limit: 7, now });
-
-    expect(seenLimits).toEqual([7, 7, 7]);
-    expect(result).toMatchObject({ status: "completed", count: 13, hasMore: true });
-    expect(result.tasks.expiredLeases).toMatchObject({
-      status: "completed",
-      count: 7,
-      limit: 7,
-      hasMore: true,
-    });
-    expect(result.tasks.pastDueGracePeriods.limit).toBe(100);
-  });
-
-  it("reports unavailable tasks and persistence-safe failures explicitly", async () => {
-    const maintenance = new BursarMaintenance({
-      expireLeases: async () => {
-        throw new Error("postgresql://user:secret@example.invalid/customer-42");
-      },
-      applyDuePlanChanges: async () => 0,
-      pastDueGracePeriodsUnavailableReason: "billing is not configured",
-    });
-
-    const result = await maintenance.runOnce();
-
-    expect(result.status).toBe("partial");
-    expect(result.tasks.expiredLeases.error).toBe("maintenance_task_failed:Error");
-    expect(result.tasks.expiredLeases.error).not.toContain("secret");
-    expect(result.tasks.expiredCredits.status).toBe("unsupported");
-    expect(result.tasks.pastDueGracePeriods).toMatchObject({
-      status: "skipped",
-      reason: "billing is not configured",
-    });
-  });
-
-  it("ignores unavailable tasks when aggregating applicable task status", async () => {
-    const healthy = new BursarMaintenance({
-      expireLeases: async () => 0,
-      expireCredits: async () => 0,
-      applyDuePlanChanges: async () => 0,
-      pastDueGracePeriodsUnavailableReason: "billing is not configured",
-    });
-    await expect(healthy.runOnce()).resolves.toMatchObject({ status: "completed" });
-
-    const failed = new BursarMaintenance({
-      expireLeases: async () => Promise.reject(new Error("private one")),
-      expireCredits: async () => Promise.reject(new Error("private two")),
-      applyDuePlanChanges: async () => Promise.reject(new Error("private three")),
-      pastDueGracePeriodsUnavailableReason: "billing is not configured",
-    });
-    await expect(failed.runOnce()).resolves.toMatchObject({ status: "failed" });
-  });
-
-  it("keeps operator storage maintenance separate", async () => {
-    const query = vi.fn(async (sql: string) => [
+  it("parses tenant and operator results and propagates failures", async () => {
+    const query = vi.fn(async (_sql: string, _params?: PostgresParams) => [
       {
-        maintenance_result: sql.includes("run_storage_partition_maintenance")
-          ? {
-              status: "completed",
-              parent_table: "usage_charge_payloads",
-              partitions_created: 1,
-              partitions_dropped: 2,
-              partition_lock_timeouts: 0,
-              default_partition_has_rows: false,
-              has_more: false,
-            }
-          : {
-              status: "completed",
-              batch_size: 100,
-              has_more: false,
-              usage_payloads_purged: 1,
-              record_only_usage_purged: 2,
-              billing_payloads_purged: 3,
-              quota_usage_events_purged: 4,
-              quota_notifications_purged: 5,
-              terminal_leases_compacted: 6,
-              usage_rollups_purged: 7,
-              outbox_events_purged: 8,
-            },
+        maintenance_result: {
+          status: "partial",
+          has_more: true,
+          counts: { expired_leases: 7 },
+          errors: [{ tenant_id: TENANT_ID, step: "expire_leases", code: "XX000" }],
+        },
       },
     ]);
-    const maintenance = new BursarOperatorMaintenance(query);
-
-    await expect(maintenance.runOnce({ mode: "force" })).resolves.toMatchObject({
-      status: "completed",
-      count: 36,
-      batchSize: 100,
+    await expect(new BursarMaintenance(query).runOnce(7)).resolves.toMatchObject({
+      status: "partial",
+      hasMore: true,
+      counts: { expiredLeases: 7 },
+      errors: [{ tenantId: TENANT_ID, step: "expire_leases", code: "XX000" }],
     });
-    await expect(maintenance.runPartitionOnce("usage_charge_payloads")).resolves.toMatchObject({
-      status: "completed",
-      count: 3,
-    });
-    expect(query.mock.calls[0]?.[0]).toContain("run_storage_maintenance");
-    expect(query.mock.calls[1]?.[0]).toContain("run_storage_partition_maintenance");
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("run_tenant_maintenance"), [7]);
+    await new BursarMaintenance(query, true).runOnce();
+    expect(query).toHaveBeenLastCalledWith(expect.stringContaining("run_maintenance"), [100]);
+    await expect(
+      new BursarMaintenance(async () => {
+        throw new Error("offline");
+      }).runOnce(),
+    ).rejects.toThrow("offline");
+    await expect(new BursarMaintenance(query).runOnce(0)).rejects.toThrow(RangeError);
   });
 });
 
@@ -353,7 +264,6 @@ describe("Bursar runtime diagnostics", () => {
       .mockResolvedValue({ id: "revision-id", version: 5, config: {} });
 
     expect(runtime.maintenance).toBeInstanceOf(BursarMaintenance);
-    expect(runtime.operatorMaintenance).toBeInstanceOf(BursarOperatorMaintenance);
     runtime.state();
     expect(query).not.toHaveBeenCalled();
     expect(getActive).not.toHaveBeenCalled();

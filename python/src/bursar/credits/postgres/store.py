@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import cached_property, wraps
@@ -17,6 +17,7 @@ from uuid import UUID
 
 import psycopg2
 
+from bursar.config import PlanRolloutStrategy
 from bursar.credits.postgres.repositories.analytics import AnalyticsRepository
 from bursar.credits.postgres.repositories.balance import BalanceRepository
 from bursar.credits.postgres.repositories.bucket import BucketRepository
@@ -33,7 +34,6 @@ from bursar.credits.postgres.repositories.schemas import (
     SettleLeaseParams,
     UsageChargeRow,
 )
-from bursar.credits.postgres.repositories.team import TeamRepository
 from bursar.credits.store import (
     CreateLeaseOptions,
     CreditStore,
@@ -42,18 +42,16 @@ from bursar.credits.store import (
 )
 from bursar.credits.types import (
     AddCreditsResult,
-    AddTeamMemberResult,
     AggregateStats,
     AllowanceResult,
     AvailableResult,
     BalanceResult,
-    BillingMode,
     BucketBalance,
     BucketBalancesResult,
     CatalogRevision,
     CatalogRevisionSummary,
+    CatalogRolloutPreview,
     CheckFeatureResult,
-    CreateTeamResult,
     CreditMetadata,
     DailySpendRow,
     DeductionResult,
@@ -68,11 +66,8 @@ from bursar.credits.types import (
     LedgerPage,
     ListQuotaEventsOptions,
     OperationReceipt,
-    PlanAdmissionPolicy,
     PlanAllowancePolicy,
-    PlanCreditPolicy,
-    PlanMigrationBatchResult,
-    PlanMigrationStartResult,
+    PlanConcurrencyPolicy,
     QuotaEvent,
     QuotaState,
     RefundResult,
@@ -82,10 +77,6 @@ from bursar.credits.types import (
     SpendByModelRow,
     SpendByUserRow,
     SweepResult,
-    TeamBalanceResult,
-    TeamDeductionResult,
-    TeamMember,
-    TeamRole,
     TopUserRow,
     UnsetUserPlanResult,
     UsageCharge,
@@ -181,7 +172,7 @@ def _map_deduction(row: DeductionRow, user_id: str, procedure: str) -> Deduction
     )
 
 
-def _map_lease(row: LeaseRow, user_id: str, procedure: str, requested_mode: BillingMode = "strict") -> LeaseResult:
+def _map_lease(row: LeaseRow, user_id: str, procedure: str) -> LeaseResult:
     if row.error is not None:
         return LeaseResult(
             lease_id=None,
@@ -190,19 +181,18 @@ def _map_lease(row: LeaseRow, user_id: str, procedure: str, requested_mode: Bill
             available=Decimal(0),
             reserved_total=Decimal(0),
             minimum_balance=None,
-            billing_mode=requested_mode,
             expires_at=None,
             error=row.error,
         )
     minimum_balance = _dec(row.minimum_balance)
     return LeaseResult(
         lease_id=_require_text(row.lease_id, procedure),
+        status=row.status,
         user_id=user_id,
         amount=_dec(row.amount),
         available=_dec(row.available),
         reserved_total=_dec(row.reserved_total),
         minimum_balance=minimum_balance,
-        billing_mode="overdraft" if minimum_balance < 0 else "strict",
         expires_at=_require_text(row.expires_at, procedure),
         error=None,
     )
@@ -210,10 +200,11 @@ def _map_lease(row: LeaseRow, user_id: str, procedure: str, requested_mode: Bill
 
 def _lease_dimensions(options: CreateLeaseOptions | SettleLeaseOptions) -> str:
     dimensions = dict(options.dimensions or {})
-    if options.model is not None:
-        dimensions.setdefault("model", options.model)
-    if options.region is not None:
-        dimensions.setdefault("region", options.region)
+    if isinstance(options, SettleLeaseOptions):
+        if options.model is not None:
+            dimensions.setdefault("model", options.model)
+        if options.region is not None:
+            dimensions.setdefault("region", options.region)
     return json.dumps(dimensions, cls=DecimalEncoder)
 
 
@@ -260,12 +251,6 @@ class PostgresStore(CreditStore):
             if row.get(field) is not None:
                 row[field] = str(row[field])
         return UsageChargeReversal.model_validate(row)
-
-    def cancel_missing_charge(self, user_id: str, key: str) -> str:
-        rows = self._callproc("cancel_missing_charge", [user_id, key])
-        if len(rows) != 1 or rows[0] not in ("recorded", "cancelled"):
-            raise StoreError("cancel_missing_charge returned a malformed result")
-        return str(rows[0])
 
     def get_operation_receipt(self, user_id: str, key: str, kind: str) -> OperationReceipt | None:
         if kind not in ("charge", "lease"):
@@ -360,10 +345,6 @@ class PostgresStore(CreditStore):
     @cached_property
     def _analytics_repo(self) -> AnalyticsRepository:
         return AnalyticsRepository(self._callproc)
-
-    @cached_property
-    def _team_repo(self) -> TeamRepository:
-        return TeamRepository(self._callproc)
 
     @cached_property
     def _bucket_repo(self) -> BucketRepository:
@@ -643,20 +624,19 @@ class PostgresStore(CreditStore):
     def create_lease(
         self,
         user_id: str,
-        amount: Decimal,
+        amount: Decimal | None,
         operation_type: str,
         options: CreateLeaseOptions,
     ) -> LeaseResult:
-        """Reserve the worst-case cost using the requested admission policy."""
-        amount = _dec(amount)
-        floor = _dec(options.floor)
+        """Reserve the estimated cost under the assigned plan."""
+        amount = _dec(amount) if amount is not None else None
         effective_idempotency_key = options.idempotency_key
 
         params = CreateLeaseParams(
             expected_plan_id=options.expected_plan_id,
             expected_revision_no=options.expected_revision_no,
             user_id=user_id,
-            amount=str(amount),
+            amount=str(amount) if amount is not None else None,
             operation_type=operation_type,
             idempotency_key=effective_idempotency_key,
             ttl_seconds=options.ttl_seconds,
@@ -667,40 +647,47 @@ class PostgresStore(CreditStore):
             feature=options.feature,
             measures=json.dumps(options.measures or {}, cls=DecimalEncoder),
             dimensions=_lease_dimensions(options),
-            minimum_balance=str(floor),
-            max_concurrent=options.max_concurrent,
         )
-        return _map_lease(
-            self._lease_repo.create_lease(params), user_id, "create_lease_for_operation", options.billing_mode
-        )
+        return _map_lease(self._lease_repo.create_lease(params), user_id, "create_lease_for_operation")
 
     @_credit_transaction
     def settle_lease(
         self,
         user_id: str,
         lease_id: str,
-        amount: Decimal,
+        amount: Decimal | None,
         options: SettleLeaseOptions | None = None,
     ) -> DeductionResult:
         """Settle a lease against actual usage, including any applicable allowance."""
         options = options or SettleLeaseOptions()
-        amount = _dec(amount)
+        amount = _dec(amount) if amount is not None else None
         meta = _credit_metadata_dict(options.metadata)
         effective_idempotency_key = options.idempotency_key or f"lease:{lease_id}:settle"
 
         params = SettleLeaseParams(
             user_id=user_id,
             lease_id=lease_id,
-            amount=str(amount),
+            amount=str(amount) if amount is not None else None,
             idempotency_key=effective_idempotency_key,
             model=options.model,
-            feature=options.feature,
             region=options.region,
             measures=json.dumps(options.measures or {}, cls=DecimalEncoder),
             dimensions=_lease_dimensions(options),
             metadata=json.dumps(meta, cls=DecimalEncoder),
         )
         return _map_deduction(self._lease_repo.settle_lease(params), user_id, "settle_lease")
+
+    def preview_operations(
+        self,
+        user_id: str,
+        requests: list[dict[str, Any]],
+        expected_plan_id: str | None,
+        expected_revision_no: int | None,
+    ) -> list[dict[str, Any]]:
+        return self._callproc(
+            "preview_operations",
+            [user_id, json.dumps(requests, cls=DecimalEncoder), expected_plan_id, expected_revision_no],
+        )
 
     def get_lease_pricing_context(self, user_id: str, lease_id: str) -> LeasePricingContext | None:
         """Read the immutable pricing context captured by a subject-owned lease."""
@@ -738,12 +725,6 @@ class PostgresStore(CreditStore):
         """Extend an active lease's expiry without changing its reservation or minimum balance."""
         return _map_lease(self._lease_repo.renew_lease(user_id, lease_id, ttl_seconds), user_id, "change_lease")
 
-    def expire_leases(self, limit: int = 100) -> int:
-        """Expire a bounded batch of abandoned leases and release reservations."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
-            raise ValueError("lease expiry limit must be an integer between 1 and 1000")
-        return self._lease_repo.expire_leases(limit)
-
     def get_available(self, user_id: str) -> AvailableResult:
         """Get the available (unreserved) credit balance for a user.
 
@@ -765,6 +746,16 @@ class PostgresStore(CreditStore):
 
     # ── Catalog configuration ──────────────────────────────────────────
 
+    def preview_catalog_rollout(
+        self, config: dict[str, Any], rollout: Mapping[str, PlanRolloutStrategy] | None = None
+    ) -> list[CatalogRolloutPreview]:
+        from bursar.config import canonical_parsed_bursar_config_dict, load_config_from_dict, validate_catalog_rollout
+
+        parsed = load_config_from_dict(config, self.provider_environment)
+        return self._catalog_repo.preview_catalog_rollout(
+            canonical_parsed_bursar_config_dict(parsed), validate_catalog_rollout(parsed, rollout)
+        )
+
     def get_active_catalog(self) -> CatalogRevision | None:
         return self._normalize_catalog_revision(self._catalog_repo.get_active_catalog())
 
@@ -778,7 +769,7 @@ class PostgresStore(CreditStore):
         self,
         config: dict[str, Any],
         label: str | None = None,
-        rollout: Any | None = None,
+        rollout: Mapping[str, PlanRolloutStrategy] | None = None,
     ) -> str:
         """Publish and activate a catalog revision.
 
@@ -794,14 +785,14 @@ class PostgresStore(CreditStore):
             ConfigError: If the config fails validation.
         """
         from bursar.config import (
-            canonical_catalog_rollout_dict,
             canonical_parsed_bursar_config_dict,
             load_config_from_dict,
+            validate_catalog_rollout,
         )
 
         parsed = load_config_from_dict(config, self.provider_environment)
         canonical = canonical_parsed_bursar_config_dict(parsed)
-        rollout_document = canonical_catalog_rollout_dict(rollout, parsed)
+        rollout_document = validate_catalog_rollout(parsed, rollout)
         return self._catalog_repo.publish_and_activate_catalog(
             canonical,
             label,
@@ -837,7 +828,7 @@ class PostgresStore(CreditStore):
         """
         return self._normalize_catalog_revision(self._catalog_repo.get_catalog_revision(version))
 
-    def activate_catalog_revision(self, version: int, rollout: Any | None = None) -> str:
+    def activate_catalog_revision(self, version: int, rollout: Mapping[str, PlanRolloutStrategy] | None = None) -> str:
         """Activate a catalog revision.
 
         Args:
@@ -850,16 +841,13 @@ class PostgresStore(CreditStore):
             StoreError: If the version is not found.
         """
         from bursar.config import (
-            canonical_catalog_rollout_dict,
             load_config_from_dict,
+            validate_catalog_rollout,
         )
 
         target = self.get_catalog_revision(version)
         target_config = load_config_from_dict(target.config, self.provider_environment) if target is not None else None
-        rollout_document = canonical_catalog_rollout_dict(
-            rollout,
-            target_config,
-        )
+        rollout_document = validate_catalog_rollout(target_config, rollout)
         result = self._catalog_repo.activate_catalog_revision(
             version,
             rollout_document,
@@ -898,13 +886,11 @@ class PostgresStore(CreditStore):
                 allowance=None,
                 entitlements={},
                 rate_card=None,
-                credit_policy=None,
-                admission=None,
+                credit_line=None,
+                concurrency=None,
                 allowed_operations=[],
                 plan_assigned_at=None,
-                plan_assignment_ends_at=None,
-                assignment_source_type=None,
-                assignment_source_id=None,
+                subscription_id=None,
                 catalog_revision_pinned=False,
                 catalog_version=None,
             )
@@ -926,10 +912,6 @@ class PostgresStore(CreditStore):
                 reset_anchor=result.credit_allowance_reset_anchor,
                 reset_timezone=result.credit_allowance_reset_timezone,
             )
-        admission_operations = {
-            operation: {"max_in_flight": policy.max_in_flight}
-            for operation, policy in result.operation_admission.items()
-        }
         return GetUserPlanResult(
             user_id=str(result.user_id),
             plan_id=str(result.plan_id),
@@ -938,35 +920,14 @@ class PostgresStore(CreditStore):
             allowance=allowance,
             entitlements={key: Entitlement(value=value.value) for key, value in result.entitlements.items()},
             rate_card=result.rate_card,
-            credit_policy=(
-                PlanCreditPolicy.model_validate(
-                    {
-                        "type": result.credit_policy_type,
-                        "credit_limit": _dec(result.credit_limit) if result.credit_limit is not None else None,
-                    }
-                )
-                if result.credit_policy_type is not None
-                else None
-            ),
-            admission=(
-                PlanAdmissionPolicy.model_validate(
-                    {
-                        "max_in_flight": result.admission_max_in_flight,
-                        "operations": admission_operations,
-                        "deferred_settlement": result.deferred_settlement,
-                    }
-                )
-                if result.admission_max_in_flight is not None or admission_operations or result.deferred_settlement
-                else None
-            ),
+            credit_line=_dec(result.credit_line) if result.credit_line is not None else None,
+            concurrency=PlanConcurrencyPolicy.model_validate(result.concurrency)
+            if result.concurrency is not None
+            else None,
             allowed_operations=result.allowed_operations,
             operation_access=result.operation_access,
             plan_assigned_at=result.plan_assigned_at,
-            plan_assignment_ends_at=result.plan_assignment_ends_at,
-            assignment_source_type=result.assignment_source_type,
-            assignment_source_id=(
-                str(result.assignment_source_id) if result.assignment_source_id is not None else None
-            ),
+            subscription_id=str(result.subscription_id) if result.subscription_id is not None else None,
             catalog_revision_pinned=result.catalog_revision_pinned,
             catalog_version=result.catalog_revision_no,
         )
@@ -1031,31 +992,8 @@ class PostgresStore(CreditStore):
         """Pin or unpin the user's current catalog-plan revision."""
         return self._plan_repo.set_plan_revision_pin(user_id, pinned)
 
-    def apply_due_plan_changes(self, limit: int = 100) -> int:
-        """Apply one bounded batch of renewal-effective plan changes."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
-            raise ValueError("plan change limit must be an integer between 1 and 1000")
-        return self._plan_repo.apply_due_plan_changes(limit)
-
-    def start_plan_migration(
-        self,
-        from_plan_id: str | None,
-        to_plan_id: str,
-    ) -> PlanMigrationStartResult:
-        migration_id = self._plan_repo.start_plan_migration(from_plan_id, to_plan_id)
-        return PlanMigrationStartResult(migration_id=migration_id)
-
-    def migrate_plan_batch(
-        self,
-        migration_id: str,
-        batch_size: int = 100,
-    ) -> PlanMigrationBatchResult:
-        result = self._plan_repo.migrate_plan_batch(migration_id, batch_size)
-        return PlanMigrationBatchResult(
-            migrated=result.migrated,
-            done=result.done,
-            next_cursor=str(result.next_cursor) if result.next_cursor is not None else None,
-        )
+    def move_plan_accounts(self, from_plan: str, to_plan: str, *, limit: int = 1000) -> int:
+        return self._plan_repo.move_plan_accounts(from_plan, to_plan, limit=limit)
 
     def get_quota_state(
         self,
@@ -1097,6 +1035,7 @@ class PostgresStore(CreditStore):
         return AllowanceResult(
             plan_id=str(result.plan_id),
             allowance_remaining=_dec(result.allowance_remaining),
+            allowance_total=_dec(result.allowance_total),
             period_start=result.period_start.isoformat(),
             period_end=result.period_end.isoformat(),
         )
@@ -1362,7 +1301,6 @@ class PostgresStore(CreditStore):
             operation=str(row.operation),
             requested=_dec(row.requested),
             charged=_dec(row.charged),
-            allowance_requested=_dec(row.allowance_requested),
             allowance_covered=_dec(row.allowance_covered),
             billing_disposition=row.billing_disposition,
             feature=row.feature,
@@ -1377,182 +1315,6 @@ class PostgresStore(CreditStore):
     def get_ledger_entry(self, user_id: str, entry_id: str) -> LedgerEntry | None:
         row = self._analytics_repo.get_ledger_entry(user_id, entry_id)
         return self._ledger_entry(row) if row is not None else None
-
-    def create_team(
-        self,
-        owner_subject_id: str,
-        name: str,
-        initial_balance: Decimal = Decimal(0),
-        *,
-        idempotency_key: str,
-    ) -> CreateTeamResult:
-        """Create a new team with an initial credit balance.
-
-        Args:
-            owner_subject_id: Subject that owns the team.
-            name: The team name.
-            initial_balance: The initial credit balance (default 0).
-            idempotency_key: Caller-owned replay key for this creation request.
-
-        Returns:
-            CreateTeamResult with team_id and name.
-
-        Raises:
-            StoreError: If the RPC returns no result.
-        """
-        effective_idempotency_key = require_stable_key(idempotency_key)
-        result = self._team_repo.create_team(
-            owner_subject_id,
-            name,
-            effective_idempotency_key,
-            str(_dec(initial_balance)),
-        )
-        if result.error_code is not None:
-            raise StoreError(result.error_code)
-        return CreateTeamResult(
-            team_id=_require_text(result.team_id, "create_team"),
-            name=_require_text(result.name, "create_team"),
-            idempotent=result.idempotent,
-        )
-
-    def get_team_balance(self, team_id: str) -> TeamBalanceResult | None:
-        """Get the credit balance and member count for a team.
-
-        Args:
-            team_id: The team ID.
-
-        Returns:
-            TeamBalanceResult with balance details, or ``None`` if not found.
-        """
-        result = self._team_repo.get_team_balance(team_id)
-        if result is None:
-            return None
-        return TeamBalanceResult(
-            team_id=str(result.team_id),
-            name=result.name,
-            balance=_dec(result.balance),
-            member_count=result.member_count,
-        )
-
-    def add_team_member(
-        self,
-        team_id: str,
-        user_id: str,
-        role: TeamRole = "member",
-        spend_cap: Decimal | None = None,
-    ) -> AddTeamMemberResult:
-        """Add a member to a team with an optional spend cap.
-
-        Args:
-            team_id: The team ID.
-            user_id: The user ID to add.
-            role: The member role (default "member").
-            spend_cap: The spend cap, or None for unlimited.
-
-        Returns:
-            AddTeamMemberResult with team_id, user_id, and role.
-
-        Raises:
-            StoreError: If the RPC returns no result.
-        """
-        result = self._team_repo.add_team_member(
-            team_id,
-            user_id,
-            role,
-            str(_dec(spend_cap)) if spend_cap is not None else None,
-        )
-        return AddTeamMemberResult(
-            team_id=str(result.team_id),
-            user_id=str(result.user_id),
-            role=result.role,
-        )
-
-    def get_team_members(self, team_id: str) -> list[TeamMember]:
-        """Get all members of a team.
-
-        Args:
-            team_id: The team ID.
-
-        Returns:
-            List of TeamMember (may be empty).
-        """
-        rows = self._team_repo.get_team_members(team_id)
-        return [
-            TeamMember(
-                user_id=str(r.user_id),
-                role=r.role,
-                spend_cap=_dec(r.spend_cap) if r.spend_cap is not None else None,
-                total_spent=_dec(r.total_spent),
-            )
-            for r in rows
-        ]
-
-    def remove_team_member(self, team_id: str, user_id: str) -> bool:
-        """Remove a team member unless they are the final owner."""
-        return self._team_repo.remove_team_member(team_id, user_id)
-
-    def deduct_team(
-        self,
-        team_id: str,
-        user_id: str,
-        amount: Decimal,
-        metadata: CreditMetadata | None = None,
-        *,
-        idempotency_key: str,
-        expected_plan_id: str | None = None,
-        expected_revision_no: int | None = None,
-    ) -> TeamDeductionResult:
-        """Deduct credits from a team's balance on behalf of a member.
-
-        Args:
-            team_id: The team ID.
-            user_id: The user ID making the deduction.
-            amount: The amount to deduct.
-            metadata: Optional structured metadata.
-            idempotency_key: Idempotency key threaded through metadata.
-
-        Returns:
-            TeamDeductionResult with ledger entry details.
-
-        Raises:
-            StoreError: If the RPC returns no result.
-        """
-        amount = _dec(amount)
-        if amount < 0:
-            raise ValueError("amount must be non-negative")
-        meta = _credit_metadata_dict(metadata)
-        effective_key = require_stable_key(idempotency_key)
-        meta["idempotency_key"] = effective_key
-        operation_meta = meta.get("operation")
-        operation = operation_meta if isinstance(operation_meta, str) and operation_meta else "team_usage"
-        result = self._team_repo.deduct_team(
-            team_id,
-            user_id,
-            str(amount),
-            effective_key,
-            operation,
-            json.dumps(meta),
-            expected_plan_id,
-            expected_revision_no,
-        )
-        if result.error is not None:
-            return TeamDeductionResult(
-                entry_id=None,
-                team_id=team_id,
-                user_id=user_id,
-                amount=_dec(result.amount),
-                team_balance_after=(_dec(result.team_balance_after) if result.team_balance_after is not None else None),
-                idempotent=False,
-                error=str(result.error),
-            )
-        return TeamDeductionResult(
-            entry_id=str(result.entry_id) if result.entry_id is not None else None,
-            team_id=str(result.team_id),
-            user_id=str(result.user_id),
-            amount=_dec(result.amount),
-            team_balance_after=_dec(result.team_balance_after),
-            idempotent=result.replayed,
-        )
 
     # ── Credit expiry ───────────────────────────────────────────────────
 

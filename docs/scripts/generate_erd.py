@@ -122,7 +122,6 @@ GROUPS = (
     (
         "Usage and leases",
         {
-            "cancelled_charge_keys",
             "credit_usage_charges",
             "credit_leases",
             "credit_lease_quota_reservations",
@@ -148,7 +147,6 @@ GROUPS = (
             "credit_plan_migrations",
         },
     ),
-    ("Teams", {"credit_teams", "credit_team_members", "credit_team_usage_charges"}),
     ("Billing", set()),
 )
 

@@ -111,9 +111,7 @@ describe("CreditsService public amount validation", () => {
   it("rejects invalid charge and settlement keys before lazy expiry or pricing", async () => {
     const sweepExpiredCredits = vi.fn();
     const getUserPlan = vi.fn();
-    const credits = new CreditsService(testStore({ sweepExpiredCredits, getUserPlan }), {
-      options: { lazyExpiry: true },
-    });
+    const credits = new CreditsService(testStore({ sweepExpiredCredits, getUserPlan }));
     const invalid = { idempotencyKey: " " };
     await expect(credits.deduct("user-1", { operation: "work" }, invalid)).rejects.toThrow(
       /idempotencyKey/,

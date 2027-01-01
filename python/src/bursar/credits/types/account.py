@@ -121,13 +121,14 @@ class RevokeCreditsResult(BaseModel):
 class CanAffordResult(BaseModel):
     affordable: bool
     spendable: Decimal
-    worst_case: Decimal
+    cost: Decimal | None
     reason: str | None = None
 
 
 class AllowanceResult(BaseModel):
     plan_id: str
     allowance_remaining: Decimal
+    allowance_total: Decimal
     period_start: str
     period_end: str
 
@@ -146,29 +147,6 @@ class BucketBalancesResult(BaseModel):
     total_balance: Decimal
 
 
-BillingMode = Literal["strict", "overdraft"]
-
-
-class BucketDefinition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    label: str
-    priority: int
-    expires: bool
-    ttl_days: int | None = None
-    default: bool = False
-    allow_overdraft: bool = False
-
-    @model_validator(mode="after")
-    def _derive_expires(self) -> BucketDefinition:
-        if self.ttl_days is not None and self.ttl_days <= 0:
-            raise ValueError("ttl_days must be greater than zero")
-        if self.ttl_days is not None and self.expires is False:
-            raise ValueError("expires cannot be false when ttl_days is set")
-        if self.ttl_days is not None:
-            self.expires = True
-        return self
-
-
 class SetUserPlanResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -185,14 +163,15 @@ class UnsetUserPlanResult(BaseModel):
     user_id: str
 
 
-class PlanMigrationStartResult(BaseModel):
-    migration_id: str
+class CatalogRolloutPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-
-class PlanMigrationBatchResult(BaseModel):
-    migrated: int
-    done: bool
-    next_cursor: str | None = None
+    plan_key: str
+    change: Literal["new", "changed", "unchanged", "removed"]
+    accounts: int
+    affected: int
+    pinned: int
+    rollout: Literal["immediate", "next_renewal", "new_assignments_only"] | None
 
 
 class DeductWithAllowanceOptions(BaseModel):

@@ -4,9 +4,7 @@ export type { PostgresBillingStoreOptions } from "./postgres/store.js";
 export { BillingService } from "./billing-service.js";
 export type { BillingServiceOptions, BillingProvisioningPort } from "./billing-service.js";
 export type {
-  AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
-  AutoRechargeProviderPaymentUpdate,
   BillingCreditGrantCreate,
   BillingDisputeUpsert,
   BillingEventSink,
@@ -26,7 +24,7 @@ export type { AutoRechargeOutcome, AutoRechargeProcessResult } from "./auto-rech
 export type {
   BillingAutoRechargeAttempt,
   BillingAutoRechargeAttemptState,
-  BillingAutoRechargeProfile,
+  AutoRechargeDecision,
   BillingAutoRechargeStatus,
   BillingCreditPostingResult,
   BillingCustomerInfo,
@@ -44,7 +42,6 @@ export type {
   BillingOfferInterval,
   BillingPaymentInfo,
   BillingPaymentRecord,
-  BillingPreferences,
   BillingRefundInfo,
   BillingSubscriptionInfo,
   BillingSubscriptionChange,

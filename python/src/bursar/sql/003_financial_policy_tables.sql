@@ -1,6 +1,6 @@
 -- Migration: 003_financial_policy_tables.sql
 -- Purpose: Define immutable credit provenance, usage accounting, policy
---   windows, reservations, team attribution, and grant execution state.
+--   windows, reservations, and grant execution state.
 -- Depends on: 002_schema_types_tables.sql.
 -- Security: Makes every financial fact tenant-owned and preserves exact audit lineage.
 
@@ -11,8 +11,7 @@
 --   4. Plan assignments and policy windows
 --   5. Quota measurements and notifications
 --   6. Credit leases and quota reservations
---   7. Team accounting
---   8. Grant execution and plan migration
+--   7. Grant execution and plan migration
 
 -- 1. Immutable ledger and lot provenance
 
@@ -50,10 +49,10 @@ CREATE TABLE bursar.credit_ledger_entries (
     CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (account_id, idempotency_key),
     CHECK (
-        (kind IN ('grant', 'purchase', 'refund', 'release') AND amount > 0)
+        (kind IN ('grant', 'purchase', 'refund') AND amount > 0)
         OR
         (kind IN (
-            'usage', 'expiry', 'revocation', 'refund_clawback', 'reservation'
+            'usage', 'expiry', 'revocation', 'refund_clawback'
         ) AND amount < 0)
         OR kind = 'adjustment'
     ),
@@ -86,20 +85,6 @@ CREATE TABLE bursar.credit_lots (
         AND consumed <= granted
     ),
     expires_at timestamptz CHECK (pg_catalog.isfinite(expires_at)),
-    expiry_policy_snapshot jsonb NOT NULL DEFAULT '{"type":"never"}'::jsonb
-    CHECK (
-        bursar.is_bounded_json_object(expiry_policy_snapshot, 32768)
-        AND bursar.matches_catalog_fragment(
-            expiry_policy_snapshot,
-            bursar.catalog_document_shape_schema()
-            -> '$defs' -> 'BucketDefinition' -> 'properties' -> 'expiry'
-        )
-    ),
-    source_type text NOT NULL DEFAULT 'ledger'
-    CHECK (source_type IN (
-        'ledger', 'grant_program', 'topup', 'subscription_cycle',
-        'refund', 'adjustment'
-    )),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     UNIQUE (tenant_id, source_entry_id),
@@ -110,26 +95,6 @@ CREATE TABLE bursar.credit_lots (
     REFERENCES bursar.catalog_buckets (tenant_id, catalog_revision_id, bucket_key),
     FOREIGN KEY (tenant_id, source_entry_id)
     REFERENCES bursar.credit_ledger_entries (tenant_id, id)
-);
-
--- Preserve each positive ledger contribution to a lot, including merged lots,
--- so later clawbacks can identify the credits' true business origin.
-CREATE TABLE bursar.credit_lot_sources (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid DEFAULT bursar.uuid_v7(),
-    lot_id uuid NOT NULL,
-    ledger_entry_id uuid NOT NULL,
-    amount bursar.credit_numeric NOT NULL
-    CHECK (amount > 0),
-    source_type text NOT NULL CHECK (bursar.is_nonempty_bounded_text(source_type)),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    UNIQUE (tenant_id, ledger_entry_id),
-    PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, ledger_entry_id)
-    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
-    FOREIGN KEY (tenant_id, lot_id)
-    REFERENCES bursar.credit_lots (tenant_id, id) ON DELETE CASCADE
 );
 
 -- Attribute each debit to the lots it consumes; positive allocation amounts
@@ -154,27 +119,8 @@ CREATE TABLE bursar.credit_lot_allocations (
     REFERENCES bursar.credit_lots (tenant_id, id)
 );
 
--- Split a lot allocation across its contributing sources so merged balances do
--- not erase provider/grant provenance during refunds or revocations.
-CREATE TABLE bursar.credit_lot_source_allocations (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id bigint GENERATED ALWAYS AS IDENTITY,
-    lot_allocation_id bigint NOT NULL,
-    lot_source_id uuid NOT NULL,
-    amount bursar.credit_numeric NOT NULL
-    CHECK (amount > 0),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    UNIQUE (tenant_id, lot_allocation_id, lot_source_id),
-    PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, lot_allocation_id)
-    REFERENCES bursar.credit_lot_allocations (tenant_id, id),
-    FOREIGN KEY (tenant_id, lot_source_id)
-    REFERENCES bursar.credit_lot_sources (tenant_id, id)
-);
-
 -- Link refund credits back to original lot allocations, preventing restoration
--- beyond the spend that was actually attributed to that lot.
+-- beyond the debit that was actually attributed to that lot.
 CREATE TABLE bursar.credit_lot_restorations (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid DEFAULT bursar.uuid_v7(),
@@ -195,27 +141,10 @@ CREATE TABLE bursar.credit_lot_restorations (
     REFERENCES bursar.credit_ledger_entries (tenant_id, id)
 );
 
--- Restore source-level provenance alongside each lot restoration so subsequent
--- clawback and reconciliation calculations remain exact.
-CREATE TABLE bursar.credit_lot_source_restorations (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    lot_restoration_id uuid NOT NULL,
-    source_allocation_id bigint NOT NULL,
-    amount bursar.credit_numeric NOT NULL
-    CHECK (amount > 0),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    PRIMARY KEY (tenant_id, lot_restoration_id, source_allocation_id),
-    FOREIGN KEY (tenant_id, lot_restoration_id)
-    REFERENCES bursar.credit_lot_restorations (tenant_id, id),
-    FOREIGN KEY (tenant_id, source_allocation_id)
-    REFERENCES bursar.credit_lot_source_allocations (tenant_id, id)
-);
-
 -- 2. Usage payload contracts and charges
 
 -- Check keys, scalar types and exact numeric bounds in one pass. JSON numbers
--- and decimal strings are both valid. Measures may exceed credit precision.
+-- and decimal strings are both valid.
 CREATE FUNCTION bursar.valid_measure_object(
     p_value jsonb,
     p_max_bytes integer DEFAULT 65536
@@ -237,7 +166,8 @@ BEGIN
             RETURN false;
         END IF;
         v_number := (v_value #>> '{}')::numeric;
-        IF NOT bursar.is_finite_numeric(v_number) OR v_number < 0 THEN
+        IF NOT bursar.is_finite_numeric(v_number) OR v_number < 0
+           OR NOT bursar.is_credit_numeric(round(v_number, 6)) THEN
             RETURN false;
         END IF;
     END LOOP;
@@ -264,16 +194,6 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path TO '' AS $$
     END
 $$;
 
--- Permanently fence cancelled charge keys against late posting.
-CREATE TABLE bursar.cancelled_charge_keys (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    account_id uuid NOT NULL,
-    idempotency_key text NOT NULL CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
-    created_at timestamptz NOT NULL DEFAULT now() CHECK (pg_catalog.isfinite(created_at)),
-    PRIMARY KEY (tenant_id, account_id, idempotency_key),
-    FOREIGN KEY (tenant_id, account_id) REFERENCES bursar.credit_accounts (tenant_id, id)
-);
-
 -- Store the durable, low-cardinality usage charge fact with exact accounting:
 -- billable usage must split fully, while record-only usage moves no credits.
 CREATE TABLE bursar.credit_usage_charges (
@@ -288,11 +208,9 @@ CREATE TABLE bursar.credit_usage_charges (
     CHECK (requested >= 0),
     charged bursar.credit_numeric NOT NULL
     CHECK (charged >= 0),
-    allowance_requested bursar.credit_numeric NOT NULL DEFAULT 0
-    CHECK (allowance_requested BETWEEN 0 AND requested),
     allowance_window_id uuid,
     allowance_covered bursar.credit_numeric NOT NULL DEFAULT 0
-    CHECK (allowance_covered BETWEEN 0 AND allowance_requested),
+    CHECK (allowance_covered BETWEEN 0 AND requested),
     billing_disposition text NOT NULL DEFAULT 'billable'
     CHECK (billing_disposition IN ('billable', 'record_only')),
     catalog_revision_id uuid,
@@ -320,7 +238,6 @@ CREATE TABLE bursar.credit_usage_charges (
         (
             billing_disposition = 'record_only'
             AND charged = 0
-            AND allowance_requested = 0
             AND allowance_covered = 0
         )
     ),
@@ -442,16 +359,11 @@ CREATE TABLE bursar.account_plan_assignments (
     catalog_revision_id uuid NOT NULL,
     plan_key text NOT NULL,
     catalog_revision_pinned boolean NOT NULL DEFAULT FALSE,
-    source_type text NOT NULL DEFAULT 'manual'
-    CHECK (source_type IN ('manual', 'subscription', 'migration', 'system')),
-    source_id uuid,
-    CHECK ((source_type = 'subscription') = (source_id IS NOT NULL)),
+    subscription_id uuid,
     starts_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(starts_at)),
-    ends_at timestamptz CHECK (pg_catalog.isfinite(ends_at)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
-    CHECK (ends_at IS NULL OR ends_at > starts_at),
     FOREIGN KEY (tenant_id, account_id)
     REFERENCES bursar.credit_accounts (tenant_id, id),
     FOREIGN KEY (tenant_id, plan_id, catalog_revision_id, plan_key)
@@ -468,9 +380,7 @@ CREATE TABLE bursar.account_plan_assignment_history (
     catalog_revision_id uuid NOT NULL,
     plan_key text NOT NULL,
     catalog_revision_pinned boolean NOT NULL,
-    source_type text NOT NULL CHECK (source_type IN ('manual', 'subscription', 'migration', 'system')),
-    source_id uuid,
-    CHECK ((source_type = 'subscription') = (source_id IS NOT NULL)),
+    subscription_id uuid,
     starts_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(starts_at)),
     ends_at timestamptz NOT NULL
@@ -493,11 +403,9 @@ CREATE TABLE bursar.plan_assignment_changes (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id uuid NOT NULL,
-    from_plan_id uuid NOT NULL,
-    to_plan_id uuid NOT NULL,
+    to_plan_key text NOT NULL CHECK (bursar.is_nonempty_bounded_text(to_plan_key, 255)),
     change_kind text NOT NULL DEFAULT 'manual'
     CHECK (change_kind IN ('manual', 'catalog_revision')),
-    pin_overridden boolean NOT NULL DEFAULT FALSE CHECK (NOT pin_overridden OR change_kind = 'catalog_revision'),
     effective_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(effective_at)),
     state text NOT NULL DEFAULT 'scheduled'
@@ -511,27 +419,19 @@ CREATE TABLE bursar.plan_assignment_changes (
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     applied_at timestamptz CHECK (pg_catalog.isfinite(applied_at)),
-    CHECK (from_plan_id <> to_plan_id),
     CHECK (
         (state = 'applied' AND applied_at IS NOT NULL)
         OR (state <> 'applied' AND applied_at IS NULL)
     ),
     FOREIGN KEY (tenant_id, account_id)
-    REFERENCES bursar.credit_accounts (tenant_id, id),
-    FOREIGN KEY (tenant_id, from_plan_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id),
-    FOREIGN KEY (tenant_id, to_plan_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id)
+    REFERENCES bursar.credit_accounts (tenant_id, id)
 );
 
--- Materialize exact allowance reservation/consumption for a concrete time
--- interval and catalog policy snapshot, avoiding reinterpretation after publish.
+-- Materialize allowance reservation and consumption for an account period.
 CREATE TABLE bursar.allowance_windows (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid DEFAULT bursar.uuid_v7(),
     account_id uuid NOT NULL,
-    plan_id uuid NOT NULL,
-    catalog_revision_id uuid NOT NULL,
     window_start timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(window_start)),
     window_end timestamptz NOT NULL
@@ -546,17 +446,13 @@ CREATE TABLE bursar.allowance_windows (
     UNIQUE (
         tenant_id,
         account_id,
-        plan_id,
-        catalog_revision_id,
         window_start,
         window_end
     ),
     PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, id, account_id),
     FOREIGN KEY (tenant_id, account_id)
-    REFERENCES bursar.credit_accounts (tenant_id, id),
-    FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id)
+    REFERENCES bursar.credit_accounts (tenant_id, id)
 );
 
 ALTER TABLE bursar.credit_usage_charges
@@ -585,14 +481,11 @@ CREATE TABLE bursar.usage_charge_reversals (
     REFERENCES bursar.credit_ledger_entries (tenant_id, id, account_id)
 );
 
--- Cache windowed quota state for admission while retaining exact limit,
--- enforcement, and revision-pinned policy used to make the decision.
+-- Cache windowed quota state; the catalog supplies the current limit.
 CREATE TABLE bursar.quota_windows (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid DEFAULT bursar.uuid_v7(),
     account_id uuid NOT NULL,
-    plan_id uuid NOT NULL,
-    catalog_revision_id uuid NOT NULL,
     quota_key text NOT NULL,
     operation_key text NOT NULL,
     measure_key text NOT NULL,
@@ -600,31 +493,26 @@ CREATE TABLE bursar.quota_windows (
     CHECK (pg_catalog.isfinite(window_start)),
     window_end timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(window_end)),
-    quota_limit bursar.credit_numeric NOT NULL
-    CHECK (quota_limit >= 0),
     reserved bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (reserved >= 0),
     consumed bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (consumed >= 0),
-    enforcement text NOT NULL CHECK (enforcement IN ('block', 'allow')),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     CHECK (window_end > window_start),
     CONSTRAINT quota_window_identity UNIQUE (
         tenant_id,
         account_id,
-        plan_id,
-        catalog_revision_id,
         quota_key,
+        operation_key,
+        measure_key,
         window_start,
         window_end
     ),
     PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, account_id, id),
     FOREIGN KEY (tenant_id, account_id)
-    REFERENCES bursar.credit_accounts (tenant_id, id),
-    FOREIGN KEY (tenant_id, plan_id, catalog_revision_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id, catalog_revision_id)
+    REFERENCES bursar.credit_accounts (tenant_id, id)
 );
 
 -- 5. Quota measurements and notifications
@@ -735,22 +623,21 @@ CREATE TABLE bursar.credit_leases (
     CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     catalog_revision_id uuid NOT NULL,
     plan_id uuid,
-    reserved_amount bursar.credit_numeric NOT NULL
+    plan_anchor_at timestamptz CHECK (pg_catalog.isfinite(plan_anchor_at)),
+    reserved_amount bursar.credit_numeric
     CHECK (reserved_amount >= 0),
     reserved_allowance bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (
         reserved_allowance >= 0
-        AND reserved_allowance <= reserved_amount
+        AND reserved_allowance <= coalesce(reserved_amount, 0)
     ),
     allowance_window_id uuid,
     minimum_balance bursar.credit_numeric NOT NULL DEFAULT 0,
-    max_concurrent integer CHECK (max_concurrent IS NULL OR max_concurrent > 0),
     expires_at timestamptz NOT NULL
     CHECK (pg_catalog.isfinite(expires_at)),
     status bursar.lease_status NOT NULL DEFAULT 'active',
     idempotency_key text NOT NULL
     CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
-    request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
     -- The linked receipt owns the settlement key, gross amount and ledger
     -- entry. Only the digest of settlement-specific input belongs here.
     settlement_request_digest bytea
@@ -763,10 +650,10 @@ CREATE TABLE bursar.credit_leases (
     CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
-    deferred_settlement boolean NOT NULL DEFAULT FALSE,
     UNIQUE (tenant_id, account_id, idempotency_key),
     CHECK ((status = 'settled') = (settlement_request_digest IS NOT NULL)),
     CHECK ((status = 'settled') = (usage_charge_id IS NOT NULL)),
+    CHECK ((plan_id IS NULL) = (plan_anchor_at IS NULL)),
     CHECK (plan_id IS NOT NULL OR (reserved_allowance = 0 AND allowance_window_id IS NULL)),
     CHECK (expires_at > created_at),
     PRIMARY KEY (tenant_id, id),
@@ -805,82 +692,7 @@ CREATE TABLE bursar.credit_lease_quota_reservations (
     REFERENCES bursar.quota_windows (tenant_id, id)
 );
 
--- 7. Team accounting
-
--- Give each tenant subject at most one team-owned accounting principal and make
--- creation replay-safe with a request digest and tenant idempotency key.
-CREATE TABLE bursar.credit_teams (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid DEFAULT bursar.uuid_v7(),
-    subject_id uuid NOT NULL,
-    name text NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 200),
-    creation_idempotency_key text NOT NULL
-    CONSTRAINT credit_teams_creation_idempotency_key_check
-    CHECK (bursar.is_nonempty_bounded_text(creation_idempotency_key, 255)),
-    creation_request_digest bytea NOT NULL
-    CONSTRAINT credit_teams_creation_request_digest_check
-    CHECK (octet_length(creation_request_digest) = 32),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    UNIQUE (tenant_id, subject_id),
-    CONSTRAINT credit_teams_creation_idempotency_key_unique
-    UNIQUE (tenant_id, creation_idempotency_key),
-    PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, subject_id)
-    REFERENCES bursar.subjects (tenant_id, id)
-);
-
--- Record membership lifecycle, authorization role, and optional exact spend cap;
--- departed membership remains auditable through left_at.
-CREATE TABLE bursar.credit_team_members (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    team_id uuid NOT NULL,
-    subject_id uuid NOT NULL,
-    role text NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
-    spend_cap bursar.credit_numeric
-    CHECK (
-        spend_cap IS NULL
-        OR spend_cap >= 0
-    ),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    left_at timestamptz CHECK (pg_catalog.isfinite(left_at)),
-    PRIMARY KEY (tenant_id, team_id, subject_id),
-    CHECK (left_at IS NULL OR left_at >= created_at),
-    FOREIGN KEY (tenant_id, subject_id)
-    REFERENCES bursar.subjects (tenant_id, id),
-    FOREIGN KEY (tenant_id, team_id)
-    REFERENCES bursar.credit_teams (tenant_id, id) ON DELETE CASCADE
-);
-
--- Team usage is attributed to the member that initiated it. This keeps the
--- monetary ledger account-centric while making member spend caps auditable
--- and atomically enforceable.
-CREATE TABLE bursar.credit_team_usage_charges (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    team_id uuid NOT NULL,
-    subject_id uuid NOT NULL,
-    ledger_entry_id uuid,
-    operation text NOT NULL CHECK (bursar.is_nonempty_bounded_text(operation)),
-    amount bursar.credit_numeric NOT NULL
-    CHECK (amount >= 0),
-    balance_after bursar.credit_numeric NOT NULL,
-    CHECK ((amount = 0) = (ledger_entry_id IS NULL)),
-    metadata jsonb NOT NULL DEFAULT '{}'::jsonb
-    CHECK (bursar.is_bounded_json_object(metadata, 16384)),
-    idempotency_key text NOT NULL
-    CHECK (bursar.is_nonempty_bounded_text(idempotency_key, 255)),
-    request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    PRIMARY KEY (tenant_id, team_id, idempotency_key),
-    FOREIGN KEY (tenant_id, ledger_entry_id)
-    REFERENCES bursar.credit_ledger_entries (tenant_id, id),
-    FOREIGN KEY (tenant_id, team_id, subject_id)
-    REFERENCES bursar.credit_team_members (tenant_id, team_id, subject_id)
-);
-
--- 8. Grant execution and plan migration
+-- 7. Grant execution and plan migration
 
 -- Capture a qualifying program event against its catalog projection while
 -- deduplicating on the stable program key across catalog revisions.
@@ -940,26 +752,6 @@ CREATE TABLE bursar.grant_award_executions (
     REFERENCES bursar.credit_ledger_entries (tenant_id, id),
     FOREIGN KEY (tenant_id, recipient_subject_id)
     REFERENCES bursar.subjects (tenant_id, id)
-);
-
--- Track resumable bulk plan rollout by cursor and terminal state so operators
--- can continue after failure without reprocessing already migrated accounts.
-CREATE TABLE bursar.credit_plan_migrations (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
-    from_plan_id uuid,
-    to_plan_id uuid NOT NULL,
-    cursor_account_id uuid,
-    migrated_count integer NOT NULL DEFAULT 0 CHECK (migrated_count >= 0),
-    status text NOT NULL DEFAULT 'running'
-    CHECK (status IN ('running', 'completed')),
-    created_at timestamptz NOT NULL DEFAULT now()
-    CHECK (pg_catalog.isfinite(created_at)),
-    CHECK (from_plan_id IS NULL OR from_plan_id <> to_plan_id),
-    FOREIGN KEY (tenant_id, from_plan_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id),
-    FOREIGN KEY (tenant_id, to_plan_id)
-    REFERENCES bursar.catalog_plans (tenant_id, id)
 );
 
 -- Compact proof that a billable receipt has already contributed to a daily

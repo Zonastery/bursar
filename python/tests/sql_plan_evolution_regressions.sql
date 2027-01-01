@@ -27,7 +27,7 @@ DECLARE
     v_doc jsonb := $json$
     {
       "version": 1,
-      "catalog": {"default_plan": "seeker"},
+      "catalog": {"default_plan": "seeker", "subscription_end_plan": "seeker", "past_due_grace": {"unit": "day", "count": 7}},
       "pricing": {
         "operations": {
           "chat": {
@@ -35,16 +35,21 @@ DECLARE
             "dimensions": {}
           }
         },
-        "rate_cards": {}
+        "rate_cards": {"standard": {"operations": {"chat": {"rules": [], "charge": {"type": "flat", "amount": "0"}}}}}
       },
       "credits": {
-        "buckets": {"included": {"priority": 10}},
-        "default_bucket": "included"
+        "buckets": {"included": {"priority": 10, "expiry": {"type": "never"}}},
+        "default_bucket": "included",
+        "grant_programs": {}
       },
+      "entitlements": {"features": {}},
       "plans": {
         "seeker": {
           "display_name": "Seeker",
           "rank": 0,
+          "rate_card": "standard",
+          "allowed_operations": ["chat"],
+          "features": {},
           "evolution": {"default_rollout": "new_assignments_only"},
           "credit_allowance": {
             "amount": "100",
@@ -67,22 +72,34 @@ DECLARE
                 "count": 1,
                 "timezone": "UTC"
               },
-              "enforcement": "block"
+              "enforcement": "block",
+              "emit_at_percent": [100]
             }
           }
         },
         "monk": {
           "display_name": "Monk",
           "rank": 1,
+          "rate_card": "standard",
+          "allowed_operations": "none",
+          "features": {},
+          "quotas": {},
           "evolution": {"default_rollout": "immediate"}
         }
       },
       "commerce": {
         "providers": {"custom": {"type": "custom", "adapter": "test"}},
+        "subscription_changes": {
+          "upgrade": {"effective": "immediate", "proration": "prorated", "payment_failure": "prevent_change"},
+          "downgrade": {"effective": "renewal", "proration": "none", "payment_failure": "prevent_change"},
+          "lateral": {"effective": "immediate", "proration": "prorated", "payment_failure": "prevent_change"},
+          "cadence_change": {"effective": "renewal", "proration": "none", "payment_failure": "prevent_change"}
+        },
         "offers": {
           "monk_monthly": {
             "type": "subscription",
             "display_name": "Monk monthly",
+            "sort_order": 0,
             "price": {
               "amount_minor": 1000,
               "currency": "USD",
@@ -117,6 +134,7 @@ DECLARE
     v_seeker_plan_4 uuid;
     v_monk_plan_1 uuid;
     v_monk_plan_4 uuid;
+    v_monk_subscription uuid;
     v_account uuid;
     v_assignment record;
 BEGIN
@@ -131,31 +149,34 @@ BEGIN
     FROM bursar.catalog_plans
     WHERE catalog_revision_id = v_revision_1 AND plan_key = 'monk';
 
-    IF NOT bursar.assign_plan(v_seeker_subject, v_seeker_plan_1, v_start, NULL)
-       OR NOT bursar.assign_plan(v_monk_subject, v_monk_plan_1, v_start, v_renewal)
+    IF NOT bursar.assign_plan(v_seeker_subject, v_seeker_plan_1, v_start)
+       OR NOT bursar.assign_plan(v_monk_subject, v_monk_plan_1, v_start)
     THEN
         RAISE EXCEPTION 'initial plan assignment failed';
+    END IF;
+    INSERT INTO bursar.billing_subscriptions (
+        subject_id, provider, provider_subscription_id, offer_id, catalog_revision_id, status,
+        current_period_start, current_period_end, provider_updated_at, status_changed_at,
+        entitlement_selected_at, entitled_plan_key
+    )
+    SELECT v_monk_subject, 'custom', 'monk-subscription', id, catalog_revision_id, 'active',
+           v_start, v_renewal, now(), now(), now(), 'monk'
+    FROM bursar.catalog_offers WHERE catalog_revision_id = v_revision_1 AND offer_key = 'monk_monthly'
+    RETURNING id INTO v_monk_subscription;
+    IF NOT bursar.assign_plan(v_monk_subject, v_monk_plan_1, v_start, v_monk_subscription) THEN
+        RAISE EXCEPTION 'subscription assignment failed';
     END IF;
 
     SELECT id INTO v_account
     FROM bursar.credit_accounts
-    WHERE subject_id = v_seeker_subject AND account_kind = 'personal';
+    WHERE subject_id = v_seeker_subject;
 
-    INSERT INTO bursar.allowance_windows(
-        account_id, plan_id, catalog_revision_id, window_start, window_end,
-        allowance, consumed
-    ) VALUES (
-        v_account, v_seeker_plan_1, v_revision_1, v_window_start, v_window_end,
-        100, 70
-    );
-
-    INSERT INTO bursar.quota_windows(
-        account_id, plan_id, catalog_revision_id, quota_key, operation_key, measure_key,
-        window_start, window_end, quota_limit, consumed, enforcement
-    ) VALUES (
-        v_account, v_seeker_plan_1, v_revision_1, 'requests', 'chat', 'requests',
-        v_window_start, v_window_end, 10, 7, 'block'
-    );
+    IF (SELECT error_code FROM bursar.post_usage(
+        v_seeker_subject, 'chat', 70, 'first-usage', 'billable',
+        p_measures => '{"requests":7}'::jsonb
+    )) IS NOT NULL THEN
+        RAISE EXCEPTION 'initial usage failed';
+    END IF;
 
     v_doc_2 := jsonb_set(
         jsonb_set(
@@ -192,7 +213,7 @@ BEGIN
     WHERE account_id = v_account;
     IF v_assignment.plan_id <> v_seeker_plan_2
        OR v_assignment.starts_at <> v_start
-       OR v_assignment.source_type <> 'manual'
+       OR v_assignment.subscription_id IS NOT NULL
     THEN
         RAISE EXCEPTION 'target immediate policy did not preserve assignment identity';
     END IF;
@@ -201,17 +222,12 @@ BEGIN
         SELECT 1
         FROM bursar.allowance_windows
         WHERE account_id = v_account
-          AND plan_id = v_seeker_plan_2
-          AND catalog_revision_id = v_revision_2
           AND allowance = 60
           AND consumed = 70
     ) OR NOT EXISTS (
         SELECT 1
         FROM bursar.quota_windows
         WHERE account_id = v_account
-          AND plan_id = v_seeker_plan_2
-          AND catalog_revision_id = v_revision_2
-          AND quota_limit = 6
           AND consumed = 7
     )
     THEN
@@ -248,7 +264,7 @@ BEGIN
         v_doc_3,
         'evolution-v3',
         true,
-        '{"plans":{"seeker":{"effective":"new_assignments_only"}}}'::jsonb
+        '{"seeker":"new_assignments_only"}'::jsonb
     );
 
     SELECT id INTO v_seeker_plan_3
@@ -281,8 +297,7 @@ BEGIN
     IF NOT bursar.assign_plan(
         v_new_seeker_subject,
         v_seeker_plan_3,
-        now(),
-        NULL
+        now()
     )
     THEN
         RAISE EXCEPTION 'new assignment to active target failed';
@@ -290,7 +305,7 @@ BEGIN
 
     PERFORM bursar.activate_catalog_revision(
         v_revision_no_3,
-        '{"plans":{"seeker":{"effective":"immediate"}}}'::jsonb
+        '{"seeker":"immediate"}'::jsonb
     );
     IF (SELECT plan_id FROM bursar.account_plan_assignments WHERE account_id = v_account)
        <> v_seeker_plan_3
@@ -331,16 +346,27 @@ BEGIN
 
     PERFORM bursar.activate_catalog_revision(
         v_revision_no_4,
-        '{"plans":{"seeker":{"effective":"immediate","include_pinned":true}}}'::jsonb
+        '{"seeker":"immediate"}'::jsonb
     );
     SELECT * INTO v_assignment
     FROM bursar.account_plan_assignments
     WHERE account_id = v_account;
-    IF v_assignment.plan_id <> v_seeker_plan_4
+    IF v_assignment.plan_id <> v_seeker_plan_3
        OR NOT v_assignment.catalog_revision_pinned
        OR v_assignment.starts_at <> v_start
     THEN
-        RAISE EXCEPTION 'include-pinned rollout did not preserve pin and assignment epoch';
+        RAISE EXCEPTION 'rollout moved a pinned assignment';
+    END IF;
+    IF NOT bursar.set_plan_revision_pin(v_seeker_subject, false) THEN
+        RAISE EXCEPTION 'unpinning current assignment failed';
+    END IF;
+    PERFORM bursar.activate_catalog_revision(v_revision_no_4, '{"seeker":"immediate"}'::jsonb);
+    SELECT * INTO v_assignment FROM bursar.account_plan_assignments WHERE account_id = v_account;
+    IF v_assignment.plan_id <> v_seeker_plan_4
+       OR v_assignment.catalog_revision_pinned
+       OR v_assignment.starts_at <> v_start
+    THEN
+        RAISE EXCEPTION 'unpin and rollout did not preserve assignment epoch';
     END IF;
 
     UPDATE bursar.plan_assignment_changes AS change
@@ -358,30 +384,20 @@ BEGIN
     WHERE account.subject_id = v_monk_subject;
     IF v_assignment.plan_id <> v_monk_plan_4
        OR v_assignment.starts_at <> v_start
-       OR v_assignment.source_type <> 'manual'
-       OR v_assignment.ends_at <> v_renewal
+       OR v_assignment.subscription_id <> v_monk_subscription
     THEN
         RAISE EXCEPTION 'renewal rollout reset stable assignment state';
     END IF;
 
-    BEGIN
-        PERFORM bursar.publish_and_activate_catalog(
-            1,
-            jsonb_set(
-                v_doc_4,
-                '{plans,seeker,quotas,requests,window,unit}',
-                '"day"'::jsonb
-            ),
-            'invalid-immediate-window-change'
-        );
-        RAISE EXCEPTION 'incompatible immediate quota window change was accepted';
-    EXCEPTION
-        WHEN SQLSTATE '22023' THEN
-            IF SQLERRM NOT LIKE '%immediate rollout cannot change%quota%window%'
-            THEN
-                RAISE;
-            END IF;
-    END;
+    PERFORM bursar.publish_and_activate_catalog(
+        1,
+        jsonb_set(v_doc_4, '{plans,seeker,quotas,requests,window,unit}', '"day"'::jsonb),
+        'immediate-window-change', true,
+        '{"seeker":"immediate"}'::jsonb
+    );
+    IF (SELECT consumed FROM bursar.get_subject_quota_state(v_seeker_subject, 'requests')) <> 0 THEN
+        RAISE EXCEPTION 'new quota period did not start empty';
+    END IF;
 END
 $$;
 

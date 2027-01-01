@@ -7,20 +7,18 @@ usage, sell credits, and bill your users.
 Helpers here:
 
 - ``start_postgres_store`` / ``cleanup`` — spin up a throwaway Postgres
-  cluster with the bursar schema migrated and one tenant provisioned.
-- ``base_config`` — the canonical bursar configuration used across the
-  series (models, rate cards, plans, offers). Notebooks mutate a copy.
+  container with the bursar schema migrated and one tenant provisioned.
+- ``base_config`` — illustrative expanded authoring used across the series
+  (models, rate cards, plans, offers). It omits some canonical defaults.
 - ``publish_config`` — validate + publish + activate a config on a store.
 - ``USER_*`` — the recurring demo users of the story.
 """
 
+import atexit
 import copy
 import os
-import shutil
-import socket
 import subprocess
-import tempfile
-from pathlib import Path
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -30,17 +28,16 @@ if TYPE_CHECKING:
 # The cast.  Every notebook refers to the same users so the story is coherent.
 # --------------------------------------------------------------------------
 USER_ADA = "11111111-1111-4111-8111-111111111111"  # individual Pro subscriber
-USER_ALEX = "22222222-2222-4222-8222-222222222222"  # team member at Acme
-USER_JAMAL = "33333333-3333-4333-8333-333333333333"  # team member at Acme
-TEAM_ACME = "44444444-4444-4444-8444-444444444444"  # Acme's team credit pool
+USER_ALEX = "22222222-2222-4222-8222-222222222222"
+USER_JAMAL = "33333333-3333-4333-8333-333333333333"
 
 
 # --------------------------------------------------------------------------
-# The canonical config.  One strict, versioned document drives pricing,
+# The shared authoring example. One versioned document drives pricing,
 # credits, plans, entitlements, admission, and commerce for the whole SaaS.
 # --------------------------------------------------------------------------
 def base_config() -> dict:
-    """Return a fresh copy of the canonical demo configuration.
+    """Return a fresh copy of the illustrative expanded authoring example.
 
     Notebooks that need a variation (e.g. adding a quota or an offer) mutate
     the copy instead of rebuilding the whole document.
@@ -57,14 +54,14 @@ _BASE_CONFIG = {
                 "measures": {
                     "input_tokens": {"unit": "token"},
                     "output_tokens": {"unit": "token"},
-                    "cache_read_tokens": {"unit": "token"},
+                    "cache_read_tokens": {"unit": "token", "default": "0"},
                 },
                 "dimensions": {"model": {"type": "string"}},
             },
             "execution": {
                 "measures": {
                     "jobs": {"unit": "job"},
-                    "compute_seconds": {"unit": "second"},
+                    "compute_seconds": {"unit": "second", "default": "0"},
                 },
                 "dimensions": {"model": {"type": "string"}},
             },
@@ -106,12 +103,9 @@ _BASE_CONFIG = {
                                 },
                             }
                         ],
-                        "unmatched": {
-                            "action": "charge",
-                            "charge": {
-                                "type": "expression",
-                                "formula": "input_tokens * 0.005 + output_tokens * 0.015",
-                            },
+                        "charge": {
+                            "type": "expression",
+                            "formula": "input_tokens * 0.005 + output_tokens * 0.015",
                         },
                     },
                     "execution": {
@@ -125,7 +119,6 @@ _BASE_CONFIG = {
                                 },
                             }
                         ],
-                        "unmatched": {"action": "reject"},
                     },
                 }
             }
@@ -149,7 +142,6 @@ _BASE_CONFIG = {
             },
         }
     },
-    "admission": {"policies": {"default": {"max_in_flight": 4}}},
     "plans": {
         "free": {
             "display_name": "Free",
@@ -178,7 +170,7 @@ _BASE_CONFIG = {
                     "emit_at_percent": [80, 100],
                 }
             },
-            "admission_policy": "default",
+            "concurrency": {"max_in_flight": 4},
         },
     },
     "commerce": {
@@ -219,21 +211,17 @@ _BASE_CONFIG = {
                 "credits_per_unit": "10000",
                 "quantity": {"minimum": 1, "maximum": 10, "default": 1},
                 "bucket": "purchased",
-                "lot_behavior": "separate_lots",
             },
         },
         "auto_recharge": {
             "eligible_topups": ["credits_10k"],
             "balance_below": {"minimum": "1000", "maximum": "5000", "default": "2000"},
-            "rearm_above": "20000",
             "quantity": {"minimum": 1, "maximum": 10, "default": 1},
             "limits": {
                 "max_purchases": 5,
                 "window": {"type": "calendar", "unit": "day", "count": 1},
-                "max_charge_minor": 5000,
                 "cooldown": {"unit": "hour", "count": 1},
                 "max_consecutive_failures": 3,
-                "failure_action": "pause",
             },
         },
     },
@@ -253,136 +241,78 @@ def publish_config(store, config: dict, label: str = "notebooks") -> "Bursar":
 
 
 # --------------------------------------------------------------------------
-# Throwaway Postgres cluster (schema + tenant + store).
+# Throwaway Postgres container (schema + tenant + store).
 # --------------------------------------------------------------------------
-def _find_pg() -> str:
-    pg_ctl = shutil.which("pg_ctl")
-    if not pg_ctl or not shutil.which("initdb") or not shutil.which("createdb"):
-        raise RuntimeError(
-            "Postgres binaries not found. Install:\n"
-            "  macOS: brew install postgresql@17\n"
-            "  Ubuntu/Debian: sudo apt install postgresql\n"
-            "  Fedora: sudo dnf install postgresql-server"
-        )
-    return str(Path(pg_ctl).parent)
+def start_postgres_store() -> tuple:
+    """Start an isolated Docker Postgres with the required Bursar extensions.
 
-
-def _pg_env() -> dict[str, str]:
-    """Environment for Postgres subprocesses.
-
-    macOS Postgres refuses to start the postmaster without a valid locale
-    (``FATAL: postmaster became multithreaded during startup``), so force a
-    valid ``LC_ALL`` for the spawned cluster.
+    Build the repository test image first: ``docker build -t bursar/postgres-test:17.12-pg-jsonschema-0.3.4 tests/postgres``.
+    Returns ``(store, container_id)``; call ``cleanup(container_id)`` when done.
     """
-    env = os.environ.copy()
-    env.setdefault("LC_ALL", "C")
-    return env
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def start_postgres_store(pgdata: str | None = None) -> tuple:
-    """Start a temporary Postgres cluster, run bursar schema setup.
-
-    Returns
-    -------
-    tuple[PostgresStore, str]
-        ``(store, pgdata_path)``.  Caller **must** call ``cleanup(pgdata_path)``
-        when done (e.g. in a ``finally`` block or final notebook cell).
-    """
+    import psycopg2
     from bursar.credits.postgres.store import PostgresStore, run_migrations
 
-    pg_bin = _find_pg()
-    pgdata = pgdata or tempfile.mkdtemp(prefix="bursar_demo_")
-    port = str(_free_port())
-    user = os.environ.get("USER", os.environ.get("USERNAME", "postgres"))
-    pg_ctl = os.path.join(pg_bin, "pg_ctl")
-
-    print("Initialising Postgres cluster …")
-    subprocess.run(
-        [os.path.join(pg_bin, "initdb"), "-D", pgdata, "-E", "UTF8", "--no-locale"],
-        check=True,
-        capture_output=True,
-        env=_pg_env(),
+    image = os.environ.get(
+        "BURSAR_TEST_PG_IMAGE", "bursar/postgres-test:17.12-pg-jsonschema-0.3.4"
     )
-
-    with open(os.path.join(pgdata, "postgresql.conf"), "a") as f:
-        f.write(f"port={port}\nlisten_addresses='localhost'\n")
-    with open(os.path.join(pgdata, "pg_hba.conf"), "w") as f:
-        f.write(
-            "local all all trust\nhost all all 127.0.0.1/32 trust\nhost all all ::1/128 trust\n"
-        )
-
-    subprocess.run(
-        [pg_ctl, "start", "-w", "-D", pgdata, "-l", os.path.join(pgdata, "log")],
-        check=True,
-        capture_output=True,
-        env=_pg_env(),
-    )
-
-    subprocess.run(
+    container = subprocess.check_output(
         [
-            os.path.join(pg_bin, "createdb"),
-            "-h",
-            "localhost",
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "-e",
+            "POSTGRES_PASSWORD=notebook",
             "-p",
-            port,
-            "bursar_demo",
+            "127.0.0.1::5432",
+            image,
         ],
-        check=True,
-        capture_output=True,
-        env=_pg_env(),
-    )
-
-    migration_dsn = f"host=localhost port={port} dbname=bursar_demo user={user}"
-    run_migrations(migration_dsn)
-    tenant_id = os.environ.get(
-        "BURSAR_TENANT_ID",
-        "00000000-0000-0000-0000-000000000001",
-    )
-    import psycopg2
-
-    with psycopg2.connect(migration_dsn) as connection, connection.cursor() as cursor:
-        cursor.execute(
-            """
-            CREATE ROLE bursar_notebook_app
-            LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-            NOREPLICATION NOBYPASSRLS
-            """
+        text=True,
+    ).strip()
+    atexit.register(cleanup, container)
+    try:
+        port = (
+            subprocess.check_output(
+                ["docker", "port", container, "5432/tcp"], text=True
+            )
+            .strip()
+            .rsplit(":", 1)[1]
         )
-        cursor.execute(
-            "GRANT bursar_client TO bursar_notebook_app WITH INHERIT FALSE, SET TRUE"
+        dsn = f"host=127.0.0.1 port={port} dbname=postgres user=postgres password=notebook"
+        for attempt in range(100):
+            try:
+                with psycopg2.connect(dsn):
+                    break
+            except psycopg2.OperationalError:
+                if attempt == 99:
+                    raise
+                time.sleep(0.2)
+        run_migrations(dsn)
+        tenant_id = os.environ.get(
+            "BURSAR_TENANT_ID", "00000000-0000-0000-0000-000000000001"
         )
-        cursor.execute("SET LOCAL ROLE bursar_operator")
-        cursor.execute(
-            "SELECT bursar.create_tenant(%s, %s, %s, 'test')",
-            (tenant_id, "notebook-demo", "Notebook demo"),
-        )
-    runtime_dsn = (
-        f"host=localhost port={port} dbname=bursar_demo user=bursar_notebook_app"
-    )
-    store = PostgresStore(
-        runtime_dsn,
-        tenant_id=tenant_id,
-        provider_environment="test",
-    )
-    return store, pgdata
+        with psycopg2.connect(dsn) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "CREATE ROLE bursar_notebook_app LOGIN PASSWORD 'notebook' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS"
+            )
+            cursor.execute(
+                "GRANT bursar_client TO bursar_notebook_app WITH INHERIT FALSE, SET TRUE"
+            )
+            cursor.execute("SET LOCAL ROLE bursar_operator")
+            cursor.execute(
+                "SELECT bursar.create_tenant(%s, %s, %s, 'test')",
+                (tenant_id, "notebook-demo", "Notebook demo"),
+            )
+        runtime_dsn = f"host=127.0.0.1 port={port} dbname=postgres user=bursar_notebook_app password=notebook"
+        return PostgresStore(
+            runtime_dsn, tenant_id=tenant_id, provider_environment="test"
+        ), container
+    except BaseException:
+        cleanup(container)
+        raise
 
 
-def cleanup(pgdata: str) -> None:
-    """Stop the Postgres cluster and remove the data directory."""
-    if not pgdata or not Path(pgdata).is_dir():
-        return
-    pg_bin = _find_pg()
-    subprocess.run(
-        [os.path.join(pg_bin, "pg_ctl"), "stop", "-D", pgdata],
-        capture_output=True,
-        check=False,
-        env=_pg_env(),
-    )
-    shutil.rmtree(pgdata, ignore_errors=True)
-    print("Cleaned up.")
+def cleanup(container: str) -> None:
+    """Stop only the disposable container created by this notebook."""
+    if container:
+        subprocess.run(["docker", "stop", container], capture_output=True, check=False)

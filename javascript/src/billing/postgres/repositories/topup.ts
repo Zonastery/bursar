@@ -47,12 +47,14 @@ export class BillingTopupRepository {
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
     billingEventId?: string | null,
+    lookupKey?: string | null,
   ): Promise<BillingTopupRow | null> {
-    const lookupType = priceId !== null ? "price_id" : "product_id";
+    const lookupType =
+      priceId !== null ? "price_id" : productId !== null ? "product_id" : "one_time";
     return this.resolve(
       provider,
       lookupType,
-      priceId ?? productId,
+      priceId ?? productId ?? lookupKey ?? null,
       "resolveByPrice",
       checkoutIntentId,
       subjectId,

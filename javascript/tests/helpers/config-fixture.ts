@@ -9,7 +9,7 @@ export const baseConfig = () =>
         completion: {
           measures: {
             input_tokens: { unit: "token" },
-            output_tokens: { unit: "token", required: false },
+            output_tokens: { unit: "token", default: "0" },
           },
           dimensions: { model: { type: "string" } },
         },
@@ -32,23 +32,20 @@ export const baseConfig = () =>
                   },
                 },
               ],
-              unmatched: {
-                action: "charge",
-                charge: {
-                  type: "sum",
-                  components: [
-                    {
-                      type: "per_unit",
-                      measure: "input_tokens",
-                      rate: "1.000000",
-                    },
-                    {
-                      type: "per_unit",
-                      measure: "output_tokens",
-                      rate: "1.000000",
-                    },
-                  ],
-                },
+              charge: {
+                type: "sum",
+                components: [
+                  {
+                    type: "per_unit",
+                    measure: "input_tokens",
+                    rate: "1.000000",
+                  },
+                  {
+                    type: "per_unit",
+                    measure: "output_tokens",
+                    rate: "1.000000",
+                  },
+                ],
               },
             },
           },
@@ -68,10 +65,6 @@ export const baseConfig = () =>
         purchased: { priority: 20 },
       },
       default_bucket: "purchased",
-      policies: {
-        prepaid: { type: "prepaid" },
-        invoice: { type: "credit_line", limit: "500" },
-      },
     },
     entitlements: {
       features: {
@@ -80,14 +73,6 @@ export const baseConfig = () =>
           type: "enum",
           values: ["basic", "full"],
           default: "basic",
-        },
-      },
-    },
-    admission: {
-      policies: {
-        interactive: {
-          max_in_flight: 5,
-          operations: { completion: { max_in_flight: 2 } },
         },
       },
     },
@@ -116,8 +101,8 @@ export const baseConfig = () =>
             emit_at_percent: [80, 100],
           },
         },
-        credit_policy: "invoice",
-        admission_policy: "interactive",
+        credit_line: "500",
+        concurrency: { max_in_flight: 5, operations: { completion: 2 } },
       },
     },
   }) satisfies BursarConfigData;

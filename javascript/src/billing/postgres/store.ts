@@ -4,13 +4,13 @@ import { z } from "zod";
 import type { JsonObject, PostgresRow, PostgresValue } from "../../shared/json.js";
 import type {
   BillingAutoRechargeAttempt,
-  BillingAutoRechargeProfile,
+  BillingAutoRechargeStatus,
+  AutoRechargeDecision,
   BillingCreditPostingResult,
   BillingCustomerRecord,
   BillingEventClaim,
   BillingOfferResult,
   BillingPaymentRecord,
-  BillingPreferences,
   BillingSubscriptionChange,
   BillingSubscriptionChangeInput,
   BillingSubscriptionState,
@@ -22,9 +22,7 @@ import type {
 } from "../types/index.js";
 import { BillingStore, type BillingRefundAction } from "../billing-store.js";
 import type {
-  AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
-  AutoRechargeProviderPaymentUpdate,
   BillingCreditGrantCreate,
   BillingDisputeUpsert,
   BillingInvoiceUpsert,
@@ -69,7 +67,6 @@ import { BillingEventRepository } from "./repositories/event.js";
 import { BillingPaymentRepository } from "./repositories/payment.js";
 import { BillingInvoiceRepository } from "./repositories/invoice.js";
 import { BillingDisputeRepository } from "./repositories/dispute.js";
-import { BillingPreferencesRepository } from "./repositories/preferences.js";
 import { BillingAutoRechargeRepository } from "./repositories/auto-recharge.js";
 import { BillingSubscriptionChangeRepository } from "./repositories/subscription-change.js";
 import { SafeMinorUnitsSchema, BillingTimestamp } from "./repositories/schemas.js";
@@ -164,7 +161,6 @@ export class PostgresBillingStore extends BillingStore {
   private readonly billingPayment: BillingPaymentRepository;
   private readonly billingInvoice: BillingInvoiceRepository;
   private readonly billingDispute: BillingDisputeRepository;
-  private readonly billingPreferences: BillingPreferencesRepository;
   private readonly billingAutoRecharge: BillingAutoRechargeRepository;
   private readonly billingSubscriptionChange: BillingSubscriptionChangeRepository;
 
@@ -208,7 +204,6 @@ export class PostgresBillingStore extends BillingStore {
     this.billingPayment = new BillingPaymentRepository(this.queryFn);
     this.billingInvoice = new BillingInvoiceRepository(this.queryFn);
     this.billingDispute = new BillingDisputeRepository(this.queryFn);
-    this.billingPreferences = new BillingPreferencesRepository(this.queryFn);
     this.billingAutoRecharge = new BillingAutoRechargeRepository(this.queryFn);
     this.billingSubscriptionChange = new BillingSubscriptionChangeRepository(this.queryFn);
   }
@@ -483,14 +478,6 @@ export class PostgresBillingStore extends BillingStore {
     return this.billingSubscriptionChange.getOpen(provider, providerSubscriptionId);
   }
 
-  async listExpiredGraceSubscriptions(
-    now: string,
-    limit = 100,
-  ): Promise<BillingSubscriptionState[]> {
-    const rows = await this.billingSubscription.listExpiredGraceSubscriptions(now, limit);
-    return rows.map((row) => this.rowToSubscriptionState(row));
-  }
-
   async reconcileSubscriptionEntitlement(
     subjectId: string,
     subscriptionId: string,
@@ -589,6 +576,7 @@ export class PostgresBillingStore extends BillingStore {
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
     billingEventId?: string | null,
+    lookupKey?: string | null,
   ): Promise<BillingTopupResult | null> {
     const r = await this.billingTopup.resolveByPrice(
       provider,
@@ -599,6 +587,7 @@ export class PostgresBillingStore extends BillingStore {
       providerPaymentId,
       rechargeAttemptId,
       billingEventId,
+      lookupKey,
     );
     return this.rowToTopup(r);
   }
@@ -689,7 +678,7 @@ export class PostgresBillingStore extends BillingStore {
     return this.billingInvoice.hasForUser(userId, provider, providerInvoiceId);
   }
 
-  async upsertBillingDispute(options: BillingDisputeUpsert): Promise<void> {
+  async upsertBillingDispute(options: BillingDisputeUpsert) {
     const payment = await this.billingPayment.getForRefund(
       options.provider,
       options.providerPaymentId,
@@ -704,7 +693,7 @@ export class PostgresBillingStore extends BillingStore {
         },
       });
     }
-    await this.billingDispute.upsert(options, payment.id);
+    return this.billingDispute.upsert(options, payment.id);
   }
 
   async getBillingPayment(
@@ -739,6 +728,7 @@ export class PostgresBillingStore extends BillingStore {
       providerSubscriptionId: r.provider_subscription_id,
       providerCustomerId: r.provider_customer_id,
       offerId: r.offer_id,
+      planRank: r.plan_rank,
       offerKey: r.offer_key,
       planId: r.plan_id,
       plan: r.plan_key,
@@ -792,53 +782,49 @@ export class PostgresBillingStore extends BillingStore {
     );
   }
 
-  async getBillingPreferences(userId: string): Promise<BillingPreferences | null> {
-    return this.billingPreferences.get(userId);
+  autoRechargeDecision(userId: string): Promise<AutoRechargeDecision> {
+    return this.billingAutoRecharge.decision(userId);
   }
 
-  async upsertBillingPreferences(prefs: BillingPreferences): Promise<void> {
-    await this.billingPreferences.upsert(prefs);
+  getAutoRechargeStatus(
+    userId: string,
+    provider: string | null,
+  ): Promise<BillingAutoRechargeStatus | null> {
+    return this.billingAutoRecharge.status(userId, provider);
   }
 
-  async getAutoRechargeProfile(userId: string): Promise<BillingAutoRechargeProfile | null> {
-    return this.billingAutoRecharge.getProfile(userId);
+  enableAutoRecharge(
+    userId: string,
+    provider: string,
+    topupKey: string | null,
+    quantity: number | null,
+    threshold: Decimal | null,
+  ): Promise<string> {
+    return this.billingAutoRecharge.enable(userId, provider, topupKey, quantity, threshold);
   }
 
-  async upsertAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<void> {
-    return this.billingAutoRecharge.upsertProfile(profile);
+  disableAutoRecharge(userId: string): Promise<boolean> {
+    return this.billingAutoRecharge.disable(userId);
   }
 
-  async resumeAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<boolean> {
-    return this.billingAutoRecharge.resumeProfile(profile);
+  pauseAutoRecharge(userId: string, reason: string): Promise<boolean> {
+    return this.billingAutoRecharge.pause(userId, reason);
   }
 
-  async claimAutoRechargeAttempt(
-    input: AutoRechargeAttemptClaim,
-  ): Promise<BillingAutoRechargeAttempt | null> {
-    return this.billingAutoRecharge.claimAttempt(input);
+  resumeAutoRecharge(userId: string): Promise<boolean> {
+    return this.billingAutoRecharge.resume(userId);
   }
 
-  async updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<void> {
+  listDueAutoRecharges(after: string | null, limit: number): Promise<string[]> {
+    return this.billingAutoRecharge.listDue(after, limit);
+  }
+
+  claimAutoRechargeAttempt(userId: string): Promise<BillingAutoRechargeAttempt | null> {
+    return this.billingAutoRecharge.claimAttempt(userId);
+  }
+
+  updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<boolean> {
     return this.billingAutoRecharge.updateAttempt(input);
-  }
-
-  async updateAutoRechargeAttemptByProviderPayment(
-    input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<boolean> {
-    return this.billingAutoRecharge.updateAttemptByProviderPayment(input);
-  }
-
-  async getAutoRechargeOperationalWindow(userId: string): Promise<{
-    maxRecharges: number;
-    windowStart: string;
-    windowEnd: string;
-    count: number;
-  } | null> {
-    return this.billingAutoRecharge.operationalWindow(userId);
-  }
-
-  async countAutoRechargeAttempts(userId: string, since: string | Date): Promise<number> {
-    return this.billingAutoRecharge.countAttempts(userId, since);
   }
 
   async getBillingCustomerByUserId(

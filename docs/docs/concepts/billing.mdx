@@ -33,7 +33,7 @@ commerce:
           price_id: { test: price_test_pro, live: price_live_pro }
 ```
 
-Define the referenced `pro` plan separately and configure the Stripe adapter credentials for the store environment at runtime. The catalog retains both IDs; checkout and webhook lookup use only the matching environment. A missing mapping never falls back to another environment. Plan `rank` orders the pricing page; `tier` classifies upgrades and downgrades, while `rate_card` selects usage pricing.
+Define the referenced `pro` plan separately and configure the Stripe adapter credentials for the store environment at runtime. The catalog retains both IDs; checkout and webhook lookup use only the matching environment. A missing mapping never falls back to another environment. Plan `rank` orders plans and classifies upgrades and downgrades; `rate_card` selects usage pricing.
 
 ## Providers
 
@@ -91,8 +91,9 @@ offers:
 ```
 
 **Topup offers** sell credit packs — `credits_per_unit` credits per unit,
-bounded `quantity`, a target `bucket`, and `lot_behavior` (`separate_lots`
-keeps each purchase as its own lot; `merge_and_refresh` merges):
+bounded `quantity`, and a target `bucket`. With an expiry policy,
+`extends_previous` extends the expiry of previous purchase lots; accounting
+lots remain separate:
 
 ```yaml
 credits_10k:
@@ -104,7 +105,7 @@ credits_10k:
   credits_per_unit: "10000"
   quantity: { minimum: 1, maximum: 10, default: 1 }
   bucket: purchased
-  lot_behavior: separate_lots
+  extends_previous: false
 ```
 
 ## Checkout
@@ -112,14 +113,14 @@ credits_10k:
 A checkout has three phases. `create_checkout` resolves the offer, enforces
 quantity bounds and existing subscriptions, records a checkout intent, and
 asks the provider for a session URL — the intent exists before any money
-moves. The user pays on the provider's site. The provider webhook then
-arrives as a `checkout.completed` event and completes the intent, which is
-what grants credits or assigns the plan. Because the webhook is the only
-settlement path, a payment that never touches your checkout endpoint still
-settles credits through `ingest_billing_event`: on `payment.succeeded` for a
-topup, the offer's credits are granted to the configured bucket. A subscription
-checkout can assign the plan; its cycle grant posts when the provider reports
-the successful payment. The walkthrough in
+moves. The user pays on the provider's site. Verified normalized checkout,
+subscription lifecycle and payment events complete the intent, reconcile
+subscription access, and grant credits as appropriate; a redirect alone is not
+settlement. A successful top-up payment grants credits to the configured
+bucket. For Dodo, `subscription.active` establishes subscription access while
+the paired `payment.succeeded` event drives the cycle grant:
+`subscription.renewed` alone and proration payments do not grant a full cycle.
+The walkthrough in
 [Subscription integration](../guides/subscription-integration.mdx) shows the
 full flow end to end.
 
@@ -136,30 +137,12 @@ See [Use Paddle Billing](../guides/subscription-integration.mdx#use-paddle-billi
 
 ### Replaying Dodo webhooks
 
-Use the current Bursar database claim logic and pass the signed raw webhook
-body to the JavaScript, Python, or Go Dodo provider. The current SDKs preserve
-the source timestamp when they identify an event.
-Equivalent offsets and trailing fractional zeros can replay the same receipt
-across SDKs. Two deliveries for the same resource at `.123456781Z` and
-`.123456782Z` have distinct event IDs even though their database timestamps
-round to the same microsecond. A repeated successful top-up payment still
-posts a single credit grant per provider payment ID.
-
-| Stored receipt                                                                                                                                          | How to replay it                                                                                                                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A current receipt identified from the exact signed timestamp                                                                                            | Pass a fresh signed redelivery through any current SDK. Bursar can verify a matching replay from the stored digest even after payload retention expires.                  |
-| A receipt from an older SDK that saved only milliseconds or microseconds, including older Python receipts marked precise after decoding to a `datetime` | Use the exact Bursar event ID originally stored for this delivery. Both `.123Z` and `.123456+00:00` can hide later digits. A rounded ID can also fall in the next second. |
-| A receipt identified from a decoded date with no record of its original precision, or several historical receipts that could represent the delivery     | Use the original ID for the specific receipt. Even a single plausible match under a different ID can return `idempotency_conflict`.                                       |
-| An event submitted directly with an application-defined ID                                                                                              | Replay with the application's original ID. A signed redelivery derives an SDK ID and can create a separate receipt.                                                       |
-
-If redelivery now derives a different ID, recover the original
-`billing_events.provider_event_id` and its verified, normalized billing event
-from your records. Submit that event through billing event ingestion with its
-original ID, tenant, and provider environment. A provider payment ID alone
-cannot identify a particular webhook. The stored digest must still match the
-event contents. If two historical deliveries produced the same ID and identical
-normalized contents, the receipt cannot distinguish them. Reconcile them
-against Dodo's records before retrying a grant, refund, or callback.
+Pass the signed raw webhook body to the Python or JavaScript Dodo provider.
+The source timestamp participates in event identity; repeated successful
+top-up payments still post one credit grant per provider payment ID. Retry
+failed receipts through verified redelivery. A transient failure is not
+permanently discarded after three attempts. Investigate persistent failures
+and retain the original verified event for reconciliation.
 
 ## Subscriptions
 
@@ -167,20 +150,31 @@ against Dodo's records before retrying a grant, refund, or callback.
 `incomplete_expired`, `trialing`, `active`, `past_due`, `canceled`, `unpaid`,
 `paused`, and `expired`. A `past_due` subscription enters a grace period;
 when the grace end passes, the subscription is revoked
-(`expire_past_due_grace_periods` sweeps expired periods) and
+(`run_maintenance` sweeps expired periods) and
 `grace_expired_at` is recorded.
 
-Subscriptions drive entitlement: activation events assign the offer's plan
-through a provisioning port (`set_user_plan`), and cancellation moves the
-account to the terminal plan or clears the assignment — the same path an
-admin's `set_user_plan` uses, so allowances, quotas, and admission all follow
-from the subscription state. `resolve_offer(provider, product_id=None, price_id=None)`
+The database's `reconcile_subscription_entitlement` operation atomically
+reconciles the owning subscription and account plan. Ordinary renewal
+preserves a manual plan decision; first activation, a provider plan switch,
+or a return after a lapse reconciles the subscription plan again. On
+termination or expiry of grace, the terminal plan applies, or the assignment
+is cleared if there is no fallback, only when the ending subscription still
+owns the assignment. A direct manual assignment clears that ownership and
+survives cancellation; `move_plan_accounts` preserves the subscription link.
+`resolve_offer(provider, product_id=None, price_id=None)`
 maps a provider object to the configured offer, e.g. from a webhook payload:
 
 ```python
 billing = bursar.require_billing()
 offer = billing.resolve_offer("stripe", price_id="price_pro_monthly")
 ```
+
+Same-time subscription lifecycle updates resolve deterministically rather than
+by delivery order. Stale `subscription.created` and `checkout.completed`
+facts can still reach callbacks; other stale lifecycle events do not. Callbacks
+are best effort and may repeat during retries, so external consumers must be
+idempotent. Trial access follows the trialing subscription; a paid cycle grant
+requires the corresponding successful payment.
 
 ## Plan changes
 
@@ -189,6 +183,10 @@ direction — `upgrade`, `downgrade`, `lateral`, and `cadence_change`. Each
 policy sets `effective` (`immediate` or `renewal`), `proration` (`prorated` or
 `none`), and `payment_failure` (`prevent_change` or `apply_change`): a
 downgrade may wait for renewal, while an upgrade applies immediately.
+By default upgrades and lateral changes are immediate and prorated; downgrades
+and cadence changes wait for renewal. Paddle applies changes immediately when
+renewal scheduling is unsupported. Preview and confirm the refreshed quote;
+provider capability checks can reject unsupported combinations.
 
 Stripe plan previews and changes require a subscription with exactly one item.
 The adapter rejects multiple items and incomplete item lists before selecting
@@ -207,69 +205,43 @@ ineligible offer cannot be confirmed from an earlier preview.
 
 ## Auto-recharge
 
-`commerce.auto_recharge` turns a low balance into a topup purchase without
-user interaction. Guardrails bound every decision:
+Enrollment selects a top-up, quantity and threshold. The trigger compares the
+threshold with spendable allowance plus credits, rather than a card or quote
+snapshot. Status reports the decision, provider and product.
 
-| Field             | Meaning                                                                                                                              |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `eligible_topups` | Topup offers auto-recharge may buy                                                                                                   |
-| `balance_below`   | Threshold that triggers a purchase (`min`/`max`/`default` credits)                                                                   |
-| `rearm_above`     | Balance that arms auto-recharge again (must exceed `balance_below.maximum`)                                                          |
-| `quantity`        | Units per purchase                                                                                                                   |
-| `limits`          | `max_purchases` per window, `max_charge_minor`, cooldown, and failure handling (`max_consecutive_failures`, `failure_action: pause`) |
+Run the provider-aware `process_due` / `processDue` sweep to process due
+recharges and inspect its retry results. SQL maintenance alone does not contact
+payment providers. An ambiguous provider charge can remain blocked for up to
+24 hours to avoid a duplicate charge; reconcile its outcome with the provider.
 
-```yaml
-auto_recharge:
-  eligible_topups: [credits_10k]
-  balance_below: { minimum: "1000", maximum: "5000", default: "2000" }
-  rearm_above: "20000"
-  quantity: { minimum: 1, maximum: 10, default: 1 }
-  limits:
-    max_purchases: 5
-    window: { type: calendar, unit: day, count: 1 }
-    max_charge_minor: 5000
-    cooldown: { unit: hour, count: 1 }
-    max_consecutive_failures: 3
-    failure_action: pause
-```
+The claimed top-up supplies its expected base amount, currency and tax behavior
+to the saved-payment adapter. Before charging, Dodo checks the live fixed
+product's base amount times quantity, currency and explicit tax mode; discounts,
+PPP and localized `by_country` / `by_currency` products are not supported for
+auto-recharge. It pins the billing currency and disallows currency selection.
+Tax added by Dodo can increase the returned charge total above the verified
+base. Stripe verifies the Price amount, currency and explicit tax mode and
+creates the PaymentIntent for the catalog amount; it does not calculate
+additional tax.
 
-When commerce is enabled, the facade hooks auto-recharge after every
-deduction. Processing outcomes are `not_configured`, `disabled`,
-`above_threshold`, `already_processing`, `limit_reached`, `submitted`,
-`action_required`, and `failed`. Per-user profiles persist threshold, topup,
-quantity, window counts, and payment method, so recharges are idempotent and
-bounded even across process restarts.
+Custom adapters receive these required inputs as `expected_amount_minor`,
+`expected_currency`, and `expected_tax_behavior` in Python, or
+`expectedAmountMinor`, `expectedCurrency`, and `expectedTaxBehavior` in
+TypeScript.
 
-A new enrollment uses the first top-up in `eligible_topups` and the configured default quantity. If that top-up has no provider binding for the current environment, auto-recharge is unavailable; later entries are not used as fallback defaults.
-An enabled profile keeps its saved top-up and quantity when the catalog is
-republished or those defaults change. Before each automatic charge, the active
-catalog must still authorize that selection, its provider product, quantity, and
-unchanged commercial terms. Removing eligibility or changing those terms prevents
-the charge rather than silently switching the customer to a different purchase.
+These are pre-charge comparisons, not an atomic guarantee against concurrent
+provider price changes. Keep published product pricing immutable and create new
+product IDs for price changes. A known pre-charge rejection or lookup failure
+marks the attempt failed; an ambiguous charge outcome remains unknown.
 
-Automatic purchases have no trusted region, so region-restricted or time-unavailable
-top-ups cannot be charged. An unknown provider outcome keeps its original
-idempotency key and blocks another purchase rather than resending a potentially
-completed charge. If the response was lost before the provider payment ID was
-recorded, the payment webhook cannot resolve the attempt by metadata alone.
+## Operational limitations
 
-For a verified successful payment, an operator should independently check the
-provider record against the attempt, subject, amount, currency, and product.
-Then bind the confirmed payment ID using the tenant-scoped JavaScript billing
-store and replay the verified webhook through the normal provider handler:
-
-```ts
-await billingStore.updateAutoRechargeAttempt({
-  id: attemptId,
-  state: "processing",
-  providerAttemptId: verifiedProviderPaymentId,
-});
-```
-
-Use the original verified event for the replay. A duplicate delivery is
-idempotent; this procedure does not submit another payment. If the payment
-cannot be independently verified, leave the attempt unresolved and investigate
-with the provider rather than binding an ID from webhook metadata alone.
+- Trial and calendar usage can share counters when they fall in the same
+  calendar period.
+- Allowance recovery after a lapse is approximate when no historical period
+  assignment is available.
+- A refund during a lost dispute followed by a dispute win can restore all
+  disputed credits.
 
 ## Billing persistence boundary
 

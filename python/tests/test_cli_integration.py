@@ -55,7 +55,7 @@ OPERATOR_FUNCTIONS = (
     "bursar.get_tenant_context_by_slug(text)",
     "bursar.import_usage_cutover_item(uuid,jsonb)",
     "bursar.list_usage_cutover_postgres(uuid,timestamp with time zone,uuid,integer)",
-    "bursar.maybe_run_storage_maintenance(timestamp with time zone)",
+    "bursar.run_maintenance(integer)",
     "bursar.renew_tenant_outbox_claim(uuid,bigint,uuid,integer)",
     "bursar.requeue_outbox_dead_letter(uuid,bigint)",
     "bursar.require_outbox_tenant(uuid)",
@@ -331,10 +331,8 @@ def test_cli_bootstraps_tenant_and_applies_catalog_rollout(
     tenant_id = str(uuid4())
     config = tmp_path / "bootstrap.json"
     updated_config = tmp_path / "rollout.json"
-    rollout = tmp_path / "rollout-manifest.json"
     _write_config(config, display_name="Bootstrap Pro")
     _write_config(updated_config, display_name="Rolled Out Pro")
-    rollout.write_text(json.dumps({"plans": {"pro": {"effective": "immediate", "include_pinned": True}}}))
     for variable in ("DATABASE_URL", "BURSAR_OPERATOR_DATABASE_URL"):
         monkeypatch.setenv(variable, pg_database_url)
     monkeypatch.setenv("BURSAR_TENANT_ID", tenant_id)
@@ -343,13 +341,26 @@ def test_cli_bootstraps_tenant_and_applies_catalog_rollout(
     cli.main(["tenant", "bootstrap", "bootstrap-cli", str(config), "--id", tenant_id, "--label", "initial"])
     assert f"Tenant {tenant_id} bootstrapped successfully (config applied)." in capsys.readouterr().out
 
+    cli.main(["config", "plan", str(config)])
+    unchanged = capsys.readouterr().out
+    assert "--- " not in unchanged
+    assert "PLAN\tCHANGE\tACCOUNTS\tAFFECTED\tPINNED\tROLLOUT" in unchanged
+
+    cli.main(["config", "plan", str(updated_config), "--rollout", "pro=immediate"])
+    preview = capsys.readouterr().out
+    assert "--- v1" in preview
+    assert "Bootstrap Pro" in preview and "Rolled Out Pro" in preview
+    assert "PLAN\tCHANGE\tACCOUNTS\tAFFECTED\tPINNED\tROLLOUT" in preview
+    cli.main(["config", "list"])
+    assert "* v1" in capsys.readouterr().out
+
     cli.main(
         [
             "config",
             "set",
             str(updated_config),
             "--rollout",
-            str(rollout),
+            "pro=immediate",
             "--label",
             "rollout",
         ]
@@ -400,10 +411,8 @@ def test_cli_catalog_maintenance_and_validation_guardrails(
 ) -> None:
     config = tmp_path / "maintenance-config.json"
     invalid_config = tmp_path / "invalid-config.json"
-    invalid_rollout = tmp_path / "invalid-rollout.json"
     _write_config(config, display_name="Maintenance Pro")
     invalid_config.write_text('{"version": 1, "credits": {"accounting": {"rounding": "invalid"}}}')
-    invalid_rollout.write_text(json.dumps({"plans": {"missing-plan": {"effective": "immediate"}}}))
     monkeypatch.setenv("DATABASE_URL", pg_database_url)
     monkeypatch.setenv("BURSAR_TENANT_ID", TEST_TENANT_ID)
     monkeypatch.setenv("BURSAR_PROVIDER_ENVIRONMENT", "test")
@@ -411,8 +420,9 @@ def test_cli_catalog_maintenance_and_validation_guardrails(
     cli.main(["config", "set", str(config), "--label", "maintenance"])
     assert capsys.readouterr().out == "Bursar config set successfully.\n"
 
-    cli.main(["config", "apply-due", "--limit", "5"])
-    assert capsys.readouterr().out == "Applied 0 due plan change(s).\n"
+    monkeypatch.setenv("BURSAR_OPERATOR_DATABASE_URL", pg_database_url)
+    cli.main(["maintenance", "--limit", "5"])
+    assert json.loads(capsys.readouterr().out)["status"] == "completed"
     with pytest.raises(SystemExit) as missing_assignment:
         cli.main(["config", "pin", str(uuid4())])
     assert missing_assignment.value.code == 1
@@ -437,7 +447,7 @@ def test_cli_catalog_maintenance_and_validation_guardrails(
     assert invalid_set.value.code == 1
     assert "Validation failed:" in capsys.readouterr().err
     with pytest.raises(SystemExit) as invalid_rollout_manifest:
-        cli.main(["config", "set", str(config), "--rollout", str(invalid_rollout)])
+        cli.main(["config", "set", str(config), "--rollout", "missing-plan=immediate"])
     assert invalid_rollout_manifest.value.code == 1
     assert "Rollout validation failed:" in capsys.readouterr().err
 
@@ -830,7 +840,9 @@ def test_cli_manages_tenants_migrations_and_config_versions(
         assert {table for table, command in policies if command == "r"} == {
             "catalog_plan_quotas",
             "credit_accounts",
+            "credit_usage_charges",
             "storage_settings",
+            "usage_rollup_contributions",
         }
         assert {table for table, command in policies if command == "a"} == IMPORT_AND_RETENTION
 
@@ -838,7 +850,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             """
             SELECT polrelid::regclass::text
             FROM pg_policy
-            WHERE %s::regrole::oid = ANY(polroles) AND polcmd = '*'
+            WHERE %s::regrole::oid = ANY(polroles) AND polcmd IN ('*', 'w')
               AND pg_get_expr(polwithcheck, polrelid) = 'false'
             """,
             (OPERATOR_OWNER_ROLE,),
@@ -889,8 +901,8 @@ def test_cli_manages_tenants_migrations_and_config_versions(
         )
         assert cursor.fetchone() == (True, False, False, True, False, False)
 
-        # Only the partition owner runs the hardener. The public maintenance
-        # RPC is callable by the operator, never by another function owner.
+        # Only the partition owner runs the hardener. The operator runtime
+        # calls partition maintenance from the unified pass.
         cursor.execute(
             """
             SELECT r.rolname, p.proname, p.prosecdef, pg_get_userbyid(p.proowner)
@@ -904,6 +916,7 @@ def test_cli_manages_tenants_migrations_and_config_versions(
         )
         assert set(cursor.fetchall()) == {
             ("bursar_operator", "run_storage_partition_maintenance", True, PARTITION_OWNER_ROLE),
+            (OPERATOR_OWNER_ROLE, "run_storage_partition_maintenance", True, PARTITION_OWNER_ROLE),
             (PARTITION_OWNER_ROLE, "run_storage_partition_maintenance", True, PARTITION_OWNER_ROLE),
             (PARTITION_OWNER_ROLE, "secure_tenant_partition", False, PARTITION_OWNER_ROLE),
         }
@@ -921,6 +934,8 @@ def test_cli_manages_tenants_migrations_and_config_versions(
             (OPERATOR_OWNER_ROLE, name)
             for name in (
                 "catalog_document_shape_schema",
+                "run_storage_partition_maintenance",
+                "run_tenant_maintenance",
                 "matches_catalog_definitions",
                 "policy_duration_seconds",
                 "current_tenant_id",

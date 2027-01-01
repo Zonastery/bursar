@@ -6,10 +6,9 @@ import type {
   BillingServiceOptions,
   CreditsService,
   DeductionSuccess,
-  TeamDeductionSuccess,
   UsageRecordSuccess,
   Bursar,
-  BursarConfigData,
+  CanonicalBursarConfigData,
   canonicalBursarConfigDict,
 } from "../../src/index.js";
 import type { BursarRuntimeStartOptions } from "../../src/node.js";
@@ -28,13 +27,12 @@ type PublicApiTypeContracts = [
   Assert<
     Equal<BursarRuntimeStartOptions["shouldRetry"], ((cause: unknown) => boolean) | undefined>
   >,
-  Assert<Equal<ReturnType<typeof canonicalBursarConfigDict>, BursarConfigData>>,
+  Assert<Equal<ReturnType<typeof canonicalBursarConfigDict>, CanonicalBursarConfigData>>,
   Assert<Equal<Parameters<Bursar["ingestBillingEvent"]>[0], BillingEvent>>,
   Assert<Equal<ReturnType<CreditsService["resumeBilledOperation"]>, BilledOperation>>,
   Assert<Equal<ReturnType<CreditsService["deduct"]>, Promise<DeductionSuccess>>>,
   Assert<Equal<ReturnType<BilledOperation["settle"]>, Promise<DeductionSuccess>>>,
   Assert<Equal<ReturnType<CreditsService["recordUsage"]>, Promise<UsageRecordSuccess>>>,
-  Assert<Equal<ReturnType<CreditsService["deductTeam"]>, Promise<TeamDeductionSuccess>>>,
   Assert<Equal<Extract<keyof BillingServiceOptions, "provisioning">, never>>,
   Assert<DodoPayments extends DodoClient ? true : false>,
 ];

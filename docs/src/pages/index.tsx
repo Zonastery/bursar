@@ -22,13 +22,6 @@ const languages = [
     command: "npm install @zonastery/bursar pg",
     api: "/docs/javascript-api",
   },
-  {
-    id: "go",
-    name: "Go",
-    version: "Go 1.27.4+",
-    command: "go get github.com/Zonastery/bursar/golang/v3",
-    api: "/docs/go-api",
-  },
 ];
 
 function LedgerIllustration() {
@@ -112,7 +105,7 @@ export default function Home(): ReactNode {
   return (
     <Layout
       title="Documentation"
-      description="PostgreSQL-native credits and usage billing for Python, TypeScript, and Go."
+      description="PostgreSQL-native credits and usage billing for Python and TypeScript."
     >
       <main className={styles.main}>
         <header className={styles.hero}>
@@ -152,7 +145,7 @@ export default function Home(): ReactNode {
                 Install the SDK
               </Heading>
               <p className={styles.description}>
-                Install the Python, TypeScript, or Go SDK and explore its API.
+                Install the Python or TypeScript SDK and explore its API.
               </p>
             </div>
             <div className={styles.installPanel}>

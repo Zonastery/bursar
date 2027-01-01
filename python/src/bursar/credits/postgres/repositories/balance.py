@@ -95,7 +95,6 @@ class BalanceRepository:
                     bucket,
                     None,
                     expires_at,
-                    "0",
                 ],
             )
             or []

@@ -14,6 +14,27 @@ const verifiedPaymentEnvelope = z.object({
   }),
 });
 
+/** Recover timestamp precision lost when an adapter converts verified JSON to Date. */
+export function restoreVerifiedTimestamp(
+  payload: { type: string; timestamp: string | Date },
+  signedBody: string,
+): string | undefined {
+  try {
+    const signed = z
+      .object({ type: z.string(), timestamp: z.string() })
+      .safeParse(JSON.parse(signedBody));
+    if (!signed.success || signed.data.type !== payload.type) return undefined;
+    const instant = Date.parse(signed.data.timestamp);
+    const verified =
+      payload.timestamp instanceof Date
+        ? payload.timestamp.getTime()
+        : Date.parse(payload.timestamp);
+    return Number.isFinite(instant) && instant === verified ? signed.data.timestamp : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Recover fields stripped by Dodo's framework adapters after its verifier calls onPayload. */
 export function restoreVerifiedPaymentFields<T extends { type: string; data: object }>(
   payload: T,

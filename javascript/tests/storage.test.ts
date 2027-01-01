@@ -395,7 +395,6 @@ describe("ClickHouseUsageStore", () => {
       metadata: { accountingContext: { source: "openrouter" } },
       requested: "15.000000",
       charged: "12.500000",
-      allowanceRequested: "2.500000",
       allowanceCovered: "2.500000",
       billingDisposition: "billable",
       catalogRevisionId: null,
@@ -455,7 +454,6 @@ describe("ClickHouseUsageStore", () => {
             operation: "generate",
             requested: "15.000000",
             charged: "12.500000",
-            allowance_requested: "2.500000",
             allowance_covered: "2.500000",
             feature: "chat",
             model: "gpt",
@@ -471,7 +469,6 @@ describe("ClickHouseUsageStore", () => {
             operation: "generate",
             requested: "1.000000",
             charged: "1.000000",
-            allowance_requested: "0.000000",
             allowance_covered: "0.000000",
             feature: null,
             model: null,
@@ -529,7 +526,6 @@ describe("ClickHouseUsageStore", () => {
             operation: "generate",
             requested: "1.000000",
             charged: "1.000000",
-            allowance_requested: "0.000000",
             allowance_covered: "0.000000",
             feature: null,
             model: null,
@@ -567,7 +563,6 @@ describe("ClickHouseUsageStore", () => {
             operation: "generate",
             requested: "1.000000",
             charged: "1.000000",
-            allowance_requested: "0.000000",
             allowance_covered: "0.000000",
             feature: null,
             model: null,
@@ -656,7 +651,6 @@ describe("BursarRuntime", () => {
     });
     await runtime.start({ loadCatalog: false });
     expect(runtime.worker).toBeNull();
-    expect(() => runtime.operatorMaintenance).toThrow(/operatorPostgres is required/);
     expect(() => runtime.outboxRecovery).toThrow(/operatorPostgres is required/);
     await expect(runtime.checkDependencies()).resolves.toMatchObject({
       postgres: { status: "ok" },

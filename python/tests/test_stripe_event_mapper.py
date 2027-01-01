@@ -464,6 +464,8 @@ async def test_payment_intent_event_uses_webhook_type_for_outcome(
     assert event.event_type == expected_event
     assert event.payment.status == expected_status
     assert event.payment.refs.price_id == "price_topup"
+    assert event.metadata["auto_recharge_attempt_id"] == "attempt_1"
+    assert event.metadata["bursar_account_id"] == "u1"
 
 
 @pytest.mark.asyncio

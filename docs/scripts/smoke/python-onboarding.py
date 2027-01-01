@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import stripe
 from paddle_billing import Client, Environment, Options
+
 from bursar import (
     BillingEventType,
     BillingStore,
@@ -19,11 +20,32 @@ from bursar import (
     CommerceOptions,
     CreateCheckoutInput,
     CreditStore,
+    PricingEngine,
+    ReserveOptions,
+    UsageMetrics,
 )
 from bursar.providers import PaddleProvider, StripeProvider
 
 
 async def main() -> None:
+    engine = PricingEngine.from_dict(
+        {
+            "version": 1,
+            "credits": {},
+            "pricing": {
+                "operations": {
+                    "export_report": {"charge": {"type": "flat", "amount": "2"}}
+                }
+            },
+        }
+    )
+    cost = engine.calculate(
+        UsageMetrics(operation="export_report", measures={"observed": 1})
+    )
+    assert cost.total == 2
+    assert cost.breakdown["measures"]["observed"] == "1"
+    assert ReserveOptions(idempotency_key="job:docs", operation_type="export_report")
+
     webhook_secret = "whsec_docs_smoke"
     stripe_client = stripe.StripeClient("sk_test_docs_smoke")
     bursar = Bursar(

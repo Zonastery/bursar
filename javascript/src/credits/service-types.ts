@@ -5,14 +5,12 @@ import type { Logger } from "../shared/logger.js";
 import type { Instrumentation } from "../telemetry/index.js";
 import type { CreditEvent } from "./events.js";
 import type {
-  BillingMode,
   CreditMetadata,
   DeductionSuccess,
   UsageAnalyticsStore,
   UsageChargeStore,
 } from "./types/index.js";
 
-export type PolicyPreset = "strict_prepaid" | "overdraft";
 /** Exact decimal credit input. Native numbers are intentionally excluded. */
 export type ExactAmount = Decimal | string;
 export type MetricsOrAmount = UsageMetrics | ExactAmount;
@@ -39,12 +37,6 @@ export interface CreditsServiceOptions {
   analytics?: UsageAnalyticsStore | null;
   /** Optional usage-history backend. Defaults to the credit store. */
   usageStore?: UsageChargeStore | null;
-  /** Fallback credit policy for subjects without a plan assignment. */
-  policy?: PolicyPreset;
-  /** Planless-subject floor used with the `overdraft` fallback. */
-  overdraftFloor?: ExactAmount | null;
-  /** Planless-subject admission limit fallback. */
-  maxConcurrent?: number | null;
   /**
    * Edge-triggered low-balance thresholds and optional non-blocking handler.
    * Defaults to zero when omitted.
@@ -52,8 +44,6 @@ export interface CreditsServiceOptions {
   lowBalance?: LowBalanceConfig | null;
   /** Default lease TTL in seconds. Defaults to 600. */
   defaultTtlSeconds?: number;
-  /** Sweep a subject's expired credits before balance-sensitive operations. */
-  lazyExpiry?: boolean;
   /**
    * Catalog TTL in milliseconds. Zero disables expiry. Missing or invalidated
    * catalogs still load on demand. Concurrent reads share one request. Defaults to 300,000.
@@ -112,33 +102,38 @@ export interface RefundCreditsOptions {
   idempotencyKey: string;
 }
 
-export type DeductTeamOptions = RecordUsageOptions;
-
 export interface ReserveOptions {
-  /** Optional non-negative minimum reservation, independent of usage measures. */
-  estimatedAmount?: ExactAmount | null;
   /** Caller-stable replay-safe acquisition key. */
   idempotencyKey: string;
   operationType?: string;
-  billingMode?: BillingMode | null;
   ttl?: number | null;
   metadata?: CreditMetadata | null;
   feature?: string | null;
-  /** Model tag used when reserving a raw amount instead of usage metrics. */
-  model?: string | null;
 }
 
 export interface SettleOptions {
   idempotencyKey?: string;
   metadata?: CreditMetadata | null;
-  /** Entitlement key supplied at reserve time. */
-  feature?: string | null;
 }
 
 export interface CanAffordOptions {
   feature?: string | null;
-  billingMode?: BillingMode | null;
   operationType?: string;
+}
+
+/** One advisory admission preview; a null estimate requires an operation type. */
+export interface CanAffordRequest extends CanAffordOptions {
+  estimate: MetricsOrAmount | null;
+}
+
+/** Options for a durable job hold; the key identifies one job. */
+export interface HoldJobOptions {
+  /** Stable key for this job, reused for holding, settling and releasing it. */
+  jobKey: string;
+  /** Hold duration in seconds; defaults to 86,400 (24 hours). */
+  ttl?: number;
+  feature?: string | null;
+  metadata?: CreditMetadata | null;
 }
 
 export interface GrantSubscriptionCycleOptions {
@@ -151,16 +146,14 @@ export interface GrantSubscriptionCycleOptions {
 export interface ResumeBilledOperationOptions {
   /** Stable key for the complete reserve/settle operation. */
   operationKey: string;
-  feature?: string | null;
   metadata?: CreditMetadata | null;
 }
 
 export interface BeginBilledOperationOptions extends ResumeBilledOperationOptions {
-  estimate: MetricsOrAmount;
-  estimatedAmount?: ExactAmount | null;
+  estimate?: MetricsOrAmount | null;
   operationType?: string;
-  billingMode?: BillingMode | null;
   ttl?: number | null;
+  feature?: string | null;
 }
 
 export interface RunBilledOptions<T> extends BeginBilledOperationOptions {
@@ -174,7 +167,10 @@ export interface BilledOperation {
   readonly userId: string;
   readonly leaseId: string;
   readonly operationKey: string;
-  settle(actual: MetricsOrAmount, metadata?: CreditMetadata | null): Promise<DeductionSuccess>;
+  settle(
+    actual?: MetricsOrAmount | null,
+    metadata?: CreditMetadata | null,
+  ): Promise<DeductionSuccess>;
   renew(ttl?: number | null): Promise<void>;
   release(): Promise<void>;
 }

@@ -2,7 +2,10 @@ import { createRequire } from "node:module";
 import type * as DodoNext from "@dodopayments/nextjs";
 
 import type { WebhookResult } from "../types.js";
-import { restoreVerifiedPaymentFields } from "./verified-payment-payload.js";
+import {
+  restoreVerifiedPaymentFields,
+  restoreVerifiedTimestamp,
+} from "./verified-payment-payload.js";
 import { createDodoPayloadHandler, type DodoWebhookBridgeOptions } from "./webhook-bridge.js";
 
 // The upstream ESM bundle references __dirname and fails under Node. Its CJS
@@ -21,6 +24,8 @@ export interface DodoNextWebhookAdapterConfig {
   onPayload(
     payload: DodoNextWebhookPayload,
     verifiedPayload?: DodoNextWebhookPayload,
+    webhookId?: string,
+    verifiedTimestamp?: string,
   ): Promise<void>;
 }
 
@@ -47,7 +52,12 @@ const defaultAdapter: DodoNextWebhookAdapter = (config) => async (request) => {
     ...config.eventHandlers,
     webhookKey: config.webhookKey,
     onPayload: (payload) =>
-      config.onPayload(payload, restoreVerifiedPaymentFields(payload, signedBody)),
+      config.onPayload(
+        payload,
+        restoreVerifiedPaymentFields(payload, signedBody),
+        request.headers.get("webhook-id") ?? undefined,
+        restoreVerifiedTimestamp(payload, signedBody),
+      ),
   });
   return handler(request);
 };

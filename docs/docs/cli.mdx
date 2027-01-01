@@ -121,13 +121,14 @@ export DATABASE_URL=postgresql://bursar_app@db.example.com/bursar
 export BURSAR_TENANT_ID=018f7f5f-7b4a-7000-8000-000000000001
 export BURSAR_PROVIDER_ENVIRONMENT=test
 
+bursar config plan ./bursar.yaml        # preview changes and affected accounts
 bursar config set ./bursar.yaml         # publish + activate a new version (--label, --rollout)
 bursar config get                        # print the active version as JSON
 bursar config list                       # list all versions (* = active)
 bursar config activate 3                 # switch the active version (--rollout)
 bursar config pin <subject-uuid>          # hold one current assignment on its revision
 bursar config pin <subject-uuid> --unpin  # remove that hold
-bursar config apply-due --limit 100       # apply due renewal-effective changes
+bursar config move-plan old-plan new-plan # move unpinned accounts in batches
 bursar config export 3                   # dump one version as JSON
 bursar config diff 2 3                   # unified diff between two versions
 ```
@@ -140,30 +141,24 @@ timestamps; `diff` compares two canonicalized versions and `schema` prints
 the JSON Schema for editor autocompletion and CI validation. `export` takes
 the version number and dumps that one immutable version as JSON.
 
-### Per-release rollout
+### Preview and override rollout
 
-Each plan's `evolution.default_rollout` controls normal revision adoption. To
-override selected plans for one catalog publication, save a rollout manifest. This example requires a subscription-backed `pro` plan in `bursar.yaml`.
-
-```yaml title="rollout.yaml"
-plans:
-  pro:
-    effective: next_renewal
-    include_pinned: false
-```
-
-Pass it while publishing or activating:
+Each plan's `evolution.default_rollout` controls normal revision adoption.
+Preview the canonical diff and affected, pinned and removed-plan counts before
+applying. Override selected plan keys with repeatable flat flags:
 
 ```bash title="Terminal"
-bursar config set ./bursar.yaml --rollout ./rollout.yaml
-bursar config activate 3 --rollout ./rollout.yaml
+bursar config plan ./bursar.yaml --rollout pro=next_renewal
+bursar config set ./bursar.yaml --rollout pro=next_renewal
+bursar config activate 3 --rollout pro=immediate
 ```
 
-`effective` is `immediate`, `next_renewal`, or `new_assignments_only`.
-`next_renewal` is valid only for a plan referenced by a subscription offer.
-Pinned assignments are excluded unless `include_pinned` is `true`. Run
-`config apply-due` from a bounded background job to advance changes whose
-renewal time has arrived.
+The strategy is `immediate`, `next_renewal`, or `new_assignments_only`.
+Pinned assignments remain on their current revision. `config move-plan` moves
+unpinned accounts in bounded batches until none remain; it also accepts the
+same source and destination key to adopt current terms. Removed plans retain
+their existing assignments until explicitly moved. Scheduled changes are
+advanced by maintenance.
 
 The CLI deliberately stops at Bursar-owned schema, tenant, and catalog
 operations. The embedding application owns process supervision, scheduling,

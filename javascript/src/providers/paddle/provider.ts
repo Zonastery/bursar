@@ -111,10 +111,7 @@ async function planUpdate(
   metadata?: Record<string, string>,
 ): Promise<UpdateSubscriptionRequestBody> {
   // Deferring payment until renewal in Paddle still changes the items immediately.
-  if (
-    params.effectiveAt === "next_billing_date" ||
-    params.prorationBillingMode === "difference_immediately"
-  ) {
+  if (params.effectiveAt === "next_billing_date") {
     throw new ProviderCapabilityNotSupportedError("paddle", "requested plan change policy");
   }
   const subscription = await client.subscriptions.get(
@@ -132,7 +129,10 @@ async function planUpdate(
   return {
     items: [{ priceId: paddlePrice.parse(params.productId), quantity: 1 }],
     customData: metadata ? { ...subscription.customData, ...metadata } : undefined,
-    prorationBillingMode: params.prorationBillingMode,
+    prorationBillingMode:
+      params.prorationBillingMode === "prorated_immediately_keep_cycle"
+        ? "prorated_immediately"
+        : params.prorationBillingMode,
   };
 }
 

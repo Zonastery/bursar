@@ -7,7 +7,6 @@ from graphlib import CycleError, TopologicalSorter
 
 from bursar.config.types import (
     Charge,
-    ChargeUnmatched,
     DimensionDefinition,
     EqualMatcher,
     ExpressionCharge,
@@ -99,26 +98,30 @@ def _collect_charge_inputs(charge: Charge, measures: set[str], formulas: list[st
 
 
 def _validate_price_charges(
+    card_key: str,
     operation: str,
     operation_price: OperationPricing,
     definition: OperationDefinition,
 ) -> None:
     known = set(definition.measures)
-    charges = [rule.charge for rule in operation_price.rules]
-    if isinstance(operation_price.unmatched, ChargeUnmatched):
-        charges.append(operation_price.unmatched.charge)
-    for charge in charges:
+    base = f"pricing.rate_cards.{card_key}.operations.{operation}"
+    charges = [(rule.charge, f"{base}.rules[{index}].charge") for index, rule in enumerate(operation_price.rules)]
+    if operation_price.charge is not None:
+        charges.append((operation_price.charge, f"{base}.charge"))
+    for charge, path in charges:
         measures: set[str] = set()
         formulas: list[str] = []
         _collect_charge_inputs(charge, measures, formulas)
         unknown = measures - known
         if unknown:
-            raise ValueError(f"pricing for operation '{operation}' references undeclared measures {sorted(unknown)}")
+            raise ValueError(
+                f"{path}: pricing for operation '{operation}' references undeclared measures {sorted(unknown)}"
+            )
         for formula in formulas:
             try:
                 validate_expression(formula, known_variables=known)
             except ExpressionError as exc:
-                raise ValueError(f"invalid expression charge for operation '{operation}': {exc}") from exc
+                raise ValueError(f"{path}: invalid expression charge for operation '{operation}': {exc}") from exc
 
 
 def _validate_rate_cards(pricing: PricingConfig) -> None:
@@ -133,7 +136,7 @@ def _validate_rate_cards(pricing: PricingConfig) -> None:
             if definition is None:
                 raise ValueError(f"pricing.rate_cards.{card_key}.operations references unknown operation '{operation}'")
             _validate_price_rules(card_key, operation, operation_price, definition)
-            _validate_price_charges(operation, operation_price, definition)
+            _validate_price_charges(card_key, operation, operation_price, definition)
 
     try:
         inheritance.prepare()

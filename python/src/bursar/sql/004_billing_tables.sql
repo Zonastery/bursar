@@ -103,6 +103,7 @@ CREATE TABLE bursar.billing_subscriptions (
     CHECK (pg_catalog.isfinite(created_at)),
     -- Selection follows the subscription, independently of provider status.
     -- A NULL end with a non-NULL start identifies the current source.
+    entitled_plan_key text,
     entitlement_selected_at timestamptz CHECK (
         pg_catalog.isfinite(entitlement_selected_at)
     ),
@@ -152,10 +153,10 @@ CREATE TABLE bursar.billing_subscriptions (
 -- Subscription-backed assignments retain their source after reassignment.
 -- Both relations are defined before the billing tables in migration 003.
 ALTER TABLE bursar.account_plan_assignments
-ADD FOREIGN KEY (tenant_id, source_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
+ADD FOREIGN KEY (tenant_id, subscription_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
 
 ALTER TABLE bursar.account_plan_assignment_history
-ADD FOREIGN KEY (tenant_id, source_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
+ADD FOREIGN KEY (tenant_id, subscription_id) REFERENCES bursar.billing_subscriptions (tenant_id, id);
 
 -- 2. Payments and webhook ingestion
 
@@ -235,11 +236,6 @@ CREATE TABLE bursar.billing_events (
         OR bursar.is_nonempty_bounded_text(settlement_reference, 512)
     ),
     resolved_topup_id uuid,
-    -- Present only for versioned, precision-preserving generated Dodo IDs.
-    dodo_precise_identity text,
-    -- NULL on an existing marked identity denotes the original v1 contract.
-    dodo_identity_version smallint CHECK (dodo_identity_version IN (1, 2, 3)),
-    envelope_digest bytea NOT NULL CHECK (octet_length(envelope_digest) = 32),
     payload_received_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(payload_received_at)),
     payload_archived_at timestamptz CHECK (
@@ -266,11 +262,9 @@ CREATE TABLE bursar.billing_events (
     CHECK (pg_catalog.isfinite(created_at)),
     CHECK ((status = 'processing') = (claim_token IS NOT NULL)),
     CHECK ((status = 'processing') = (claim_expires_at IS NOT NULL)),
-    CHECK ((status IN ('completed', 'ignored')) = (completed_at IS NOT NULL)),
+    CHECK ((status = 'completed') = (completed_at IS NOT NULL)),
     CHECK ((payload_archived_at IS NULL) = (payload_object_key IS NULL)),
     CHECK (payload_object_version IS NULL OR payload_archived_at IS NOT NULL),
-    CHECK (dodo_precise_identity IS NULL OR provider = 'dodo'),
-    CHECK (dodo_identity_version IS NULL OR dodo_precise_identity IS NOT NULL),
     UNIQUE (tenant_id, id),
     UNIQUE (tenant_id, id, payload_received_at),
     FOREIGN KEY (tenant_id, resolved_topup_id)
@@ -523,15 +517,14 @@ CREATE TABLE bursar.billing_subscription_changes (
 
 -- 5. Auto-recharge policy and execution
 
--- Store a subject's environment-specific recharge choice with threshold/rearm
--- hysteresis, cooldown, rate limits, and a pause-on-failure circuit breaker.
+-- Store the subject's choice separately from the active catalog policy.
 CREATE TABLE bursar.billing_auto_recharge_profiles (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     subject_id uuid NOT NULL,
     enabled boolean GENERATED ALWAYS AS (state <> 'disabled') STORED NOT NULL,
-    armed boolean NOT NULL DEFAULT TRUE,
     state text NOT NULL DEFAULT 'disabled'
     CHECK (state IN ('active', 'paused', 'disabled')),
+    paused_reason text CHECK (paused_reason IN ('payment_failed', 'action_required', 'payment_method_required')),
     provider text CHECK (
         provider IS NULL OR bursar.is_nonempty_bounded_text(provider, 100)
     ),
@@ -543,10 +536,6 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     quantity integer NOT NULL DEFAULT 1 CHECK (quantity > 0),
     threshold bursar.credit_numeric NOT NULL DEFAULT 0
     CHECK (threshold >= 0),
-    rearm_above bursar.credit_numeric NOT NULL DEFAULT 0
-    CHECK (rearm_above >= 0),
-    max_consecutive_failures integer NOT NULL DEFAULT 3
-    CHECK (max_consecutive_failures > 0),
     consecutive_failures integer NOT NULL DEFAULT 0
     CHECK (consecutive_failures >= 0),
     last_attempt_at timestamptz CHECK (pg_catalog.isfinite(last_attempt_at)),
@@ -554,8 +543,7 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     CHECK (pg_catalog.isfinite(updated_at)),
     PRIMARY KEY (tenant_id, subject_id, provider_environment),
     CHECK (NOT enabled OR (provider IS NOT NULL AND topup_id IS NOT NULL)),
-    CHECK (enabled OR armed),
-    CHECK (rearm_above > threshold OR NOT enabled),
+    CHECK ((state = 'paused') = (paused_reason IS NOT NULL)),
     CHECK ((topup_id IS NULL) = (catalog_revision_id IS NULL)),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
@@ -563,8 +551,7 @@ CREATE TABLE bursar.billing_auto_recharge_profiles (
     REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
--- Record each asynchronous recharge attempt with a tenant idempotency key and
--- explicit unknown/action-required states so uncertain charges are not repeated.
+-- Record each asynchronous recharge attempt and its provider outcome.
 CREATE TABLE bursar.billing_auto_recharge_attempts (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     id uuid PRIMARY KEY DEFAULT bursar.uuid_v7(),
@@ -574,18 +561,10 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
     provider_environment text NOT NULL
     DEFAULT bursar.current_provider_environment()
     CHECK (provider_environment IN ('live', 'test', 'sandbox')),
-    idempotency_key text NOT NULL
-    CHECK (
-        bursar.is_nonempty_bounded_text(idempotency_key, 255)
-    ),
     state bursar.recharge_attempt_status NOT NULL DEFAULT 'claimed',
     topup_id uuid NOT NULL,
     catalog_revision_id uuid NOT NULL,
     quantity integer NOT NULL CHECK (quantity > 0),
-    window_start timestamptz NOT NULL
-    CHECK (pg_catalog.isfinite(window_start)),
-    window_end timestamptz NOT NULL
-    CHECK (pg_catalog.isfinite(window_end)),
     quoted_amount_minor bigint NOT NULL CHECK (bursar.is_nonnegative_safe_integer(quoted_amount_minor)),
     currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
     provider_attempt_id text CHECK (
@@ -600,27 +579,17 @@ CREATE TABLE bursar.billing_auto_recharge_attempts (
         failure_message IS NULL
         OR bursar.is_nonempty_bounded_text(failure_message, 8192)
     ),
-    metadata jsonb NOT NULL DEFAULT '{}'::jsonb
-    CHECK (bursar.is_bounded_json_object(metadata, 16384)),
     created_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(created_at)),
     updated_at timestamptz NOT NULL DEFAULT now()
     CHECK (pg_catalog.isfinite(updated_at)),
-    UNIQUE (
-        tenant_id,
-        subject_id,
-        provider_environment,
-        idempotency_key
-    ),
-    CHECK (window_end > window_start),
     FOREIGN KEY (tenant_id, subject_id)
     REFERENCES bursar.subjects (tenant_id, id),
     FOREIGN KEY (tenant_id, topup_id, catalog_revision_id)
     REFERENCES bursar.catalog_topups (tenant_id, id, catalog_revision_id)
 );
 
--- Project revision-pinned recharge guardrails, constraining selectable topups,
--- quantity, balance hysteresis, spend caps, cooldown, and failure action.
+-- Project revision-pinned recharge guardrails.
 CREATE TABLE bursar.catalog_auto_recharge_policies (
     tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
     catalog_revision_id uuid NOT NULL,
@@ -648,16 +617,9 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
     CHECK (
         balance_below BETWEEN balance_min AND balance_max
     ),
-    rearm_above bursar.credit_numeric NOT NULL
-    CHECK (
-        rearm_above > balance_max
-    ),
     max_purchases integer NOT NULL CHECK (max_purchases > 0),
-    max_charge_minor bigint NOT NULL
-    CHECK (bursar.is_positive_safe_integer(max_charge_minor)),
     cooldown_seconds integer NOT NULL CHECK (cooldown_seconds > 0),
     max_consecutive_failures integer NOT NULL CHECK (max_consecutive_failures > 0),
-    failure_action text NOT NULL CHECK (failure_action = 'pause'),
     period_unit text NOT NULL
     CHECK (period_unit IN ('second', 'minute', 'hour', 'day', 'week', 'month', 'year')),
     period_count integer NOT NULL CHECK (period_count > 0),
@@ -677,7 +639,7 @@ CREATE TABLE bursar.catalog_auto_recharge_policies (
     REFERENCES bursar.catalog_revisions (tenant_id, id) ON DELETE CASCADE
 );
 
--- 6. Checkout, invoices, disputes, and preferences
+-- 6. Checkout, invoices, and disputes
 
 -- Make checkout creation replay-safe across providers per subject/environment while
 -- pinning the requested product to the catalog revision used for quoting.
@@ -801,6 +763,7 @@ CREATE TABLE bursar.billing_disputes (
     CHECK (status IN (
         'needs_response', 'under_review', 'won', 'lost', 'closed'
     )),
+    clawback_entry_id uuid,
     reason text CHECK (
         reason IS NULL
         OR bursar.is_nonempty_bounded_text(reason, 2048)
@@ -818,20 +781,7 @@ CREATE TABLE bursar.billing_disputes (
         provider_dispute_id
     ),
     FOREIGN KEY (tenant_id, subject_id, payment_id, provider, provider_environment)
-    REFERENCES bursar.billing_payments (tenant_id, subject_id, id, provider, provider_environment)
-);
-
--- Keep one tenant-subject notification and protection preference row; billing
--- automation remains opt-in while overage protection defaults fail-safe.
-CREATE TABLE bursar.billing_preferences (
-    tenant_id uuid NOT NULL DEFAULT bursar.require_tenant_id(),
-    subject_id uuid NOT NULL,
-    auto_recharge boolean NOT NULL DEFAULT FALSE,
-    overage_protection boolean NOT NULL DEFAULT TRUE,
-    email_notifications boolean NOT NULL DEFAULT TRUE,
-    usage_alerts boolean NOT NULL DEFAULT TRUE,
-    invoice_reminders boolean NOT NULL DEFAULT FALSE,
-    PRIMARY KEY (tenant_id, subject_id),
-    FOREIGN KEY (tenant_id, subject_id)
-    REFERENCES bursar.subjects (tenant_id, id)
+    REFERENCES bursar.billing_payments (tenant_id, subject_id, id, provider, provider_environment),
+    FOREIGN KEY (tenant_id, clawback_entry_id)
+    REFERENCES bursar.credit_ledger_entries (tenant_id, id)
 );

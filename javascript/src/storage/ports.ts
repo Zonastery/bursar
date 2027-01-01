@@ -93,7 +93,6 @@ export interface UsageChargeExport {
   metadata: JsonObject;
   requested: string;
   charged: string;
-  allowanceRequested: string;
   allowanceCovered: string;
   billingDisposition: "billable" | "record_only";
   catalogRevisionId: string | null;

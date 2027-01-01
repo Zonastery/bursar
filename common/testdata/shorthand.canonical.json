@@ -1,0 +1,239 @@
+{
+  "version": 1,
+  "catalog": {
+    "default_plan": "free",
+    "past_due_grace": { "unit": "day", "count": 7 },
+    "subscription_end_plan": "free"
+  },
+  "pricing": {
+    "operations": {
+      "chat": {
+        "measures": {
+          "tokens": { "unit": "token", "default": "0" },
+          "cached": { "unit": "token" }
+        },
+        "dimensions": { "model": { "type": "string", "required": true } }
+      },
+      "report": { "measures": { "jobs": { "unit": "job", "default": "1" } }, "dimensions": {} },
+      "charge": { "measures": { "jobs": { "unit": "job", "default": "1" } }, "dimensions": {} }
+    },
+    "rate_cards": {
+      "partner": {
+        "extends": "standard",
+        "operations": { "report": { "rules": [], "charge": { "type": "flat", "amount": "10" } } }
+      },
+      "reseller": { "extends": "partner", "operations": {} },
+      "standard": {
+        "operations": {
+          "chat": {
+            "rules": [
+              {
+                "when": { "model": { "op": "in", "values": ["fast", "faster"] } },
+                "charge": { "type": "expression", "formula": "tokens * 2" }
+              },
+              {
+                "when": { "model": { "op": "eq", "value": "slow" } },
+                "charge": { "type": "flat", "amount": "4" }
+              },
+              {
+                "when": { "model": { "op": "eq", "value": "sum" } },
+                "charge": {
+                  "type": "sum",
+                  "components": [
+                    { "type": "flat", "amount": "2" },
+                    { "type": "per_unit", "measure": "tokens", "rate": "1", "unit_size": "1" }
+                  ]
+                }
+              }
+            ],
+            "charge": { "type": "flat", "amount": "0.5" }
+          },
+          "report": { "rules": [], "charge": { "type": "flat", "amount": "20" } },
+          "charge": { "rules": [], "charge": { "type": "flat", "amount": "1" } }
+        }
+      }
+    }
+  },
+  "credits": {
+    "buckets": {
+      "credits": {
+        "priority": 0,
+        "expiry": {
+          "type": "after_grant",
+          "interval": { "unit": "day", "count": 365 },
+          "timezone": "UTC"
+        }
+      },
+      "purchased": { "priority": 2, "expiry": { "type": "never" } },
+      "bonus": {
+        "priority": 3,
+        "expiry": {
+          "type": "after_grant",
+          "interval": { "unit": "day", "count": 365 },
+          "timezone": "UTC"
+        }
+      }
+    },
+    "default_bucket": "credits",
+    "grant_programs": {
+      "bonus": {
+        "trigger": "manual",
+        "awards": [
+          {
+            "recipient": "subject",
+            "amount": "1",
+            "bucket": "credits",
+            "expiry": {
+              "type": "end_of_window",
+              "window": {
+                "type": "plan_assignment",
+                "interval": { "unit": "month", "count": 1 },
+                "timezone": "UTC"
+              }
+            }
+          }
+        ],
+        "eligibility": { "plans": [], "regions": [] },
+        "max_awards_per_subject": 1,
+        "idempotency_scope": "subject"
+      },
+      "signup": {
+        "trigger": "account_created",
+        "awards": [{ "recipient": "subject", "amount": "20", "bucket": "credits" }],
+        "eligibility": { "plans": [], "regions": [] },
+        "max_awards_per_subject": 1,
+        "idempotency_scope": "subject"
+      }
+    },
+    "display": { "currency": "USD", "units_per_major": "1000" }
+  },
+  "entitlements": {
+    "features": {
+      "enabled": { "type": "boolean", "default": false },
+      "seats": { "type": "integer", "default": 0 },
+      "label": { "type": "string", "default": "basic" },
+      "limit": { "type": "integer", "default": 5 },
+      "quantity": { "type": "integer", "default": 3 },
+      "window": { "type": "string", "default": "basic" }
+    }
+  },
+  "plans": {
+    "free": {
+      "display_name": "Free",
+      "rank": 1,
+      "rate_card": "standard",
+      "allowed_operations": "all",
+      "features": {},
+      "credit_allowance": {
+        "amount": "100",
+        "priority": 0,
+        "window": {
+          "type": "plan_assignment",
+          "interval": { "unit": "month", "count": 1 },
+          "timezone": "UTC"
+        }
+      },
+      "quotas": {
+        "report": {
+          "operation": "report",
+          "measure": "jobs",
+          "limit": "5",
+          "window": {
+            "type": "plan_assignment",
+            "interval": { "unit": "month", "count": 1 },
+            "timezone": "UTC"
+          },
+          "enforcement": "block",
+          "emit_at_percent": [100]
+        },
+        "chat": {
+          "operation": "chat",
+          "measure": "tokens",
+          "limit": "20",
+          "window": { "type": "rolling", "duration": { "unit": "hour", "count": 1 } },
+          "enforcement": "block",
+          "emit_at_percent": [100]
+        }
+      },
+      "concurrency": { "operations": { "charge": 3 } },
+      "evolution": { "default_rollout": "next_renewal" }
+    }
+  },
+  "commerce": {
+    "providers": { "stripe": { "type": "stripe" } },
+    "offers": {
+      "sub": {
+        "display_name": "Subscription",
+        "sort_order": 0,
+        "price": { "amount_minor": 100, "currency": "USD", "tax_behavior": "unspecified" },
+        "providers": { "stripe": { "type": "stripe_price", "price_id": "test_price" } },
+        "type": "subscription",
+        "plan": "free",
+        "billing_interval": { "unit": "month", "count": 1 },
+        "trial": { "unit": "day", "count": 14 },
+        "cycle_grant": {
+          "amount": "10",
+          "bucket": "credits",
+          "renewal": "accumulate",
+          "expiry": { "type": "subscription_end" }
+        }
+      },
+      "pack": {
+        "display_name": "Pack",
+        "sort_order": 0,
+        "price": { "amount_minor": 100, "currency": "USD", "tax_behavior": "unspecified" },
+        "providers": { "stripe": { "type": "stripe_price", "price_id": "pack_price" } },
+        "type": "topup",
+        "credits_per_unit": "100",
+        "quantity": { "minimum": 1, "maximum": 2, "default": 1 },
+        "bucket": "credits",
+        "expiry": { "type": "never" },
+        "extends_previous": false
+      },
+      "extra": {
+        "display_name": "Extra",
+        "sort_order": 0,
+        "price": { "amount_minor": 50, "currency": "USD", "tax_behavior": "unspecified" },
+        "providers": { "stripe": { "type": "stripe_price", "price_id": "extra_price" } },
+        "type": "topup",
+        "credits_per_unit": "50",
+        "quantity": { "minimum": 2, "maximum": 2, "default": 2 },
+        "bucket": "credits",
+        "extends_previous": false
+      }
+    },
+    "subscription_changes": {
+      "upgrade": {
+        "effective": "immediate",
+        "proration": "prorated",
+        "payment_failure": "prevent_change"
+      },
+      "downgrade": {
+        "effective": "renewal",
+        "proration": "none",
+        "payment_failure": "prevent_change"
+      },
+      "lateral": {
+        "effective": "immediate",
+        "proration": "prorated",
+        "payment_failure": "prevent_change"
+      },
+      "cadence_change": {
+        "effective": "renewal",
+        "proration": "none",
+        "payment_failure": "prevent_change"
+      }
+    },
+    "auto_recharge": {
+      "eligible_topups": ["pack"],
+      "balance_below": { "minimum": "2", "maximum": "2", "default": "2" },
+      "quantity": { "minimum": 1, "maximum": 1, "default": 1 },
+      "limits": {
+        "max_purchases": 3,
+        "window": { "type": "calendar", "unit": "month", "count": 1, "timezone": "UTC" },
+        "cooldown": { "unit": "hour", "count": 1 },
+        "max_consecutive_failures": 3
+      }
+    }
+  }
+}

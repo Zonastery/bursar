@@ -1,5 +1,5 @@
 import { loadConfigFromDict } from "./config.js";
-import type { BursarConfigData, CatalogRollout, ParsedBursarConfig } from "./config/types.js";
+import type { BursarConfigData, PlanRolloutStrategy, ParsedBursarConfig } from "./config/types.js";
 import { CatalogNotLoadedError } from "./errors.js";
 import { projectPublicCatalog, type PublicCatalog, type PublicCatalogScope } from "./catalog.js";
 import type { CatalogRuntime } from "./credits/catalog-runtime.js";
@@ -60,8 +60,15 @@ export class CatalogService {
     return this.runtime.publishDraft(config, label);
   }
 
+  previewCatalogRollout(
+    config: BursarConfigData,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
+  ) {
+    return this.runtime.store.previewCatalogRollout(config, rollout);
+  }
+
   /** Return the committed revision ID. Load fresh pricing on the next active quote. */
-  activate(version: number, rollout?: CatalogRollout | null): Promise<string> {
+  activate(version: number, rollout?: Record<string, PlanRolloutStrategy> | null): Promise<string> {
     return this.runtime.activateRevision(version, rollout);
   }
 
@@ -69,7 +76,7 @@ export class CatalogService {
   publishAndActivate(
     config: BursarConfigData,
     label?: string | null,
-    rollout?: CatalogRollout | null,
+    rollout?: Record<string, PlanRolloutStrategy> | null,
   ): Promise<string> {
     return this.runtime.publishAndActivate(config, label, rollout);
   }
@@ -77,10 +84,5 @@ export class CatalogService {
   /** Pin or unpin one current assignment from automatic catalog rollout. */
   setRevisionPin(userId: string, pinned: boolean): Promise<boolean> {
     return this.runtime.store.setPlanRevisionPin(userId, pinned);
-  }
-
-  /** Apply one bounded batch of renewal-effective plan changes. */
-  applyDueChanges(limit = 100): Promise<number> {
-    return this.runtime.store.applyDuePlanChanges(limit);
   }
 }

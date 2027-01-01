@@ -24,6 +24,7 @@ BURSAR_ERROR_CODES = frozenset(
     {
         "AUTO_RECHARGE_DISABLED",
         "AUTO_RECHARGE_NOT_CONFIGURED",
+        "AUTO_RECHARGE_TERMS_OUT_OF_RANGE",
         "BILLING_ERROR",
         "BURSAR_ERROR",
         "BURSAR_IMPORT_ERROR",
@@ -40,6 +41,7 @@ BURSAR_ERROR_CODES = frozenset(
         "IDEMPOTENCY_CONFLICT",
         "LEASE_EXPIRED",
         "LEASE_NOT_FOUND",
+        "LEASE_SETTLED",
         "OPERATION_NOT_ALLOWED",
         "PAYMENT_METHOD_REQUIRED",
         "PROVIDER_CAPABILITY_NOT_SUPPORTED",
@@ -111,20 +113,46 @@ class ConfigError(BursarError):
         message: str | None = None,
         *,
         validation_error: Any | None = None,
+        inline_price_operations: set[str] | None = None,
         cause: BaseException | None = None,
         details: Mapping[str, Any] | None = None,
     ) -> None:
-        super().__init__(
-            str(validation_error) if validation_error is not None else message or "invalid Bursar configuration",
-            cause=cause,
-            details=details,
-        )
         self.validation_error = validation_error
+        self.inline_price_operations = inline_price_operations or set()
+        if validation_error is not None:
+            errors = self.errors()
+            original = validation_error.errors(include_url=False)
+            if errors != original:
+                title = getattr(validation_error, "title", "configuration")
+                count = len(errors)
+                lines = [f"{count} validation error{'s' if count != 1 else ''} for {title}"]
+                for error in errors:
+                    lines.append(".".join(map(str, error["loc"])))
+                    lines.append(f"  {error['msg']} [type={error['type']}]")
+                message = "\n".join(lines)
+            else:
+                message = str(validation_error)
+        else:
+            message = message or "invalid Bursar configuration"
+            for operation in self.inline_price_operations:
+                old = f"pricing.rate_cards.standard.operations.{operation}"
+                new = f"pricing.operations.{operation}"
+                message = message.replace(old + ".", new + ".").replace(old + "\n", new + "\n")
+        super().__init__(message, cause=cause, details=details)
 
     def errors(self) -> list[dict[str, Any]]:
         if self.validation_error is None:
             return [{"type": "invalid_config", "loc": (), "msg": str(self), "input": None}]
-        return self.validation_error.errors(include_url=False)
+        errors = self.validation_error.errors(include_url=False)
+        for error in errors:
+            loc = error.get("loc", ())
+            if (
+                len(loc) >= 5
+                and tuple(loc[:4]) == ("pricing", "rate_cards", "standard", "operations")
+                and loc[4] in self.inline_price_operations
+            ):
+                error["loc"] = ("pricing", "operations", *loc[4:])
+        return errors
 
 
 class ExpressionError(BursarError):
@@ -159,6 +187,14 @@ class AutoRechargeDisabledError(BillingError):
 
     def __init__(self) -> None:
         super().__init__("Auto-recharge is disabled for this account")
+
+
+class AutoRechargeTermsOutOfRangeError(BillingError):
+    code = "AUTO_RECHARGE_TERMS_OUT_OF_RANGE"
+    category: BursarErrorCategory = "invalid_request"
+
+    def __init__(self) -> None:
+        super().__init__("Auto-recharge terms are outside the allowed range")
 
 
 class PaymentMethodRequiredError(BillingError):
@@ -274,14 +310,6 @@ class InsufficientCreditsError(CreditError):
     category: BursarErrorCategory = "payment_required"
 
 
-class CapReachedError(StoreError):
-    """Raised when a deduction would exceed a configured ``deny`` spend cap."""
-
-    code = "CAP_REACHED"
-    category: BursarErrorCategory = "rate_limited"
-    retryable = False
-
-
 class FeatureNotEntitledError(CreditError):
     """Raised when an operation requires a plan feature the user does not have."""
 
@@ -296,13 +324,6 @@ class OperationNotAllowedError(CreditError):
     category: BursarErrorCategory = "forbidden"
 
 
-class OperationCancelledError(CreditError):
-    """Raised when an absent charge has been permanently cancelled."""
-
-    code = "OPERATION_CANCELLED"
-    category: BursarErrorCategory = "conflict"
-
-
 class QuotaExceededError(CreditError):
     """Raised when an operation would exceed a blocking usage quota."""
 
@@ -311,7 +332,7 @@ class QuotaExceededError(CreditError):
 
 
 class ConcurrencyLimitError(CreditError):
-    """Raised when a ``reserve`` would exceed an operation's ``max_concurrent`` leases."""
+    """Raised when a reservation would exceed its plan's concurrency pool."""
 
     code = "CONCURRENCY_LIMIT_REACHED"
     category: BursarErrorCategory = "rate_limited"
@@ -329,6 +350,13 @@ class LeaseNotFoundError(CreditError):
 
     code = "LEASE_NOT_FOUND"
     category: BursarErrorCategory = "not_found"
+
+
+class LeaseSettledError(CreditError):
+    """The operation key has already been settled and cannot authorize work."""
+
+    code = "LEASE_SETTLED"
+    category: BursarErrorCategory = "conflict"
 
 
 class RefundError(StoreError):

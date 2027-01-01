@@ -66,7 +66,11 @@ export function callerMetadata(
 ): CreditMetadata {
   const result: CreditMetadata = Object.fromEntries(
     Object.entries(values ?? {}).filter(
-      ([key, value]) => value != null && (!rated || !systemKeys.has(key)),
+      ([key, value]) =>
+        value != null &&
+        key !== "idempotency_key" &&
+        key !== "idempotencyKey" &&
+        (!rated || !systemKeys.has(key)),
     ),
   );
   for (const [snake, camel] of [

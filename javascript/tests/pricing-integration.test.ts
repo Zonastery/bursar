@@ -61,48 +61,39 @@ const CONFIG: BursarConfigData = {
                 charge: { type: "flat", amount: "3" },
               },
             ],
-            unmatched: {
-              action: "charge",
-              charge: {
-                type: "sum",
-                components: [
-                  { type: "flat", amount: "0.5" },
-                  {
-                    type: "per_unit",
-                    measure: "tokens",
-                    rate: "0.1",
-                    unit_size: "100",
-                  },
-                ],
-              },
+            charge: {
+              type: "sum",
+              components: [
+                { type: "flat", amount: "0.5" },
+                {
+                  type: "per_unit",
+                  measure: "tokens",
+                  rate: "0.1",
+                  unit_size: "100",
+                },
+              ],
             },
           },
           batch: {
             rules: [],
-            unmatched: {
-              action: "charge",
-              charge: {
-                type: "graduated",
-                measure: "jobs",
-                tiers: [
-                  { up_to: "10", rate: "1" },
-                  { up_to: null, rate: "0.5" },
-                ],
-              },
+            charge: {
+              type: "graduated",
+              measure: "jobs",
+              tiers: [
+                { up_to: "10", rate: "1" },
+                { up_to: null, rate: "0.5" },
+              ],
             },
           },
           storage: {
             rules: [],
-            unmatched: {
-              action: "charge",
-              charge: {
-                type: "volume",
-                measure: "gigabytes",
-                tiers: [
-                  { up_to: "10", rate: "1" },
-                  { up_to: null, rate: "2" },
-                ],
-              },
+            charge: {
+              type: "volume",
+              measure: "gigabytes",
+              tiers: [
+                { up_to: "10", rate: "1" },
+                { up_to: null, rate: "2" },
+              ],
             },
           },
         },
@@ -113,7 +104,6 @@ const CONFIG: BursarConfigData = {
   credits: {
     buckets: { general: { priority: 10 } },
     default_bucket: "general",
-    policies: { prepaid: { type: "prepaid" } },
     display: { currency: "USD", units_per_major: "100" },
     grant_programs: {
       welcome: {
@@ -128,7 +118,6 @@ const CONFIG: BursarConfigData = {
   entitlements: {
     features: { premium_support: { type: "boolean", default: false } },
   },
-  admission: { policies: {} },
   plans: {
     pro: {
       display_name: "Pro",
@@ -138,7 +127,6 @@ const CONFIG: BursarConfigData = {
       allowed_operations: ["completion", "batch", "storage"],
       features: { premium_support: true },
       quotas: {},
-      credit_policy: "prepaid",
     },
   },
   commerce: {

@@ -1,58 +1,34 @@
 import { Decimal } from "decimal.js";
 import { expect, it, vi } from "vitest";
-
 import {
   AutoRechargeService,
   type AutoRechargeStore,
 } from "../src/billing/auto-recharge-service.js";
 import type { PaymentProvider } from "../src/providers/types.js";
+import { SavedPaymentChargeRejectedError } from "../src/providers/types.js";
+import type Stripe from "stripe";
+import type { DodoClient } from "../src/providers/dodo/client-contract.js";
+import { DodoProvider } from "../src/providers/dodo/provider.js";
+import { StripeProvider } from "../src/providers/stripe/provider.js";
 
-const catalog = {
-  version: 1,
-  credits: {
-    buckets: { purchased: { priority: 10 } },
-    default_bucket: "purchased",
-  },
-  commerce: {
-    providers: { stripe: { type: "stripe" } },
-    offers: {
-      small_pack: {
-        type: "topup",
-        display_name: "1,000 credits",
-        price: { amount_minor: 500, currency: "USD" },
-        providers: { stripe: { type: "stripe_price", price_id: "price_pack" } },
-        credits_per_unit: "1000",
-        quantity: { minimum: 1, maximum: 3, default: 1 },
-        bucket: "purchased",
-      },
-    },
-    auto_recharge: {
-      eligible_topups: ["small_pack"],
-      balance_below: { minimum: "100", maximum: "5000", default: "1000" },
-      rearm_above: "6000",
-      quantity: { minimum: 1, maximum: 3, default: 1 },
-      limits: {
-        max_purchases: 3,
-        window: { type: "rolling", duration: { unit: "day", count: 30 } },
-        max_charge_minor: 1500,
-        cooldown: { unit: "hour", count: 1 },
-      },
-    },
-  },
-};
+function testStripeClient<T>(client: T): Stripe {
+  // SAFETY: Each fixture implements the Stripe methods used by its failure path.
+  return client as Stripe;
+}
 
-it("does not resubmit an unknown auto-recharge outcome", async () => {
-  const chargeSavedPaymentMethod = vi.fn().mockResolvedValue({
-    providerPaymentId: "payment-1",
-    status: "succeeded" as const,
-  });
+function testDodoClient<T>(client: T): DodoClient {
+  // SAFETY: Each fixture implements the Dodo methods used by its failure path.
+  return client as DodoClient;
+}
+
+function fixture() {
   const provider: PaymentProvider = {
     provider: "stripe",
     createCheckoutSession: vi.fn(),
     handleWebhook: vi.fn(),
     listPaymentMethods: vi.fn().mockResolvedValue([
       {
-        id: "method-1",
+        id: "pm",
         last4: "4242",
         brand: "visa",
         expiryMonth: 12,
@@ -60,182 +36,209 @@ it("does not resubmit an unknown auto-recharge outcome", async () => {
         isDefault: true,
       },
     ]),
-    chargeSavedPaymentMethod,
-  };
-  const updateAutoRechargeAttempt = vi.fn().mockResolvedValue(undefined);
-  const billing: AutoRechargeStore = {
-    getActiveCatalogDocument: vi.fn().mockResolvedValue(catalog),
-    resolveCreditTopup: vi.fn().mockResolvedValue({
-      topupId: "00000000-0000-0000-0000-000000000010",
-      topupKey: "small_pack",
-      creditsPerUnit: new Decimal(1000),
-      depositTo: "purchased",
+    chargeSavedPaymentMethod: vi.fn().mockResolvedValue({
+      providerPaymentId: "pay",
+      status: "processing",
       amountMinor: 500,
       currency: "USD",
-      minQuantity: 1,
-      maxQuantity: 3,
-      defaultQuantity: 1,
-      minAmountMinor: 500,
-      maxAmountMinor: 1500,
     }),
-    resolveCreditTopupByLookup: vi.fn(),
-    getBillingCustomerByUserId: vi.fn().mockResolvedValue({
-      provider: "stripe",
-      providerCustomerId: "customer-1",
-    }),
-    getAutoRechargeProfile: vi.fn().mockResolvedValue({
-      userId: "00000000-0000-0000-0000-000000000001",
-      enabled: true,
-      state: "active",
-      provider: "stripe",
-      topupId: "00000000-0000-0000-0000-000000000010",
-      topupKey: "small_pack",
-      quantity: 1,
-      threshold: new Decimal(1000),
-      maxChargesPerWindow: 3,
-      windowUnit: "day",
-      windowCount: 30,
-      windowAnchor: "rolling",
-      windowTimezone: "UTC",
-    }),
-    upsertAutoRechargeProfile: vi.fn(),
+  };
+  const store: AutoRechargeStore = {
+    autoRechargeDecision: vi.fn().mockResolvedValue("due"),
+    getAutoRechargeStatus: vi.fn().mockResolvedValue({ enabled: true, provider: "stripe" }),
+    enableAutoRecharge: vi.fn().mockResolvedValue("enabled"),
+    disableAutoRecharge: vi.fn().mockResolvedValue(true),
+    pauseAutoRecharge: vi.fn().mockResolvedValue(true),
+    resumeAutoRecharge: vi.fn().mockResolvedValue(true),
     claimAutoRechargeAttempt: vi.fn().mockResolvedValue({
-      id: "00000000-0000-0000-0000-000000000020",
-      userId: "00000000-0000-0000-0000-000000000001",
+      id: "attempt",
+      userId: "user",
       provider: "stripe",
-      idempotencyKey: "auto-recharge:original",
-      providerAttemptId: null,
-      topupId: "00000000-0000-0000-0000-000000000010",
-      quantity: 1,
-      state: "unknown",
-      windowStart: "2026-08-01T00:00:00.000Z",
-      windowEnd: "2026-08-31T00:00:00.000Z",
-      quotedAmountMinor: null,
-      currency: null,
-      failureCode: "provider_request_failed",
-      failureMessage: "connection reset",
-      metadata: {},
-      createdAt: "2026-08-01T00:00:00.000Z",
-      updatedAt: "2026-08-01T00:00:01.000Z",
+      providerProductId: "price",
+      quantity: 2,
+      quotedAmountMinor: 500,
+      taxBehavior: "unspecified",
+      currency: "USD",
     }),
-    updateAutoRechargeAttempt,
-    getAutoRechargeOperationalWindow: vi.fn().mockResolvedValue({
-      maxRecharges: 3,
-      windowStart: "2026-01-01T00:00:00.000Z",
-      windowEnd: "2026-01-31T00:00:00.000Z",
-      count: 1,
-    }),
-    resumeAutoRechargeProfile: vi.fn().mockResolvedValue(true),
+    updateAutoRechargeAttempt: vi.fn().mockResolvedValue(true),
+    getBillingCustomerByUserId: vi
+      .fn()
+      .mockResolvedValue({ provider: "stripe", providerCustomerId: "customer" }),
   };
+  return { provider, store, service: new AutoRechargeService(store) };
+}
 
-  await expect(
-    new AutoRechargeService(billing).processIfNeeded({
-      userId: "00000000-0000-0000-0000-000000000001",
-      provider,
-      balance: new Decimal(50),
-    }),
-  ).resolves.toMatchObject({ outcome: "already_processing" });
-  expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
-  expect(updateAutoRechargeAttempt).not.toHaveBeenCalled();
-  const reordered = structuredClone(catalog);
-  const other = structuredClone(reordered.commerce.offers.small_pack);
-  other.providers.stripe.price_id = "price_other";
-  Object.assign(reordered.commerce.offers, { other_pack: other });
-  reordered.commerce.auto_recharge.eligible_topups = ["other_pack", "small_pack"];
-  reordered.commerce.auto_recharge.quantity.default = 2;
-  vi.mocked(billing.getActiveCatalogDocument).mockResolvedValue(reordered);
-  chargeSavedPaymentMethod.mockClear();
-  vi.mocked(billing.claimAutoRechargeAttempt).mockClear();
-  await new AutoRechargeService(billing).processIfNeeded({
-    userId: "00000000-0000-0000-0000-000000000001",
-    provider,
-    balance: new Decimal(50),
-  });
-  expect(billing.claimAutoRechargeAttempt).toHaveBeenCalledWith(
-    expect.objectContaining({
-      expectedTopupKey: "small_pack",
-      expectedProductId: "price_pack",
-      expectedQuantity: 1,
-    }),
-  );
-  expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
-
-  for (const guardrail of ["charge", "threshold"] as const) {
-    const changed = structuredClone(catalog);
-    if (guardrail === "charge") changed.commerce.auto_recharge.limits.max_charge_minor = 100;
-    else {
-      changed.commerce.auto_recharge.balance_below.maximum = "500";
-      changed.commerce.auto_recharge.balance_below.default = "500";
-    }
-    vi.mocked(billing.getActiveCatalogDocument).mockResolvedValue(changed);
-    vi.mocked(billing.claimAutoRechargeAttempt).mockClear();
-    chargeSavedPaymentMethod.mockClear();
-    await expect(
-      new AutoRechargeService(billing).processIfNeeded({
-        userId: "00000000-0000-0000-0000-000000000001",
-        provider,
-        balance: new Decimal(50),
-      }),
-    ).resolves.toMatchObject({ outcome: "not_configured" });
-    expect(billing.claimAutoRechargeAttempt).not.toHaveBeenCalled();
-    expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
-  }
-
-  // A previously enabled profile cannot trigger a charge after its offer
-  // becomes unavailable; no trusted region exists for unattended charges.
-  for (const availability of [
-    { regions: ["IN"] },
-    { starts_at: "2099-01-01T00:00:00Z" },
-    { ends_at: "2000-01-01T00:00:00Z" },
-  ]) {
-    const restricted = structuredClone(catalog);
-    Object.assign(restricted.commerce.offers.small_pack, { availability });
-    vi.mocked(billing.getActiveCatalogDocument).mockResolvedValue(restricted);
-    vi.mocked(billing.claimAutoRechargeAttempt).mockClear();
-    chargeSavedPaymentMethod.mockClear();
-    await expect(
-      new AutoRechargeService(billing).processIfNeeded({
-        userId: "00000000-0000-0000-0000-000000000001",
-        provider,
-        balance: new Decimal(50),
-      }),
-    ).resolves.toMatchObject({ outcome: "not_configured" });
-    expect(billing.claimAutoRechargeAttempt).not.toHaveBeenCalled();
-    expect(chargeSavedPaymentMethod).not.toHaveBeenCalled();
-  }
-
-  // A transport failure after provider acceptance must fence subsequent runs.
-  vi.mocked(billing.getActiveCatalogDocument).mockResolvedValue(catalog);
-  let accepted = 0;
-  chargeSavedPaymentMethod.mockImplementation(async () => {
-    accepted += 1;
-    throw new Error("connection lost after acceptance");
-  });
-  const previousAttempt = await billing.claimAutoRechargeAttempt({
-    userId: "00000000-0000-0000-0000-000000000001",
-    idempotencyKey: "fixture",
-    expectedProductId: "price_pack",
-    expectedQuantity: 1,
-    expectedTopupKey: "small_pack",
-  });
-  if (!previousAttempt) throw new Error("Expected an existing attempt fixture");
-  let claimedKey = "";
-  vi.mocked(billing.claimAutoRechargeAttempt).mockImplementation(async (input) => {
-    if (!claimedKey) claimedKey = input.idempotencyKey;
-    return { ...previousAttempt, id: "attempt-timeout", idempotencyKey: claimedKey };
-  });
-  const service = new AutoRechargeService(billing);
-  const input = {
-    userId: "00000000-0000-0000-0000-000000000001",
-    provider,
-    balance: new Decimal(50),
-  };
-  await expect(service.processIfNeeded(input)).rejects.toThrow("connection lost");
-  expect(updateAutoRechargeAttempt).toHaveBeenLastCalledWith(
-    expect.objectContaining({ state: "unknown" }),
-  );
-  await expect(service.processIfNeeded(input)).resolves.toMatchObject({
+it("uses database decisions and never resubmits an in-flight attempt", async () => {
+  const { provider, store, service } = fixture();
+  vi.mocked(store.autoRechargeDecision).mockResolvedValue("already_processing");
+  await expect(service.processIfNeeded({ userId: "user", provider })).resolves.toEqual({
     outcome: "already_processing",
   });
-  expect(accepted).toBe(1);
+  expect(provider.chargeSavedPaymentMethod).not.toHaveBeenCalled();
+});
+
+it("sends the claimed terms and binds the provider result", async () => {
+  const { provider, store, service } = fixture();
+  await expect(service.processIfNeeded({ userId: "user", provider })).resolves.toMatchObject({
+    outcome: "submitted",
+  });
+  expect(provider.chargeSavedPaymentMethod).toHaveBeenCalledWith(
+    expect.objectContaining({
+      productId: "price",
+      quantity: 2,
+      expectedAmountMinor: 500,
+      expectedCurrency: "USD",
+      expectedTaxBehavior: "unspecified",
+      idempotencyKey: "auto-recharge:attempt",
+      metadata: expect.objectContaining({ auto_recharge_attempt_id: "attempt" }),
+    }),
+  );
+  expect(store.updateAutoRechargeAttempt).toHaveBeenCalledWith({
+    userId: "user",
+    id: "attempt",
+    state: "processing",
+    providerAttemptId: "pay",
+  });
+});
+
+it("records unknown transport outcomes without claiming a second charge", async () => {
+  const { provider, store, service } = fixture();
+  vi.mocked(provider.chargeSavedPaymentMethod!).mockRejectedValue(new Error("network"));
+  await expect(service.processIfNeeded({ userId: "user", provider })).rejects.toThrow("network");
+  expect(store.updateAutoRechargeAttempt).toHaveBeenCalledWith(
+    expect.objectContaining({ state: "unknown", userId: "user" }),
+  );
+});
+
+it("records a known pre-charge rejection as failed", async () => {
+  const { provider, store, service } = fixture();
+  vi.mocked(provider.chargeSavedPaymentMethod!).mockRejectedValue(
+    new SavedPaymentChargeRejectedError(),
+  );
+  await expect(service.processIfNeeded({ userId: "user", provider })).resolves.toEqual({
+    outcome: "failed",
+  });
+  expect(store.updateAutoRechargeAttempt).toHaveBeenCalledWith(
+    expect.objectContaining({ state: "failed", failureCode: "provider_terms_rejected" }),
+  );
+});
+
+it.each([
+  ["stripe", "lookup"],
+  ["stripe", "invalid"],
+  ["stripe", "charge"],
+  ["dodo", "lookup"],
+  ["dodo", "invalid"],
+  ["dodo", "charge"],
+  ["dodo", "postcharge"],
+] as const)("classifies %s %s failures by charge boundary", async (kind, phase) => {
+  const { provider: originalProvider, store, service } = fixture();
+  const provider: PaymentProvider = { ...originalProvider, provider: kind };
+  store.getAutoRechargeStatus = vi.fn().mockResolvedValue({ enabled: true, provider: kind });
+  vi.mocked(store.getBillingCustomerByUserId).mockResolvedValue({
+    provider: kind,
+    providerCustomerId: "customer",
+  });
+  vi.mocked(store.claimAutoRechargeAttempt).mockResolvedValue({
+    id: "attempt",
+    userId: "user",
+    provider: kind,
+    providerProductId: "price",
+    quantity: 2,
+    quotedAmountMinor: 500,
+    currency: "USD",
+    taxBehavior: "exclusive",
+  });
+  const error = new Error("network");
+  const create =
+    phase === "charge"
+      ? vi.fn().mockRejectedValue(error)
+      : vi.fn().mockResolvedValue({ payment_id: "pay" });
+  const retrieve = phase === "lookup" ? vi.fn().mockRejectedValue(error) : vi.fn();
+  const eventSink = { ingestBillingEvent: async () => ({ handled: true, action: "ok" }) };
+  if (kind === "stripe") {
+    if (phase !== "lookup")
+      retrieve.mockResolvedValue({
+        unit_amount: 250,
+        currency: phase === "invalid" ? null : "usd",
+        tax_behavior: "exclusive",
+      });
+    const client = testStripeClient({ prices: { retrieve }, paymentIntents: { create } });
+    const adapter = new StripeProvider({
+      getClient: () => client,
+      webhookSecret: "secret",
+      eventSink,
+    });
+    provider.chargeSavedPaymentMethod = adapter.chargeSavedPaymentMethod.bind(adapter);
+  } else {
+    if (phase !== "lookup")
+      retrieve.mockResolvedValue({
+        pricing_mode: null,
+        price:
+          phase === "invalid"
+            ? null
+            : {
+                type: "one_time_price",
+                price: 250,
+                currency: "USD",
+                tax_inclusive: false,
+              },
+      });
+    const client = testDodoClient({
+      products: { retrieve },
+      checkoutSessions: { create },
+      payments: { retrieve: vi.fn().mockRejectedValue(error) },
+    });
+    const adapter = new DodoProvider({ getClient: () => client, webhookKey: "key", eventSink });
+    provider.chargeSavedPaymentMethod = adapter.chargeSavedPaymentMethod.bind(adapter);
+  }
+  if (phase === "lookup") {
+    await expect(
+      provider.chargeSavedPaymentMethod!({
+        customerId: "customer",
+        paymentMethodId: "pm",
+        productId: "price",
+        quantity: 2,
+        expectedAmountMinor: 500,
+        expectedCurrency: "USD",
+        expectedTaxBehavior: "exclusive",
+        metadata: {},
+        idempotencyKey: "test",
+      }),
+    ).rejects.toMatchObject({ cause: error });
+  }
+  if (phase === "lookup" || phase === "invalid") {
+    await expect(service.processIfNeeded({ userId: "user", provider })).resolves.toEqual({
+      outcome: "failed",
+    });
+    expect(create).not.toHaveBeenCalled();
+    expect(store.updateAutoRechargeAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "failed" }),
+    );
+  } else {
+    await expect(service.processIfNeeded({ userId: "user", provider })).rejects.toBe(error);
+    expect(create).toHaveBeenCalledOnce();
+    expect(store.updateAutoRechargeAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "unknown" }),
+    );
+  }
+});
+
+it("passes enrollment terms to the database and maps rejected terms", async () => {
+  const { provider, store, service } = fixture();
+  vi.mocked(store.enableAutoRecharge).mockResolvedValue("out_of_range");
+  const threshold = new Decimal(10);
+  await expect(
+    service.enable({ userId: "user", provider, topupKey: "small", quantity: 2, threshold }),
+  ).rejects.toMatchObject({ code: "AUTO_RECHARGE_TERMS_OUT_OF_RANGE" });
+  expect(store.enableAutoRecharge).toHaveBeenCalledWith("user", "stripe", "small", 2, threshold);
+});
+
+it("pauses an account whose saved payment method disappeared", async () => {
+  const { provider, store, service } = fixture();
+  vi.mocked(provider.listPaymentMethods!).mockResolvedValue([]);
+  await expect(service.processIfNeeded({ userId: "user", provider })).resolves.toEqual({
+    outcome: "payment_method_required",
+  });
+  expect(store.pauseAutoRecharge).toHaveBeenCalledWith("user", "payment_method_required");
 });

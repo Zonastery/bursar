@@ -79,7 +79,6 @@ class UsageCharge(BaseModel):
     operation: str
     requested: Decimal
     charged: Decimal
-    allowance_requested: Decimal
     allowance_covered: Decimal
     billing_disposition: Literal["billable", "record_only"]
     feature: str | None

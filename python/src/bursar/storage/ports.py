@@ -126,7 +126,6 @@ class UsageChargeExport(_StorageModel):
     metadata: dict[str, Any]
     requested: str
     charged: str
-    allowance_requested: str
     allowance_covered: str
     billing_disposition: Literal["billable", "record_only"] = "billable"
     catalog_revision_id: str | None

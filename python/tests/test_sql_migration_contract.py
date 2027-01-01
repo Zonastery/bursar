@@ -70,15 +70,14 @@ def test_consolidated_capabilities_are_defined_at_their_origins() -> None:
         "validate_catalog_pricing_references": "005_constraints.sql",
         "publish_and_activate_catalog": "008_catalog_rpc.sql",
         "post_credit": "009_credit_account_rpc.sql",
-        "admit_operation": "013_allowance_charge_rpc.sql",
-        "post_usage": "016_operation_charge_rpc.sql",
-        "cancel_missing_charge": "016_operation_charge_rpc.sql",
-        "create_lease_for_operation": "017_operation_lease_rpc.sql",
-        "upsert_billing_customer": "021_billing_customer_rpc.sql",
-        "claim_checkout_dispatch": "021_billing_customer_rpc.sql",
-        "checkout_session_matches": "021_billing_customer_rpc.sql",
-        "get_subject_plan": "024_query_rpc.sql",
-        "list_usage_charges_by_reference": "024_query_rpc.sql",
+        "admit_operation": "012_allowance_charge_rpc.sql",
+        "post_usage": "015_operation_charge_rpc.sql",
+        "create_lease_for_operation": "016_operation_lease_rpc.sql",
+        "upsert_billing_customer": "019_billing_customer_rpc.sql",
+        "claim_checkout_dispatch": "019_billing_customer_rpc.sql",
+        "checkout_session_matches": "019_billing_customer_rpc.sql",
+        "get_subject_plan": "022_query_rpc.sql",
+        "list_usage_charges_by_reference": "022_query_rpc.sql",
     }
     migrations = {path.name: path.read_text(encoding="utf-8") for path in _get_sql_files()}
     for name, origin in origins.items():
@@ -88,24 +87,20 @@ def test_consolidated_capabilities_are_defined_at_their_origins() -> None:
 
     financial = (SQL_DIR / "003_financial_policy_tables.sql").read_text(encoding="utf-8")
     leases = financial.split("CREATE TABLE bursar.credit_leases (", 1)[1].split("\n);", 1)[0]
-    assert "deferred_settlement boolean not null default false" in leases.lower()
-    assert "CREATE TABLE bursar.cancelled_charge_keys (" in financial
+    assert "deferred_settlement" not in leases.lower()
     billing = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
     checkout = billing.split("CREATE TABLE bursar.billing_checkout_intents (", 1)[1].split("\n);", 1)[0]
     assert "dispatch_started_at timestamptz" in checkout
-    security = (SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8")
+    security = (SQL_DIR / "027_multitenancy_security.sql").read_text(encoding="utf-8")
     assert "bursar.claim_checkout_dispatch(uuid)" in security
     assert "bursar.list_usage_charges_by_reference(uuid, text, text[])" in security
-    assert "bursar.cancel_missing_charge(uuid, text)" in security
 
 
 def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None:
     checkout_table_sql = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
-    checkout_rpc_sql = (SQL_DIR / "023_billing_document_rpc.sql").read_text(encoding="utf-8")
-    team_table_sql = (SQL_DIR / "003_financial_policy_tables.sql").read_text(encoding="utf-8")
-    team_rpc_sql = (SQL_DIR / "018_team_rpc.sql").read_text(encoding="utf-8")
+    checkout_rpc_sql = (SQL_DIR / "021_billing_document_rpc.sql").read_text(encoding="utf-8")
     outbox_index_sql = (SQL_DIR / "007_indexes.sql").read_text(encoding="utf-8")
-    outbox_rpc_sql = (SQL_DIR / "028_storage_lifecycle_rpc.sql").read_text(encoding="utf-8")
+    outbox_rpc_sql = (SQL_DIR / "026_storage_lifecycle_rpc.sql").read_text(encoding="utf-8")
 
     assert "operation_key text NOT NULL" in checkout_table_sql
     assert "UNIQUE (\n        tenant_id,\n        subject_id,\n        provider," in checkout_table_sql
@@ -114,10 +109,6 @@ def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None
     assert "AND existing.request_digest = p_request_digest" not in checkout_rpc_sql
     assert "checkout intent idempotency conflict" not in checkout_rpc_sql
     assert "Commerce callers compare the returned stored" in checkout_rpc_sql
-    assert "creation_idempotency_key text NOT NULL" in team_table_sql
-    assert "creation_request_digest bytea NOT NULL" in team_table_sql
-    assert "ON CONFLICT (tenant_id, creation_idempotency_key)" in team_rpc_sql
-    assert "'idempotency_conflict'::text" in team_rpc_sql
     assert "event_outbox_tenant_claimable_idx" in outbox_index_sql
     assert "CREATE FUNCTION bursar.renew_tenant_outbox_claim(" in outbox_rpc_sql
     assert "CREATE FUNCTION bursar.requeue_outbox_dead_letter(" in outbox_rpc_sql
@@ -125,9 +116,9 @@ def test_greenfield_idempotency_contracts_are_defined_at_their_origins() -> None
 
 def test_plan_change_recovery_is_defined_at_its_origins() -> None:
     tables = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
-    queries = (SQL_DIR / "024_query_rpc.sql").read_text(encoding="utf-8")
-    lifecycle = (SQL_DIR / "025_plan_migration_rpc.sql").read_text(encoding="utf-8")
-    security = "".join((SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8").split())
+    queries = (SQL_DIR / "022_query_rpc.sql").read_text(encoding="utf-8")
+    lifecycle = (SQL_DIR / "023_plan_migration_rpc.sql").read_text(encoding="utf-8")
+    security = "".join((SQL_DIR / "027_multitenancy_security.sql").read_text(encoding="utf-8").split())
 
     assert "quote_fingerprint text CHECK (" in tables
     assert "bursar.is_nonempty_bounded_text(quote_fingerprint, 255)" in tables
@@ -141,10 +132,10 @@ def test_plan_change_recovery_is_defined_at_its_origins() -> None:
 
 
 def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
-    billing_sql = (SQL_DIR / "019_billing_lifecycle_rpc.sql").read_text(encoding="utf-8")
+    billing_sql = (SQL_DIR / "017_billing_lifecycle_rpc.sql").read_text(encoding="utf-8")
     billing_tables_sql = (SQL_DIR / "004_billing_tables.sql").read_text(encoding="utf-8")
-    plan_sql = (SQL_DIR / "025_plan_migration_rpc.sql").read_text(encoding="utf-8")
-    security_sql = "".join((SQL_DIR / "029_multitenancy_security.sql").read_text(encoding="utf-8").split())
+    plan_sql = (SQL_DIR / "023_plan_migration_rpc.sql").read_text(encoding="utf-8")
+    security_sql = "".join((SQL_DIR / "027_multitenancy_security.sql").read_text(encoding="utf-8").split())
     generic_unassign_sql = plan_sql.split("CREATE FUNCTION bursar.unassign_plan(", 1)[1].split(
         "CREATE FUNCTION bursar.replace_subscription_entitlement_if_source(", 1
     )[0]
@@ -153,7 +144,7 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
     ].split("CREATE FUNCTION bursar.reconcile_subscription_entitlement(", 1)[0]
 
     assert "CREATE FUNCTION bursar.select_entitlement_source(" not in billing_sql
-    credits_sql = (SQL_DIR / "022_billing_credit_recharge_rpc.sql").read_text(encoding="utf-8")
+    credits_sql = (SQL_DIR / "020_billing_credit_recharge_rpc.sql").read_text(encoding="utf-8")
     assert "e.balance_after::numeric" in credits_sql
     assert "bursar.create_billing_credit_grant(" not in security_sql
     assert "bursar.post_billing_refund(" not in security_sql
@@ -161,8 +152,7 @@ def test_greenfield_billing_fixes_are_defined_at_their_origins() -> None:
     assert "bursar.account_for_subject" not in generic_unassign_sql
     assert "bursar.account_for_subject" not in source_unassign_sql
     assert "WHERE account_id = p_account_id" in source_unassign_sql
-    assert "AND source_type = 'subscription'" in source_unassign_sql
-    assert "AND source_id = p_subscription_id" in source_unassign_sql
+    assert "AND subscription_id = p_subscription_id" in source_unassign_sql
     assert "CREATE FUNCTION bursar.reconcile_subscription_entitlement(" in plan_sql
     assert "p_billing_event_id uuid" in plan_sql
     assert "subscription.status = p_expected_status" in plan_sql
@@ -216,6 +206,27 @@ def test_migration_ledger_exactly_matches_the_greenfield_baseline(
         assert cursor.fetchall() == expected
 
 
+def test_ledger_kinds_and_allowance_projection(pg_database_url: str) -> None:
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT unnest(enum_range(NULL::bursar.ledger_entry_kind))::text")
+        assert [row[0] for row in cursor.fetchall()] == [
+            "grant",
+            "purchase",
+            "usage",
+            "expiry",
+            "revocation",
+            "refund",
+            "refund_clawback",
+            "adjustment",
+        ]
+        cursor.execute("""
+            SELECT count(*) FROM pg_attribute
+            WHERE attrelid = 'bursar.catalog_plans'::regclass
+              AND attname = 'credit_allowance_bucket' AND NOT attisdropped
+        """)
+        assert cursor.fetchone() == (0,)
+
+
 def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
     pg_database_url: str,
 ) -> None:
@@ -238,7 +249,7 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
         "bursar.fail_outbox_event(bigint,uuid,text,integer,integer,uuid)",
         "bursar.run_storage_partition_maintenance(text,timestamptz)",
         "bursar.run_storage_maintenance(timestamptz,boolean)",
-        "bursar.maybe_run_storage_maintenance(timestamptz)",
+        "bursar.run_maintenance(integer)",
         "bursar.create_tenant(uuid,text,text,text)",
         "bursar.get_tenant_context_by_slug(text)",
         "bursar.set_tenant_status(uuid,text)",
@@ -254,6 +265,11 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
                   IS DISTINCT FROM (
                       p.proowner = 'bursar_runtime'::regrole
                       AND p.prorettype <> 'trigger'::regtype
+                      AND p.oid NOT IN (
+                          'bursar.settle_job(text,uuid,text)'::regprocedure,
+                          'bursar.release_job(text,uuid,text)'::regprocedure,
+                          'bursar.get_subject_feature(text,uuid,text)'::regprocedure
+                      )
                   )
             """
         )
@@ -274,7 +290,7 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
         )
         assert cursor.fetchall() == []
 
-        # Only the host signup hook is a definer outside the caller RPCs.
+        # Host SQL entry points are definers outside the caller RPCs.
         cursor.execute(
             """
             SELECT p.oid::regprocedure::text
@@ -283,7 +299,12 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
               AND p.prosecdef
               AND NOT has_function_privilege('bursar_client', p.oid, 'EXECUTE')
               AND NOT has_function_privilege('bursar_operator', p.oid, 'EXECUTE')
-              AND p.oid <> 'bursar.provision_subject_account_on_insert()'::regprocedure
+              AND p.oid NOT IN (
+                  'bursar.provision_subject_account_on_insert()'::regprocedure,
+                  'bursar.settle_job(text,uuid,text)'::regprocedure,
+                  'bursar.release_job(text,uuid,text)'::regprocedure,
+                  'bursar.get_subject_feature(text,uuid,text)'::regprocedure
+              )
             """
         )
         assert cursor.fetchall() == []
@@ -308,9 +329,7 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
                 'bursar.claim_tenant_outbox_events(uuid,integer,integer,text[])'::regprocedure,
                 'bursar.complete_tenant_outbox_event(uuid,bigint,uuid)'::regprocedure,
                 'bursar.fail_tenant_outbox_event(uuid,bigint,uuid,text,integer,integer)'::regprocedure,
-                'bursar.maybe_run_storage_maintenance(timestamptz)'::regprocedure,
-                'bursar.start_plan_migration(uuid,uuid)'::regprocedure,
-                'bursar.observe_billing_invoice_outcome(text,text,text)'::regprocedure,
+                                'bursar.observe_billing_invoice_outcome(text,text,text)'::regprocedure,
                 'bursar.check_usage_backend(text)'::regprocedure
             )
             """
@@ -337,9 +356,20 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
             "bursar.require_internal_mutation()",
             "bursar.expiry_policy_at(uuid,uuid,jsonb,timestamptz,uuid)",
             "bursar.provision_subject_account_on_insert()",
+            "bursar.settle_job(text,uuid,text)",
+            "bursar.release_job(text,uuid,text)",
+            "bursar.get_subject_feature(text,uuid,text)",
+            "bursar.bind_host_tenant(text)",
+            "bursar.restore_host_tenant(text[])",
             "bursar.secure_tenant_partition(regclass)",
             "bursar.replace_subscription_entitlement_if_source(uuid,uuid,uuid,text)",
-            "bursar.assign_plan(uuid,uuid,timestamptz,timestamptz,uuid,text)",
+            "bursar.assign_plan(uuid,uuid,timestamptz,uuid,text)",
+            "bursar.credit_source_clawback_available(uuid)",
+            "bursar.expire_account_lots(uuid)",
+            "bursar.allocate_credit_lots(uuid,uuid,numeric,text,uuid,text)",
+            "bursar.auto_recharge_attempt_is_open(bursar.recharge_attempt_status,timestamptz)",
+            "bursar.auto_recharge_policy_window(uuid,text,integer,text,text)",
+            "bursar.fail_auto_recharge_attempt(bursar.billing_auto_recharge_attempts,text,text,text)",
         ):
             cursor.execute(
                 """
@@ -350,6 +380,12 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
                 (signature, signature),
             )
             assert cursor.fetchone() == (False, False), signature
+
+        cursor.execute(
+            "SELECT has_function_privilege('bursar_runtime', "
+            "'bursar.credit_source_clawback_available(uuid)', 'EXECUTE')"
+        )
+        assert cursor.fetchone() == (True,)
 
         cursor.execute(
             """
@@ -442,10 +478,7 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
             ORDER BY a.attnum
             """
         )
-        assert cursor.fetchall() == [
-            ("bursar_client", "credit_plan_migrations", "from_plan_id"),
-            ("bursar_client", "credit_plan_migrations", "to_plan_id"),
-        ]
+        assert cursor.fetchall() == []
 
         cursor.execute(
             """
@@ -506,6 +539,111 @@ def test_bursar_caller_roles_are_least_privilege_and_public_is_revoked(
         assert cursor.fetchall() == []
 
 
+def test_host_hardened_helpers_have_empty_search_paths(pg_database_url: str) -> None:
+    signatures = [
+        "bursar.is_nonnegative_safe_integer(bigint)",
+        "bursar.is_positive_safe_integer(bigint)",
+        "bursar.digest_numeric_text(numeric)",
+        "bursar.is_bounded_json_object(jsonb,integer)",
+        "bursar.is_bounded_text(text,integer)",
+        "bursar.is_finite_numeric(numeric)",
+        "bursar.is_credit_numeric(numeric)",
+        "bursar.current_tenant_id()",
+        "bursar.is_nonempty_bounded_text(text,integer)",
+    ]
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        for signature in signatures:
+            cursor.execute(
+                "SELECT proconfig @> ARRAY['search_path=\"\"'] FROM pg_proc WHERE oid = %s::regprocedure",
+                (signature,),
+            )
+            assert cursor.fetchone() == (True,), signature
+        cursor.execute("SET LOCAL ROLE bursar_operator_runtime")
+        cursor.execute("SELECT bursar.digest_numeric_text(1.2300), bursar.is_credit_numeric(1.23)")
+        assert cursor.fetchone() == ("1.23", True)
+        cursor.execute("SET LOCAL ROLE bursar_runtime")
+        cursor.execute("SELECT bursar.is_nonempty_bounded_text('ok', 10)")
+        assert cursor.fetchone() == (True,)
+
+
+def test_operator_retention_locks_imports_and_rejects_rewrites(pg_database_url: str) -> None:
+    from tests.test_storage_integration import _seed_usage_row
+
+    charge_id, _ = _seed_usage_row(pg_database_url)
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT tenant_id, account_id, event_at FROM bursar.credit_usage_charges WHERE id = %s", (charge_id,)
+        )
+        row = cursor.fetchone()
+        assert row is not None
+        tenant, account, event_at = row
+        cursor.execute("SET LOCAL ROLE bursar_operator_runtime")
+        cursor.execute("SELECT set_config('bursar.mutation_context', 'internal', true)")
+        cursor.execute("SELECT id FROM bursar.credit_usage_charges WHERE id = %s FOR UPDATE", (charge_id,))
+        assert cursor.fetchone() == (charge_id,)
+        cursor.execute(
+            "SELECT charge_id FROM bursar.usage_rollup_contributions WHERE charge_id = %s FOR UPDATE", (charge_id,)
+        )
+        assert cursor.fetchone() == (charge_id,)
+        for statement in [
+            "UPDATE bursar.credit_usage_charges SET id = id WHERE id = %s",
+            "UPDATE bursar.usage_rollup_contributions SET charge_id = charge_id WHERE charge_id = %s",
+        ]:
+            cursor.execute("SAVEPOINT rewrite")
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege, match="row-level security"):
+                cursor.execute(statement, (charge_id,))
+            cursor.execute("ROLLBACK TO SAVEPOINT rewrite")
+        cursor.execute("DELETE FROM bursar.usage_rollup_contributions WHERE charge_id = %s", (charge_id,))
+        assert cursor.rowcount == 1
+        cursor.execute(
+            "INSERT INTO bursar.usage_rollup_contributions (tenant_id, charge_id, event_at) VALUES (%s, %s, %s)",
+            (tenant, charge_id, event_at),
+        )
+        cursor.execute(
+            """INSERT INTO bursar.credit_usage_charges
+               (tenant_id, account_id, operation, event_at, requested, charged, allowance_covered,
+                billing_disposition, idempotency_key, request_digest)
+               VALUES (%s, %s, 'imported', %s, 1, 0, 0, 'record_only', 'operator-import',
+                       decode(repeat('00', 32), 'hex'))
+               RETURNING id""",
+            (tenant, account, event_at),
+        )
+        imported = cursor.fetchone()
+        assert imported is not None
+        imported_id = imported[0]
+        cursor.execute("DELETE FROM bursar.credit_usage_charges WHERE id = %s", (imported_id,))
+        assert cursor.rowcount == 1
+        connection.rollback()
+
+
+def test_catalog_functions_have_hardened_paths_and_caller_privileges(pg_database_url: str) -> None:
+    from tests.conftest import TEST_TENANT_ID
+
+    signatures = [
+        "bursar.publish_and_activate_catalog(integer,jsonb,text,boolean,jsonb)",
+        "bursar.activate_catalog_revision(bigint,jsonb)",
+        "bursar.active_catalog_revision()",
+    ]
+    with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
+        for signature in signatures:
+            cursor.execute(
+                """SELECT proconfig @> ARRAY['search_path=""'],
+                          has_function_privilege('bursar_client', oid, 'EXECUTE'),
+                          has_function_privilege('bursar_operator', oid, 'EXECUTE'),
+                          has_function_privilege('public', oid, 'EXECUTE')
+                   FROM pg_proc WHERE oid = %s::regprocedure""",
+                (signature,),
+            )
+            assert cursor.fetchone() == (True, True, False, False), signature
+        cursor.execute("SET LOCAL ROLE bursar_client")
+        cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
+        cursor.execute("SELECT bursar.active_catalog_revision()")
+        cursor.fetchone()
+        cursor.execute("SET LOCAL ROLE bursar_operator")
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            cursor.execute("SELECT bursar.active_catalog_revision()")
+
+
 def test_sdk_read_projections_are_narrow_and_read_only(pg_database_url: str) -> None:
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute(
@@ -519,8 +657,12 @@ def test_sdk_read_projections_are_narrow_and_read_only(pg_database_url: str) -> 
             """
         )
         assert cursor.fetchall() == [
+            ("auto_recharge_decision",),
             ("checkout_session_matches",),
+            ("get_auto_recharge_status",),
             ("get_checkout_intent",),
+            ("list_due_auto_recharges",),
+            ("preview_catalog_rollout",),
             ("resolve_catalog_offer",),
             ("resolve_catalog_topup",),
         ]
@@ -548,7 +690,8 @@ def test_sdk_read_projections_are_narrow_and_read_only(pg_database_url: str) -> 
             "bound_tenant": ["id", "slug", "provider_environment", "available_usage_backend"],
             "catalog_history": "tenant_id id revision_no label status created_at source_document".split(),
             "catalog_offer_context": (
-                "offer_id catalog_revision_id offer_key plan_id plan_key billing_unit billing_count cycle_grant_amount"
+                "offer_id catalog_revision_id offer_key plan_id plan_key billing_unit billing_count "
+                "cycle_grant_amount plan_rank"
             ).split(),
             "outbox_stats": (
                 "tenant_id pending_count processing_count delivered_count dead_letter_count oldest_pending_at"
@@ -647,7 +790,7 @@ def test_runtime_roles_cannot_reassign_tenants_or_rewrite_projections(pg_databas
               AND ((starts_with(t.relname, 'catalog_') AND t.relname NOT IN (
                       'catalog_revisions', 'catalog_activation_history'
                    )) OR t.relname IN (
-                       'grant_program_events', 'grant_award_executions', 'credit_lot_source_restorations',
+                       'grant_program_events', 'grant_award_executions',
                        'billing_credit_grants'
                    ))
               AND (has_any_column_privilege(r.oid, t.oid, 'UPDATE') OR has_table_privilege(r.oid, t.oid, 'DELETE'))
@@ -1106,7 +1249,6 @@ def test_internal_history_ids_use_bigint_identity(pg_database_url: str) -> None:
         "billing_subscription_changes",
         "billing_subscription_conflicts",
         "credit_lot_allocations",
-        "credit_lot_source_allocations",
         "plan_assignment_changes",
     ]
 
@@ -1132,22 +1274,19 @@ def test_internal_history_ids_use_bigint_identity(pg_database_url: str) -> None:
 def test_catalog_publication_accepts_flat_pricing_without_measures(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
-    document = {
-        "version": 1,
-        "credits": {},
-        "pricing": {
-            "operations": {"export": {}},
-            "rate_cards": {
-                "standard": {
-                    "operations": {
-                        "export": {"unmatched": {"action": "charge", "charge": {"type": "flat", "amount": "2"}}}
-                    }
-                }
+    document = canonical_bursar_config_dict(
+        {
+            "version": 1,
+            "credits": {},
+            "pricing": {
+                "operations": {"export": {}},
+                "rate_cards": {"standard": {"operations": {"export": {"charge": {"type": "flat", "amount": "2"}}}}},
             },
-        },
-    }
+        }
+    )
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT set_config('bursar.tenant_id', %s, true)", (TEST_TENANT_ID,))
         cursor.execute("SELECT set_config('bursar.provider_environment', 'test', true)")
@@ -1261,10 +1400,14 @@ def test_signup_grant_policy_is_enforced_by_catalog_table(pg_database_url: str) 
 def test_rate_card_inheritance_preserves_host_constraint_timing(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
     cards = {"a": {"extends": "z"}, "z": {}}
-    document = {"version": 1, "pricing": {"operations": {"export": {}}, "rate_cards": cards}}
+    document = canonical_bursar_config_dict(
+        {"version": 1, "pricing": {"operations": {"export": {}}, "rate_cards": cards}}
+    )
+    cards = document["pricing"]["rate_cards"]
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
         # A parent written later in this host transaction must remain valid.
@@ -1276,9 +1419,12 @@ def test_rate_card_inheritance_preserves_host_constraint_timing(pg_database_url:
         cursor.execute("INSERT INTO parent VALUES (1)")
 
         for invalid_card, message in (
-            ({"extends": "a"}, "inheritance cycle"),
-            ({"extends": "missing"}, "unknown parent rate card"),
-            ({"operations": {"missing": {"unmatched": {"action": "reject"}}}}, "unknown operation"),
+            ({"extends": "a", "operations": {}}, "inheritance cycle"),
+            ({"extends": "missing", "operations": {}}, "unknown parent rate card"),
+            (
+                {"operations": {"missing": {"rules": [], "charge": {"type": "flat", "amount": "1"}}}},
+                "unknown operation",
+            ),
         ):
             cards["z"] = invalid_card
             cursor.execute("SAVEPOINT invalid_card")
@@ -1292,10 +1438,13 @@ def test_rate_card_inheritance_preserves_host_constraint_timing(pg_database_url:
 def test_entitlement_defaults_come_from_the_validated_definition(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
-    feature = {"type": "integer", "minimum": 2, "default": 1}
-    document = {"version": 1, "entitlements": {"features": {"seats": feature}}}
+    feature = {"type": "integer", "minimum": 2, "default": 3}
+    document = canonical_bursar_config_dict({"version": 1, "entitlements": {"features": {"seats": feature}}})
+    feature = document["entitlements"]["features"]["seats"]
+    feature["default"] = 1
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
         cursor.execute("SAVEPOINT invalid_feature")
@@ -1315,58 +1464,79 @@ def test_entitlement_defaults_come_from_the_validated_definition(pg_database_url
 
 
 def test_pricing_references_are_revision_local_and_admission_overrides_survive(pg_database_url: str) -> None:
+    from copy import deepcopy
     from uuid import uuid4
 
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
     subject = str(uuid4())
-    overrides = {"export": {"max_in_flight": 2}}
+    overrides = {"export": 2}
     policy = {"max_in_flight": 5, "operations": overrides}
     plan = {
         "display_name": "Pro",
         "rate_card": "base",
-        "admission_policy": "cap",
+        "concurrency": policy,
         "allowed_operations": ["export", "read"],
     }
-    document = {
-        "version": 1,
-        "pricing": {"operations": {"export": {}, "read": {}}, "rate_cards": {"base": {}}},
-        "admission": {"policies": {"cap": policy}},
-        "plans": {"pro": plan},
-    }
+    document = canonical_bursar_config_dict(
+        {
+            "version": 1,
+            "catalog": {"default_plan": "pro"},
+            "pricing": {
+                "operations": {"export": {}, "read": {}},
+                "rate_cards": {"base": {"operations": {"export": {"charge": 0}, "read": {"charge": 0}}}},
+            },
+            "plans": {"pro": plan},
+        }
+    )
+    plan = document["plans"]["pro"]
+    pricing = document["pricing"]
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
         cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
         cursor.execute("SELECT bursar.set_subject_plan(%s, 'pro')", (subject,))
-        cursor.execute(
-            "SELECT admission_max_in_flight, operation_admission FROM bursar.get_subject_plan(%s)", (subject,)
-        )
-        assert cursor.fetchone() == (5, overrides)
+        cursor.execute("SELECT concurrency FROM bursar.get_subject_plan(%s)", (subject,))
+        assert cursor.fetchone() == (policy,)
         # Exercise both the per-operation override and the shared policy cap.
         for index, operation in enumerate(("export", "export", "export", "read", "read", "read", "read")):
             cursor.execute(
                 "SELECT error_code FROM bursar.create_lease_for_operation(%s, %s, 0, %s)",
                 (subject, operation, f"admission-{index}"),
             )
-            expected = "max_concurrent_reached" if index in (2, 6) else None
+            expected = "concurrency_limit" if index == 2 else None
             assert cursor.fetchone() == (expected,)
 
         quota = {
             "operation": "export",
             "measure": "missing",
             "limit": "10",
-            "window": {"type": "calendar", "unit": "day"},
+            "window": {"type": "calendar", "unit": "day", "count": 1, "timezone": "UTC"},
             "enforcement": "block",
+            "emit_at_percent": [100],
         }
+        missing_export = deepcopy(pricing)
+        del missing_export["operations"]["export"]
+        del missing_export["rate_cards"]["base"]["operations"]["export"]
+        invalid_operation = deepcopy(pricing)
+        invalid_operation["operations"]["x" * 256] = invalid_operation["operations"]["export"]
+        invalid_card = deepcopy(pricing)
+        invalid_card["rate_cards"]["x" * 256] = {"operations": {}}
         for change, message in (
-            ({"pricing": {"operations": {"export": {}}}}, "unknown rate card"),
-            ({"pricing": {"operations": {"read": {}}}}, "admission policy references an unknown operation"),
+            ({"pricing": pricing | {"rate_cards": {}}}, "unknown rate card"),
+            (
+                {
+                    "pricing": missing_export,
+                    "plans": {"pro": plan | {"allowed_operations": ["read"]}},
+                },
+                "plan concurrency references an unknown operation",
+            ),
             ({"plans": {"pro": plan | {"allowed_operations": ["missing"]}}}, "unknown allowed operation"),
             ({"plans": {"pro": plan | {"quotas": {"daily": quota}}}}, "unknown operation measure"),
-            ({"pricing": {"operations": {"x" * 256: {}}}}, "invalid operation key"),
-            ({"pricing": {"operations": {"export": {}}, "rate_cards": {"x" * 256: {}}}}, "invalid rate card key"),
+            ({"pricing": invalid_operation}, "invalid operation key"),
+            ({"pricing": invalid_card}, "invalid rate card key"),
         ):
             cursor.execute("SAVEPOINT invalid_pricing")
             with pytest.raises(psycopg2.errors.InvalidParameterValue, match=message):
@@ -1377,21 +1547,27 @@ def test_pricing_references_are_revision_local_and_admission_overrides_survive(p
 def test_catalog_bucket_defaults_and_calendar_expiry(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
-    document = {
-        "version": 1,
-        "credits": {
-            "buckets": {
-                "trial": {"priority": 1, "expiry": {"type": "after_grant", "interval": {"unit": "month"}}},
-                "bonus": {
-                    "priority": 2,
-                    "expiry": {"type": "end_of_window", "window": {"type": "calendar", "unit": "month", "count": 3}},
+    document = canonical_bursar_config_dict(
+        {
+            "version": 1,
+            "credits": {
+                "buckets": {
+                    "trial": {"priority": 1, "expiry": {"type": "after_grant", "interval": {"unit": "month"}}},
+                    "bonus": {
+                        "priority": 2,
+                        "expiry": {
+                            "type": "end_of_window",
+                            "window": {"type": "calendar", "unit": "month", "count": 3},
+                        },
+                    },
+                    "other": {"priority": 3},
                 },
-                "other": {"priority": 3},
             },
-        },
-    }
+        }
+    )
     with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
         cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
         cursor.execute("SELECT bursar.publish_and_activate_catalog(1, %s)", (Json(document),))
@@ -1424,16 +1600,25 @@ def test_catalog_bucket_defaults_and_calendar_expiry(pg_database_url: str) -> No
 
 
 def test_activation_intervals_follow_lock_order_instead_of_transaction_start(pg_database_url: str) -> None:
+    from psycopg2.extras import Json
+
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
     with psycopg2.connect(pg_database_url) as first, first.cursor() as early:
         early.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
         with psycopg2.connect(pg_database_url) as second, second.cursor() as later:
             later.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
-            later.execute("""SELECT bursar.publish_and_activate_catalog(1, '{"version":1}')""")
+            later.execute(
+                "SELECT bursar.publish_and_activate_catalog(1, %s)",
+                (Json(canonical_bursar_config_dict({"version": 1})),),
+            )
 
         # This transaction began first but publishes after the other committed.
-        early.execute("""SELECT bursar.publish_and_activate_catalog(1, '{"version":1,"credits":{}}')""")
+        early.execute(
+            "SELECT bursar.publish_and_activate_catalog(1, %s)",
+            (Json(canonical_bursar_config_dict({"version": 1, "credits": {"buckets": {"default": {"priority": 1}}}})),),
+        )
         early.execute("SELECT bursar.activate_catalog_revision(1)")
         early.execute("SELECT bursar.activate_catalog_revision(1)")
         early.execute(
@@ -1453,10 +1638,13 @@ def test_activation_intervals_follow_lock_order_instead_of_transaction_start(pg_
 def test_concurrent_catalog_publication_assigns_one_number_per_digest(pg_database_url: str) -> None:
     from psycopg2.extras import Json
 
+    from bursar.config import canonical_bursar_config_dict
     from tests.conftest import TEST_TENANT_ID
 
     def publish(priority: int) -> int:
-        document = {"version": 1, "credits": {"buckets": {"trial": {"priority": priority}}}}
+        document = canonical_bursar_config_dict(
+            {"version": 1, "credits": {"buckets": {"trial": {"priority": priority}}}}
+        )
         with psycopg2.connect(pg_database_url) as connection, connection.cursor() as cursor:
             cursor.execute("SELECT bursar.bind_tenant_context(%s, 'test')", (TEST_TENANT_ID,))
             cursor.execute(

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, TypedDict
 
@@ -34,9 +33,11 @@ _SUBSCRIPTION_EVENTS: dict[str, tuple[BillingEventType, BillingSubscriptionStatu
     "subscription.renewed": (BillingEventType.subscription_renewed, BillingSubscriptionStatus.active),
     "subscription.cancelled": (BillingEventType.subscription_canceled, BillingSubscriptionStatus.canceled),
     "subscription.expired": (BillingEventType.subscription_expired, BillingSubscriptionStatus.expired),
-    "subscription.failed": (BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
+    "subscription.failed": (BillingEventType.subscription_updated, BillingSubscriptionStatus.incomplete_expired),
+    "subscription.past_due": (BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
     "subscription.on_hold": (BillingEventType.subscription_updated, BillingSubscriptionStatus.past_due),
     "subscription.paused": (BillingEventType.subscription_paused, BillingSubscriptionStatus.paused),
+    "subscription.unpaused": (BillingEventType.subscription_resumed, BillingSubscriptionStatus.active),
     "subscription.updated": (BillingEventType.subscription_updated, None),
     "subscription.plan_changed": (BillingEventType.subscription_plan_changed, BillingSubscriptionStatus.active),
 }
@@ -59,37 +60,11 @@ _DODO_SUBSCRIPTION_STATUS: dict[str, BillingSubscriptionStatus] = {
     "active": BillingSubscriptionStatus.active,
     "paused": BillingSubscriptionStatus.paused,
     "on_hold": BillingSubscriptionStatus.past_due,
+    "past_due": BillingSubscriptionStatus.past_due,
     "cancelled": BillingSubscriptionStatus.canceled,
-    "failed": BillingSubscriptionStatus.past_due,
+    "failed": BillingSubscriptionStatus.incomplete_expired,
     "expired": BillingSubscriptionStatus.expired,
 }
-
-_DODO_EXACT_TIMESTAMP = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)(Z|[+-]\d{2}:?\d{2})$",
-    re.IGNORECASE,
-)
-
-
-def _exact_submicro_timestamp(raw: object) -> tuple[str, str] | None:
-    if not isinstance(raw, str):
-        return None
-    match = _DODO_EXACT_TIMESTAMP.fullmatch(raw.strip())
-    if not match:
-        return None
-    fraction = match.group(2)
-    if len(fraction) <= 6 or not fraction[6:].strip("0"):
-        return None
-    try:
-        base = datetime.fromisoformat(match.group(1) + match.group(3)).astimezone(UTC)
-    except (ValueError, OverflowError):
-        return None
-    exact = f"{base.strftime('%Y-%m-%dT%H:%M:%S')}.{fraction.rstrip('0')}Z"
-    micros = int(fraction[:6])
-    tail = fraction[6:]
-    if tail[0] > "5" or (tail[0] == "5" and (tail[1:].strip("0") or micros % 2)):
-        micros += 1
-    rounded = (base + timedelta(microseconds=micros)).isoformat()
-    return exact, rounded
 
 
 def _normalize_interval(value: object, field: str) -> Literal["day", "week", "month", "year"] | None:
@@ -104,9 +79,6 @@ def _normalize_interval(value: object, field: str) -> Literal["day", "week", "mo
 def _normalize_date(raw: Any) -> str | None:
     if not raw:
         return None
-    exact = _exact_submicro_timestamp(raw)
-    if exact:
-        return exact[1]
     s = str(raw)
     try:
         parsed = datetime.fromisoformat(s)
@@ -300,57 +272,45 @@ def _subscription_status(value: object, logger: ProviderLogger) -> BillingSubscr
     return status
 
 
-def dodo_billing_event_id(
-    event_type: str,
-    data: dict[str, Any],
-    event_timestamp: object,
-) -> str:
-    resource_key = (
-        "payment_id"
-        if event_type.startswith("payment.")
-        else "subscription_id"
-        if event_type.startswith("subscription.")
-        else "refund_id"
-        if event_type.startswith("refund.")
-        else "dispute_id"
-        if event_type.startswith("dispute.")
-        else "id"
-    )
-    source_id = data.get(resource_key)
-    if source_id is None:
-        source_id = data.get("id")
-    object_id = require_provider_string(source_id, "Dodo webhook object identifier")
-    exact = _exact_submicro_timestamp(event_timestamp)
-    occurred_at = exact[0] if exact else _normalize_date(event_timestamp)
+def _subscription_trial(data: dict[str, Any], event_timestamp: object) -> tuple[datetime, bool] | None:
+    raw_days = data.get("trial_period_days")
+    if raw_days is None:
+        return None
+    days = require_minor_units(raw_days, "Dodo subscription.trial_period_days")
+    if days == 0:
+        return None
+    created_at = _optional_date(data.get("created_at"), "Dodo subscription.created_at")
+    if created_at is None:
+        raise ValueError("Dodo subscription.created_at is required for a trial")
+    try:
+        nominal_end = datetime.fromisoformat(created_at) + timedelta(days=days)
+    except OverflowError as exc:
+        raise ValueError("Dodo subscription trial end is out of range") from exc
+    occurred_at = _normalize_date(event_timestamp)
     if occurred_at is None:
         raise ValueError("Dodo webhook timestamp must be a valid instant")
-    event_id = f"dodo:{event_type}:{object_id}:{occurred_at}"
-    if len(event_id.encode("utf-8")) > 255:
-        raise ValueError("Dodo webhook event ID exceeds 255 bytes")
-    return event_id
+    next_billing = _optional_date(data.get("next_billing_date"), "Dodo subscription.next_billing_date")
+    return (datetime.fromisoformat(next_billing) if next_billing else nominal_end), (
+        datetime.fromisoformat(occurred_at) < nominal_end
+    )
 
 
 def _base_event(
-    data: dict[str, Any],
     customer_info: BillingCustomerInfo | None,
-    event_type: str,
+    event_id: str,
     event_timestamp: object,
     metadata: dict[str, str] | None = None,
 ) -> dict:
-    exact = _exact_submicro_timestamp(event_timestamp)
-    occurred_at = exact[1] if exact else _normalize_date(event_timestamp)
+    occurred_at = _normalize_date(event_timestamp)
     if occurred_at is None:
         raise ValueError("Dodo webhook timestamp must be a valid instant")
-    fraction = re.search(r"[Tt ]\d{2}:\d{2}:\d{2}\.(\d+)", str(event_timestamp))
-    precise_identity = isinstance(event_timestamp, str) and (fraction is None or not fraction.group(1)[6:].strip("0"))
+    if not event_id.strip():
+        raise ValueError("Dodo webhook-id must be a non-empty string")
     result: dict[str, Any] = {
         "provider": "dodo",
-        "event_id": dodo_billing_event_id(event_type, data, event_timestamp),
+        "event_id": event_id,
         "occurred_at": occurred_at,
         "customer": customer_info,
-        "dodo_precise_identity": precise_identity,
-        "dodo_exact_identity": exact is not None,
-        "dodo_trusted_identity": precise_identity,
     }
     if metadata:
         result["metadata"] = metadata
@@ -374,15 +334,17 @@ def _payment_subscription(
     cycle = _payment_cycle(data, subscription_id, succeeded=succeeded)
     if not succeeded:
         return BillingSubscriptionInfo(provider_subscription_id=subscription_id, cycle_payment=cycle)
+    status = (
+        BillingSubscriptionStatus.active
+        if data.get("subscription_status") is None
+        else _subscription_status(data.get("subscription_status"), logger)
+    )
     return BillingSubscriptionInfo(
         provider_subscription_id=subscription_id,
         cycle_payment=cycle,
         refs=refs,
-        status=(
-            BillingSubscriptionStatus.active
-            if data.get("subscription_status") is None
-            else _subscription_status(data.get("subscription_status"), logger)
-        ),
+        status=status,
+        trial_reported=status != BillingSubscriptionStatus.active,
         period_start=_optional_date(data.get("previous_billing_date"), "Dodo payment.previous_billing_date"),
         period_end=_optional_date(data.get("next_billing_date"), "Dodo payment.next_billing_date"),
     )
@@ -390,6 +352,7 @@ def _payment_subscription(
 
 async def handle_dodo_billing_event(
     *,
+    event_id: str,
     event_type: str,
     data: dict[str, Any],
     event_timestamp: object,
@@ -408,6 +371,13 @@ async def handle_dodo_billing_event(
         if event_type in ("subscription.active", "subscription.updated") and data.get("status") is not None:
             status = _subscription_status(data["status"], logger)
         fields = _subscription_fields(data, metadata)
+        trial = _subscription_trial(data, event_timestamp)
+        if trial is not None:
+            trial_end, nominal_trialing = trial
+            fields["trial_end"] = trial_end.isoformat()
+            fields["trial_reported"] = status == BillingSubscriptionStatus.trialing
+            if status == BillingSubscriptionStatus.active and nominal_trialing:
+                status = BillingSubscriptionStatus.trialing
         if event_type in ("subscription.active", "subscription.renewed", "subscription.updated"):
             fields["period_end"] = _optional_date(data.get("next_billing_date"), "Dodo subscription.next_billing_date")
         payload["subscription"] = BillingSubscriptionInfo(
@@ -463,7 +433,7 @@ async def handle_dodo_billing_event(
         logger.debug("Unhandled Dodo webhook event type", {"type": event_type})
         return
 
-    base = _base_event(data, _make_customer_info(data), event_type, event_timestamp, metadata)
+    base = _base_event(_make_customer_info(data), event_id, event_timestamp, metadata)
     if account_id:
         base["account_id"] = account_id
     base.update(payload)

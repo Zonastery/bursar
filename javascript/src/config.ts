@@ -3,20 +3,22 @@ import addFormats from "ajv-formats";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 
-import schema from "./generated/pricing-config.schema.json" with { type: "json" };
+import schema from "./generated/canonical-config.schema.json" with { type: "json" };
+import authoringSchema from "./generated/pricing-config.schema.json" with { type: "json" };
 import { ConfigError } from "./errors.js";
 import { normalizeValidatedConfig } from "./config/normalize.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
-import { parseAdmission, parseEntitlements } from "./config/parse-access.js";
+import { parseEntitlements } from "./config/parse-access.js";
 import { parseCommerce } from "./config/parse-commerce.js";
 import { parseCredits } from "./config/parse-credits.js";
 import { parsePlans } from "./config/parse-plans.js";
 import { parsePricing } from "./config/parse-pricing.js";
-import { asObject, semanticError, type JsonObject } from "./config/parse-utils.js";
-import type { JsonValue } from "./shared/json.js";
+import { asObject, parseDuration, semanticError, type JsonObject } from "./config/parse-utils.js";
+import { isJsonObject, type JsonValue } from "./shared/json.js";
 import type {
   BursarConfigData,
-  CatalogRollout,
+  CanonicalBursarConfigData,
+  PlanRolloutStrategy,
   ParsedBursarConfig,
   CommerceConfig,
 } from "./config/types.js";
@@ -33,7 +35,8 @@ const ajv = new Ajv2020({
 });
 addFormats(ajv, { mode: "full" });
 // Compile the same standard JSON Schema that is published to consumers.
-const validateStructure = ajv.compile<BursarConfigData>(schema);
+const validateStructure = ajv.compile(authoringSchema);
+const validateCanonical = ajv.compile({ ...schema, $id: "urn:bursar:canonical-config" });
 const jsonConfigSchema = z.record(z.string(), z.json());
 const primitiveSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
@@ -109,52 +112,49 @@ export function loadConfigFromDict<T extends object>(
   environment?: ProviderEnvironment,
 ): ParsedBursarConfig {
   rejectPrototypeKeys(data);
-  if (!validateStructure(data)) {
-    throw new ConfigError(
-      formatAjvErrors(validateStructure.errors),
-      validateStructure.errors ?? [],
-    );
+  const json = jsonConfigSchema.safeParse(data);
+  if (!json.success) throw new ConfigError("configuration must contain only JSON values");
+  const pricingInput = isJsonObject(json.data.pricing) ? json.data.pricing : {};
+  const operationsInput = isJsonObject(pricingInput.operations) ? pricingInput.operations : {};
+  const cardsInput = isJsonObject(pricingInput.rate_cards) ? pricingInput.rate_cards : {};
+  const standardInput = isJsonObject(cardsInput.standard) ? cardsInput.standard : {};
+  const explicit = isJsonObject(standardInput.operations) ? standardInput.operations : {};
+  const inlinePrices = new Set(
+    Object.entries(operationsInput)
+      .filter(
+        ([key, operation]) =>
+          isJsonObject(operation) &&
+          (Object.hasOwn(operation, "charge") || Object.hasOwn(operation, "rules")) &&
+          !Object.hasOwn(explicit, key),
+      )
+      .map(([key]) => key),
+  );
+  const raw = normalizeValidatedConfig(json.data, environment);
+  if (!validateStructure(raw)) {
+    let message = formatAjvErrors(validateStructure.errors);
+    for (const key of inlinePrices) {
+      message = message
+        .replaceAll(`pricing.rate_cards.standard.operations.${key}`, `pricing.operations.${key}`)
+        .replaceAll(`/pricing/rate_cards/standard/operations/${key}`, `/pricing/operations/${key}`);
+    }
+    throw new ConfigError(message, validateStructure.errors ?? []);
   }
   // Zod checks JSON-only values and returns an owned deep copy. Normalization
   // can modify that copy without mutating the caller or cloning it again.
-  const json = jsonConfigSchema.safeParse(data);
-  if (!json.success) throw new ConfigError("configuration must contain only JSON values");
-  const raw = normalizeValidatedConfig(json.data, environment);
-  const pricing = raw.pricing == null ? undefined : parsePricing(raw.pricing);
+  const pricing = raw.pricing == null ? undefined : parsePricing(raw.pricing, inlinePrices);
   const credits = parseCredits(asObject(raw.credits, "credits"));
   const entitlements = parseEntitlements(raw.entitlements);
-  const admission = parseAdmission(raw.admission);
-
-  for (const [policyKey, policy] of Object.entries(admission.policies)) {
-    const unknown = [
-      ...Object.keys(policy.operations),
-      ...Object.keys(policy.deferredSettlement ?? {}),
-    ].filter((operation) => !Object.hasOwn(pricing?.operations ?? {}, operation));
-    for (const feature of Object.values(policy.deferredSettlement ?? {})) {
-      if (entitlements.features[feature]?.type !== "boolean") {
-        semanticError(
-          `admission policy '${policyKey}' references unknown or non-boolean feature '${feature}'`,
-        );
-      }
-    }
-    if (unknown.length) {
-      semanticError(
-        `admission policy '${policyKey}' references unknown operations ${unknown.join(", ")}`,
-      );
-    }
-  }
-
   const commerce = parseCommerce(raw.commerce, credits);
   const subscriptionPlans = subscriptionPlanKeys(commerce);
-  const plans = parsePlans(raw.plans, pricing, credits, entitlements, admission, subscriptionPlans);
+  const parsedPlans = parsePlans(raw.plans, pricing, credits, entitlements, subscriptionPlans);
 
   for (const [offerKey, offer] of Object.entries(commerce.offers)) {
-    if (offer.type === "subscription" && !Object.hasOwn(plans, offer.plan)) {
+    if (offer.type === "subscription" && !Object.hasOwn(parsedPlans, offer.plan)) {
       semanticError(`commerce.offers.${offerKey}.plan references unknown plan '${offer.plan}'`);
     }
   }
   for (const [programKey, program] of Object.entries(credits.grantPrograms)) {
-    const unknown = program.eligibility.plans.filter((plan) => !Object.hasOwn(plans, plan));
+    const unknown = program.eligibility.plans.filter((plan) => !Object.hasOwn(parsedPlans, plan));
     if (unknown.length) {
       semanticError(`grant program '${programKey}' references unknown plans ${unknown.join(", ")}`);
     }
@@ -162,33 +162,35 @@ export function loadConfigFromDict<T extends object>(
 
   const catalogRaw = asObject(raw.catalog ?? {});
   const defaultPlan = catalogRaw.default_plan == null ? undefined : String(catalogRaw.default_plan);
-  if (defaultPlan != null && !Object.hasOwn(plans, defaultPlan)) {
+  if (defaultPlan != null && !Object.hasOwn(parsedPlans, defaultPlan)) {
     semanticError(`catalog.default_plan references unknown plan '${defaultPlan}'`);
   }
-  if (Object.keys(plans).length > 0 && defaultPlan == null) {
+  if (Object.keys(parsedPlans).length > 0 && defaultPlan == null) {
     semanticError("catalog.default_plan is required when plans are configured");
   }
   const subscriptionEndPlan =
     catalogRaw.subscription_end_plan == null ? undefined : String(catalogRaw.subscription_end_plan);
-  if (subscriptionEndPlan != null && !Object.hasOwn(plans, subscriptionEndPlan)) {
+  if (subscriptionEndPlan != null && !Object.hasOwn(parsedPlans, subscriptionEndPlan)) {
     semanticError(`catalog.subscription_end_plan references unknown plan '${subscriptionEndPlan}'`);
   }
   const result: ParsedBursarConfig = {
     version: 1,
-    catalog: {},
+    catalog: { pastDueGrace: { unit: "day", count: 7 } },
     credits,
     entitlements,
-    admission,
-    plans,
+    plans: parsedPlans,
     commerce,
   };
   if (defaultPlan != null) result.catalog.defaultPlan = defaultPlan;
   if (subscriptionEndPlan != null) result.catalog.subscriptionEndPlan = subscriptionEndPlan;
+  if (catalogRaw.past_due_grace != null)
+    result.catalog.pastDueGrace = parseDuration(catalogRaw.past_due_grace);
   if (pricing != null) result.pricing = pricing;
+  canonicalConfig(result);
   return result;
 }
 
-type SnakeCaseObject = JsonObject | BursarConfigData | ParsedBursarConfig | CatalogRollout;
+type SnakeCaseObject = JsonObject | BursarConfigData | ParsedBursarConfig;
 type SnakeCaseValue = JsonValue | Decimal | SnakeCaseObject;
 
 function isSnakeCaseObject(value: SnakeCaseValue): value is SnakeCaseObject {
@@ -210,97 +212,45 @@ function toSnakeCase(value: SnakeCaseValue): JsonValue {
   return result;
 }
 
-function canonicalConfig(data: ParsedBursarConfig): BursarConfigData & JsonObject {
+function canonicalConfig(data: ParsedBursarConfig): CanonicalBursarConfigData & JsonObject {
   const canonical = asObject(toSnakeCase(data), "canonical config");
-  if (!validateStructure(canonical)) {
+  if (!validateCanonical(canonical)) {
     throw new ConfigError(
-      `canonical configuration is invalid: ${formatAjvErrors(validateStructure.errors)}`,
-      validateStructure.errors ?? [],
+      `canonical configuration is invalid: ${formatAjvErrors(validateCanonical.errors)}`,
+      validateCanonical.errors ?? [],
     );
   }
-  return canonical;
+  // SAFETY: The canonical schema validator checked the entire serialized document.
+  return canonical as CanonicalBursarConfigData & JsonObject;
 }
 
 export function canonicalBursarConfigDict<T extends object>(
   data: T,
   environment?: ProviderEnvironment,
-): BursarConfigData {
+): CanonicalBursarConfigData {
   return canonicalConfig(loadConfigFromDict(data, environment));
 }
 
 /** Serialize an already parsed configuration without re-validating camelCase fields as raw input. */
 export function canonicalParsedBursarConfigDict(
   data: ParsedBursarConfig,
-): BursarConfigData & JsonObject {
+): CanonicalBursarConfigData & JsonObject {
   return canonicalConfig(data);
 }
 
-const rolloutPlanSchema = z
-  .strictObject({
-    effective: z.enum(["immediate", "next_renewal", "new_assignments_only"]),
-    include_pinned: z.boolean().nullable().optional(),
-    includePinned: z.boolean().nullable().optional(),
-  })
-  .superRefine((plan, context) => {
-    if (plan.include_pinned !== undefined && plan.includePinned !== undefined) {
-      context.addIssue({
-        code: "custom",
-        message: "must not set both include_pinned and includePinned",
-      });
-    }
-  })
-  .transform((plan) => ({
-    effective: plan.effective,
-    includePinned: plan.include_pinned ?? plan.includePinned ?? false,
-  }));
-
-const catalogRolloutSchema = z
-  .strictObject({
-    plans: z
-      .record(
-        z.string().regex(/^[a-z][a-z0-9_]*$/, "must be a snake_case identifier"),
-        rolloutPlanSchema,
-      )
-      .nullable()
-      .optional(),
-  })
-  .transform((rollout) => ({ plans: rollout.plans ?? {} }));
-
-/** Parse one strict rollout manifest, accepting wire and JavaScript field names. */
-export function loadCatalogRollout<T>(data?: T): CatalogRollout {
-  const parsed = catalogRolloutSchema.safeParse(data === undefined ? {} : data);
-  if (!parsed.success) {
-    const issues = parsed.error.issues.map((issue) => {
-      const path = ["rollout", ...issue.path].join(".");
-      if (issue.code === "unrecognized_keys")
-        return `${path} contains unknown field '${issue.keys[0]}'`;
-      return `${path} ${issue.message}`;
-    });
-    throw new ConfigError(issues.join("; "));
-  }
-  return parsed.data;
-}
-
-/** Serialize a rollout manifest for the catalog activation RPC. */
-export function canonicalCatalogRolloutDict<T>(data?: T): JsonObject {
-  return asObject(toSnakeCase(loadCatalogRollout(data)), "canonical rollout");
-}
-
-/** Validate rollout references and renewal timing against its target catalog. */
+/** Validate rollout references and strategies against its target catalog. */
 export function validateCatalogRollout(
   config: ParsedBursarConfig,
-  rollout: CatalogRollout,
-): CatalogRollout {
-  const subscriptionPlans = subscriptionPlanKeys(config.commerce);
-  for (const [planKey, policy] of Object.entries(rollout.plans)) {
+  rollout: Record<string, PlanRolloutStrategy>,
+): Record<string, PlanRolloutStrategy> {
+  const parsed = z
+    .record(z.string(), z.enum(["immediate", "next_renewal", "new_assignments_only"]))
+    .safeParse(rollout);
+  if (!parsed.success) throw new ConfigError("Invalid catalog rollout");
+  for (const planKey of Object.keys(parsed.data)) {
     if (!Object.hasOwn(config.plans, planKey)) {
-      throw new ConfigError(`rollout.plans references unknown plan '${planKey}'`);
-    }
-    if (policy.effective === "next_renewal" && !subscriptionPlans.has(planKey)) {
-      throw new ConfigError(
-        `rollout.plans.${planKey}.effective=next_renewal requires a subscription offer`,
-      );
+      throw new ConfigError(`rollout references unknown plan '${planKey}'`);
     }
   }
-  return rollout;
+  return parsed.data;
 }

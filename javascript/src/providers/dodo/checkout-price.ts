@@ -1,7 +1,24 @@
 import type DodoPayments from "dodopayments";
-import type { SubscriptionOffer } from "../../config/types.js";
+import type { OfferPrice, SubscriptionOffer, TopupOffer } from "../../config/types.js";
 
 type DodoProduct = Awaited<ReturnType<DodoPayments["products"]["retrieve"]>>;
+
+export function dodoFixedPriceMatches(price: DodoProduct["price"], expected: OfferPrice): boolean {
+  return (
+    price.type === "one_time_price" &&
+    price.pay_what_you_want !== true &&
+    price.price === expected.amountMinor &&
+    price.currency === expected.currency &&
+    (price.discount_bps ?? (price.discount ?? 0) * 100) === 0 &&
+    price.purchasing_power_parity !== true &&
+    (expected.taxBehavior === "unspecified" ||
+      price.tax_inclusive === (expected.taxBehavior === "inclusive"))
+  );
+}
+
+export function dodoTopupPriceMatches(price: DodoProduct["price"], offer: TopupOffer): boolean {
+  return dodoFixedPriceMatches(price, offer.price);
+}
 
 /** Compare a Dodo subscription product with the resolved Bursar offer.
  *

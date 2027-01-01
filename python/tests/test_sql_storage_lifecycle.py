@@ -10,6 +10,7 @@ import pytest
 from psycopg2 import sql
 from psycopg2.extras import Json
 
+from bursar.config import canonical_bursar_config_dict
 from tests.conftest import TEST_TENANT_ID
 
 pytestmark = [pytest.mark.integration]
@@ -30,8 +31,8 @@ def _create_account(cursor: psycopg2.extensions.cursor) -> tuple[str, str]:
     subject_id = str(cursor.fetchone()[0])  # type: ignore[reportOptionalSubscript]
     cursor.execute(
         """
-        INSERT INTO bursar.credit_accounts(subject_id, account_kind)
-        VALUES (%s, 'personal')
+        INSERT INTO bursar.credit_accounts(subject_id)
+        VALUES (%s)
         RETURNING id
         """,
         (subject_id,),
@@ -439,7 +440,7 @@ def test_pg_partman_configuration_and_generated_children_are_hardened(
         cursor.execute("ROLLBACK TO SAVEPOINT pg_partman_drift")
 
 
-def test_maybe_run_storage_maintenance_respects_interval(
+def test_run_storage_maintenance_respects_interval(
     pg_database_url: str,
 ) -> None:
     maintenance_now = datetime(2026, 7, 15, 12, tzinfo=UTC)
@@ -454,13 +455,13 @@ def test_maybe_run_storage_maintenance_respects_interval(
             """
         )
         cursor.execute(
-            "SELECT bursar.maybe_run_storage_maintenance(%s)",
+            "SELECT bursar.run_storage_maintenance(%s, true)",
             (maintenance_now,),
         )
         assert cursor.fetchone()[0]["status"] == "completed"  # type: ignore[reportOptionalSubscript]
 
         cursor.execute(
-            "SELECT bursar.maybe_run_storage_maintenance(%s)",
+            "SELECT bursar.run_storage_maintenance(%s, true)",
             (maintenance_now + timedelta(seconds=60),),
         )
         skipped = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
@@ -468,7 +469,7 @@ def test_maybe_run_storage_maintenance_respects_interval(
         assert datetime.fromisoformat(skipped["next_maintenance_at"]) == maintenance_now + timedelta(seconds=300)
 
         cursor.execute(
-            "SELECT bursar.maybe_run_storage_maintenance(%s)",
+            "SELECT bursar.run_storage_maintenance(%s, true)",
             (maintenance_now + timedelta(seconds=301),),
         )
         assert cursor.fetchone()[0]["status"] == "completed"  # type: ignore[reportOptionalSubscript]
@@ -1012,15 +1013,22 @@ def test_catalog_rejects_rolling_quota_beyond_retention(
             )
             cursor.execute(
                 """
-                SELECT revision_id FROM bursar.publish_and_activate_catalog(
-                    1,
-                    '{
-                        "version": 1,
-                        "pricing": {"operations": {"completion": {"measures": {"calls": {"unit": "call"}}}}},
-                        "plans": {"pro": {"display_name": "Pro"}}
-                    }'::jsonb
-                )
-                """
+                SELECT revision_id FROM bursar.publish_and_activate_catalog(1, %s)
+                """,
+                (
+                    Json(
+                        canonical_bursar_config_dict(
+                            {
+                                "version": 1,
+                                "catalog": {"default_plan": "pro"},
+                                "pricing": {
+                                    "operations": {"completion": {"measures": {"calls": {"unit": "call"}}, "charge": 0}}
+                                },
+                                "plans": {"pro": {"display_name": "Pro"}},
+                            }
+                        )
+                    ),
+                ),
             )
             revision_id = cursor.fetchone()[0]  # type: ignore[reportOptionalSubscript]
 
@@ -1061,7 +1069,8 @@ def test_catalog_rejects_rolling_quota_beyond_retention(
                                 "type":"rolling",
                                 "duration":{"unit":"day","count":30}
                             },
-                            "enforcement":"block"
+                            "enforcement":"block",
+                            "emit_at_percent":[100]
                         }'::jsonb
                     )
                     """,

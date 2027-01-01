@@ -15,6 +15,15 @@ export interface CatalogRevisionSummary {
   createdAt: string;
 }
 
+export interface CatalogRolloutPreview {
+  planKey: string;
+  change: "new" | "changed" | "unchanged" | "removed";
+  accounts: number;
+  affected: number;
+  pinned: number;
+  rollout: import("../../config/types.js").PlanRolloutStrategy | null;
+}
+
 export interface PlanAllowancePolicy {
   amount: Decimal;
   priority: number;
@@ -24,20 +33,15 @@ export interface PlanAllowancePolicy {
   resetTimezone: string;
 }
 
-export interface PlanCreditPolicy {
-  type: "prepaid" | "credit_line";
-  creditLimit: Decimal | null;
-}
-
-export interface PlanAdmissionPolicy {
+export interface PlanConcurrency {
   maxInFlight: number | null;
-  operations: Record<string, { maxInFlight: number | null }>;
-  deferredSettlement: Record<string, string>;
+  operations: Record<string, number>;
 }
 
 export interface AllowanceResult {
   planId: string;
   allowanceRemaining: Decimal;
+  allowanceTotal: Decimal;
   periodStart: string;
   periodEnd: string;
 }
@@ -50,14 +54,12 @@ export interface GetUserPlanResult {
   allowance: PlanAllowancePolicy | null;
   entitlements: Record<string, { value: unknown }>;
   rateCard: string | null;
-  creditPolicy: PlanCreditPolicy | null;
-  admission: PlanAdmissionPolicy | null;
+  creditLine: Decimal | null;
+  concurrency: PlanConcurrency | null;
   allowedOperations: string[];
   operationAccess: "all" | "none" | "listed" | null;
   planAssignedAt: Date | null;
-  planAssignmentEndsAt: Date | null;
-  assignmentSourceType: "manual" | "subscription" | "migration" | "system" | null;
-  assignmentSourceId: string | null;
+  subscriptionId: string | null;
   catalogRevisionPinned: boolean;
   catalogVersion: number | null;
 }
@@ -72,14 +74,4 @@ export interface SetUserPlanResult {
 
 export interface UnsetUserPlanResult {
   userId: string;
-}
-
-export interface PlanMigrationStartResult {
-  migrationId: string;
-}
-
-export interface PlanMigrationBatchResult {
-  migrated: number;
-  done: boolean;
-  nextCursor: string | null;
 }

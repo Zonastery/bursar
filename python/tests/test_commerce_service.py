@@ -16,7 +16,6 @@ from bursar.billing.auto_recharge_service import AutoRechargeProcessResult
 from bursar.billing.billing_service import BillingService
 from bursar.billing.contracts import CheckoutIntentCreate, CheckoutIntentUpdate
 from bursar.billing.types import (
-    BillingAutoRechargeProfile,
     BillingAutoRechargeStatus,
     BillingCustomerRecord,
     BillingEvent,
@@ -27,7 +26,6 @@ from bursar.billing.types import (
     BillingOfferInterval,
     BillingOfferResult,
     BillingPaymentRecord,
-    BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionOfferContext,
     BillingSubscriptionState,
@@ -36,6 +34,7 @@ from bursar.billing.types import (
     CheckoutIntentStatus,
 )
 from bursar.commerce import (
+    AutoRechargeEnableInput,
     AutoRechargeInput,
     BillingDocumentInvoiceRef,
     BillingDocumentLedgerRef,
@@ -278,6 +277,9 @@ class FakeAutoRecharge:
         self.status = BillingAutoRechargeStatus(
             enabled=True,
             state="active",
+            decision="due",
+            provider="alpha",
+            provider_product_id="price_pack",
             threshold_credits=Decimal("10"),
             topup_key="pack",
             quantity=2,
@@ -285,13 +287,8 @@ class FakeAutoRecharge:
             window_start="2026-07-01T00:00:00Z",
             window_end="2026-08-01T00:00:00Z",
             recharges_in_window=0,
-            payment_method_id="pm_1",
-            payment_method_last4="4242",
-            payment_method_brand="visa",
             suspended_reason=None,
             pending_attempt_id=None,
-            quote_amount_minor=500,
-            quote_currency="USD",
         )
         self.calls: list[tuple[str, str, Decimal | None, str | None]] = []
         self.fail_payment_method = False
@@ -306,10 +303,12 @@ class FakeAutoRecharge:
         user_id: str,
         provider: PaymentProvider,
         *,
-        balance: Decimal,
+        topup_key: str | None = None,
+        quantity: int | None = None,
+        threshold: Decimal | None = None,
         return_url: str | None = None,
     ) -> BillingAutoRechargeStatus:
-        self.calls.append(("enable", user_id, balance, return_url))
+        self.calls.append(("enable", user_id, threshold, return_url))
         if self.fail_payment_method:
             raise PaymentMethodRequiredError
         return self.status
@@ -322,10 +321,9 @@ class FakeAutoRecharge:
         user_id: str,
         provider: PaymentProvider,
         *,
-        balance: Decimal,
         return_url: str | None = None,
     ) -> AutoRechargeProcessResult:
-        self.calls.append(("retry", user_id, balance, return_url))
+        self.calls.append(("retry", user_id, None, return_url))
         if self.fail_payment_method:
             raise PaymentMethodRequiredError
         return AutoRechargeProcessResult(outcome="submitted")
@@ -335,10 +333,9 @@ class FakeAutoRecharge:
         user_id: str,
         provider: PaymentProvider,
         *,
-        balance: Decimal,
         return_url: str | None = None,
     ) -> AutoRechargeProcessResult:
-        self.calls.append(("process", user_id, balance, return_url))
+        self.calls.append(("process", user_id, None, return_url))
         return AutoRechargeProcessResult(outcome="submitted")
 
 
@@ -359,14 +356,12 @@ class FakeBilling:
         self.blocking_subscription: BillingSubscriptionState | None = None
         self.cancellable_subscriptions: list[BillingSubscriptionState] = []
         self.events: list[BillingEvent] = []
-        self.preferences: BillingPreferences | None = None
-        self.saved_preferences: BillingPreferences | None = None
         self.invoices: list[BillingInvoiceRecord] = []
         self.payments: dict[tuple[str, str], BillingPaymentRecord] = {}
         self.open_change: BillingSubscriptionChange | None = None
         self.created_changes: list[Any] = []
         self.change_updates: list[tuple[str, dict[str, Any]]] = []
-        self.auto_recharge_profile: BillingAutoRechargeProfile | None = None
+        self.auto_recharge_enrolled = False
         self.checkout_update_error: Exception | None = None
         self.customer_upsert_error: Exception | None = None
 
@@ -516,13 +511,6 @@ class FakeBilling:
     def update_billing_subscription_change(self, change_id: str, update: Any) -> None:
         self.change_updates.append((change_id, update.model_dump(exclude_none=True)))
 
-    def get_user_preferences(self, account_id: str) -> BillingPreferences | None:
-        del account_id
-        return self.preferences
-
-    def update_user_preferences(self, preferences: BillingPreferences) -> None:
-        self.saved_preferences = preferences
-
     def get_billing_payment(self, provider: str, provider_payment_id: str) -> BillingPaymentRecord | None:
         return self.payments.get((provider, provider_payment_id))
 
@@ -536,9 +524,13 @@ class FakeBilling:
         del account_id
         return any(item.provider == provider and item.provider_invoice_id == invoice_id for item in self.invoices)
 
-    def get_auto_recharge_profile(self, account_id: str) -> BillingAutoRechargeProfile | None:
+    def get_auto_recharge_status(self, account_id: str, provider: str | None) -> BillingAutoRechargeStatus | None:
+        del account_id, provider
+        return self.auto_recharge.status if self.auto_recharge_enrolled else None
+
+    def auto_recharge_decision(self, account_id: str) -> str:
         del account_id
-        return self.auto_recharge_profile
+        return "due" if self.auto_recharge_enrolled else "disabled"
 
 
 class FakeCredits:
@@ -575,19 +567,18 @@ class FakeCredits:
             allowance=None,
             entitlements={},
             rate_card=None,
-            credit_policy=None,
-            admission=None,
+            credit_line=None,
+            concurrency=None,
             allowed_operations=[],
             plan_assigned_at=None,
-            plan_assignment_ends_at=None,
-            assignment_source_type=None,
-            assignment_source_id=None,
+            subscription_id=None,
             catalog_revision_pinned=False,
             catalog_version=None,
         )
         self.allowance: AllowanceResult | None = AllowanceResult(
             plan_id="plan-starter",
             allowance_remaining=Decimal("5"),
+            allowance_total=Decimal("10"),
             period_start="2026-07-01T00:00:00Z",
             period_end="2026-08-01T00:00:00Z",
         )
@@ -652,6 +643,7 @@ def active_subscription(**overrides: Any) -> BillingSubscriptionState:
         "provider_subscription_id": "subscription-1",
         "provider_customer_id": "customer-1",
         "plan": "starter",
+        "plan_rank": 0,
         "offer_key": "starter_month",
         "interval": "month",
         "interval_count": 1,
@@ -660,6 +652,8 @@ def active_subscription(**overrides: Any) -> BillingSubscriptionState:
         "provider_updated_at": "2026-01-01T00:00:00Z",
     }
     values.update(overrides)
+    if "plan_rank" not in overrides:
+        values["plan_rank"] = 1 if values["plan"] == "pro" else 0
     return BillingSubscriptionState(**values)
 
 
@@ -675,8 +669,7 @@ def test_account_summary_validates_subscription_plan_when_entitlements_lag() -> 
     assert summary.is_entitled is False
 
     billing.subscription = active_subscription(plan="missing")
-    with pytest.raises(CoreBillingDataUnavailableError, match="not present in the catalog"):
-        commerce.get_account_subscription_summary("user-1")
+    assert commerce.get_account_subscription_summary("user-1").plan_key == "missing"
 
 
 def scheduled_change() -> BillingSubscriptionChange:
@@ -1182,6 +1175,39 @@ async def test_subscription_commands_and_cancel_all_emit_provider_neutral_events
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current", "target", "effective", "proration", "expected"),
+    [
+        (("month", 1), ("month", 1), "immediate", "prorated", "prorated_immediately_keep_cycle"),
+        (("month", 1), ("year", 1), "immediate", "prorated", "prorated_immediately_keep_cycle"),
+        (("year", 1), ("month", 1), "immediate", "prorated", "prorated_immediately"),
+        (("month", 2), ("month", 1), "immediate", "prorated", "prorated_immediately"),
+        (("week", 2), ("day", 14), "immediate", "prorated", "prorated_immediately_keep_cycle"),
+        (("year", 1), ("month", 12), "immediate", "prorated", "prorated_immediately_keep_cycle"),
+        (("month", 1600), ("day", 48699), "immediate", "prorated", "prorated_immediately"),
+        (("month", 1), ("year", 1), "renewal", "prorated", "prorated_immediately"),
+        (("month", 1), ("month", 1), "immediate", "none", "do_not_bill"),
+    ],
+)
+async def test_plan_change_preview_and_confirmation_use_same_cadence_mode(
+    current, target, effective, proration, expected
+):
+    provider = RecordingProvider()
+    commerce, billing, _, _ = make_harness(provider)
+    billing.active_subscription = active_subscription(interval=current[0], interval_count=current[1])
+    billing.catalog["commerce"]["offers"]["pro_month"]["billing_interval"] = {"unit": target[0], "count": target[1]}
+    billing.catalog["commerce"]["subscription_changes"]["upgrade"].update(effective=effective, proration=proration)
+    quote = await commerce.preview_plan_change("user-1", offer_key="pro_month")
+    await commerce.confirm_plan_change(
+        "user-1", "mode-test", offer_key="pro_month", quote_fingerprint=quote.quote_fingerprint or ""
+    )
+    assert len(provider.preview_params) == 2
+    assert all(params.proration_billing_mode == expected for params in provider.preview_params)
+    assert provider.change_params[0].proration_billing_mode == expected
+    assert all(params.effective_at == provider.change_params[0].effective_at for params in provider.preview_params)
+
+
+@pytest.mark.asyncio
 async def test_plan_change_checks_offer_identity_cadence_and_availability() -> None:
     provider = RecordingProvider()
     commerce, billing, _credits, _provider = make_harness(provider)
@@ -1512,7 +1538,7 @@ async def test_portal_session_variants_and_optional_capability_errors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_overview_documents_payment_methods_preferences_and_optional_failures() -> None:
+async def test_overview_documents_payment_methods_and_optional_failures() -> None:
     provider = RecordingProvider()
     commerce, billing, credits, _provider = make_harness(provider)
     billing.subscription = active_subscription(grace_ends_at=(datetime.now(UTC) + timedelta(days=1)).isoformat())
@@ -1520,14 +1546,6 @@ async def test_overview_documents_payment_methods_preferences_and_optional_failu
     billing.customers[("user-1", "alpha")] = BillingCustomerRecord(
         provider="alpha",
         provider_customer_id="customer-1",
-    )
-    billing.preferences = BillingPreferences(
-        user_id="user-1",
-        auto_recharge=True,
-        overage_protection=True,
-        email_notifications=False,
-        usage_alerts=True,
-        invoice_reminders=True,
     )
     billing.invoices = [
         BillingInvoiceRecord(
@@ -1700,38 +1718,27 @@ async def test_invoice_links_are_authorized_for_invoice_and_ledger_documents() -
 
 
 @pytest.mark.asyncio
-async def test_preferences_webhook_and_auto_recharge_workflows() -> None:
+async def test_webhook_and_auto_recharge_workflows() -> None:
     provider = RecordingProvider()
     commerce, billing, _credits, _provider = make_harness(provider)
-    billing.preferences = BillingPreferences(
-        user_id="user-1",
-        auto_recharge=True,
-        overage_protection=True,
-        email_notifications=False,
-        usage_alerts=True,
-        invoice_reminders=True,
-    )
-    prefs = commerce.update_preferences("user-1", {"usage_alerts": False})
-    assert prefs.usage_alerts is False
-    assert billing.saved_preferences == prefs
-
     webhook = await commerce.handle_webhook(raw_body="{}", headers={"x-test": "1"}, provider="alpha")
     assert webhook.event_id == "event-1"
     assert provider.webhooks[0].headers == {"x-test": "1"}
 
     billing.customers[("user-1", None)] = BillingCustomerRecord(provider="alpha", provider_customer_id="customer-1")
-    enabled = await commerce.auto_recharge.enable(AutoRechargeInput(account_id="user-1", return_url="https://return"))
+    enabled = await commerce.auto_recharge.enable(
+        AutoRechargeEnableInput(account_id="user-1", return_url="https://return")
+    )
     assert enabled is not None
     assert enabled.enabled
     retried = await commerce.auto_recharge.retry(AutoRechargeInput(account_id="user-1", return_url="https://return"))
-    assert retried is not None
-    assert retried.enabled
+    assert retried.outcome == "submitted"
     commerce.auto_recharge.disable("user-1")
     assert billing.auto_recharge.disabled == ["user-1"]
 
     billing.auto_recharge.fail_payment_method = True
     with pytest.raises(PaymentMethodRequiredError):
-        await commerce.auto_recharge.enable(AutoRechargeInput(account_id="user-1"))
+        await commerce.auto_recharge.enable(AutoRechargeEnableInput(account_id="user-1"))
     with pytest.raises(PaymentMethodRequiredError):
         await commerce.auto_recharge.retry(AutoRechargeInput(account_id="user-1"))
 
@@ -1739,20 +1746,7 @@ async def test_preferences_webhook_and_auto_recharge_workflows() -> None:
     assert (
         await commerce.auto_recharge.process_if_needed(AutoRechargeInput(account_id="user-1"))
     ).outcome == "disabled"
-    billing.auto_recharge_profile = BillingAutoRechargeProfile(
-        user_id="user-1",
-        enabled=True,
-        state="active",
-        provider="alpha",
-        topup_id="topup-1",
-        quantity=2,
-        threshold=Decimal("10"),
-        max_charges_per_window=3,
-        window_unit="month",
-        window_count=1,
-        window_anchor="calendar",
-        window_timezone="UTC",
-    )
+    billing.auto_recharge_enrolled = True
     result = await commerce.auto_recharge.process_if_needed(AutoRechargeInput(account_id="user-1"))
     assert result.outcome == "submitted"
 

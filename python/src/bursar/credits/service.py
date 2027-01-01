@@ -18,6 +18,7 @@ from bursar.credits.events import CreditEvent, CreditEventEmitter, CreditEventTy
 from bursar.credits.service_types import (
     BeginBilledOperationOptions,
     CanAffordOptions,
+    CanAffordRequest,
     CreditsServiceOptions,
     ExactAmount,
     GrantSubscriptionCycleOptions,
@@ -31,7 +32,6 @@ from bursar.credits.service_types import (
     _parse_exact_amount,
 )
 from bursar.credits.store import (
-    CapReachedError,
     CreateLeaseOptions,
     CreditStore,
     RefundError,
@@ -44,7 +44,6 @@ from bursar.credits.types import (
     AllowanceResult,
     AvailableResult,
     BalanceResult,
-    BillingMode,
     BucketBalancesResult,
     CanAffordResult,
     CheckFeatureResult,
@@ -59,10 +58,7 @@ from bursar.credits.types import (
     LedgerEntry,
     LedgerPage,
     ListQuotaEventsOptions,
-    OperationPolicy,
     OperationReceipt,
-    PlanMigrationBatchResult,
-    PlanMigrationStartResult,
     QuotaEvent,
     QuotaState,
     RefundResult,
@@ -72,7 +68,6 @@ from bursar.credits.types import (
     SpendByModelRow,
     SpendByUserRow,
     SweepResult,
-    TeamDeductionResult,
     TopUserRow,
     UnsetUserPlanResult,
     UsageCharge,
@@ -92,7 +87,7 @@ from bursar.errors import (
     InsufficientCreditsError,
     LeaseExpiredError,
     LeaseNotFoundError,
-    OperationCancelledError,
+    LeaseSettledError,
     OperationNotAllowedError,
     QuotaExceededError,
     StaleQuoteError,
@@ -134,10 +129,6 @@ def _canonical_decimal(value: Decimal) -> str:
     return ("-" if sign else "") + text
 
 
-def _rated_measures(metrics: UsageMetrics) -> dict[str, Any]:
-    return {key: _canonical_decimal(value) for key, value in metrics.measures.items()}
-
-
 def _rated_dimensions(metrics: UsageMetrics) -> dict[str, Any]:
     return {
         key: _canonical_decimal(value) if isinstance(value, Decimal) else value
@@ -156,7 +147,9 @@ def _caller_metadata(metadata: CreditMetadata | None, *, rated: bool = False) ->
     return {
         key: value
         for key, value in metadata.model_dump(by_alias=True).items()
-        if value is not None and (not rated or key not in _RATED_SYSTEM_KEYS)
+        if value is not None
+        and key not in {"idempotency_key", "idempotencyKey"}
+        and (not rated or key not in _RATED_SYSTEM_KEYS)
     }
 
 
@@ -177,12 +170,11 @@ class BilledOperation:
     user_id: str
     lease_id: str
     operation_key: str
-    feature: str | None = None
     metadata: CreditMetadata | None = None
 
     def settle(
         self,
-        actual: MetricsOrAmount,
+        actual: MetricsOrAmount | None = None,
         metadata: CreditMetadata | None = None,
     ) -> DeductionResult:
         return self._service.settle(
@@ -191,7 +183,6 @@ class BilledOperation:
             actual,
             SettleOptions(
                 idempotency_key=scope_stable_key(self.operation_key, "settle", field="operation_key"),
-                feature=self.feature,
                 metadata=metadata or self.metadata,
             ),
         )
@@ -227,33 +218,6 @@ class CreditsService:
             raise StoreError("successful usage reversal is missing committed fields")
         return result
 
-    def cancel_missing_charge(self, user_id: str, key: str) -> str:
-        """Atomically cancel a missing charge or report that its receipt exists."""
-        return self._store.cancel_missing_charge(user_id, require_stable_key(key))
-
-    def refund_fixed_job(
-        self, user_id: str, charge_id: str, *, reason: str, metadata: CreditMetadata | None = None
-    ) -> UsageChargeReversal:
-        """Reverse a fixed-job receipt using its deterministic shared refund key."""
-        key = require_stable_key(f"fixed-job:{charge_id}:refund")
-        return self.reverse_usage_charge(user_id, charge_id, key, reason=reason, metadata=metadata)
-
-    def recover_fixed_job(
-        self, user_id: str, key: str, expected_operations: set[str], *, reason: str = "orphaned_fixed_job"
-    ) -> str:
-        """Fence a missing debit or reverse an undelivered recorded fixed charge."""
-        if self.cancel_missing_charge(user_id, key) == "cancelled":
-            return "cancelled"
-        receipt = self.get_operation_receipt(user_id, key, "charge")
-        if receipt is None or receipt.operation not in expected_operations or not receipt.usage_charge_id:
-            raise StoreError("fixed charge receipt is missing or does not match the expected operation")
-        if receipt.status == "reversed":
-            return "reversed"
-        if receipt.status != "recorded":
-            raise StoreError("invalid fixed charge receipt status")
-        self.refund_fixed_job(user_id, receipt.usage_charge_id, reason=reason)
-        return "reversed"
-
     def get_operation_receipt(
         self, user_id: str, key: str, kind: Literal["charge", "lease"]
     ) -> OperationReceipt | None:
@@ -280,11 +244,7 @@ class CreditsService:
         self.catalog = CatalogService(store, cache_ttl_ms=options.catalog_cache_ttl_ms, engine=engine)
         self._emitter = emitter
         self._logger: NormalizedLogger = normalize_logger(options.logger)
-        self._policy = options.policy
-        self._overdraft_floor = Decimal(options.overdraft_floor) if options.overdraft_floor is not None else None
-        self._default_max_concurrent = options.max_concurrent
         self._default_ttl = options.default_ttl_seconds
-        self._lazy_expiry = options.lazy_expiry
         low_balance = options.low_balance
         thresholds = low_balance.thresholds if low_balance is not None else None
         self._low_balance_thresholds = sorted({Decimal(value) for value in thresholds or [0]})
@@ -405,13 +365,8 @@ class CreditsService:
             raise ValueError("amount must be finite and non-negative")
         return amount
 
-    def _maybe_lazy_expire(self, user_id: str) -> None:
-        if self._lazy_expiry:
-            self._run_sweep(False, user_id)
-
     def get_balance(self, user_id: str) -> BalanceResult:
         """Get a user's current credit balance."""
-        self._maybe_lazy_expire(user_id)
         return self._store.get_balance(user_id)
 
     def add_credits(
@@ -671,21 +626,8 @@ class CreditsService:
         )
         return result
 
-    def start_plan_migration(
-        self,
-        from_plan_id: str | None,
-        to_plan_id: str,
-    ) -> PlanMigrationStartResult:
-        """Start a resumable migration between catalog plans."""
-        return self._store.start_plan_migration(from_plan_id, to_plan_id)
-
-    def migrate_plan_batch(
-        self,
-        migration_id: str,
-        batch_size: int = 100,
-    ) -> PlanMigrationBatchResult:
-        """Advance a plan migration by one bounded batch."""
-        return self._store.migrate_plan_batch(migration_id, batch_size)
+    def move_plan_accounts(self, from_plan: str, to_plan: str, *, limit: int = 1000) -> int:
+        return self._store.move_plan_accounts(from_plan, to_plan, limit=limit)
 
     def get_user_plan(self, user_id: str) -> GetUserPlanResult:
         """Fetch user's current plan (including feature entitlements)."""
@@ -756,84 +698,12 @@ class CreditsService:
 
     # ── Lease lifecycle: atomic admission ───────────────────────────────
 
-    def _preset_policy(self) -> OperationPolicy:
-        """Build the default operation policy from the constructor preset."""
-        if self._policy == "overdraft":
-            return OperationPolicy(
-                billing_mode="overdraft",
-                max_concurrent=self._default_max_concurrent,
-                overdraft_floor=self._overdraft_floor if self._overdraft_floor is not None else Decimal(0),
-            )
-        return OperationPolicy(
-            billing_mode="strict",
-            max_concurrent=self._default_max_concurrent,
-            overdraft_floor=None,
-        )
-
-    def _resolve_policy(
-        self,
-        user_id: str,
-        operation_type: str,
-        billing_mode_override: BillingMode | None = None,
-        *,
-        plan_snapshot: GetUserPlanResult | None = None,
-    ) -> OperationPolicy:
-        """Resolve policy in precedence order: per-call override, plan, preset.
-
-        A **planless** user (``plan_id`` is ``None``) always gets the constructor
-        preset, never silently unlimited. A user *with* a plan gets
-        its canonical credit and admission policies, then the explicit per-call
-        ``billing_mode``.
-        """
-        policy = self._preset_policy()
-
-        # Intentionally not catching exceptions: a store outage at plan-fetch time
-        # must surface to the caller rather than silently demoting the user to the
-        # constructor preset (which can flip a paid/overdraft user to strict_prepaid
-        # and block legitimate requests without any signal.
-        plan = plan_snapshot if plan_snapshot is not None else self._store.get_user_plan(user_id)
-
-        if plan is not None and plan.plan_id:
-            credit_policy = plan.credit_policy
-            billing_mode: BillingMode = (
-                "overdraft" if credit_policy is not None and credit_policy.type == "credit_line" else "strict"
-            )
-            overdraft_floor = (
-                -credit_policy.credit_limit
-                if credit_policy is not None
-                and credit_policy.type == "credit_line"
-                and credit_policy.credit_limit is not None
-                else None
-            )
-            admission = plan.admission
-            max_concurrent = (
-                admission.max_in_flight
-                if admission is not None and admission.max_in_flight is not None
-                else policy.max_concurrent
-            )
-            operation_admission = admission.operations.get(operation_type) if admission is not None else None
-            if operation_admission is not None and operation_admission.max_in_flight is not None:
-                max_concurrent = operation_admission.max_in_flight
-            policy = OperationPolicy(
-                billing_mode=billing_mode,
-                max_concurrent=max_concurrent,
-                overdraft_floor=overdraft_floor,
-            )
-
-        if billing_mode_override is not None:
-            policy = policy.model_copy(update={"billing_mode": billing_mode_override})
-        return policy
-
-    def _resolve_floor(self, policy: OperationPolicy) -> Decimal:
-        """Admission floor for a policy: its credit-line floor, otherwise zero."""
-        if policy.billing_mode == "overdraft":
-            return policy.overdraft_floor if policy.overdraft_floor is not None else Decimal(0)
-        return Decimal(0)
-
-    def _settlement_cost(self, user_id: str, lease_id: str, actual: MetricsOrAmount) -> tuple[Decimal, str | None]:
+    def _settlement_cost(
+        self, user_id: str, lease_id: str, actual: MetricsOrAmount
+    ) -> tuple[Decimal, str | None, dict[str, Any]]:
         """Price leased work using the revision and rate card captured at admission."""
         if not isinstance(actual, UsageMetrics):
-            return self._non_negative_amount(actual), None
+            return self._non_negative_amount(actual), None, {}
         context = self._store.get_lease_pricing_context(user_id, lease_id)
         if context is None:
             raise LeaseNotFoundError(f"Lease not found. User={user_id}")
@@ -843,11 +713,11 @@ class CreditsService:
         rate_card = context.rate_card or engine.get_rate_card_for_plan(context.plan_key)
         breakdown = engine.calculate(actual, rate_card=rate_card)
         model = actual.dimensions.get("model")
-        return breakdown.total, model if isinstance(model, str) else None
+        return breakdown.total, model if isinstance(model, str) else None, breakdown.breakdown["measures"]
 
-    def _raise_lease_error(self, error: str, user_id: str, amount: Decimal) -> None:
+    def _raise_operation_error(self, error: str, user_id: str, amount: Decimal | None) -> None:
         """Map a store business code to the corresponding typed exception."""
-        if error in ("concurrency_limit", "max_concurrent_reached"):
+        if error == "concurrency_limit":
             raise ConcurrencyLimitError(f"Concurrency limit reached. User={user_id}")
         if error == "idempotency_conflict":
             raise IdempotencyConflictError(f"Idempotency key conflicts with a prior request. User={user_id}")
@@ -855,33 +725,35 @@ class CreditsService:
             raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
         if error == "feature_not_entitled":
             raise FeatureNotEntitledError(f"Feature not entitled. User={user_id}")
-        if error == "operation_cancelled":
-            raise OperationCancelledError(f"Operation was cancelled. User={user_id}")
         if error == "operation_not_allowed":
             raise OperationNotAllowedError(f"Operation is not allowed. User={user_id}")
-        if error in ("insufficient_credits", "insufficient_headroom"):
+        if error == "insufficient_credits":
             raise InsufficientCreditsError(f"Insufficient credits. User={user_id}, requested={amount}")
-        if error in ("lease_expired", "expired_lease"):
+        if error == "expired_lease":
             raise LeaseExpiredError(f"Lease expired. User={user_id}")
-        if error in ("lease_not_found", "not_found", "missing_lease"):
+        if error == "missing_lease":
             raise LeaseNotFoundError(f"Lease not found. User={user_id}")
-        if error in ("released_lease", "settled_lease"):
+        if error == "released_lease":
             raise LeaseNotFoundError(f"Lease is already finalized. User={user_id}")
-        if error == "settlement_conflict":
-            raise StoreError(f"Lease operation failed: {error}. User={user_id}")
-        if error in ("missing_quota_measure", "invalid_measure", "policy_mismatch"):
+        if error == "settled_lease":
+            raise LeaseSettledError(f"Lease already settled. User={user_id}")
+        if error == "missing_quota_measure":
             raise ConfigError(f"Invalid operation policy for user {user_id}: {error}")
-        if error in ("invalid_amount", "invalid_request"):
+        if error == "invalid_request":
             raise ValueError(f"Invalid amount: {amount}")
         raise CreditError(f"Operation failed: {error}. User={user_id}")
 
     def reserve(
         self,
         user_id: str,
-        metrics_or_amount: MetricsOrAmount,
+        metrics_or_amount: MetricsOrAmount | None,
         options: ReserveOptions,
     ) -> LeaseResult:
-        """Reserve credits and instrument the complete admission boundary."""
+        """Atomically reserve a known estimate or an unknown cost.
+
+        An unknown estimate requires ``operation_type``. A key that is already
+        settled raises ``LeaseSettledError``.
+        """
         return self._instrumentation.run(
             "credits.reserve",
             None,
@@ -891,28 +763,19 @@ class CreditsService:
     def _reserve_uninstrumented(
         self,
         user_id: str,
-        metrics_or_amount: MetricsOrAmount,
+        metrics_or_amount: MetricsOrAmount | None,
         options: ReserveOptions,
+        *,
+        allow_settled: bool = False,
     ) -> LeaseResult:
         """Atomically acquire a lease — the only authoritative admission control.
 
-        Resolves the effective policy, enforces ``feature``, sizes the hold
-        from ``metrics_or_amount`` (worst-case in strict, estimate in overdraft — the
-        caller chooses what to pass), and calls the store's atomic ``create_lease``.
-
-        The store's ``create_lease`` is allowance-aware: remaining free allowance is
-        added to the effective headroom so free-tier users are not falsely rejected
-        for worst-case holds they can cover with allowance.
-
-        ``model`` is inferred from ``UsageMetrics`` when passed; for raw
-        ``Decimal``/``int`` amounts use ``options.model`` so quota checks and
-        analytics remain accurate.
-
-        ``feature`` is the canonical entitlement key checked at admission.
-
-        On any business failure raises the coherent typed exception; on success emits
+        Prices known estimates and delegates policy enforcement to the store.
+        Unknown estimates require an operation type. On success emits
         ``credits.reserved`` and returns the :class:`LeaseResult`.
         """
+        if metrics_or_amount is None and not options.operation_type:
+            raise ValueError("operation_type is required for an unknown estimate")
         effective_operation = (
             options.operation_type
             if options.operation_type is not None
@@ -924,27 +787,15 @@ class CreditsService:
             raise ValueError("operation_type must match the usage metrics operation")
         plan = None
         expected_version = None
+        measures: dict[str, Any] = {}
         if isinstance(metrics_or_amount, UsageMetrics):
             plan, engine, expected_version = self._pricing_snapshot(user_id)
-            amount = engine.calculate(metrics_or_amount, rate_card=plan.rate_card).total
-            dimension_model = metrics_or_amount.dimensions.get("model")
-            derived_model = dimension_model if isinstance(dimension_model, str) else None
+            breakdown = engine.calculate(metrics_or_amount, rate_card=plan.rate_card)
+            amount = breakdown.total
+            measures = breakdown.breakdown["measures"]
         else:
-            amount, derived_model = self._non_negative_amount(metrics_or_amount), None
-        if options.estimated_amount is not None:
-            amount = max(amount, self._non_negative_amount(options.estimated_amount))
-        policy = self._resolve_policy(
-            user_id,
-            effective_operation,
-            options.billing_mode,
-            plan_snapshot=plan,
-        )
-        floor = self._resolve_floor(policy)
-        # When caller passes a raw Decimal/int (no model in metrics), fall back to
-        # the explicit ``model`` kwarg so cap checks and analytics are not blind.
-        effective_model = derived_model if derived_model is not None else options.model
+            amount = self._non_negative_amount(metrics_or_amount) if metrics_or_amount is not None else None
         ttl_seconds = options.ttl if options.ttl is not None else self._default_ttl
-        measures = _rated_measures(metrics_or_amount) if isinstance(metrics_or_amount, UsageMetrics) else {}
         dimensions = _rated_dimensions(metrics_or_amount) if isinstance(metrics_or_amount, UsageMetrics) else {}
         lease_idempotency_key = options.idempotency_key
 
@@ -955,17 +806,11 @@ class CreditsService:
             CreateLeaseOptions(
                 expected_plan_id=plan.plan_id if plan is not None else None,
                 expected_revision_no=expected_version,
-                billing_mode=policy.billing_mode,
-                floor=floor,
-                max_concurrent=policy.max_concurrent,
                 ttl_seconds=ttl_seconds,
-                model=effective_model,
-                overdraft_floor=policy.overdraft_floor,
                 metadata=CreditMetadata(
                     **_caller_metadata(options.metadata, rated=isinstance(metrics_or_amount, UsageMetrics))
                 ),
                 feature=options.feature,
-                region=region if isinstance(region := dimensions.get("region"), str) else None,
                 idempotency_key=lease_idempotency_key,
                 measures=measures,
                 dimensions=dimensions,
@@ -985,7 +830,10 @@ class CreditsService:
             )
             if result.error == "quota_exceeded":
                 self._emit_quota_events(user_id, lease_idempotency_key)
-            self._raise_lease_error(result.error, user_id, amount)
+            self._raise_operation_error(result.error, user_id, amount)
+
+        if result.status == "settled" and not allow_settled:
+            raise LeaseSettledError(f"Lease already settled. User={user_id}")
 
         if (
             result.lease_id is None
@@ -1002,7 +850,6 @@ class CreditsService:
                 "lease_id": result.lease_id,
                 "amount": result.amount,
                 "available": result.available,
-                "billing_mode": result.billing_mode,
                 "operation_type": effective_operation,
                 "expires_at": result.expires_at,
             },
@@ -1014,10 +861,10 @@ class CreditsService:
         self,
         user_id: str,
         lease_id: str,
-        metrics_or_amount: MetricsOrAmount,
+        metrics_or_amount: MetricsOrAmount | None = None,
         options: SettleOptions | None = None,
     ) -> DeductionResult:
-        """Settle a reservation and instrument the complete charge boundary."""
+        """Settle even after expiry; omit actual usage to charge the held amount."""
         return self._instrumentation.run(
             "credits.settle",
             None,
@@ -1028,32 +875,37 @@ class CreditsService:
         self,
         user_id: str,
         lease_id: str,
-        metrics_or_amount: MetricsOrAmount,
+        metrics_or_amount: MetricsOrAmount | None = None,
         options: SettleOptions | None = None,
     ) -> DeductionResult:
         """Charge the actual cost against a lease and finalize it.
 
-        De-clamped: bills the full actual cost even if it exceeds the lease hold
-        (overdraft). Emits ``credits.deducted``, then low-balance and overdraft
-        signals as applicable. ``feature`` re-supplies the entitlement key passed
-        to :meth:`reserve`.
+        Bills the full actual cost even if it exceeds the hold or available
+        credit. Emits ``credits.deducted``, then low-balance and overdraft
+        signals as applicable. None charges the held amount; an expired lease
+        can still be settled.
         """
         options = options or SettleOptions()
-        amount, model = self._settlement_cost(user_id, lease_id, metrics_or_amount)
+        amount, model, completed_measures = (
+            self._settlement_cost(user_id, lease_id, metrics_or_amount)
+            if metrics_or_amount is not None
+            else (None, None, {})
+        )
         effective_idempotency_key = options.idempotency_key or f"lease:{lease_id}:settle"
 
         if isinstance(metrics_or_amount, UsageMetrics):
+            if amount is None:
+                raise StoreError("priced settlement is missing its amount")
             tx_meta = self._build_tx_metadata(
                 metrics_or_amount,
                 amount,
-                effective_idempotency_key,
                 options.metadata,
+                measures=completed_measures,
             )
             measures = tx_meta.measures or {}
             dimensions = tx_meta.dimensions or {}
         else:
             base: dict[str, Any] = _caller_metadata(options.metadata)
-            base["idempotency_key"] = effective_idempotency_key
             tx_meta = CreditMetadata(**base)
             measures = {}
             dimensions = {}
@@ -1062,7 +914,6 @@ class CreditsService:
             idempotency_key=effective_idempotency_key,
             model=model,
             metadata=tx_meta,
-            feature=options.feature,
             region=region if isinstance(region := dimensions.get("region"), str) else None,
             measures=measures,
             dimensions=dimensions,
@@ -1079,11 +930,7 @@ class CreditsService:
                 user_id,
                 {"error": result.error, "amount": amount, "stage": "settle", "lease_id": lease_id},
             )
-            if result.error == "quota_exceeded":
-                self._emit_quota_events(user_id, effective_idempotency_key)
-            if result.error in ("lease_expired", "expired_lease"):
-                self._emit("credits.lease_expired", user_id, {"lease_id": lease_id})
-            self._raise_lease_error(result.error, user_id, amount)
+            self._raise_operation_error(result.error, user_id, amount)
 
         if result.balance_after is None:
             raise StoreError("settle_lease succeeded without a committed balance")
@@ -1133,101 +980,73 @@ class CreditsService:
             raise ValueError("ttl must be a positive integer")
         result = self._store.renew_lease(user_id, lease_id, ttl_seconds)
         if result.error:
-            if result.error in ("lease_expired", "expired_lease"):
+            if result.error == "expired_lease":
                 self._emit("credits.lease_expired", user_id, {"lease_id": lease_id})
-            self._raise_lease_error(result.error, user_id, Decimal(0))
+            self._raise_operation_error(result.error, user_id, Decimal(0))
         return result
 
     def can_afford(
         self,
         user_id: str,
-        metrics_or_amount: MetricsOrAmount,
+        metrics_or_amount: MetricsOrAmount | None,
         options: CanAffordOptions | None = None,
     ) -> CanAffordResult:
-        """Advisory affordability check — UI only, non-locking, and potentially stale.
+        """Preview one admission for display; only reservation authorizes work.
 
-        ``spendable`` in the result reflects the user's effective spending power:
-        ``balance − active holds + allowance_remaining − protected_floor``.
-        This matches the headroom
-        ``reserve`` uses so the Send-button check agrees with the admission gate
-        Never use this as an admission gate; only ``reserve`` is authoritative.
+        The result can become stale. An unknown estimate requires an operation type.
         """
         options = options or CanAffordOptions()
-        feature = options.feature
-        if (
-            isinstance(metrics_or_amount, UsageMetrics)
-            and options.operation_type is not None
-            and options.operation_type != metrics_or_amount.operation
-        ):
-            raise ValueError("operation_type must match the usage metrics operation")
-        plan = None
-        if isinstance(metrics_or_amount, UsageMetrics):
-            plan, engine, _ = self._pricing_snapshot(user_id)
-            worst_case = engine.calculate(metrics_or_amount, rate_card=plan.rate_card).total
-        else:
-            worst_case = self._non_negative_amount(metrics_or_amount)
-        avail = self._store.get_available(user_id)
+        return self.can_afford_many(
+            user_id,
+            [
+                CanAffordRequest(
+                    estimate=metrics_or_amount, operation_type=options.operation_type, feature=options.feature
+                )
+            ],
+        )[0]
 
-        operation = options.operation_type or (
-            metrics_or_amount.operation if isinstance(metrics_or_amount, UsageMetrics) else "usage"
-        )
-        try:
-            if plan is None:
-                plan = self._store.get_user_plan(user_id)
-            policy = self._resolve_policy(
-                user_id,
-                operation,
-                options.billing_mode,
-                plan_snapshot=plan,
-            )
-        except Exception:
-            return CanAffordResult(
-                affordable=False,
-                spendable=avail.available,
-                worst_case=worst_case,
-                reason="policy_unavailable",
-            )
-        floor = self._resolve_floor(policy)
+    def can_afford_many(self, user_id: str, requests: list[CanAffordRequest]) -> list[CanAffordResult]:
+        """Preview 1–100 independent admissions for display, not authorization."""
+        if not 1 <= len(requests) <= 100:
+            raise ValueError("requests must contain between 1 and 100 items")
 
-        # Include remaining free allowance in the effective spendable amount so the
-        # advisory check agrees with what create_lease will actually admit.
-        allowance_credit = Decimal(0)
-        try:
-            ar = self._store.check_allowance(user_id)
-            allowance_credit = ar.allowance_remaining if ar is not None else Decimal(0)
-        except Exception as exc:
-            self._logger.debug(
-                "allowance fetch failed in can_afford",
-                {"error": str(exc)},
-            )  # advisory: fail open
+        def preview() -> list[CanAffordResult]:
+            plan, engine, version = self._pricing_snapshot(user_id)
+            payload: list[dict[str, Any]] = []
+            costs: list[Decimal | None] = []
+            for request in requests:
+                estimate = request.estimate
+                if estimate is None and not request.operation_type:
+                    raise ValueError("operation_type is required for an unknown estimate")
+                if isinstance(estimate, UsageMetrics):
+                    if request.operation_type is not None and request.operation_type != estimate.operation:
+                        raise ValueError("operation_type must match the usage metrics operation")
+                    operation = estimate.operation
+                    breakdown = engine.calculate(estimate, rate_card=plan.rate_card)
+                    cost = breakdown.total
+                    measures = breakdown.breakdown["measures"]
+                else:
+                    operation = request.operation_type or "usage"
+                    cost = self._non_negative_amount(estimate) if estimate is not None else None
+                    measures = {}
+                costs.append(cost)
+                payload.append(
+                    {"operation": operation, "estimate": cost, "feature": request.feature, "measures": measures}
+                )
+            rows = self._store.preview_operations(user_id, payload, plan.plan_id, version)
+            if len(rows) != len(requests):
+                raise StoreError("preview_operations returned an unexpected number of rows")
+            return [
+                CanAffordResult(
+                    affordable=row["error_code"] is None,
+                    spendable=row["spendable"],
+                    cost=costs[row["request_index"]],
+                    reason=row["error_code"],
+                )
+                for row in rows
+            ]
 
-        spendable = avail.available + allowance_credit - floor
-
-        affordable = True
-        reason: str | None = None
-        if feature is not None:
-            check = self._store.check_feature(user_id, feature)
-            if not check.has_feature:
-                affordable = False
-                reason = "feature_not_entitled"
-        deferred_mapping = plan.admission.deferred_settlement if plan and plan.plan_id and plan.admission else {}
-        mapped_feature = deferred_mapping.get(operation)
-        deferred = worst_case == 0 and feature is not None and mapped_feature == feature
-        net = avail.available + allowance_credit
-        deferred_without_headroom = deferred and net <= 0
-        free_unmapped = worst_case == 0 and bool(deferred_mapping) and mapped_feature is None
-        ordinary_without_headroom = not deferred and not free_unmapped and spendable < worst_case
-        insufficient = deferred_without_headroom or ordinary_without_headroom
-        if affordable and insufficient:
-            affordable = False
-            reason = "insufficient_credits"
-
-        return CanAffordResult(
-            affordable=affordable,
-            spendable=spendable,
-            worst_case=worst_case,
-            reason=reason,
-        )
+        return self._with_fresh_quote(preview)
 
     def get_available(self, user_id: str) -> AvailableResult:
         """Return advisory ``available = balance − Σ active holds`` for UI display."""
@@ -1319,8 +1138,6 @@ class CreditsService:
             options.estimate,
             ReserveOptions(
                 operation_type=options.operation_type,
-                estimated_amount=options.estimated_amount,
-                billing_mode=options.billing_mode,
                 ttl=options.ttl,
                 feature=options.feature,
                 metadata=options.metadata,
@@ -1334,7 +1151,6 @@ class CreditsService:
             user_id=user_id,
             lease_id=lease.lease_id,
             operation_key=options.operation_key,
-            feature=options.feature,
             metadata=options.metadata,
         )
 
@@ -1344,7 +1160,6 @@ class CreditsService:
         lease_id: str,
         operation_key: str,
         *,
-        feature: str | None = None,
         metadata: CreditMetadata | None = None,
     ) -> BilledOperation:
         """Recreate a handle from durable callback/job state."""
@@ -1359,21 +1174,19 @@ class CreditsService:
             user_id=user_id,
             lease_id=lease_id,
             operation_key=operation_key,
-            feature=feature,
             metadata=metadata,
         )
 
     # ── Low-balance and overdraft signals ───────────────────────────────
 
     def _post_charge_signals(self, user_id: str, result: DeductionResult) -> None:
-        """Emit overdraft, floor-breach, and multi-level low_balance after a charge.
+        """Emit overdraft and multi-level low_balance after a charge.
 
         Overdraft (balance < 0) is always signalled. Explicit low-balance
         thresholds are non-blocking operational signals.
 
-        Idempotent replays are skipped entirely at the top: re-emitting overdraft
-        or floor_breach with the *original* balance figures against the *current*
-        live balance would produce spurious duplicate events.
+        Idempotent replays are skipped to avoid duplicate events for the
+        original balance.
         """
         if result.idempotent:
             return
@@ -1425,21 +1238,20 @@ class CreditsService:
         self,
         metrics: UsageMetrics,
         breakdown_total: Decimal,
-        idempotency_key: str,
         metadata: CreditMetadata | None,
+        *,
+        measures: dict[str, Any],
     ) -> CreditMetadata:
         """Build ledger metadata: caller fields first, system fields last.
 
-        System-owned keys (``idempotency_key``, ``model``, ``breakdown_total``)
-        are applied after caller metadata so they always win.
+        System-owned fields are applied after caller metadata so they always win.
         """
         base: dict[str, Any] = _caller_metadata(metadata, rated=True)
         # Protected system fields come last so callers cannot overwrite them.
         base["operation"] = metrics.operation
-        base["measures"] = _rated_measures(metrics)
+        base["measures"] = measures
         base["dimensions"] = _rated_dimensions(metrics)
         base["breakdownTotal"] = format(breakdown_total, ".6f")
-        base["idempotency_key"] = idempotency_key
         return CreditMetadata(**base)
 
     def _raise_deduct_error(
@@ -1460,23 +1272,7 @@ class CreditsService:
                 "feature": feature,
             },
         )
-        if error == "idempotency_conflict":
-            raise IdempotencyConflictError(f"Idempotency key conflicts with a prior request. User={user_id}")
-        if error == "quota_exceeded":
-            raise QuotaExceededError(f"Usage quota exceeded. User={user_id}")
-        if error == "feature_not_entitled":
-            raise FeatureNotEntitledError(f"Feature not entitled. User={user_id}")
-        if error == "operation_cancelled":
-            raise OperationCancelledError(f"Operation was cancelled. User={user_id}")
-        if error == "operation_not_allowed":
-            raise OperationNotAllowedError(f"Operation is not allowed. User={user_id}")
-        if error in {"missing_quota_measure", "invalid_measure", "policy_mismatch"}:
-            raise ConfigError(f"Deduction configuration is invalid: {error}. User={user_id}")
-        if error in {"insufficient_credits", "insufficient_headroom"}:
-            raise InsufficientCreditsError(f"Insufficient credits. User={user_id}, requested={cost}")
-        if error in {"invalid_amount", "invalid_request"}:
-            raise ValueError(f"Invalid deduction amount: {cost}")
-        raise StoreError(f"Credit deduction failed: {error}. User={user_id}, requested={cost}")
+        self._raise_operation_error(error, user_id, cost)
 
     def deduct(
         self,
@@ -1510,7 +1306,6 @@ class CreditsService:
         idempotency_key: str,
         metadata: CreditMetadata | None = None,
         feature: str | None = None,
-        flat_job: bool = False,
     ) -> DeductionResult:
         """Calculate the cost and charge it in one atomic store transaction.
 
@@ -1537,14 +1332,8 @@ class CreditsService:
             CatalogNotLoadedError: If the catalog has not been loaded.
             InsufficientCreditsError: If the balance floor would be breached.
         """
-        self._maybe_lazy_expire(user_id)
         # 1) Calculate cost as an exact Decimal with no truncation.
         plan, engine, expected_version = self._pricing_snapshot(user_id)
-        if flat_job:
-            pricing = engine._config.pricing
-            operation = pricing.operations.get(metrics.operation) if pricing is not None else None
-            measures = {"jobs": Decimal(1)} if operation is not None and "jobs" in operation.measures else {}
-            metrics = UsageMetrics(operation=metrics.operation, measures=measures)
         breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
         cost = breakdown.total
 
@@ -1555,8 +1344,8 @@ class CreditsService:
         tx_meta = self._build_tx_metadata(
             metrics,
             breakdown.total,
-            effective_idempotency_key,
             metadata,
+            measures=breakdown.breakdown["measures"],
         )
         model_dimension = metrics.dimensions.get("model")
         region_dimension = metrics.dimensions.get("region")
@@ -1641,8 +1430,8 @@ class CreditsService:
         tx_meta = self._build_tx_metadata(
             metrics,
             breakdown.total,
-            effective_idempotency_key,
             metadata,
+            measures=breakdown.breakdown["measures"],
         )
         model_dimension = metrics.dimensions.get("model")
         region_dimension = metrics.dimensions.get("region")
@@ -1687,10 +1476,56 @@ class CreditsService:
                     idempotency_key=idempotency_key,
                     metadata=metadata,
                     feature=feature,
-                    flat_job=True,
                 )
             ),
         )
+
+    def hold_job(
+        self,
+        user_id: str,
+        job_name: str,
+        *,
+        job_key: str,
+        ttl: int = 86_400,
+        feature: str | None = None,
+        metadata: CreditMetadata | None = None,
+    ) -> LeaseResult:
+        """Hold the configured price for one job, identified by its stable key.
+
+        Repeating an active key returns the same hold; released or expired keys
+        can be held again. A settled key returns status ``settled`` rather than
+        raising. Holds last 24 hours by default. The key does not deduplicate work.
+        """
+
+        def reserve_job() -> LeaseResult:
+            key = require_stable_key(job_key, "job_key")
+            return self._reserve_uninstrumented(
+                user_id,
+                UsageMetrics(operation=job_name),
+                ReserveOptions(idempotency_key=key, ttl=ttl, feature=feature, metadata=metadata),
+                allow_settled=True,
+            )
+
+        return self._instrumentation.run("credits.reserve", None, lambda: self._with_fresh_quote(reserve_job))
+
+    def settle_job(
+        self,
+        user_id: str,
+        job_key: str,
+        actual: MetricsOrAmount | None = None,
+        *,
+        metadata: CreditMetadata | None = None,
+    ) -> DeductionResult:
+        """Settle a job by key, even after expiry; omit actual to charge the hold."""
+        receipt = self.get_operation_receipt(user_id, job_key, "lease")
+        if receipt is None:
+            raise LeaseNotFoundError(f"Job lease not found. User={user_id}")
+        return self.settle(user_id, receipt.receipt_id, actual, SettleOptions(metadata=metadata))
+
+    def release_job(self, user_id: str, job_key: str) -> ReleaseResult | None:
+        """Release a failed job by key; return None if the key is unknown."""
+        receipt = self.get_operation_receipt(user_id, job_key, "lease")
+        return self.release(user_id, receipt.receipt_id) if receipt is not None else None
 
     def refund_credits(
         self,
@@ -1784,106 +1619,6 @@ class CreditsService:
                 "reason": reason,
             },
         )
-        return result
-
-    def deduct_team(
-        self,
-        team_id: str,
-        user_id: str,
-        metrics: UsageMetrics,
-        *,
-        idempotency_key: str,
-        metadata: CreditMetadata | None = None,
-    ) -> TeamDeductionResult:
-        return self._with_fresh_quote(
-            lambda: self._deduct_team_quoted(
-                team_id, user_id, metrics, idempotency_key=idempotency_key, metadata=metadata
-            )
-        )
-
-    def _deduct_team_quoted(
-        self,
-        team_id: str,
-        user_id: str,
-        metrics: UsageMetrics,
-        *,
-        idempotency_key: str,
-        metadata: CreditMetadata | None = None,
-    ) -> TeamDeductionResult:
-        """Deduct from a team's shared balance pool.
-
-        Calculates cost via the pricing engine, then debits the team pool.
-
-        Args:
-            team_id: The team's UUID.
-            user_id: The user to attribute the deduction to.
-            metrics: Usage metrics (model, tokens, etc.).
-            idempotency_key: Stable replay key for the team debit.
-            metadata: Extra metadata.
-
-        Returns:
-            ``TeamDeductionResult`` with ledger entry details.
-        """
-        effective_idempotency_key = require_stable_key(idempotency_key, "deduct_team idempotency_key")
-        self._maybe_lazy_expire(user_id)
-        plan, engine, expected_version = self._pricing_snapshot(user_id)
-        breakdown = engine.calculate(metrics, rate_card=plan.rate_card)
-        cost = breakdown.total  # exact Decimal, no truncation
-
-        team_metadata = self._build_tx_metadata(metrics, cost, effective_idempotency_key, metadata)
-        result = self._store.deduct_team(
-            team_id,
-            user_id,
-            cost,
-            team_metadata,
-            idempotency_key=effective_idempotency_key,
-            expected_plan_id=plan.plan_id,
-            expected_revision_no=expected_version,
-        )
-
-        # Consistent with deduct(): on error emit a failure event and raise
-        # rather than returning a silent error result.
-        if result.error:
-            self._emit(
-                "credits.deduct_failed",
-                user_id,
-                {
-                    "error": result.error,
-                    "amount": cost,
-                    "team_id": team_id,
-                    "deduct_type": "team",
-                },
-            )
-            if result.error == "member_spend_cap_exceeded":
-                raise CapReachedError(
-                    f"Team member spend cap exceeded. Team={team_id}, user={user_id}, requested={cost}"
-                )
-            if result.error == "idempotency_conflict":
-                raise IdempotencyConflictError(f"Team idempotency key conflicts with a prior request. Team={team_id}")
-            if result.error == "not_team_member":
-                raise OperationNotAllowedError(f"Active team membership is required. Team={team_id}, user={user_id}")
-            if result.error in ("insufficient_credits", "insufficient_headroom"):
-                raise InsufficientCreditsError(f"Insufficient team credits. Team={team_id}, user={user_id}")
-            raise StoreError(f"Team deduction failed: {result.error}. Team={team_id}, user={user_id}")
-
-        if result.team_balance_after is None:
-            raise StoreError("team deduction succeeded without a committed balance")
-
-        self._emit(
-            "credits.deducted",
-            user_id,
-            {
-                "entry_id": result.entry_id,
-                "amount": result.amount,
-                "team_balance_after": result.team_balance_after,
-                "team_id": team_id,
-                "deduct_type": "team",
-            },
-        )
-        if not result.idempotent:
-            self._emit_low_balance(
-                user_id, result.team_balance_after + result.amount, result.team_balance_after, {"team_id": team_id}
-            )
         return result
 
     def _run_sweep(self, dry_run: bool, user_id: str | None = None) -> SweepResult:

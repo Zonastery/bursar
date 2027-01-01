@@ -83,7 +83,9 @@ export async function verifiedWebhookHandler(
 
 export async function starterFlow(): Promise<void> {
   const config = await loadConfigFile("bursar.yaml", "test");
+  await bursar.catalog.previewCatalogRollout(config, { free: "immediate" });
   await bursar.catalog.publishAndActivate(config);
+  await bursar.credits.movePlanAccounts("old", "free", { limit: 100 });
   await bursar.accounts.onAccountCreated({
     accountId,
     eventKey: "signup:docs-smoke",
@@ -93,6 +95,19 @@ export async function starterFlow(): Promise<void> {
     { operation: "export_report", measures: {}, dimensions: {} },
     { idempotencyKey: "export:docs-smoke" },
   );
+}
+
+export async function durableJobFlow(): Promise<void> {
+  await bursar.credits.reserve(accountId, null, {
+    idempotencyKey: "unknown:docs-smoke",
+    operationType: "completion",
+  });
+  await bursar.credits.holdJob(accountId, "export_report", {
+    jobKey: "job:docs-smoke",
+  });
+  await bursar.credits.settleJob(accountId, "job:docs-smoke");
+  await bursar.credits.releaseJob(accountId, "job:docs-smoke");
+  await commerce.autoRecharge.processDue();
 }
 
 void BillingEventType.SUBSCRIPTION_CREATED;

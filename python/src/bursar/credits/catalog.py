@@ -5,19 +5,19 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
 
 from bursar.catalog import PublicCatalog, project_public_catalog
 from bursar.config import (
     BursarConfigData,
-    CatalogRollout,
     ParsedBursarConfig,
+    PlanRolloutStrategy,
     canonical_bursar_config_dict,
     load_config_from_dict,
 )
 from bursar.credits.store import CreditStore
-from bursar.credits.types import CatalogRevision, CatalogRevisionSummary
+from bursar.credits.types import CatalogRevision, CatalogRevisionSummary, CatalogRolloutPreview
 from bursar.engine import PricingEngine
 from bursar.errors import CatalogNotLoadedError
 
@@ -81,6 +81,12 @@ class CatalogService:
         """Whether this process has an active pricing engine."""
         return self._active is not None
 
+    def has_operation(self, operation: str) -> bool:
+        """Check the cached active pricing snapshot, loading it if necessary."""
+        engine, _ = self._snapshot()
+        pricing = engine.pricing_schema.get("pricing")
+        return pricing is not None and operation in pricing.get("operations", {})
+
     def _expiry(self) -> float:
         return time.monotonic() + self._cache_ttl if self._cache_ttl else float("inf")
 
@@ -141,7 +147,12 @@ class CatalogService:
         """Persist an inactive draft without changing local pricing."""
         return self._store.publish_catalog_draft(canonical_bursar_config_dict(config, self._environment), label)
 
-    def activate(self, version: int, rollout: CatalogRollout | dict[str, Any] | None = None) -> str:
+    def preview_catalog_rollout(
+        self, config: BursarConfigData, rollout: Mapping[str, PlanRolloutStrategy] | None = None
+    ) -> list[CatalogRolloutPreview]:
+        return self._store.preview_catalog_rollout(canonical_bursar_config_dict(config, self._environment), rollout)
+
+    def activate(self, version: int, rollout: Mapping[str, PlanRolloutStrategy] | None = None) -> str:
         """Activate a draft. The next quote loads the committed revision."""
         with self._lock:
             revision_id = self._store.activate_catalog_revision(version, rollout)
@@ -152,7 +163,7 @@ class CatalogService:
         self,
         config: BursarConfigData,
         label: str | None = None,
-        rollout: CatalogRollout | dict[str, Any] | None = None,
+        rollout: Mapping[str, PlanRolloutStrategy] | None = None,
     ) -> str:
         """Publish atomically and return the durable ID without a follow-up read."""
         canonical = canonical_bursar_config_dict(config, self._environment)
@@ -164,7 +175,3 @@ class CatalogService:
     def set_revision_pin(self, user_id: str, pinned: bool) -> bool:
         """Pin or unpin a current assignment from automatic catalog rollout."""
         return self._store.set_plan_revision_pin(user_id, pinned)
-
-    def apply_due_changes(self, limit: int = 100) -> int:
-        """Apply one bounded batch of renewal-effective plan changes."""
-        return self._store.apply_due_plan_changes(limit)

@@ -1,12 +1,12 @@
 import type {
+  AutoRechargeDecision,
   BillingAutoRechargeAttempt,
-  BillingAutoRechargeProfile,
+  BillingAutoRechargeStatus,
   BillingCustomerRecord,
   BillingCreditPostingResult,
   BillingEventClaim,
   BillingOfferResult,
   BillingPaymentRecord,
-  BillingPreferences,
   BillingSubscriptionChange,
   BillingSubscriptionChangeInput,
   BillingSubscriptionState,
@@ -18,9 +18,7 @@ import type {
   ListBillingInvoicesOptions,
 } from "./types/index.js";
 import type {
-  AutoRechargeAttemptClaim,
   AutoRechargeAttemptUpdate,
-  AutoRechargeProviderPaymentUpdate,
   BillingCreditGrantCreate,
   BillingDisputeUpsert,
   BillingInvoiceUpsert,
@@ -33,6 +31,7 @@ import type {
 } from "./contracts.js";
 import type { ProviderEnvironment } from "../providers/environment.js";
 import type { JsonObject } from "../shared/json.js";
+import type { Decimal } from "decimal.js";
 
 export type BillingRefundAction = "refund_recorded" | "refund_clawback" | "refund_grant_not_found";
 
@@ -143,11 +142,6 @@ export abstract class BillingStore {
     providerSubscriptionId: string,
   ): Promise<BillingSubscriptionChange | null>;
 
-  abstract listExpiredGraceSubscriptions(
-    now: string,
-    limit?: number,
-  ): Promise<BillingSubscriptionState[]>;
-
   abstract reconcileSubscriptionEntitlement(
     subjectId: string,
     subscriptionId: string,
@@ -185,6 +179,7 @@ export abstract class BillingStore {
     providerPaymentId?: string | null,
     rechargeAttemptId?: string | null,
     billingEventId?: string | null,
+    lookupKey?: string | null,
   ): Promise<BillingTopupResult | null>;
   abstract resolveCreditTopupByLookup(
     provider: string,
@@ -212,7 +207,11 @@ export abstract class BillingStore {
 
   abstract upsertBillingInvoice(options: BillingInvoiceUpsert): Promise<void>;
 
-  abstract upsertBillingDispute(options: BillingDisputeUpsert): Promise<void>;
+  abstract upsertBillingDispute(
+    options: BillingDisputeUpsert,
+  ): Promise<
+    "dispute_recorded" | "dispute_clawback" | "dispute_restored" | "dispute_grant_not_found"
+  >;
 
   abstract getBillingPayment(
     provider: string,
@@ -231,26 +230,24 @@ export abstract class BillingStore {
 
   abstract recordSubscriptionConflict(input: BillingSubscriptionConflictCreate): Promise<void>;
 
-  abstract getBillingPreferences(userId: string): Promise<BillingPreferences | null>;
-
-  abstract upsertBillingPreferences(prefs: BillingPreferences): Promise<void>;
-  abstract getAutoRechargeProfile(userId: string): Promise<BillingAutoRechargeProfile | null>;
-  abstract upsertAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<void>;
-  abstract resumeAutoRechargeProfile(profile: BillingAutoRechargeProfile): Promise<boolean>;
-  abstract claimAutoRechargeAttempt(
-    input: AutoRechargeAttemptClaim,
-  ): Promise<BillingAutoRechargeAttempt | null>;
-  abstract updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<void>;
-  abstract updateAutoRechargeAttemptByProviderPayment(
-    input: AutoRechargeProviderPaymentUpdate,
-  ): Promise<boolean>;
-  abstract getAutoRechargeOperationalWindow(userId: string): Promise<{
-    maxRecharges: number;
-    windowStart: string;
-    windowEnd: string;
-    count: number;
-  } | null>;
-  abstract countAutoRechargeAttempts(userId: string, since: string | Date): Promise<number>;
+  abstract autoRechargeDecision(userId: string): Promise<AutoRechargeDecision>;
+  abstract getAutoRechargeStatus(
+    userId: string,
+    provider: string | null,
+  ): Promise<BillingAutoRechargeStatus | null>;
+  abstract enableAutoRecharge(
+    userId: string,
+    provider: string,
+    topupKey: string | null,
+    quantity: number | null,
+    threshold: Decimal | null,
+  ): Promise<string>;
+  abstract disableAutoRecharge(userId: string): Promise<boolean>;
+  abstract pauseAutoRecharge(userId: string, reason: string): Promise<boolean>;
+  abstract resumeAutoRecharge(userId: string): Promise<boolean>;
+  abstract listDueAutoRecharges(after: string | null, limit: number): Promise<string[]>;
+  abstract claimAutoRechargeAttempt(userId: string): Promise<BillingAutoRechargeAttempt | null>;
+  abstract updateAutoRechargeAttempt(input: AutoRechargeAttemptUpdate): Promise<boolean>;
 
   abstract getBillingCustomerByUserId(
     userId: string,

@@ -23,6 +23,10 @@ class ProviderOperationOutcomeUnknownError(RuntimeError):
         self.provider_operation_id = provider_operation_id
 
 
+class SavedPaymentChargeRejectedError(RuntimeError):
+    """A charge was rejected before any payment request was sent."""
+
+
 @runtime_checkable
 class ProviderLogger(Protocol):
     def debug(self, msg: str, ctx: dict | None = None) -> None: ...
@@ -267,10 +271,15 @@ def deduplicate_payment_methods(methods: list[PaymentMethodInfo]) -> list[Paymen
 
 
 class SavedPaymentChargeParams(_ProviderModel):
+    """Charge only the claimed base amount and currency; reject a mismatch before payment."""
+
     customer_id: NonEmptyString
     payment_method_id: NonEmptyString
     product_id: NonEmptyString
     quantity: PositiveInt
+    expected_amount_minor: NonNegativeInt
+    expected_currency: CurrencyCode
+    expected_tax_behavior: Literal["inclusive", "exclusive", "unspecified"]
     metadata: dict[str, str]
     idempotency_key: NonEmptyString
     return_url: NonEmptyString | None = None
@@ -313,8 +322,7 @@ class ChangePlanParams(_ProviderModel):
     product_id: NonEmptyString
     proration_billing_mode: Literal[
         "prorated_immediately",
-        "full_immediately",
-        "difference_immediately",
+        "prorated_immediately_keep_cycle",
         "do_not_bill",
     ]
     effective_at: Literal["immediately", "next_billing_date"] | None = None
@@ -334,8 +342,7 @@ class PreviewChangePlanParams(_ProviderModel):
     product_id: NonEmptyString
     proration_billing_mode: Literal[
         "prorated_immediately",
-        "full_immediately",
-        "difference_immediately",
+        "prorated_immediately_keep_cycle",
         "do_not_bill",
     ]
     effective_at: Literal["immediately", "next_billing_date"] | None = None

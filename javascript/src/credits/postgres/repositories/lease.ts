@@ -30,7 +30,6 @@ const safeInteger = z
   .refine(Number.isSafeInteger, "expected a safe integer");
 const leaseStatus = z.enum(["active", "settling", "settled", "released", "expired"]);
 
-// Acquisition may replay a terminal lease. Such a receipt must not authorize work.
 const LeaseAcquireRpcRowSchema = z
   .object({
     lease_id: postgresUuid.nullable(),
@@ -44,6 +43,12 @@ const LeaseAcquireRpcRowSchema = z
   })
   .strict()
   .superRefine((row, context) => {
+    if (row.error_code === null && row.status !== "active" && row.status !== "settled") {
+      context.addIssue({
+        code: "custom",
+        message: "successful acquisition requires active or settled status",
+      });
+    }
     if (
       row.error_code === null &&
       (row.lease_id === null ||
@@ -88,8 +93,9 @@ const SettleLeaseRpcRowSchema = ChargeReceiptSchema.safeExtend({
 );
 
 function leaseRow(row: z.infer<typeof LeaseAcquireRpcRowSchema>, userId: string) {
-  const error = row.error_code ?? (row.status === "active" ? null : `${row.status}_lease`);
+  const error = row.error_code;
   return {
+    status: row.status === "settled" ? ("settled" as const) : ("active" as const),
     user_id: safeParse(postgresUuid, userId, "leaseRow.user_id"),
     lease_id: error === null ? row.lease_id : null,
     amount: error === null ? row.reserved_amount : null,
@@ -138,7 +144,7 @@ export class LeaseRepository {
   /** Atomically acquire a lease (hold) — admission control. */
   async createLease(params: {
     userId: string;
-    amount: string;
+    amount: string | null;
     operationType: string;
     idempotencyKey: string;
     ttlSeconds: number;
@@ -146,8 +152,6 @@ export class LeaseRepository {
     feature: string | null;
     measures: string;
     dimensions: string;
-    minimumBalance: string | null;
-    maxConcurrent: number | null;
     expectedPlanId?: string | null;
     expectedRevisionNo?: number | null;
   }): Promise<LeaseRow> {
@@ -161,8 +165,6 @@ export class LeaseRepository {
       params.feature,
       params.measures,
       params.dimensions,
-      params.minimumBalance,
-      params.maxConcurrent,
       params.expectedPlanId ?? null,
       params.expectedRevisionNo ?? null,
     ]);
@@ -178,9 +180,8 @@ export class LeaseRepository {
   async settleLease(params: {
     userId: string;
     leaseId: string;
-    amount: string;
+    amount: string | null;
     idempotencyKey: string;
-    feature: string | null;
     model: string | null;
     region: string | null;
     measures: string;
@@ -192,7 +193,6 @@ export class LeaseRepository {
       params.leaseId,
       params.amount,
       params.idempotencyKey,
-      params.feature,
       params.model,
       params.region,
       params.measures,
@@ -204,9 +204,9 @@ export class LeaseRepository {
       requireRow(rows, "LeaseRepository.settleLease"),
       "LeaseRepository.settleLease",
     );
-    if (row.error_code !== null) return deductionRow(row, params.userId, params.amount);
+    if (row.error_code !== null) return deductionRow(row, params.userId, params.amount ?? "0");
     const gross = decimalValue(row.settled_amount);
-    if (!gross.equals(quantizeMoney(new PricingDecimal(params.amount)))) {
+    if (params.amount !== null && !gross.equals(quantizeMoney(new PricingDecimal(params.amount)))) {
       throw new StoreError("LeaseRepository.settleLease: settled amount differs from the request");
     }
     const covered = decimalValue(row.allowance_covered);
@@ -251,16 +251,5 @@ export class LeaseRepository {
       "LeaseRepository.renewLease",
     );
     return leaseRow(row, userId);
-  }
-
-  /** Expire a bounded batch of leases and release their reservations. */
-  async expireLeases(limit: number): Promise<number> {
-    const rows = await this.callproc("expire_leases", [limit]);
-    const row = safeParse(
-      z.object({ expired: z.number().int().nonnegative() }).strict(),
-      requireRow(rows, "LeaseRepository.expireLeases"),
-      "LeaseRepository.expireLeases",
-    );
-    return row.expired;
   }
 }

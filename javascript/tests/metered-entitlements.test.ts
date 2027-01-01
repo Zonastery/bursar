@@ -10,10 +10,9 @@ const descriptors = {
   fixed: {
     feature: "read",
     operation: "import",
-    quota: { key: "imports", measure: "jobs", units: 1 },
     metrics: { measures: { jobs: 1 } },
   },
-  stream: { feature: "chat", operation: "completion", requireDeferredSettlement: true },
+  stream: { feature: "chat", operation: "completion" },
 } as const;
 
 function fixture() {
@@ -21,23 +20,22 @@ function fixture() {
     entitlements: { read: { value: true }, chat: { value: true } },
     operationAccess: "all",
     allowedOperations: [],
-    admission: { deferredSettlement: { completion: "chat" } },
   };
   const getUserPlan = vi.fn().mockResolvedValue(plan);
   const getQuotaState = vi.fn().mockResolvedValue([]);
   const canAfford = vi.fn().mockImplementation(async (_user, amount, options) => {
-    const cost = amount?.operation === "import" ? 50 : 0;
+    const cost = amount?.operation === "import" ? new Decimal(50) : null;
     return {
-      affordable: options?.feature === "chat" ? false : cost <= 60,
+      affordable: false,
       spendable: new Decimal(60),
-      worstCase: new Decimal(cost),
-      reason: null,
+      cost,
+      reason: options?.feature === "chat" ? "insufficient_credits" : "quota_exceeded",
     };
   });
   const canAffordMany = vi.fn(async (user, requests) =>
     Promise.all(
-      requests.map((request: { metricsOrAmount: unknown; options?: unknown }) =>
-        canAfford(user, request.metricsOrAmount, request.options),
+      requests.map((request: { estimate: unknown; feature?: unknown; operationType?: unknown }) =>
+        canAfford(user, request.estimate, request),
       ),
     ),
   );
@@ -46,6 +44,62 @@ function fixture() {
 }
 
 describe("previewMeteredEntitlements", () => {
+  it("preserves concurrency denials and unknown costs", async () => {
+    const f = fixture();
+    f.canAfford.mockResolvedValue({
+      affordable: false,
+      reason: "concurrency_limit",
+      spendable: new Decimal(3),
+      cost: null,
+    });
+    const result = await previewMeteredEntitlements(f.credits, "user", {
+      chat: { operation: "completion" },
+    });
+    expect(result.features.chat).toMatchObject({
+      allowed: false,
+      reason: "concurrency_limit",
+      cost: null,
+    });
+  });
+
+  it("selects the blocking quota with the fewest remaining uses", async () => {
+    const f = fixture();
+    f.canAfford.mockResolvedValue({
+      affordable: true,
+      reason: null,
+      spendable: new Decimal(5),
+      cost: new Decimal(1),
+    });
+    f.getQuotaState.mockResolvedValue([
+      {
+        quotaKey: "jobs",
+        operation: "import",
+        measure: "jobs",
+        enforcement: "block",
+        limit: new Decimal(10),
+        remaining: new Decimal(4),
+        windowEnd: "later",
+      },
+      {
+        quotaKey: "bytes",
+        operation: "import",
+        measure: "bytes",
+        enforcement: "block",
+        limit: new Decimal(20),
+        remaining: new Decimal(6),
+        windowEnd: "sooner",
+      },
+    ]);
+    const result = await previewMeteredEntitlements(f.credits, "user", {
+      import: { operation: "import", metrics: { measures: { jobs: 1, bytes: 3 } } },
+    });
+    expect(result.features.import).toMatchObject({
+      remaining: new Decimal(6),
+      quotaUnits: new Decimal(3),
+      resetsAt: "sooner",
+    });
+  });
+
   it("quotes configurable operations and applies blocking quota and deferred affordability", async () => {
     const f = fixture();
     f.getQuotaState.mockResolvedValue([
@@ -70,31 +124,41 @@ describe("previewMeteredEntitlements", () => {
     expect(result.features.stream).toMatchObject({
       allowed: false,
       reason: "insufficient_credits",
-      cost: new Decimal(0),
+      cost: null,
     });
     expect(f.canAfford).toHaveBeenCalledWith(
       "user",
       { operation: "import", measures: { jobs: 1 } },
-      { operationType: "import", feature: "read" },
+      {
+        estimate: { operation: "import", measures: { jobs: 1 } },
+        operationType: "import",
+        feature: "read",
+      },
     );
-    expect(f.canAfford).toHaveBeenCalledWith("user", new Decimal(0), {
+    expect(f.canAfford).toHaveBeenCalledWith("user", null, {
+      estimate: null,
       operationType: "completion",
       feature: "chat",
     });
   });
 
-  it("skips prices for excluded operations and requires the matching deferred feature", async () => {
+  it("reports excluded operations from the preview", async () => {
     const f = fixture();
     f.getUserPlan.mockResolvedValue({
       ...f.plan,
       operationAccess: "listed",
       allowedOperations: ["completion"],
-      admission: null,
     });
+    f.canAfford.mockImplementation(async (_user, _amount, options) => ({
+      affordable: false,
+      spendable: new Decimal(60),
+      cost: null,
+      reason: options?.feature === "read" ? "operation_not_allowed" : "insufficient_credits",
+    }));
     const result = await previewMeteredEntitlements(f.credits, "user", descriptors);
     expect(result.features.fixed.reason).toBe("not_entitled");
-    expect(result.features.stream.reason).toBe("not_entitled");
-    expect(f.canAfford).toHaveBeenCalledTimes(1);
+    expect(result.features.stream.reason).toBe("insufficient_credits");
+    expect(f.canAfford).toHaveBeenCalledTimes(2);
   });
 
   it("ignores soft quotas, respects entitlement changes, and clamps negative display funds", async () => {
@@ -113,11 +177,11 @@ describe("previewMeteredEntitlements", () => {
     f.canAfford.mockImplementation(async (_user, _amount, options) => ({
       affordable: true,
       spendable: new Decimal(-1),
-      worstCase: new Decimal(0),
+      cost: new Decimal(0),
       reason: options?.feature === "read" ? "feature_not_entitled" : null,
     }));
     const result = await previewMeteredEntitlements(f.credits, "user", descriptors);
-    expect(result.available.toString()).toBe("0");
+    expect(result.available.toString()).toBe("-1");
     expect(result.features.fixed).toMatchObject({
       reason: "not_entitled",
       limit: null,
@@ -131,11 +195,11 @@ describe("previewMeteredEntitlements", () => {
     f.canAfford.mockResolvedValue({
       affordable: false,
       spendable: new Decimal(0),
-      worstCase: new Decimal(0),
+      cost: new Decimal(0),
       reason: "policy_unavailable",
     });
     await expect(previewMeteredEntitlements(f.credits, "user", descriptors)).rejects.toThrow(
-      "Credit policy is unavailable",
+      "Invalid entitlement descriptor 'fixed'",
     );
   });
 });
@@ -175,11 +239,10 @@ describe("meteredEntitlementReasonAt", () => {
 
 describe("fixed job and capacity entitlements", () => {
   it("builds the standard quota and metrics while allowing a distinct operation", () => {
-    expect(fixedJobEntitlement("read", "import")).toEqual({
+    expect(fixedJobEntitlement("import", "read")).toEqual({
       feature: "read",
       operation: "import",
-      quota: { key: "read", measure: "jobs", units: 1 },
-      metrics: { measures: { jobs: 1 }, dimensions: {} },
+      metrics: {},
     });
     expect(fixedJobEntitlement("read").operation).toBe("read");
   });

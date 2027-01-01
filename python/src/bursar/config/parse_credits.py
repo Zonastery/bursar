@@ -11,7 +11,6 @@ from bursar.config.types import (
 
 def _validate_credits(credits: CreditsConfig) -> set[int]:
     _validate_map_keys(credits.buckets, "credits.buckets")
-    _validate_map_keys(credits.policies, "credits.policies")
     _validate_map_keys(credits.grant_programs, "credits.grant_programs")
     priorities = {bucket.priority for bucket in credits.buckets.values()}
     if len(priorities) != len(credits.buckets):

@@ -39,7 +39,7 @@ Files are organised by dependency and domain:
 2. tables and relational constraints
 3. trigger functions and trigger declarations
 4. indexes
-5. catalog, credit, policy/lease, team, billing, query, and plan RPCs
+5. catalog, credit, policy/lease, billing, query, and plan RPCs
 6. baseline privileges and catalog documentation
 7. storage lifecycle and optional-export RPCs
 8. forced multitenancy security and isolated operator/partition ownership
@@ -73,15 +73,58 @@ enforces only the metadata layout, leaving comment quality to review.
 
 Implementation comments live beside their definitions. Durable catalog
 documentation for schemas, tables, columns, and public RPCs is collected in
-`027_documentation.sql` when those objects already exist. Later definitions and
+`025_documentation.sql` when those objects already exist. Later definitions and
 ownership-sensitive functions attach their catalog comments in their owning
 migration. Keep both forms aligned with stable caller-visible behavior.
+
+## Functions for the host's own SQL
 
 Hosts can attach `bursar.provision_subject_account_on_insert('tenant-slug')`
 as an `AFTER INSERT FOR EACH ROW` trigger on a principal table with a UUID
 `id`. The hook binds that tenant for the duration of the call and uses the
 same provisioning RPC as the SDKs to assign the default plan and apply
 `account_created` grants once. A failed signup rolls back the host insert.
+
+The host can also call `bursar.settle_job(tenant_slug, subject_id, job_key)`
+to charge a completed job, `bursar.release_job(tenant_slug, subject_id, job_key)`
+to release an unused hold, and `bursar.get_subject_feature(tenant_slug, subject_id, feature_key)`
+to read one entitlement. The job key is the key used in the SDK's `hold_job`.
+Settlement accepts an already-settled job but raises for a missing or released
+job. Release returns `released`, `expired`, `settled`, or null for a missing key.
+An overdue hold returns `released` unless an expiry sweep has already marked it
+`expired`.
+
+For example, lock the host row first and call Bursar last:
+
+```sql
+CREATE FUNCTION public.complete_job(p_id uuid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_job public.jobs%ROWTYPE;
+BEGIN
+    SELECT * INTO STRICT v_job FROM public.jobs WHERE id = p_id FOR UPDATE;
+    UPDATE public.jobs SET status = 'done' WHERE id = p_id;
+    PERFORM bursar.settle_job('tenant-slug', v_job.subject_id, v_job.job_key);
+END
+$$;
+```
+
+Always lock host rows before calling Bursar and call Bursar last, so transactions
+do not wait on each other in opposite order. The migration login can execute
+these functions. For host functions owned by another login, grant schema usage
+as the schema owner and only the needed functions as the Bursar runtime owner:
+
+```sql
+GRANT USAGE ON SCHEMA bursar TO host_login;
+SET ROLE bursar_runtime;
+GRANT EXECUTE ON FUNCTION bursar.provision_subject_account_on_insert() TO host_login;
+GRANT EXECUTE ON FUNCTION bursar.settle_job(text, uuid, text) TO host_login;
+GRANT EXECUTE ON FUNCTION bursar.release_job(text, uuid, text) TO host_login;
+GRANT EXECUTE ON FUNCTION bursar.get_subject_feature(text, uuid, text) TO host_login;
+RESET ROLE;
+```
+
+These callers can name any tenant. Grant access only to trusted server-side logins.
 
 ## Tenant boundary
 
@@ -99,7 +142,7 @@ server-side. No JWT, auth schema, or provider-specific role is required.
   predicate compares `tenant_id` to a scalar subquery so the planner can use
   a tenant index. Rollup markers only allow tenant inserts. Backend cutover
   receipts are operator-only.
-- Migrations 029 and 030 grant column-level updates. Neither the tenant
+- Migrations 027 and 028 grant column-level updates. Neither the tenant
   nor the cross-tenant operator RPC owner may rewrite `tenant_id`. Grant
   only the columns an RPC updates or needs for row locking. Catalog
   projections are insert-only for these roles.
@@ -134,11 +177,12 @@ commands see the same rows, one operator policy controls visibility and
 grants restrict SQL commands and columns. Retention uses
 `FOR UPDATE SKIP LOCKED`, which needs an update grant on one column.
 On tables that cleanup only locks and deletes, `WITH CHECK (false)`
-rejects rewrites. Separate insert policies allow imports on usage tables.
+rejects rewrites. Usage receipts and rollup contributions use separate
+select, delete and update policies so only the import policy admits inserts.
 
-Identity columns allocate keys without sequence grants. Migration 026
+Identity columns allocate keys without sequence grants. Migration 024
 grants the tenant owner its invoker helpers before storage functions are
-defined. Migration 029 names the smaller helper set needed for cross-tenant
+defined. Migration 027 names the smaller helper set needed for cross-tenant
 work. Attaching usage partitions also requires permission to attach their
 projection trigger.
 
@@ -147,7 +191,7 @@ projection trigger.
 The tenant is the read boundary for the server SDKs. A client can list
 approved columns for every subject in the bound tenant, including balances,
 ledger metadata, customer emails and invoices. The host must authorize each
-end user's access before calling an SDK. Subject and team IDs narrow a query
+end user's access before calling an SDK. Subject IDs narrow a query
 and provide no separate database authorization.
 
 `bind_tenant_context` and `require_tenant_id` run as the caller.
@@ -155,7 +199,7 @@ and provide no separate database authorization.
 and provider environment. It exposes the current usage backend as NULL
 during cutover. Neither caller can query the registry itself.
 
-- Migration 029 grants the client named columns before creating shared
+- Migration 027 grants the client named columns before creating shared
   tenant policies. Billing rows also match the validated environment.
   Subscription changes inherit that filter from their parent records.
   Billing grants and refund allocations stay private to the posting RPCs.
@@ -175,18 +219,33 @@ access can read all rows allowed by the projection and tenant policy.
 
 ## Write access
 
-The client's only direct write grant is `INSERT (from_plan_id, to_plan_id)`
-on `credit_plan_migrations`. The invoker function `start_plan_migration`
-returns the generated ID. RLS checks the tenant and composite foreign keys
-check both plans. Only `migrate_plan_batch` can advance the cursor or change
-assignments. The operator has no direct writes.
+Clients and operators have no direct table writes. Plan changes use RPCs;
+`move_plan_accounts` moves a bounded batch by plan key while retaining
+subscription ownership and assignment start dates.
 
+- Current plan assignments store `subscription_id`, or NULL for an operator
+  assignment. Their historical intervals retain an end timestamp.
+- `preview_catalog_rollout(document, rollout)` compares effective plan terms
+  without mutation. Rollout overrides map plan keys directly to strategies;
+  pinned assignments are never moved automatically.
+- Queued plan changes store the target key, resolving its active revision when
+  due. Assignment removal or a plan-key change cancels pending changes.
 - `post_usage` locks the account and checks the idempotency key and quote.
   Callers must choose `billable` or `record_only`. Only billable usage can
   consume allowances, update quotas or debit the ledger. A retry cannot
   change the original disposition.
+- Allowance and quota windows belong to the account and period, not a catalog
+  revision. Assignment changes adjust the allowance without resetting usage;
+  quota limits always come from the assigned catalog plan. Subscription trial
+  conversion anchors the paid period at the trial end.
 - `change_lease` locks an existing account and lease for renewal or release.
   Admission and settlement use the wall clock after locking the account.
+  An unknown estimate is stored as NULL, while zero represents free work.
+  A key may renew an active hold or re-admit a released or expired hold;
+  a settled key identifies completed work. `preview_operations` rolls each
+  trial admission back, including account creation and quota events.
+  Settlement accepts expired leases and records quota usage using the plan
+  assignment anchor captured at admission.
   A settled lease references its account's usage receipt for the final amount,
   idempotency key and ledger entry. A billable charge with no debit stores
   the original balance on the receipt so a retry can reproduce it.
@@ -197,6 +256,16 @@ assignments. The operator has no direct writes.
   top-up refund to its original grant in the same call. The refund owns the
   amount in minor units. Its allocation records credits reversed. Even an
   allocation that rounds to zero contributes to the next partial refund.
+- `upsert_billing_dispute` records provider outcomes and reverses the remaining
+  top-up grant on loss, or refunds its clawback on a later win. The original
+  lots retain their expiry and restored expired credits are expired again.
+  Subscription payments only record the dispute. Grace deadlines are assigned
+  by the subscription RPC and are unchanged until the subscription recovers.
+- `credit_source_clawback_available` expires due lots and subtracts expiry,
+  revocation and net clawbacks from the source amount. Lot allocations prefer
+  the source lot, then spend order, before creating debt. Refunds repay debt
+  before restoring lots. Each purchase retains its own lot; refresh extends
+  earlier purchase expiries in the same bucket without shortening them.
 - The tenant outbox entry points validate a required tenant before using
   the operator's shared claim, completion and failure functions. Each
   claim gets its own token. `available_at` is the next retry time while
@@ -210,8 +279,8 @@ and provider resolution keep session links and payment evidence behind
 keyed checks. Usage listings and analytics check the backend under a
 transaction lock before reading payloads. The reports share one guarded
 aggregate query. Cross-tenant resolution, cutover and exports remain
-operator operations. The signup trigger is the only definer outside the
-two caller interfaces.
+operator operations. The host SQL functions are definers outside the two
+caller interfaces.
 
 Public RPCs must document their purpose, idempotency key, locking assumptions,
 and stable error codes. `SECURITY DEFINER` functions must keep an empty
@@ -228,12 +297,17 @@ the winning intent so the SDK can compare the stored digest before contacting
 the provider. Catalog history lists summaries. A caller that needs the full
 document can fetch it by revision.
 
-Recharge workers report the provider outcome directly. PostgreSQL locks
-the attempt by ID or by provider payment, validates the transition and
-updates the profile in the same transaction. A repeated failure counts
-once. A confirmed success can correct a failure, and a delayed provider
-failure cannot reverse a success. Subscription changes return the saved
-row for both creation and replay.
+Plan credit lines and concurrency limits are resolved by the database. An
+operation-specific concurrency pool is separate from the shared pool. Completed
+lease settlement posts its full usage even when it exceeds available credit.
+
+Recharge decisions use spendable credits and remaining allowance, policy
+limits and the current attempt state. Claims lock the account and close expired
+attempts before admission. Workers use the attempt ID as the provider
+idempotency key; verified webhooks identify attempts by subject and ID. Success
+requires a posted payment grant, failures count once, and late non-success
+updates cannot reverse a terminal outcome.
+Subscription changes return the saved row for both creation and replay.
 
 Catalog publication must accept every omission documented as a model default.
 Defaults must be applied consistently by every SQL projection and reader
@@ -322,7 +396,7 @@ High-cardinality or opaque payloads are kept in bounded tables:
   `maintenance_batch_size`;
 - expiry scans use time-leading indexes and `SKIP LOCKED`;
 - an advisory lock prevents concurrent maintenance passes; and
-- there is no partition DDL in the row-cleanup transaction.
+- it does not itself perform partition DDL.
 
 pg_partman owns the two monthly partition sets. Bursar standardises each set as
 declarative range partitioning with four future partitions, a default safety
@@ -334,9 +408,9 @@ temporarily delayed; it is an alert condition, not a steady-state destination.
 point for one payload table. It calls pg_partman to create the configured
 horizon and retire fully expired partitions with a short lock timeout, then
 forces RLS, removes direct runtime access, and documents every new child. A
-whole-partition drop avoids row-delete WAL and dead-table bloat. Keeping it in
-a transaction separate from row cleanup is important because PostgreSQL holds
-DDL locks until transaction commit.
+whole-partition drop avoids row-delete WAL and dead-table bloat. The unified
+maintenance pass performs partition work last because PostgreSQL holds DDL
+locks until transaction commit.
 
 Bursar intentionally leaves `partman.part_config.retention` unset. Retention is
 passed explicitly by the maintenance RPC so `bursar.storage_settings` remains the one
@@ -355,46 +429,24 @@ maintenance inline from an end-user request.
 
 ### Scheduling
 
-`pg_cron` is the preferred scheduler when the PostgreSQL provider supports it.
-It is deliberately not installed by the baseline because many plain and
-managed PostgreSQL installations do not expose the extension. After enabling
-it for the database, schedule the inexpensive due-check every minute:
+When `pg_cron` is available, the scheduling login needs
+`GRANT bursar_operator TO <login> WITH INHERIT FALSE, SET TRUE`.
 
 ```sql
-SELECT cron.schedule(
-    'bursar-storage-maintenance',
-    '* * * * *',
-    'SELECT bursar.maybe_run_storage_maintenance();'
-);
-
-SELECT cron.schedule(
-    'bursar-usage-partition-maintenance',
-    '17 3 * * *',
-    $$SELECT bursar.run_storage_partition_maintenance(
-        'usage_charge_payloads'
-    );$$
-);
-
-SELECT cron.schedule(
-    'bursar-billing-partition-maintenance',
-    '19 3 * * *',
-    $$SELECT bursar.run_storage_partition_maintenance(
-        'billing_event_payloads'
-    );$$
-);
+SELECT cron.schedule('bursar', '* * * * *', 'SET ROLE bursar_operator; SELECT bursar.run_maintenance()');
 ```
 
-`maybe_run_storage_maintenance()` observes
-`maintenance_interval_seconds`; the default is 60 seconds. The work defaults
-to 500 rows per non-partitioned retention class. That batch size and the 100 ms
-partition-DDL lock timeout are configurable with `bursar.configure_storage()`,
-which returns the updated settings. pg_partman handles partition retirement.
-
-Without `pg_cron`, run the due-check frequently and both partition-maintenance
-calls daily from a single application background timer or an existing worker.
-Each call must use its own transaction. This requires no additional service
-and remains decoupled from request transactions. Advisory locks make duplicate
-schedulers safe, but a dedicated scheduler avoids unnecessary connections.
+Without `pg_cron`, schedule `bursar maintenance` with
+`BURSAR_OPERATOR_DATABASE_URL`, or call `runtime.maintenance.run_once()` from
+a worker with an operator connection. The pass expires leases and credits,
+applies due plan changes, expires grace periods for active tenants, runs due
+retention, then maintains both partition sets at most daily. Successful
+partition work advances `storage_settings.last_partition_maintenance_at`;
+lock timeouts are retried on the next pass. Results include counts, backlog and
+per-step errors. `rows_purged` excludes lease compactions and rollup-marker
+deletions, whose count is not exposed by the retention RPC. Auto-recharge must
+be scheduled separately via `commerce.auto_recharge.process_due()` because it
+charges payment methods.
 
 Rolling quota publication is rejected when configured event retention is
 shorter than the quota window plus accepted lateness, correction, and safety

@@ -6,7 +6,10 @@ import type {
   BetterAuthProviderCustomer,
 } from "../../integrations/better-auth.js";
 import type { WebhookResult } from "../types.js";
-import { restoreVerifiedPaymentFields } from "./verified-payment-payload.js";
+import {
+  restoreVerifiedPaymentFields,
+  restoreVerifiedTimestamp,
+} from "./verified-payment-payload.js";
 import { createDodoPayloadHandler, type DodoWebhookBridgeOptions } from "./webhook-bridge.js";
 
 type OfficialDodoWebhooks = typeof officialDodoWebhooks;
@@ -21,6 +24,8 @@ export interface DodoBetterAuthWebhookAdapterConfig {
   onPayload(
     payload: DodoBetterAuthWebhookPayload,
     verifiedPayload?: DodoBetterAuthWebhookPayload,
+    webhookId?: string,
+    verifiedTimestamp?: string,
   ): Promise<void>;
 }
 
@@ -57,7 +62,12 @@ const defaultAdapter: DodoBetterAuthWebhookAdapter = (config) => {
       if (!request) return endpoint(...args);
       const signedBody = await request.clone().text();
       const scoped = official((payload) =>
-        config.onPayload(payload, restoreVerifiedPaymentFields(payload, signedBody)),
+        config.onPayload(
+          payload,
+          restoreVerifiedPaymentFields(payload, signedBody),
+          request.headers.get("webhook-id") ?? undefined,
+          restoreVerifiedTimestamp(payload, signedBody),
+        ),
       )(pluginConfig);
       return scoped.dodopaymentsWebhooks(...args);
     }, endpoint);

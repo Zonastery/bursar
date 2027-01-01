@@ -1,8 +1,6 @@
 import type { Decimal } from "decimal.js";
 import type { StructuredValue } from "../../shared/json.js";
 
-export type BillingMode = "strict" | "overdraft";
-
 export interface CreditMetadata {
   operation?: string | null;
   measures?: Record<string, string | number | boolean | Decimal.Value> | null;
@@ -15,15 +13,6 @@ export interface CreditMetadata {
   traceId?: string | null;
   spanId?: string | null;
   [key: string]: StructuredValue;
-}
-
-export interface BucketDefinition {
-  label: string;
-  priority: number;
-  expires: boolean;
-  ttlDays?: number | null;
-  allowOverdraft?: boolean;
-  default?: boolean;
 }
 
 export interface BucketBalance {

@@ -38,7 +38,7 @@ SECRET = secrets.token_hex(32)
 CATALOG: dict[str, Any] = {
     "version": 1,
     "catalog": {"default_plan": "free"},
-    "plans": {"free": {"display_name": "Free"}, "pro": {"display_name": "Pro", "tier": 1}},
+    "plans": {"free": {"display_name": "Free"}, "pro": {"display_name": "Pro", "rank": 1}},
     "credits": {"buckets": {"paid": {"priority": 10}}, "default_bucket": "paid"},
     "commerce": {
         "providers": {"paddle": {"type": "paddle"}},
@@ -248,7 +248,7 @@ async def test_receipt_before_lifecycle_then_renewal(sdk: Bursar, http: Mock, bi
 @pytest.mark.asyncio
 async def test_portal_effective_price_reconciliation(sdk: Bursar, http: Mock) -> None:
     catalog = deepcopy(CATALOG)
-    catalog["plans"]["starter"] = {"display_name": "Starter", "tier": 0}
+    catalog["plans"]["starter"] = {"display_name": "Starter", "rank": 0}
     catalog["commerce"]["offers"]["starter"] = {
         **deepcopy(catalog["commerce"]["offers"]["monthly"]),
         "display_name": "Starter",

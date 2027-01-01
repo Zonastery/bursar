@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from uuid import UUID
-
 from bursar.credits.postgres.repositories._types import DbQuery
 from bursar.credits.postgres.repositories._utils import (
     optional_mapping_row,
@@ -13,7 +11,6 @@ from bursar.credits.postgres.repositories._utils import (
 from bursar.credits.postgres.repositories.schemas import (
     AllowanceRow,
     EntitlementRow,
-    PlanMigrationBatchRow,
     QuotaEventRow,
     QuotaStateRow,
     SetUserPlanRow,
@@ -123,60 +120,15 @@ class PlanRepository:
             raise StoreError("PlanRepository.set_plan_revision_pin: expected a boolean result")
         return result
 
-    def apply_due_plan_changes(self, limit: int) -> int:
-        """Apply one bounded batch of renewal-effective plan changes."""
-        rows = self._callproc("apply_due_plan_assignment_changes", [limit]) or []
-        result = require_row(rows, "PlanRepository.apply_due_plan_changes")
-        if isinstance(result, bool) or not isinstance(result, int) or result < 0:
-            raise StoreError("PlanRepository.apply_due_plan_changes: expected a non-negative integer")
-        return result
-
-    def start_plan_migration(
-        self,
-        from_plan_id: str | None,
-        to_plan_id: str,
-    ) -> str:
-        """Start a resumable migration between catalog plan records.
-
-        Args:
-            from_plan_id: Source catalog plan ID, or None for all assignments.
-            to_plan_id: Target catalog plan ID.
-
-        Returns:
-            Migration ID.
-        """
-        if from_plan_id is not None:
-            validate_non_empty(from_plan_id, "from_plan_id")
-        validate_non_empty(to_plan_id, "to_plan_id")
-        rows = self._callproc("start_plan_migration", [from_plan_id, to_plan_id])
-        value = require_row(rows, "PlanRepository.start_plan_migration")
-        try:
-            return str(UUID(str(value)))
-        except (AttributeError, TypeError, ValueError) as error:
-            raise StoreError(
-                "PlanRepository.start_plan_migration: expected a UUID result",
-                indeterminate=True,
-            ) from error
-
-    def migrate_plan_batch(
-        self,
-        migration_id: str,
-        batch_size: int = 100,
-    ) -> PlanMigrationBatchRow:
-        """Advance a plan migration by one bounded batch."""
-        validate_non_empty(migration_id, "migration_id")
-        if batch_size < 1 or batch_size > 1000:
-            raise ValueError("batch_size must be between 1 and 1000")
-        row = require_mapping_row(
-            self._callproc("migrate_plan_batch", [migration_id, batch_size]),
-            "PlanRepository.migrate_plan_batch",
-        )
-        return validate_row(
-            PlanMigrationBatchRow,
-            row,
-            "PlanRepository.migrate_plan_batch",
-            indeterminate=True,
-        )
+    def move_plan_accounts(self, from_plan: str, to_plan: str, *, limit: int = 1000) -> int:
+        validate_non_empty(from_plan, "from_plan")
+        validate_non_empty(to_plan, "to_plan")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        value = require_row(self._callproc("move_plan_accounts", [from_plan, to_plan, limit]), "move_plan_accounts")
+        if type(value) is not int or value < 0:
+            raise StoreError("move_plan_accounts: expected a nonnegative integer", indeterminate=True)
+        return value
 
     def get_quota_state(
         self,

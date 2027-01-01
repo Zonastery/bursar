@@ -10,7 +10,6 @@ from bursar.billing.contracts import BillingEventSink
 from bursar.billing.types import (
     BillingAutoRechargeStatus,
     BillingInvoiceRecord,
-    BillingPreferences,
     BillingSubscriptionChange,
     BillingSubscriptionState,
     BillingSubscriptionStatus,
@@ -56,27 +55,10 @@ CommerceProviderFactory = Callable[
 ]
 
 
-class CommercePreferenceDefaults(_CommerceModel):
-    auto_recharge: bool
-    overage_protection: bool
-    email_notifications: bool
-    usage_alerts: bool
-    invoice_reminders: bool
-
-
-class PreferencePatch(_CommerceModel):
-    auto_recharge: bool | None = None
-    overage_protection: bool | None = None
-    email_notifications: bool | None = None
-    usage_alerts: bool | None = None
-    invoice_reminders: bool | None = None
-
-
 class _CommerceOptionsBase(_CommerceModel):
     providers: dict[str, CommerceProviderFactory] = Field(min_length=1)
     default_provider: NonEmptyString | None = None
     checkout_intent_ttl_ms: PositiveSafeInteger = 24 * 60 * 60 * 1_000
-    preference_defaults: PreferencePatch = Field(default_factory=PreferencePatch)
     logger: SkipValidation[Logger] | None = None
 
     @field_validator("providers")
@@ -141,6 +123,7 @@ class SubscriptionCommandResult(_CommerceModel):
 class NormalizedPendingPlanChange(_CommerceModel):
     plan_key: str
     interval: Literal["day", "week", "month", "year"]
+    interval_count: int
     effective_at: str
     scheduled: bool
     provider_outcome_unknown: bool = False
@@ -319,7 +302,6 @@ class AccountCommerceOverview(_CommerceModel):
     subscription_summary: AccountSubscriptionSummary
     subscription: BillingSubscriptionState | None
     pending_change: BillingSubscriptionChange | None
-    preferences: BillingPreferences
     payment_methods: list[PaymentMethodInfo]
     documents: list[BillingDocumentRef]
     provider_invoices: list[BillingInvoiceRecord]
@@ -343,6 +325,18 @@ class CommerceWebhookInput(_CommerceModel):
 class AutoRechargeInput(_CommerceModel):
     account_id: NonEmptyString
     return_url: NonEmptyString | None = None
+
+
+class AutoRechargeEnableInput(AutoRechargeInput):
+    topup_key: NonEmptyString | None = None
+    quantity: int | None = None
+    threshold: Decimal | None = None
+
+
+class AutoRechargeSweepResult(_CommerceModel):
+    processed: int
+    outcomes: dict[str, int]
+    errors: int
 
 
 CommerceWebhookResult = WebhookResult
