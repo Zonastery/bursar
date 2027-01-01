@@ -24,16 +24,23 @@ if (javascript["name"], javascript["version"]) != ("@zonastery/bursar", version)
     sys.exit(f"Unexpected JavaScript package identity for {tag}")
 
 major = version.split(".")[0]
-core = f"github.com/Zonastery/bursar/golang/v{major}"
-adapter = f"github.com/Zonastery/bursar/golang/integrations/googleadk/v{major}"
+core_prefix = "github.com/Zonastery/bursar/golang"
+core_mod = Path("golang/go.mod").read_text()
+# Until the Go v4 follow-up lands, v4 releases publish Python and JavaScript
+# only. Require the known v3 module and adapter versions; do not tag Go v4.
+go_deferred = major == "4" and re.search(rf"^module[ \t]+{re.escape(core_prefix)}/v3[ \t]*$", core_mod, re.MULTILINE)
+go_major = "3" if go_deferred else major
+go_version = "v3.1.7" if go_deferred else tag
+core = f"{core_prefix}/v{go_major}"
+adapter = f"{core_prefix}/integrations/googleadk/v{go_major}"
 for filename, expected in [("golang/go.mod", core), ("golang/integrations/googleadk/go.mod", adapter)]:
     go_mod = Path(filename).read_text()
     if not re.search(rf"^module[ \t]+{re.escape(expected)}[ \t]*$", go_mod, re.MULTILINE):
         sys.exit(f"{filename} must declare {expected}")
     if expected == adapter and not re.search(
-        rf"^(?:require[ \t]+|[ \t]+){re.escape(core)}[ \t]+{re.escape(tag)}(?:[ \t]|$)", go_mod, re.MULTILINE
+        rf"^(?:require[ \t]+|[ \t]+){re.escape(core)}[ \t]+{re.escape(go_version)}(?:[ \t]|$)", go_mod, re.MULTILINE
     ):
-        sys.exit(f"{filename} must require {core} {tag}")
+        sys.exit(f"{filename} must require {core} {go_version}")
 
 directory = Path(sys.argv[1])
 wheels = list(directory.glob("*.whl"))
@@ -54,3 +61,7 @@ for data in (wheel_metadata, sdist_metadata):
     metadata = BytesParser().parsebytes(data)
     if (metadata["Name"], metadata["Version"]) != ("bursar", version):
         sys.exit(f"Unexpected distribution identity {metadata['Name']} {metadata['Version']} for {tag}")
+
+if output := os.environ.get("GITHUB_OUTPUT"):
+    with open(output, "a", encoding="utf-8") as file:
+        file.write(f"publish-go={'false' if go_deferred else 'true'}\n")

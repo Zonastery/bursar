@@ -666,7 +666,7 @@ jobs:
 
   # ── Release ───────────────────────────────────────────────────────────────
   # Validate the complete release before either registry is touched. Publishing
-  # is ordered Go tag -> PyPI -> npm -> GitHub Release and every step is safe to
+  # is ordered Go tag (when enabled) -> PyPI -> npm -> GitHub Release and every step is safe to
   # rerun, so an outage can be recovered without changing an immutable tag.
   # Context7 is refreshed afterward on a best-effort basis and cannot fail the
   # release.
@@ -680,6 +680,7 @@ jobs:
       commit: ${{ steps.verify.outputs.commit }}
       python-manifest: ${{ steps.verify.outputs.python-manifest }}
       npm-manifest: ${{ steps.verify.outputs.npm-manifest }}
+      publish-go: ${{ steps.verify.outputs.publish-go }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -732,11 +733,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require an explicit Go release decision
+        if: needs.release-preflight.outputs.publish-go != 'true' && needs.release-preflight.outputs.publish-go != 'false'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.release-preflight.outputs.publish-go == 'true'
         with:
           ref: ${{ needs.release-preflight.outputs.commit }}
       - name: Publish the nested Go module tags atomically
+        if: needs.release-preflight.outputs.publish-go == 'true'
         run: bash .github/release/go-tags.sh publish
+      - name: Report deferred Go release
+        if: needs.release-preflight.outputs.publish-go == 'false'
+        run: echo 'Go remains on v3; this release publishes Python and JavaScript only.'
 
   release-pypi:
     needs: [release-preflight, release-go-tag]
