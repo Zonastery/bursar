@@ -13,6 +13,7 @@ import {
   type ParsedBursarConfig,
   type PriceRule,
 } from "./config.js";
+import { discoverEntitlements } from "./config/exposures.js";
 import { resolveOperationPricing } from "./config/parse-pricing.js";
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
@@ -55,7 +56,45 @@ function requiredMeasure(measures: Record<string, Decimal>, name: string): Decim
 }
 
 export class PricingEngine {
-  constructor(private readonly config: ParsedBursarConfig) {}
+  private readonly exposures;
+  constructor(private readonly config: ParsedBursarConfig) {
+    this.exposures = discoverEntitlements(config);
+  }
+
+  /** Use the assigned revision's plan. A plan denying all operations needs no rate card. */
+  entitlementDescriptors(planKey: string, only?: string) {
+    const plan = this.config.plans[planKey];
+    if (!plan) throw new ConfigError(`Unknown plan '${planKey}' in assigned catalog`);
+    const pricing = this.config.pricing;
+    const items =
+      only === undefined ? this.exposures : this.exposures.filter(({ name }) => name === only);
+    return items.map((item) => {
+      const variable = { ...item, metrics: undefined };
+      if (item.kind !== "operation" || !pricing) return variable;
+      const access = plan.allowedOperations;
+      // Leave denied operations unpriced. The admission preview supplies the denial reason.
+      if (access !== "all" && (access === "none" || !access.includes(item.source))) return variable;
+      const operation = pricing.operations[item.source]!;
+      const price = resolveOperationPricing(
+        pricing,
+        resolveRateCard(pricing, plan.rateCard),
+        item.source,
+      );
+      if (
+        price?.charge?.type !== "flat" ||
+        price.rules.length ||
+        Object.values(operation.dimensions).some((dimension) => dimension.required)
+      )
+        return variable;
+      // The quota calculation must see the same defaults that the pricing engine will charge.
+      const measures: Record<string, string> = {};
+      for (const [key, measure] of Object.entries(operation.measures)) {
+        if (measure.default == null) return variable;
+        measures[key] = measure.default.toFixed();
+      }
+      return { ...item, metrics: { measures } };
+    });
+  }
 
   static fromDict<T extends object>(data: T, environment?: ProviderEnvironment): PricingEngine {
     return new PricingEngine(loadConfigFromDict(data, environment));

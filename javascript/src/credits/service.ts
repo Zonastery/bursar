@@ -55,6 +55,7 @@ import type { CreditEventEmitter, CreditEventType } from "./events.js";
 import type { UsageMetrics } from "../metrics.js";
 import { raiseOperationError } from "./service-errors.js";
 import { LowBalanceMonitor } from "./low-balance-monitor.js";
+import { EntitlementService } from "./entitlement-service.js";
 import { CatalogRuntime } from "./catalog-runtime.js";
 import { toDecimal } from "./amount.js";
 import { ratedMeasures, ratedDimensions, callerMetadata } from "./rated-wire.js";
@@ -107,6 +108,7 @@ function positiveAmount(value: ExactAmount, operation: string): Decimal {
 
 /** Prices credit operations and emits lifecycle events after each store call. */
 export class CreditsService {
+  readonly entitlements: EntitlementService;
   readonly catalog: CatalogService;
   private readonly analytics: UsageAnalyticsStore;
   private readonly usageStore: UsageChargeStore;
@@ -155,6 +157,7 @@ export class CreditsService {
         afterSettlement: (userId, key, result) => this.afterCharge(userId, key, "settle", result),
       },
     );
+    this.entitlements = new EntitlementService(store, this.catalogRuntime, this.leases);
   }
 
   private async afterCharge(

@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { loadConfigFromDict } from "./config.js";
+import { generateEntitlements } from "./generate-entitlements.js";
 import { PricingEngine } from "./engine.js";
 import { ConfigError } from "./errors.js";
 import { loadRawConfigFile } from "./load-config-file.js";
@@ -14,6 +15,7 @@ import type { JsonObject } from "./shared/json.js";
 const help = `Usage: bursar-config <command> [options]
 
   init [path]                    Create a starter (default: bursar.yaml)
+  generate-types <path>          Write TypeScript entitlements and a Zod schema to stdout
   validate <path>                Validate a configuration
   quote <path> --operation NAME  Quote usage offline
 
@@ -71,7 +73,7 @@ async function main(args: string[]): Promise<void> {
     process.stdout.write(help);
     return;
   }
-  if (!["init", "validate", "quote"].includes(command))
+  if (!["init", "validate", "quote", "generate-types"].includes(command))
     throw new Error(`unknown command '${command}'`);
   const { values, positionals } = parseArgs({
     args,
@@ -111,6 +113,10 @@ async function main(args: string[]): Promise<void> {
   const environment =
     values.environment === undefined ? undefined : normalizeProviderEnvironment(values.environment);
   const data = await loadRawConfigFile(path);
+  if (command === "generate-types") {
+    process.stdout.write(generateEntitlements(loadConfigFromDict(data, environment)));
+    return;
+  }
   if (command === "validate") {
     const selected = environment === undefined ? environments(data) : [environment];
     if (selected.length) for (const item of selected) loadConfigFromDict(data, item);

@@ -60,6 +60,58 @@ describe("npm package config executable", () => {
     expect(readFileSync(join(temporary, "bursar.yaml"), "utf8")).toBe(starter);
   });
 
+  it("generates a standalone public contract from the packaged CLI", () => {
+    writeFileSync(
+      join(temporary, "features.yaml"),
+      `version: 1
+pricing:
+  operations:
+    export_job: { charge: 12, expose: download }
+    accounting: { charge: 1 }
+`,
+    );
+    const result = run("generate-types", "features.yaml");
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("download: operationAccess");
+    expect(result.stdout).not.toContain("accounting");
+    expect(result.stdout).not.toContain("export_job");
+    expect(result.stdout).toContain("CapacityCounterKey = never");
+  });
+
+  it("selects the typed account cache through the packaged React hooks", () => {
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import { createElement } from "react";
+      import { renderToStaticMarkup } from "react-dom/server";
+      import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+      import { createEntitlementHooks } from "@zonastery/bursar/react";
+      const alice = {
+        plan: "free", credits: { available: "10" }, features: { chat: { allowed: true, reason: null } }
+      };
+      // Host applications can enable placeholder data globally. Never show it as access.
+      const client = new QueryClient({ defaultOptions: { queries: { placeholderData: alice } } });
+      const hooks = createEntitlementHooks({ queryFn: async () => { throw new Error("unexpected fetch"); } });
+      client.setQueryData([...hooks.queryKey, "alice"], alice);
+      function Account({ subject }) {
+        const snapshot = hooks.useEntitlements({ subject });
+        const chat = hooks.useEntitlement("chat", { subject });
+        return snapshot.data?.plan + "/" + chat.data?.allowed;
+      }
+      const render = subject => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+        createElement(Account, { subject })));
+      if (render("alice") !== "free/true" || render("bob") !== "undefined/undefined" ||
+          render(null) !== "undefined/undefined")
+        throw new Error("Unexpected entitlement selection");
+    `,
+      ],
+      { cwd: join(temporary, "package"), stdio: "pipe" },
+    );
+  });
+
   it("reports errors as JSON and rejects unknown options", () => {
     writeFileSync(join(temporary, "invalid.yaml"), "version: 1\ninvalid: true\n");
     const invalid = run("validate", "invalid.yaml");

@@ -53,6 +53,8 @@ function parseFeatureValue(
     case "integer": {
       const parsed = integerFeature.safeParse(value);
       if (!parsed.success) semanticError(`${path} must be integer`);
+      if (definition.expose && parsed.data < 0)
+        semanticError(`${path} capacity must be nonnegative`);
       if (definition.minimum != null && parsed.data < definition.minimum)
         semanticError(`${path} is below the feature minimum`);
       if (definition.maximum != null && parsed.data > definition.maximum)

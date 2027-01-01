@@ -296,50 +296,55 @@ export class CreditLeaseWorkflow {
   ): Promise<CanAffordResult[]> {
     if (requests.length < 1 || requests.length > 100)
       throw new RangeError("requests must contain between 1 and 100 items");
-    return this.catalogRuntime.withFreshQuote(async () => {
-      const plan = await this.store.getUserPlan(userId);
-      const engine = await this.catalogRuntime.engineForPlan(plan);
-      const payload = await Promise.all(
-        requests.map(async ({ estimate, operationType, feature }) => {
-          if (estimate === null && !operationType)
-            throw new TypeError("operationType is required for an unknown estimate");
-          if (estimate !== null) rejectNativeCreditAmount(estimate);
-          const metrics = estimate !== null && !isAmount(estimate) ? estimate : null;
-          if (metrics && operationType != null && operationType !== metrics.operation)
-            throw new TypeError("operationType must match the usage metrics operation");
-          const priced =
-            estimate === null
-              ? null
-              : await this.catalogRuntime.costOf(estimate, userId, null, plan);
-          return {
-            operation: operationType ?? metrics?.operation ?? "usage",
-            estimate: priced?.amount ?? null,
-            feature: feature ?? null,
-            measures: metrics ? ratedMeasures(priced?.measures) : {},
-          };
-        }),
-      );
-      const rows = await this.store.previewOperations(
-        userId,
-        payload,
-        plan.planId,
-        plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
-      );
-      if (
-        rows.length !== requests.length ||
-        new Set(rows.map((row) => row.requestIndex)).size !== requests.length ||
-        rows.some((row) => row.requestIndex >= requests.length || row.requestIndex < 0)
-      )
-        throw new StoreError("preview_operations returned an unexpected set of rows");
-      return rows
-        .sort((a, b) => a.requestIndex - b.requestIndex)
-        .map((row) => ({
-          affordable: row.errorCode === null,
-          spendable: row.spendable,
-          cost: payload[row.requestIndex]!.estimate,
-          reason: row.errorCode,
-        }));
-    });
+    return this.catalogRuntime.withFreshQuote(async () =>
+      this.previewForPlan(userId, requests, await this.store.getUserPlan(userId)),
+    );
+  }
+
+  async previewForPlan(
+    userId: string,
+    requests: readonly CanAffordRequest[],
+    plan: GetUserPlanResult,
+  ): Promise<CanAffordResult[]> {
+    const engine = await this.catalogRuntime.engineForPlan(plan);
+    const payload = await Promise.all(
+      requests.map(async ({ estimate, operationType, feature }) => {
+        if (estimate === null && !operationType)
+          throw new TypeError("operationType is required for an unknown estimate");
+        if (estimate !== null) rejectNativeCreditAmount(estimate);
+        const metrics = estimate !== null && !isAmount(estimate) ? estimate : null;
+        if (metrics && operationType != null && operationType !== metrics.operation)
+          throw new TypeError("operationType must match the usage metrics operation");
+        const priced =
+          estimate === null ? null : await this.catalogRuntime.costOf(estimate, userId, null, plan);
+        return {
+          operation: operationType ?? metrics?.operation ?? "usage",
+          estimate: priced?.amount ?? null,
+          feature: feature ?? null,
+          measures: metrics ? ratedMeasures(priced?.measures) : {},
+        };
+      }),
+    );
+    const rows = await this.store.previewOperations(
+      userId,
+      payload,
+      plan.planId,
+      plan.catalogVersion ?? this.catalogRuntime.pricingVersion(engine),
+    );
+    if (
+      rows.length !== requests.length ||
+      new Set(rows.map((row) => row.requestIndex)).size !== requests.length ||
+      rows.some((row) => row.requestIndex >= requests.length || row.requestIndex < 0)
+    )
+      throw new StoreError("preview_operations returned an unexpected set of rows");
+    return rows
+      .sort((a, b) => a.requestIndex - b.requestIndex)
+      .map((row) => ({
+        affordable: row.errorCode === null,
+        spendable: row.spendable,
+        cost: payload[row.requestIndex]!.estimate,
+        reason: row.errorCode,
+      }));
   }
 
   /** Get a user's per-bucket credit balances (credit buckets). Thin pass-through, no event emission. */

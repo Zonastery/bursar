@@ -13,6 +13,7 @@ export type Count = number;
  * Plan assigned when a subscription ends; defaults to the default plan.
  */
 export type SubscriptionEndPlan = string;
+export type Expose = boolean | string;
 export type Unit1 = string;
 export type Default = string;
 export type Type = "string" | "number" | "boolean";
@@ -178,6 +179,7 @@ export type MaxAwardsPerSubject = number;
 export type IdempotencyScope = "subject" | "event";
 export type Currency = string;
 export type UnitsPerMajor = string;
+export type Expose1 = boolean | string;
 export type Type15 = "boolean";
 export type Default1 = boolean;
 export type Type16 = "enum";
@@ -186,6 +188,9 @@ export type Type16 = "enum";
  */
 export type Values2 = [string, ...string[]];
 export type Default2 = string;
+export type Expose2 = CapacityExposure | false;
+export type As = string;
+export type Kind = "capacity";
 export type Type17 = "integer";
 export type Default3 = number;
 export type Minimum = number;
@@ -353,6 +358,7 @@ export interface Operations {
   [k: string]: OperationDefinition;
 }
 export interface OperationDefinition {
+  expose?: Expose;
   measures: Measures;
   dimensions: Dimensions;
 }
@@ -543,6 +549,7 @@ export interface Features {
   [k: string]: BooleanFeature | EnumFeature | IntegerFeature | StringFeature;
 }
 export interface BooleanFeature {
+  expose?: Expose1;
   type: Type15;
   default: Default1;
 }
@@ -552,10 +559,15 @@ export interface EnumFeature {
   default: Default2;
 }
 export interface IntegerFeature {
+  expose?: Expose2;
   type: Type17;
   default: Default3;
   minimum?: Minimum;
   maximum?: Maximum;
+}
+export interface CapacityExposure {
+  as: As;
+  kind: Kind;
 }
 export interface StringFeature {
   type: Type18;

@@ -1,0 +1,143 @@
+---
+title: Expose plan access in Next.js
+sidebar_label: Entitlements
+description: Generate a typed entitlement contract from a published Bursar catalog and use it in React.
+---
+
+# Expose plan access in Next.js
+
+Use an entitlement snapshot to show which actions a signed-in account can take,
+how many uses remain and when a quota resets. A preview does not reserve credits.
+Another request may spend them before the learner clicks. Call `credits.holdJob`
+or the appropriate atomic credit operation when the work starts. Enforce resource
+limits in the transaction that creates the resource.
+
+## Choose what the API exposes
+
+Add exposure metadata to your existing catalog. The example gives a free
+account one export per month, two saved projects and no mobile access.
+
+```yaml
+version: 1
+catalog: { default_plan: free }
+pricing:
+  operations:
+    export_report: { charge: 10, expose: true }
+    completion:
+      measures: { tokens: token }
+      charge: tokens * 0.02
+      expose: chat
+    internal_cost: { charge: 1 }
+entitlements:
+  features:
+    mobile: { type: boolean, default: false, expose: true }
+    project_slots:
+      type: integer
+      default: 2
+      expose: { as: projects, kind: capacity }
+plans:
+  free:
+    display_name: Free
+    allowed_operations: all
+    credit_allowance: { amount: 100, window: month }
+    quotas:
+      export_report: { limit: 1, window: month }
+```
+
+Omit `expose` or set it to `false` to keep an entry out of this endpoint.
+Use `true` for the existing key or a unique snake_case alias for a public
+operation or boolean. Integer capacities require an explicit alias and a counter
+keyed by the original feature. Other integers, strings and enums remain private.
+This setting controls the snapshot only. It does not change pricing, the public
+storefront projection or the permissions that Bursar enforces.
+
+Apply the bundled SQL migrations and upgrade catalog readers before publishing
+the new configuration. Activate it through your usual catalog workflow.
+The SDK reads the account's assigned revision, including pins. Coordinate changes
+to public keys with rollouts so the client can parse every revision it serves.
+
+## Generate the contract
+
+Install Zod 4 in the consuming package. Run the installed CLI during development
+and check the result into source control. For provider-specific catalogs pass
+`--environment test` or `--environment live`.
+
+```sh
+bursar-config generate-types bursar.yaml > entitlements.generated.ts
+```
+
+The standalone module exports a Zod validator, the inferred snapshot and public
+feature keys, and a typed record of required resource counters. Regenerate it
+after changing exposed names or kinds and check for drift in CI. Prices and
+account values are read at request time.
+
+## Register the App Router endpoint
+
+Use a server-only Bursar instance for the correct tenant. The route below
+assumes the app provides `auth`, `bursar` and `countProjects`. Omit `counters`
+when the catalog has no public capacities.
+
+```ts
+// app/api/entitlements/route.ts
+import { createEntitlementsHandler } from "@zonastery/bursar/nextjs";
+import type { EntitlementCounters } from "@/entitlements.generated";
+import { auth, bursar, countProjects } from "@/server";
+
+export const GET = createEntitlementsHandler({
+  bursar,
+  resolveUserId: async () => (await auth())?.user.id ?? null,
+  counters: {
+    project_slots: (userId) => countProjects(userId),
+  } satisfies EntitlementCounters,
+});
+```
+
+The handler accepts an instance or async loader and passes the request to
+`resolveUserId`. Resolve identity from a verified session. A missing identity
+returns HTTP 401. Responses use `Cache-Control: private, no-store`. A missing
+counter or a failed read throws to the application's error boundary. Counters
+must be read-only and return nonnegative safe integers.
+
+Server code can call `bursar.entitlements.snapshot(userId, { counters })`
+directly. Use `check(userId, "chat")` to read one feature without loading
+unrelated counters. For ordered lists, `await bursar.entitlements.repeatedUse(userId, "export_report")`
+returns a function that estimates the denial reason for each zero-based offset.
+
+## Read the snapshot in React
+
+Install React and TanStack Query 5 and use the application's QueryClientProvider.
+Create the hooks once in a client module.
+
+```tsx
+"use client";
+
+import { createEntitlementHooks } from "@zonastery/bursar/react";
+import { entitlementsSnapshotSchema } from "./entitlements.generated";
+
+export const { useEntitlement, useEntitlements, queryKey } =
+  createEntitlementHooks({
+    endpoint: "/api/entitlements",
+    schema: entitlementsSnapshotSchema,
+  });
+
+export function ExportButton({ userId }: { userId: string | null }) {
+  const access = useEntitlement("export_report", { subject: userId });
+  if (access.isError)
+    return <button onClick={() => access.refetch()}>Retry</button>;
+  return <button disabled={!access.data?.allowed}>Export report</button>;
+}
+```
+
+The subject scopes the cache and is never sent as authorization. Include the
+tenant in the subject when accounts can switch tenants. Both hooks share a
+request and discard placeholder data when the subject changes. A missing key
+returns `undefined` from `useEntitlement`. Use `queryClient.invalidateQueries({ queryKey })` after a purchase,
+plan change or billed action. Apps with a typed transport can supply
+`queryFn: (signal) => client.getEntitlements(signal)` and a unique `queryKey`
+instead of an endpoint and schema.
+
+Credit balances, fixed prices and operation quota limits and remaining units
+are exact decimal strings. Capacity counts are integers. For variable usage,
+`cost: null` means the price depends on inputs still to come. A capacity includes
+the current count, limit and remaining slots. The reason is
+`capacity_exceeded` when no slots remain.

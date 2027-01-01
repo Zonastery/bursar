@@ -66,7 +66,12 @@ const sidebars: SidebarsConfig = {
             description:
               "Trace operations, meter Google ADK calls, and use Bursar with coding agents.",
           },
-          items: ["guides/opentelemetry", "guides/google-adk", "agent-skills"],
+          items: [
+            "guides/entitlements",
+            "guides/opentelemetry",
+            "guides/google-adk",
+            "agent-skills",
+          ],
         },
       ],
     },
