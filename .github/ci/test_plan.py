@@ -235,7 +235,7 @@ class EventTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     set(json.loads(output.read_text().strip().split("=", 1)[1])),
-                    plan.ALL_JOBS,
+                    plan.ALL_JOBS - {"go-test"},  # Temporarily paused for PR #175.
                 )
 
 
