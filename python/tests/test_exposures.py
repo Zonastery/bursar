@@ -37,11 +37,29 @@ def test_reject_invalid_or_ambiguous_public_names(expose: str) -> None:
         )
 
 
-def test_integer_requires_capacity_semantics() -> None:
+@pytest.mark.parametrize("expose", [True, 0, 0.0, "slots"])
+def test_integer_requires_capacity_semantics(expose: object) -> None:
     with pytest.raises(ConfigError):
         canonical_bursar_config_dict(
             {
                 "version": 1,
-                "entitlements": {"features": {"size": {"type": "integer", "default": 1, "expose": True}}},
+                "entitlements": {"features": {"size": {"type": "integer", "default": 1, "expose": expose}}},
+            }
+        )
+
+
+@pytest.mark.parametrize(("default", "override"), [(-1, 0), (0, -1)])
+def test_negative_capacity_is_invalid(default: int, override: int) -> None:
+    with pytest.raises(ConfigError, match=r"capacity.*nonnegative"):
+        canonical_bursar_config_dict(
+            {
+                "version": 1,
+                "catalog": {"default_plan": "free"},
+                "plans": {"free": {"display_name": "Free", "features": {"slots": override}}},
+                "entitlements": {
+                    "features": {
+                        "slots": {"type": "integer", "default": default, "expose": {"as": "books", "kind": "capacity"}}
+                    }
+                },
             }
         )

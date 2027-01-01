@@ -489,8 +489,18 @@ class IntegerFeature(StrictModel):
     minimum: SafeInteger | None = None
     maximum: SafeInteger | None = None
 
+    @field_validator("expose", mode="before")
+    @classmethod
+    def strict_exposure(cls, value: object) -> object:
+        # Literal[False] would also match numeric zero under Python equality.
+        if value is not None and value is not False and not isinstance(value, dict | CapacityExposure):
+            raise ValueError("integer exposure requires false or a capacity descriptor")
+        return value
+
     @model_validator(mode="after")
     def validate_bounds(self) -> IntegerFeature:
+        if self.expose and self.default < 0:
+            raise ValueError("capacity default must be nonnegative")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("integer feature minimum cannot exceed maximum")
         if self.minimum is not None and self.default < self.minimum:

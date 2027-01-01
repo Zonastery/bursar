@@ -51,6 +51,8 @@ function parseFeatureDefinition(value: JsonValue, path: string): FeatureDefiniti
         result.expose = z
           .union([z.literal(false), z.object({ as: z.string(), kind: z.literal("capacity") })])
           .parse(feature.expose);
+      if (result.expose && defaultValue < 0)
+        semanticError(`${path} capacity default must be nonnegative`);
       if (minimum != null) result.minimum = minimum;
       if (maximum != null) result.maximum = maximum;
       return result;

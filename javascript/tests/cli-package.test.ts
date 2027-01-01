@@ -89,11 +89,13 @@ pricing:
       import { renderToStaticMarkup } from "react-dom/server";
       import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
       import { createEntitlementHooks } from "@zonastery/bursar/react";
-      const client = new QueryClient();
-      const hooks = createEntitlementHooks({ queryFn: async () => { throw new Error("unexpected fetch"); } });
-      client.setQueryData([...hooks.queryKey, "alice"], {
+      const alice = {
         plan: "free", credits: { available: "10" }, features: { chat: { allowed: true, reason: null } }
-      });
+      };
+      // Host applications can enable placeholder data globally. Never show it as access.
+      const client = new QueryClient({ defaultOptions: { queries: { placeholderData: alice } } });
+      const hooks = createEntitlementHooks({ queryFn: async () => { throw new Error("unexpected fetch"); } });
+      client.setQueryData([...hooks.queryKey, "alice"], alice);
       function Account({ subject }) {
         const snapshot = hooks.useEntitlements({ subject });
         const chat = hooks.useEntitlement("chat", { subject });
@@ -101,7 +103,8 @@ pricing:
       }
       const render = subject => renderToStaticMarkup(createElement(QueryClientProvider, { client },
         createElement(Account, { subject })));
-      if (render("alice") !== "free/true" || render("bob") !== "undefined/undefined")
+      if (render("alice") !== "free/true" || render("bob") !== "undefined/undefined" ||
+          render(null) !== "undefined/undefined")
         throw new Error("Unexpected entitlement selection");
     `,
       ],

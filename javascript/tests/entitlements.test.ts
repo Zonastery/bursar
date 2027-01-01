@@ -6,6 +6,8 @@ import { PricingEngine } from "../src/engine.js";
 
 const catalog = {
   version: 1,
+  catalog: { default_plan: "pro" },
+  plans: { pro: { display_name: "Pro", allowed_operations: "all" } },
   pricing: {
     operations: {
       write: { charge: 5, expose: "publish" },
@@ -31,22 +33,39 @@ describe("public entitlement discovery", () => {
     expect(generated).toContain("books: capacityAccess");
     expect(generated).toContain('CapacityCounterKey = "slots"');
     expect(generated).not.toContain("private_cost");
-    expect(new PricingEngine(config).entitlementDescriptors()).toEqual(
+    expect(new PricingEngine(config).entitlementDescriptors("pro")).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ name: "publish", fixed: true }),
-        expect.objectContaining({ name: "messages", fixed: false }),
+        expect.objectContaining({ name: "publish", metrics: { measures: { jobs: "1" } } }),
+        expect.objectContaining({ name: "messages", metrics: undefined }),
       ]),
     );
   });
 
-  it("rejects conflicting aliases and integer features without explicit semantics", () => {
+  it.each([
+    [-1, 0],
+    [0, -1],
+  ])("rejects negative exposed capacities (%i, %i)", (initial, override) => {
+    const { slots } = catalog.entitlements.features;
+    expect(() =>
+      loadConfigFromDict({
+        ...catalog,
+        entitlements: { features: { slots: { ...slots, default: initial } } },
+        plans: { pro: { ...catalog.plans.pro, features: { slots: override } } },
+      }),
+    ).toThrow(/capacity.*nonnegative/);
+  });
+
+  it("rejects conflicting aliases", () => {
     const collision = structuredClone(catalog);
     collision.pricing.operations.write.expose = "mobile";
     expect(() => loadConfigFromDict(collision)).toThrow(/duplicate public entitlement/);
+  });
+
+  it.each([true, 0, "slots"])("rejects ambiguous integer exposure %s", (expose) => {
     expect(() =>
       loadConfigFromDict({
         version: 1,
-        entitlements: { features: { slots: { type: "integer", default: 1, expose: true } } },
+        entitlements: { features: { slots: { type: "integer", default: 1, expose } } },
       }),
     ).toThrow();
   });

@@ -8,8 +8,8 @@ export function generateEntitlements(config: ParsedBursarConfig): string {
     operation: `z.object({
   allowed: z.boolean(),
   reason: z.enum(["not_entitled", "quota_exceeded", "insufficient_credits", "concurrency_limit"]).nullable(),
-  limit: z.number().nullable(),
-  remaining: z.number().nullable(),
+  limit: decimal.nullable(),
+  remaining: decimal.nullable(),
   resetsAt: z.string().nullable(),
   cost: decimal.nullable(),
 })`,

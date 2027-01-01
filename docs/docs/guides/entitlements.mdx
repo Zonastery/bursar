@@ -130,12 +130,14 @@ export function ExportButton({ userId }: { userId: string | null }) {
 
 The subject scopes the cache and is never sent as authorization. Include the
 tenant in the subject when accounts can switch tenants. Both hooks share a
-request. Use `queryClient.invalidateQueries({ queryKey })` after a purchase,
+request and discard placeholder data when the subject changes. A missing key
+returns `undefined` from `useEntitlement`. Use `queryClient.invalidateQueries({ queryKey })` after a purchase,
 plan change or billed action. Apps with a typed transport can supply
 `queryFn: (signal) => client.getEntitlements(signal)` and a unique `queryKey`
 instead of an endpoint and schema.
 
-Credit balances and fixed prices are decimal strings. For variable usage,
+Credit balances, fixed prices and operation quota limits and remaining units
+are exact decimal strings. Capacity counts are integers. For variable usage,
 `cost: null` means the price depends on inputs still to come. A capacity includes
 the current count, limit and remaining slots. The reason is
 `capacity_exceeded` when no slots remain.

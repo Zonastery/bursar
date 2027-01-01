@@ -92,6 +92,8 @@ def _validate_feature_value(
     if isinstance(definition, IntegerFeature):
         if type(value) is not int:
             raise ValueError(f"{path} must be integer")
+        if definition.expose and value < 0:
+            raise ValueError(f"{path} capacity must be nonnegative")
         if definition.minimum is not None and value < definition.minimum:
             raise ValueError(f"{path} is below the feature minimum")
         if definition.maximum is not None and value > definition.maximum:

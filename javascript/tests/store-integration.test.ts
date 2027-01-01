@@ -210,6 +210,39 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     await expect(service.movePlanAccounts("pro", "pro", { limit: 0 })).rejects.toThrow();
     await expect(service.movePlanAccounts("unknown", "pro")).rejects.toThrow();
   });
+  it("previews a plan without a rate card when no operations are allowed", async () => {
+    const tenantId = randomUUID();
+    const user = randomUUID();
+    await pool.query("SELECT bursar.create_tenant($1::uuid, $2, 'Restricted', 'test')", [
+      tenantId,
+      `restricted-${tenantId}`,
+    ]);
+    const bursar = new Bursar({
+      creditStore: new PostgresStore({ postgres: pool, tenantId, providerEnvironment: "test" }),
+    });
+    await bursar.catalog.publishAndActivate({
+      version: 1,
+      catalog: { default_plan: "free" },
+      pricing: {
+        operations: { write: { expose: true } },
+        rate_cards: {
+          paid: { operations: { write: { charge: 1 } } },
+          enterprise: { operations: { write: { charge: 2 } } },
+        },
+      },
+      entitlements: { features: { mobile: { type: "boolean", default: true, expose: true } } },
+      plans: { free: { display_name: "Free", allowed_operations: "none" } },
+    });
+    await bursar.credits.setUserPlan(user, "free");
+    await expect(bursar.entitlements.check(user, "mobile")).resolves.toEqual({
+      allowed: true,
+      reason: null,
+    });
+    await expect(bursar.entitlements.snapshot(user)).resolves.toMatchObject({
+      features: { write: { allowed: false, reason: "not_entitled", cost: null } },
+    });
+  });
+
   it("discovers public entitlements from the assigned revision and enforces live quota", async () => {
     const tenantId = randomUUID();
     const user = randomUUID();
@@ -229,7 +262,11 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
       credits: CONFIG.credits,
       pricing: {
         operations: {
-          write: { charge: "2.5", expose: "publish" },
+          write: {
+            charge: "2.5",
+            expose: "publish",
+            measures: { jobs: { unit: "job", default: "3" } },
+          },
           internal: { charge: 1 },
           completion: { measures: { tokens: "token" }, charge: "tokens * 0.1", expose: "chat" },
         },
@@ -244,7 +281,10 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
         pro: {
           display_name: "Pro",
           allowed_operations: "all",
-          quotas: { write: { limit: 1, window: "month" } },
+          quotas: {
+            write: { limit: 5, window: "month" },
+            completion: { limit: "99999999999999.999999", measure: "tokens", window: "month" },
+          },
         },
       },
     };
@@ -264,8 +304,13 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     expect(snapshot.features).toMatchObject({
       books: { allowed: false, reason: "capacity_exceeded", remaining: 0 },
       mobile: { allowed: false, reason: "not_entitled" },
-      publish: { allowed: true, cost: "2.5", remaining: 1 },
-      chat: { allowed: true, cost: null },
+      publish: { allowed: true, cost: "2.5", remaining: "5" },
+      chat: {
+        allowed: true,
+        cost: null,
+        limit: "99999999999999.999999",
+        remaining: "99999999999999.999999",
+      },
     });
     const reason = await bursar.entitlements.repeatedUse(user, "publish");
     expect(reason(0)).toBeNull();

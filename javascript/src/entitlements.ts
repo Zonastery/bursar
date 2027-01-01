@@ -1,10 +1,10 @@
-/** Wire format for advisory previews. Credit values are exact decimal strings. */
+/** Wire format for advisory previews. Credit and operation quota values are exact decimal strings. */
 export interface OperationAccess {
   allowed: boolean;
   reason: "not_entitled" | "quota_exceeded" | "insufficient_credits" | "concurrency_limit" | null;
   cost: string | null;
-  remaining: number | null;
-  limit: number | null;
+  remaining: string | null;
+  limit: string | null;
   resetsAt: string | null;
 }
 

@@ -61,23 +61,38 @@ export class PricingEngine {
     this.exposures = discoverEntitlements(config);
   }
 
-  /** Resolve previewability against the same rate card as an actual charge. */
-  entitlementDescriptors(rateCard?: string | null) {
+  /** Use the assigned revision's plan. A plan denying all operations needs no rate card. */
+  entitlementDescriptors(planKey: string, only?: string) {
+    const plan = this.config.plans[planKey];
+    if (!plan) throw new ConfigError(`Unknown plan '${planKey}' in assigned catalog`);
     const pricing = this.config.pricing;
-    return this.exposures.map((item) => {
-      if (item.kind !== "operation" || !pricing) return { ...item, fixed: false };
+    const items =
+      only === undefined ? this.exposures : this.exposures.filter(({ name }) => name === only);
+    return items.map((item) => {
+      const variable = { ...item, metrics: undefined };
+      if (item.kind !== "operation" || !pricing) return variable;
+      const access = plan.allowedOperations;
+      // Leave denied operations unpriced. The admission preview supplies the denial reason.
+      if (access !== "all" && (access === "none" || !access.includes(item.source))) return variable;
       const operation = pricing.operations[item.source]!;
       const price = resolveOperationPricing(
         pricing,
-        resolveRateCard(pricing, rateCard ?? undefined),
+        resolveRateCard(pricing, plan.rateCard),
         item.source,
       );
-      const fixed =
-        price?.charge?.type === "flat" &&
-        !price.rules.length &&
-        Object.values(operation.measures).every((m) => m.default != null) &&
-        Object.values(operation.dimensions).every((d) => !d.required);
-      return { ...item, fixed };
+      if (
+        price?.charge?.type !== "flat" ||
+        price.rules.length ||
+        Object.values(operation.dimensions).some((dimension) => dimension.required)
+      )
+        return variable;
+      // The quota calculation must see the same defaults that the pricing engine will charge.
+      const measures: Record<string, string> = {};
+      for (const [key, measure] of Object.entries(operation.measures)) {
+        if (measure.default == null) return variable;
+        measures[key] = measure.default.toFixed();
+      }
+      return { ...item, metrics: { measures } };
     });
   }
 

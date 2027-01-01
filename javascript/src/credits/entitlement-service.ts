@@ -5,7 +5,6 @@ import type { CreditLeaseWorkflow } from "./lease-workflow.js";
 import type { CreditStore } from "./store.js";
 import {
   capacityEntitlement,
-  fixedJobEntitlement,
   meteredEntitlementReasonAt,
   previewMeteredEntitlements,
   type MeteredEntitlementDescriptor,
@@ -24,16 +23,14 @@ export class EntitlementService {
       const plan = await this.store.getUserPlan(userId);
       if (!plan.planKey) throw new ConfigError("Effective billing plan is unavailable");
       const engine = await this.runtime.engineForPlan(plan);
-      const items = engine
-        .entitlementDescriptors(plan.rateCard)
-        .filter(({ name }) => only === undefined || name === only);
+      const items = engine.entitlementDescriptors(plan.planKey, only);
       if (only !== undefined && !items.length)
         throw new ConfigError(`Unknown public entitlement '${only}'`);
       const operations: Record<string, MeteredEntitlementDescriptor> = {};
       const features: Record<string, Entitlement> = {};
-      for (const { name, kind, source, fixed } of items) {
+      for (const { name, kind, source, metrics } of items) {
         if (kind === "operation") {
-          operations[name] = fixed ? fixedJobEntitlement(source) : { operation: source };
+          operations[name] = { operation: source, metrics };
         } else if (kind === "boolean") {
           const allowed = plan.entitlements[source]?.value === true;
           features[name] = { allowed, reason: allowed ? null : "not_entitled" };
@@ -86,8 +83,8 @@ export class EntitlementService {
           reason: access.reason,
           resetsAt: access.resetsAt,
           cost: access.cost?.toFixed() ?? null,
-          remaining: access.remaining?.toNumber() ?? null,
-          limit: access.limit?.toNumber() ?? null,
+          remaining: access.remaining?.toFixed() ?? null,
+          limit: access.limit?.toFixed() ?? null,
         };
       }
       return {

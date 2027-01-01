@@ -38,6 +38,8 @@ export function createEntitlementHooks<T extends EntitlementSnapshot>(
     return useQuery({
       ...settings,
       queryKey: [...queryKey, subject],
+      // A host's keepPreviousData default must never carry access across accounts.
+      placeholderData: undefined,
       enabled: enabled ?? Boolean(subject),
       queryFn: ({ signal }) => load(signal),
       select,
@@ -52,10 +54,10 @@ export function createEntitlementHooks<T extends EntitlementSnapshot>(
     key: K,
     options: EntitlementQuery,
   ) {
-    return useSnapshot(options, (snapshot): T["features"][K] => {
-      if (!Object.hasOwn(snapshot.features, key)) throw new Error(`Missing entitlement '${key}'`);
+    return useSnapshot(options, (snapshot): T["features"][K] | undefined => {
+      // Throwing from select retains the last selected value in QueryObserver.
       const features: T["features"] = snapshot.features;
-      return features[key]!;
+      return Object.hasOwn(features, key) ? features[key] : undefined;
     });
   }
   return { queryKey, useEntitlements, useEntitlement };
