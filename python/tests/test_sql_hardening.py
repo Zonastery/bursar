@@ -113,8 +113,9 @@ def test_usage_metrics_require_an_operation() -> None:
 
 
 def test_usage_metrics_reject_metadata() -> None:
+    unsupported_fields = {"metadata": {}}
     with pytest.raises(TypeError, match="metadata"):
-        UsageMetrics(operation="completion", metadata={})  # type: ignore[call-arg]
+        UsageMetrics(operation="completion", **unsupported_fields)  # type: ignore[arg-type]
 
 
 def test_typed_rate_card_is_used_by_the_pricing_engine() -> None:

@@ -49,7 +49,6 @@ def test_canonical_schema_requires_defaults() -> None:
         "pricing": {"operations": {"report": {"charge": 1}}},
         "plans": {"p": {"display_name": "P"}},
     }
-    canonical = canonical_bursar_config_dict(raw)
     raw["plans"]["p"]["description"] = None
     jsonschema.validate(raw, authoring_json_schema())
     canonical = canonical_bursar_config_dict(raw)
