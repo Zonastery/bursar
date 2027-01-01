@@ -83,7 +83,8 @@ def test_consolidated_capabilities_are_defined_at_their_origins() -> None:
     for name, origin in origins.items():
         pattern = re.compile(rf"CREATE(?: OR REPLACE)? FUNCTION\s+bursar\.{name}\s*\(")
         definitions = [filename for filename, content in migrations.items() for _ in pattern.finditer(content)]
-        assert definitions == [origin], name
+        revisions = ["029_catalog_exposure.sql"] if name == "catalog_document_shape_schema" else []
+        assert definitions == [origin, *revisions], name
 
     financial = (SQL_DIR / "003_financial_policy_tables.sql").read_text(encoding="utf-8")
     leases = financial.split("CREATE TABLE bursar.credit_leases (", 1)[1].split("\n);", 1)[0]

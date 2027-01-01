@@ -23,7 +23,16 @@ type Equal<Left, Right> =
 
 type Assert<Condition extends true> = Condition;
 
+type Hooks = ReturnType<
+  typeof import("../../src/react.js").createEntitlementHooks<{
+    plan: string;
+    credits: { available: string };
+    features: { mobile: { allowed: boolean; reason: null } };
+  }>
+>;
+
 type PublicApiTypeContracts = [
+  Assert<Equal<Parameters<Hooks["useEntitlement"]>[0], "mobile">>,
   Assert<
     Equal<BursarRuntimeStartOptions["shouldRetry"], ((cause: unknown) => boolean) | undefined>
   >,

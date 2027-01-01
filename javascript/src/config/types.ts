@@ -88,6 +88,7 @@ export interface OperationPricing {
 }
 
 export interface OperationDefinition {
+  expose?: boolean | string;
   measures: Record<string, MeasureDefinition>;
   dimensions: Record<string, DimensionDefinition>;
 }
@@ -132,9 +133,15 @@ export interface CreditsConfig {
 }
 
 export type FeatureDefinition =
-  | { type: "boolean"; default: boolean }
+  | { type: "boolean"; default: boolean; expose?: boolean | string }
   | { type: "enum"; values: string[]; default: string }
-  | { type: "integer"; default: number; minimum?: number; maximum?: number }
+  | {
+      type: "integer";
+      expose?: false | { as: string; kind: "capacity" };
+      default: number;
+      minimum?: number;
+      maximum?: number;
+    }
   | { type: "string"; default: string; pattern?: string };
 
 export interface EntitlementsConfig {

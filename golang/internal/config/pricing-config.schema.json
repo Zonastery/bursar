@@ -155,6 +155,19 @@
     "BooleanFeature": {
       "additionalProperties": false,
       "properties": {
+        "expose": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            }
+          ],
+          "default": null,
+          "title": "Expose"
+        },
         "type": {
           "const": "boolean",
           "title": "Type",
@@ -247,6 +260,27 @@
         "timezone"
       ],
       "title": "CalendarWindow",
+      "type": "object"
+    },
+    "CapacityExposure": {
+      "additionalProperties": false,
+      "properties": {
+        "as": {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "As",
+          "type": "string"
+        },
+        "kind": {
+          "const": "capacity",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "as",
+        "kind"
+      ],
+      "title": "CapacityExposure",
       "type": "object"
     },
     "CatalogConfig": {
@@ -1136,6 +1170,19 @@
     "IntegerFeature": {
       "additionalProperties": false,
       "properties": {
+        "expose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapacityExposure"
+            },
+            {
+              "const": false,
+              "type": "boolean"
+            }
+          ],
+          "default": null,
+          "title": "Expose"
+        },
         "type": {
           "const": "integer",
           "title": "Type",
@@ -1304,6 +1351,19 @@
     "OperationDefinition": {
       "additionalProperties": false,
       "properties": {
+        "expose": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            }
+          ],
+          "default": null,
+          "title": "Expose"
+        },
         "measures": {
           "additionalProperties": {
             "$ref": "#/$defs/MeasureDefinition"

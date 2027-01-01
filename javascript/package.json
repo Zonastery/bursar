@@ -115,7 +115,17 @@
       "default": "./dist/integrations/better-auth.js"
     },
     "./package.json": "./package.json",
-    "./pricing-config.schema.json": "./dist/generated/pricing-config.schema.json"
+    "./pricing-config.schema.json": "./dist/generated/pricing-config.schema.json",
+    "./nextjs": {
+      "types": "./dist/nextjs.d.ts",
+      "import": "./dist/nextjs.js",
+      "default": "./dist/nextjs.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js",
+      "default": "./dist/react.js"
+    }
   },
   "publishConfig": {
     "access": "public"
@@ -158,6 +168,7 @@
     "@opentelemetry/api": "^1.10.0",
     "@oxlint/plugins": "1.98.0",
     "@paddle/paddle-node-sdk": "^3.13.0",
+    "@tanstack/react-query": "^5.108.10",
     "@testcontainers/postgresql": "^12.2.2",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
@@ -171,6 +182,8 @@
     "oxfmt": "^0.83.0",
     "oxlint": "^1.96.0",
     "pg": "^8.23.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "stripe": "^23.2.0",
     "testcontainers": "^12.2.2",
     "typescript": "^7.0.2",
@@ -184,10 +197,12 @@
     "@dodopayments/react-native-checkout": "^1.1.2",
     "@opentelemetry/api": "^1.9.0",
     "@paddle/paddle-node-sdk": "^3.13.0",
+    "@tanstack/react-query": "^5.108.10",
     "better-auth": "^1.6.25",
     "dodopayments": "^2.40.1",
     "next": "^16.3.0",
     "pg": "^8.0.0",
+    "react": "^19.0.0",
     "stripe": "^23.1.0"
   },
   "peerDependenciesMeta": {
@@ -225,6 +240,12 @@
       "optional": true
     },
     "dodopayments": {
+      "optional": true
+    },
+    "@tanstack/react-query": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },

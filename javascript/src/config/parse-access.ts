@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   asBoolean,
   asInteger,
@@ -14,8 +15,15 @@ function parseFeatureDefinition(value: JsonValue, path: string): FeatureDefiniti
   const feature = asObject(value);
   const type = asString(feature.type, `${path}.type`);
   switch (type) {
-    case "boolean":
-      return { type, default: asBoolean(feature.default, `${path}.default`) };
+    case "boolean": {
+      const result: Extract<FeatureDefinition, { type: "boolean" }> = {
+        type,
+        default: asBoolean(feature.default, `${path}.default`),
+      };
+      if (feature.expose != null)
+        result.expose = z.union([z.boolean(), z.string()]).parse(feature.expose);
+      return result;
+    }
     case "enum": {
       const values = asStringArray(feature.values, `${path}.values`);
       if (new Set(values).size !== values.length) semanticError(`${path}.values must be unique`);
@@ -39,6 +47,10 @@ function parseFeatureDefinition(value: JsonValue, path: string): FeatureDefiniti
         type,
         default: defaultValue,
       };
+      if (feature.expose != null)
+        result.expose = z
+          .union([z.literal(false), z.object({ as: z.string(), kind: z.literal("capacity") })])
+          .parse(feature.expose);
       if (minimum != null) result.minimum = minimum;
       if (maximum != null) result.maximum = maximum;
       return result;

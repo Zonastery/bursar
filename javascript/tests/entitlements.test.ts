@@ -1,0 +1,79 @@
+import { describe, expect, it, vi } from "vitest";
+import { loadConfigFromDict, canonicalBursarConfigDict } from "../src/config.js";
+import { generateEntitlements } from "../src/generate-entitlements.js";
+import { createEntitlementsHandler } from "../src/nextjs.js";
+import { PricingEngine } from "../src/engine.js";
+
+const catalog = {
+  version: 1,
+  pricing: {
+    operations: {
+      write: { charge: 5, expose: "publish" },
+      private_cost: { charge: 2 },
+      messages: { measures: { tokens: "token" }, charge: "tokens * 2", expose: true },
+    },
+  },
+  entitlements: {
+    features: {
+      mobile: { type: "boolean", default: false, expose: true },
+      slots: { type: "integer", default: 1, expose: { as: "books", kind: "capacity" } },
+    },
+  },
+};
+
+describe("public entitlement discovery", () => {
+  it("keeps public names through canonicalization and omits private accounting", () => {
+    const canonical = canonicalBursarConfigDict(catalog);
+    const config = loadConfigFromDict(canonical);
+    const generated = generateEntitlements(config);
+    expect(generated).toBe(generateEntitlements(loadConfigFromDict(catalog)));
+    expect(generated).toContain("publish: operationAccess");
+    expect(generated).toContain("books: capacityAccess");
+    expect(generated).toContain('CapacityCounterKey = "slots"');
+    expect(generated).not.toContain("private_cost");
+    expect(new PricingEngine(config).entitlementDescriptors()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "publish", fixed: true }),
+        expect.objectContaining({ name: "messages", fixed: false }),
+      ]),
+    );
+  });
+
+  it("rejects conflicting aliases and integer features without explicit semantics", () => {
+    const collision = structuredClone(catalog);
+    collision.pricing.operations.write.expose = "mobile";
+    expect(() => loadConfigFromDict(collision)).toThrow(/duplicate public entitlement/);
+    expect(() =>
+      loadConfigFromDict({
+        version: 1,
+        entitlements: { features: { slots: { type: "integer", default: 1, expose: true } } },
+      }),
+    ).toThrow();
+  });
+});
+
+describe("entitlements handler", () => {
+  const request = new Request("https://example.test/api/entitlements?userId=other");
+  it("does not initialize billing for unauthenticated callers", async () => {
+    const bursar = vi.fn();
+    const response = await createEntitlementsHandler({ bursar, resolveUserId: () => null })(
+      request,
+    );
+    expect(response.status).toBe(401);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(bursar).not.toHaveBeenCalled();
+  });
+
+  it("uses only the session identity, preserves decimal strings and never caches", async () => {
+    const data = { plan: "pro", credits: { available: "9007199254740993.12" }, features: {} };
+    const snapshot = vi.fn().mockResolvedValue(data);
+    const handler = createEntitlementsHandler({
+      bursar: async () => ({ entitlements: { snapshot } }),
+      resolveUserId: () => "alice",
+    });
+    const response = await handler(request);
+    expect(snapshot).toHaveBeenCalledWith("alice", { counters: undefined });
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await response.json()).toEqual(data);
+  });
+});

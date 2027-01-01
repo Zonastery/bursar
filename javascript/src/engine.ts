@@ -13,6 +13,7 @@ import {
   type ParsedBursarConfig,
   type PriceRule,
 } from "./config.js";
+import { discoverEntitlements } from "./config/exposures.js";
 import { resolveOperationPricing } from "./config/parse-pricing.js";
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
@@ -55,7 +56,30 @@ function requiredMeasure(measures: Record<string, Decimal>, name: string): Decim
 }
 
 export class PricingEngine {
-  constructor(private readonly config: ParsedBursarConfig) {}
+  private readonly exposures;
+  constructor(private readonly config: ParsedBursarConfig) {
+    this.exposures = discoverEntitlements(config);
+  }
+
+  /** Resolve previewability against the same rate card as an actual charge. */
+  entitlementDescriptors(rateCard?: string | null) {
+    const pricing = this.config.pricing;
+    return this.exposures.map((item) => {
+      if (item.kind !== "operation" || !pricing) return { ...item, fixed: false };
+      const operation = pricing.operations[item.source]!;
+      const price = resolveOperationPricing(
+        pricing,
+        resolveRateCard(pricing, rateCard ?? undefined),
+        item.source,
+      );
+      const fixed =
+        price?.charge?.type === "flat" &&
+        !price.rules.length &&
+        Object.values(operation.measures).every((m) => m.default != null) &&
+        Object.values(operation.dimensions).every((d) => !d.required);
+      return { ...item, fixed };
+    });
+  }
 
   static fromDict<T extends object>(data: T, environment?: ProviderEnvironment): PricingEngine {
     return new PricingEngine(loadConfigFromDict(data, environment));

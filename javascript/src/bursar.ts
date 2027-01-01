@@ -27,7 +27,10 @@ export type { CommerceOptions } from "./commerce/types.js";
 export type { AccountCreatedInput, AccountCreatedResult } from "./credits/types/index.js";
 
 /** Catalog administration and hook registration are wired once by Bursar. */
-export type CreditsService = Omit<CreditsServiceImpl, "catalog" | "addPostDeductionHook">;
+export type CreditsService = Omit<
+  CreditsServiceImpl,
+  "catalog" | "entitlements" | "addPostDeductionHook"
+>;
 
 interface BaseBursarOptions {
   creditStore: CreditStore;
@@ -65,6 +68,7 @@ export type BursarOptions = CreditsOnlyBursarOptions | BillingBursarOptions;
  */
 export class Bursar implements BillingEventSink {
   readonly credits: CreditsService;
+  readonly entitlements: CreditsServiceImpl["entitlements"];
   readonly billing: BillingCapability | null;
   readonly commerce: CommerceService | null;
   readonly catalog: CatalogService;
@@ -129,6 +133,7 @@ export class Bursar implements BillingEventSink {
       },
     });
     this.credits = credits;
+    this.entitlements = credits.entitlements;
     this.catalog = credits.catalog;
     this.accounts = new AccountService(options.creditStore);
 

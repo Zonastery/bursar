@@ -82,3 +82,5 @@ export type {
   UsageChargeExport,
   UsageEventSink,
 } from "./storage/ports.js";
+
+export { generateEntitlements } from "./generate-entitlements.js";

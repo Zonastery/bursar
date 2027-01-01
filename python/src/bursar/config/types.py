@@ -360,7 +360,17 @@ class OperationPricing(StrictModel):
         return self
 
 
+Exposure = bool | Annotated[str, Field(pattern=IDENTIFIER_RE.pattern)]
+
+
+class CapacityExposure(StrictModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+    name: str = Field(alias="as", pattern=IDENTIFIER_RE.pattern)
+    kind: Literal["capacity"]
+
+
 class OperationDefinition(StrictModel):
+    expose: Exposure | None = None
     measures: dict[str, MeasureDefinition] = Field(default_factory=dict)
     dimensions: dict[str, DimensionDefinition] = Field(default_factory=dict)
 
@@ -453,6 +463,7 @@ class CreditsConfig(StrictModel):
 
 
 class BooleanFeature(StrictModel):
+    expose: Exposure | None = None
     type: Literal["boolean"]
     default: bool
 
@@ -472,6 +483,7 @@ class EnumFeature(StrictModel):
 
 
 class IntegerFeature(StrictModel):
+    expose: CapacityExposure | Literal[False] | None = None
     type: Literal["integer"]
     default: SafeInteger
     minimum: SafeInteger | None = None
@@ -853,6 +865,22 @@ class BursarConfig(StrictModel):
         default_factory=CommerceConfig,
         description="Payment providers, subscription and top-up offers, and purchase guardrails.",
     )
+
+    @model_validator(mode="after")
+    def unique_exposures(self) -> BursarConfig:
+        names: set[str] = set()
+        operations = self.pricing.operations if self.pricing else {}
+        for key, definition in [*operations.items(), *self.entitlements.features.items()]:
+            if not isinstance(definition, OperationDefinition | BooleanFeature | IntegerFeature):
+                continue
+            exposure = definition.expose
+            if not exposure:
+                continue
+            name = exposure.name if isinstance(exposure, CapacityExposure) else key if exposure is True else exposure
+            if name in names:
+                raise ValueError(f"duplicate public entitlement '{name}'")
+            names.add(name)
+        return self
 
 
 class _StandardJsonSchema(GenerateJsonSchema):

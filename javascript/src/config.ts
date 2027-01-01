@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import schema from "./generated/canonical-config.schema.json" with { type: "json" };
 import authoringSchema from "./generated/pricing-config.schema.json" with { type: "json" };
+import { discoverEntitlements } from "./config/exposures.js";
 import { ConfigError } from "./errors.js";
 import { normalizeValidatedConfig } from "./config/normalize.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
@@ -186,6 +187,7 @@ export function loadConfigFromDict<T extends object>(
   if (catalogRaw.past_due_grace != null)
     result.catalog.pastDueGrace = parseDuration(catalogRaw.past_due_grace);
   if (pricing != null) result.pricing = pricing;
+  discoverEntitlements(result);
   canonicalConfig(result);
   return result;
 }

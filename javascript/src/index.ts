@@ -165,3 +165,6 @@ export type {
   MeteredEntitlementDescriptor,
   MeteredEntitlementsResult,
 } from "./credits/metered-entitlements.js";
+
+export type * from "./entitlements.js";
+export { discoverEntitlements, type Exposure } from "./config/exposures.js";

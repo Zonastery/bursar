@@ -272,6 +272,8 @@ export function parsePricing(
         }),
       ),
     };
+    if (operation.expose != null)
+      operations[operationKey].expose = z.union([z.boolean(), z.string()]).parse(operation.expose);
   }
 
   const rateCards: Record<string, RateCard> = {};
