@@ -1125,7 +1125,11 @@ describe.runIf(DATABASE_URL)("PostgresBillingStore integration", () => {
     }
 
     expect((await bs.getBillingSubscription(PROVIDER, subscriptionId))?.status).toBe("canceled");
-    expect((await cm.getUserPlan(USER_ID4)).planId).toBeNull();
+    const plan = await cm.getUserPlan(USER_ID4);
+    // A cancellation that follows an applied active event assigns the catalog's
+    // free end plan. If it wins first, no account or assignment is created.
+    expect([null, "free"]).toContain(plan.planKey);
+    expect(plan.subscriptionId).toBeNull();
   });
 
   it.each([
