@@ -92,14 +92,14 @@ function checkoutPaymentInfo(
   if ((session.total_details?.amount_shipping ?? 0) !== 0) {
     throw new TypeError("Stripe checkout shipping charges are not supported");
   }
+  const lineItem = expandedSession.line_items?.data[0];
   if (
     status === "succeeded" &&
     session.mode === "payment" &&
-    (session.total_details?.amount_discount ?? 0) !== 0
+    ((session.total_details?.amount_discount ?? 0) !== 0 || (lineItem?.amount_discount ?? 0) !== 0)
   ) {
     throw new TypeError("Stripe checkout discounts are not supported for top-ups");
   }
-  const lineItem = expandedSession.line_items?.data[0];
   const price = lineItem?.price;
   if (
     status === "succeeded" &&
@@ -196,6 +196,7 @@ async function mapStripeEvent(
     case "checkout.session.async_payment_failed":
     case "checkout.session.expired": {
       const session = event.data.object;
+      if (session.mode === "setup") return;
       if (event.type === "checkout.session.completed" && session.payment_status === "unpaid") {
         log.debug("Stripe Checkout completed with a delayed payment", { sessionId: session.id });
         return;
@@ -210,16 +211,27 @@ async function mapStripeEvent(
       if (event.type === "checkout.session.expired")
         return { ...checkout, eventType: "checkout.expired" };
 
-      const expanded = await stripe.checkout.sessions.retrieve(session.id, {
-        expand: ["line_items"],
-      });
       const failed = event.type === "checkout.session.async_payment_failed";
-      const subscriptionId = expandableId(session.subscription);
+      if (session.mode !== "payment" && session.mode !== "subscription")
+        throw new TypeError("Stripe checkout mode must be payment or subscription");
+      const subscriptionId = expandableId(session.subscription)?.trim() || null;
+      if (!failed && session.mode === "subscription" && !subscriptionId)
+        throw new TypeError("Stripe successful subscription checkout requires a subscription ID");
+      if (
+        !failed &&
+        session.payment_status !== "paid" &&
+        !(session.mode === "subscription" && session.payment_status === "no_payment_required")
+      )
+        throw new TypeError("Stripe successful checkout has an inconsistent payment status");
+
       let subscription: BillingSubscriptionInfo | undefined;
       if (subscriptionId && (failed || session.mode === "subscription")) {
         subscription = subscriptionInfo(await stripe.subscriptions.retrieve(subscriptionId));
         if (!failed) return { ...checkout, eventType: "checkout.completed", subscription };
       }
+      const expanded = await stripe.checkout.sessions.retrieve(session.id, {
+        expand: ["line_items"],
+      });
       const payment = checkoutPaymentInfo(session, expanded, failed ? "failed" : "succeeded");
       return failed
         ? { ...checkout, eventType: "payment.failed", subscription, payment }

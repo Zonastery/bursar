@@ -252,6 +252,8 @@ export function parseCommerce(
       continue;
     }
 
+    if (common.price.amountMinor <= 0)
+      semanticError(`commerce.offers.${offerKey}.price.amount_minor must be positive for a top-up`);
     const bucket = asString(offer.bucket);
     if (!Object.hasOwn(credits.buckets, bucket)) {
       semanticError(`commerce.offers.${offerKey}.bucket references unknown bucket`);

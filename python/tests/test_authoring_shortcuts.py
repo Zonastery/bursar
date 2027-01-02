@@ -240,3 +240,71 @@ def test_quota_operation_must_be_a_name() -> None:
     raw["plans"]["free"]["quotas"] = {"report": {"operation": ["report"], "limit": 1, "window": "month"}}
     with pytest.raises(ConfigError, match=r"plans.free.quotas.report.measure is required"):
         canonical_bursar_config_dict(raw)
+
+
+@pytest.mark.parametrize("value", ["٣ hours", "3٣ hours"])
+def test_interval_shorthand_rejects_unicode_digits(value: str) -> None:
+    from jsonschema import ValidationError, validate
+
+    from bursar.config.authoring import authoring_json_schema
+
+    raw = catalog()
+    raw["catalog"]["past_due_grace"] = value
+    with pytest.raises(ValidationError):
+        validate(raw, authoring_json_schema())
+    with pytest.raises(ConfigError):
+        canonical_bursar_config_dict(raw)
+
+
+@pytest.mark.parametrize(
+    "value,valid",
+    [
+        ("-0.0000000", True),
+        ("0.1234560", True),
+        ("99999999999999.999999", True),
+        (99999999999999, True),
+        ("-0.1", False),
+        ("0.0000001", False),
+        ("100000000000000", False),
+        (100000000000000, False),
+        ("3٣", False),
+    ],
+)
+def test_balance_below_scalar_matches_expanded_range(value, valid: bool) -> None:
+    from jsonschema import Draft202012Validator
+    from pydantic import ValidationError
+
+    from bursar.config.authoring import authoring_json_schema, normalize_config
+    from bursar.config.types import DecimalRange
+
+    schema = authoring_json_schema()
+    scalar = schema["$defs"]["AutoRechargeGuardrails"]["properties"]["balance_below"]
+    assert Draft202012Validator({**scalar, "$defs": schema["$defs"]}).is_valid(value) is valid
+    expanded = normalize_config({"commerce": {"auto_recharge": {"balance_below": value}}})["commerce"]
+    expanded = expanded["auto_recharge"]["balance_below"]
+    if valid:
+        DecimalRange.model_validate(expanded)
+    else:
+        with pytest.raises(ValidationError):
+            DecimalRange.model_validate(expanded)
+
+
+@pytest.mark.parametrize("value,valid", [(1, True), (2147483647, True), (0, False), (2147483648, False)])
+def test_quantity_scalar_matches_expanded_range(value: int, valid: bool) -> None:
+    from jsonschema import Draft202012Validator
+    from pydantic import ValidationError
+
+    from bursar.config.authoring import authoring_json_schema, normalize_config
+    from bursar.config.types import IntegerRange
+
+    schema = authoring_json_schema()
+    for definition in ("AutoRechargeGuardrails", "TopupOffer"):
+        scalar = schema["$defs"][definition]["properties"]["quantity"]
+        assert Draft202012Validator({**scalar, "$defs": schema["$defs"]}).is_valid(value) is valid
+    expanded = normalize_config({"commerce": {"auto_recharge": {"quantity": value}}})["commerce"]
+    expanded = expanded["auto_recharge"]["quantity"]
+    if valid:
+        IntegerRange.model_validate(expanded)
+    else:
+        with pytest.raises(ValidationError):
+            IntegerRange.model_validate(expanded)

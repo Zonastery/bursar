@@ -211,6 +211,8 @@ def _validate_commerce_offers(config: BursarConfig) -> None:
             if offer.cycle_grant is not None and offer.cycle_grant.bucket not in config.credits.buckets:
                 raise ValueError(f"commerce.offers.{offer_key}.cycle_grant references unknown bucket")
         else:
+            if offer.price.amount_minor <= 0:
+                raise ValueError(f"commerce.offers.{offer_key}.price.amount_minor must be positive for a top-up")
             if offer.bucket not in config.credits.buckets:
                 raise ValueError(f"commerce.offers.{offer_key}.bucket references unknown bucket")
             if isinstance(offer.expiry, SubscriptionEndExpiry):
@@ -228,6 +230,10 @@ def _validate_auto_recharge(config: BursarConfig) -> None:
     auto = config.commerce.auto_recharge
     if auto is None:
         return
+    cooldown = auto.limits.cooldown
+    seconds_per_unit = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week": 604800}
+    if cooldown.count * seconds_per_unit[cooldown.unit] > 2147483647:
+        raise ValueError("commerce.auto_recharge.limits.cooldown exceeds the stored seconds range")
     currencies: set[str] = set()
     for topup_key in auto.eligible_topups:
         offer = config.commerce.offers.get(topup_key)

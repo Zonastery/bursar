@@ -8,8 +8,8 @@ from typing import Any
 
 from bursar.errors import ConfigError
 
-_INTERVAL = re.compile(r"^(?:(\d+) )?(second|minute|hour|day|week|month|year)s?$")
-_DECIMAL = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+_INTERVAL = re.compile(r"^(?:([0-9]+) )?(second|minute|hour|day|week|month|year)s?$")
+_DECIMAL = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 
 
 def _decimal(value: Any, path: str) -> Any:
@@ -175,8 +175,6 @@ _FORM_SCHEMAS = {
     _dimension: {"enum": ["string", "number", "boolean"]},
     _feature: {"anyOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string"}]},
     _matcher: {"anyOf": [_SCALAR_SCHEMA, {"type": "array", "items": _SCALAR_SCHEMA, "minItems": 1}]},
-    _range: {"type": "integer", "minimum": 1, "maximum": 2**53 - 1},
-    _decimal_range: {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "string", "pattern": _DECIMAL.pattern}]},
 }
 
 
@@ -477,6 +475,23 @@ def authoring_json_schema() -> dict[str, Any]:
     defs = schema["$defs"]
     short_interval = _INTERVAL_SCHEMA
 
+    # Scalar ranges expand to all three fields, so use their existing bounds.
+    def scalar_constraint(definition: str) -> dict[str, Any]:
+        prop = deepcopy(defs[definition]["properties"]["maximum"])
+        prop.pop("title", None)
+        return prop
+
+    form_schemas = {
+        **_FORM_SCHEMAS,
+        _range: scalar_constraint("IntegerRange"),
+        _decimal_range: {
+            "anyOf": [
+                {"type": "integer", "minimum": 0, "maximum": 10**14 - 1},
+                scalar_constraint("DecimalRange"),
+            ]
+        },
+    }
+
     charge_short = _CHARGE_SCHEMA
     op = defs["OperationDefinition"]["properties"]
     op["charge"] = deepcopy(defs["OperationPricing"]["properties"]["charge"])
@@ -521,5 +536,5 @@ def authoring_json_schema() -> dict[str, Any]:
     defs["IntegerRange"]["required"] = ["maximum"]
 
     for path, form in _SHORT_FORMS:
-        _apply_place(schema, path.split("."), _FORM_SCHEMAS[form], defs)
+        _apply_place(schema, path.split("."), form_schemas[form], defs)
     return schema

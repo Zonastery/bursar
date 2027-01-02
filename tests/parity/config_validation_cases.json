@@ -1,6 +1,86 @@
 {
   "cases": [
     {
+      "name": "auto_recharge_cooldown_at_storage_boundary", "versions": ["v4"],
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 100, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } },
+          "auto_recharge": {
+            "eligible_topups": ["pack"],
+            "balance_below": { "minimum": "0", "maximum": "10", "default": "5" },
+            "quantity": { "minimum": 1, "maximum": 1, "default": 1 },
+            "limits": { "max_purchases": 1, "window": { "type": "rolling", "duration": { "unit": "day", "count": 1 } },
+              "cooldown": { "unit": "week", "count": 3550 } }
+          }
+        }
+      }
+    },
+    {
+      "name": "auto_recharge_cooldown_seconds_overflow", "versions": ["v4"],
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 100, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } },
+          "auto_recharge": {
+            "eligible_topups": ["pack"],
+            "balance_below": { "minimum": "0", "maximum": "10", "default": "5" },
+            "quantity": { "minimum": 1, "maximum": 1, "default": 1 },
+            "limits": { "max_purchases": 1, "window": { "type": "rolling", "duration": { "unit": "day", "count": 1 } },
+              "cooldown": { "unit": "week", "count": 3551 } }
+          }
+        }
+      }
+    },
+    {
+      "name": "zero_price_topup_rejected", "versions": ["v4"],
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 0, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "zero_price_subscription_accepted", "versions": ["v4"],
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "free" },
+        "plans": { "free": { "display_name": "Free", "allowed_operations": "none" } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "free": {
+            "type": "subscription", "display_name": "Free", "plan": "free",
+            "billing_interval": { "unit": "month", "count": 1 },
+            "price": { "amount_minor": 0, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_free" } }
+          } }
+        }
+      }
+    },
+    {
       "name": "topup_maximum_values_at_storage_boundary", "versions": ["v4"],
       "expect": "accept",
       "config": {

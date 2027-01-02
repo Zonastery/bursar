@@ -564,12 +564,78 @@ async def test_invoice_cycle_classification(sink: MagicMock, reason: object, exp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "line_fields", "error"),
+    [
+        ({}, {}, "mode"),
+        ({"mode": "unknown"}, {}, "mode"),
+        ({"mode": "subscription"}, {}, "subscription ID"),
+        ({"mode": "subscription", "subscription": "   "}, {}, "subscription ID"),
+        ({"mode": "subscription", "subscription": "sub_1"}, {}, "payment status"),
+        ({"mode": "payment", "payment_status": "unpaid"}, {}, "payment status"),
+        ({"mode": "payment", "payment_status": "no_payment_required"}, {}, "payment status"),
+        ({"mode": "payment"}, {}, "payment status"),
+        ({"mode": "payment", "payment_status": "paid"}, {"amount_discount": 1}, "discounts"),
+    ],
+)
+async def test_checkout_rejects_ambiguous_success(sink: MagicMock, fields: dict, line_fields: dict, error: str) -> None:
+    stripe = stripe_client(
+        checkout_retrieve=AsyncMock(
+            return_value={"line_items": {"data": [{**line_fields, "price": {"id": "price_1"}}]}}
+        )
+    )
+    with pytest.raises(ValueError, match=error):
+        await emit(
+            "checkout.session.async_payment_succeeded",
+            {"id": "cs_bad", "amount_total": 100, "currency": "usd", **fields},
+            sink,
+            stripe,
+        )
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_setup_checkout_is_ignored(sink: MagicMock) -> None:
+    retrieve = AsyncMock()
+    await emit(
+        "checkout.session.completed",
+        {"id": "cs_setup", "mode": "setup"},
+        sink,
+        stripe_client(checkout_retrieve=retrieve),
+    )
+    retrieve.assert_not_awaited()
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_trial_and_expiration_do_not_fetch_checkout_lines(sink: MagicMock) -> None:
+    retrieve = AsyncMock()
+    stripe = stripe_client(checkout_retrieve=retrieve)
+    await emit("checkout.session.expired", {"id": "cs_setup", "mode": "setup"}, sink, stripe)
+    await emit(
+        "checkout.session.completed",
+        {"id": "cs_trial", "mode": "subscription", "subscription": "sub_1", "payment_status": "no_payment_required"},
+        sink,
+        stripe,
+    )
+    for mode in ("payment", "subscription"):
+        await emit("checkout.session.expired", {"id": f"cs_{mode}", "mode": mode}, sink, stripe)
+    assert [call.args[0].event_type.value for call in sink.ingest_billing_event.call_args_list] == [
+        "checkout.completed",
+        "checkout.expired",
+        "checkout.expired",
+    ]
+    retrieve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_checkout_records_charged_amount_excluding_tax(sink: MagicMock) -> None:
     await emit(
         "checkout.session.async_payment_succeeded",
         {
             "id": "cs_discount",
             "mode": "payment",
+            "payment_status": "paid",
             "payment_intent": "pi_1",
             "amount_subtotal": 1000,
             "amount_total": 660,
@@ -585,26 +651,33 @@ async def test_checkout_records_charged_amount_excluding_tax(sink: MagicMock) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("line_items", "details", "total"),
+    ("line_items", "details", "total", "error"),
     [
-        ({"data": [{"price": {"id": "a"}}, {"price": {"id": "b"}}]}, {}, 100),
-        ({"data": [], "has_more": True}, {}, 100),
-        ({"data": []}, {"amount_shipping": 1}, 100),
-        ({"data": []}, {"amount_discount": 100}, 100),
-        ({"data": []}, {}, 100),
-        ({"data": []}, {"amount_tax": 101}, 100),
-        ({"data": []}, {"amount_tax": False}, 100),
-        ({"data": []}, {}, None),
+        ({"data": [{"price": {"id": "a"}}, {"price": {"id": "b"}}]}, {}, 100, "line item"),
+        ({"data": [], "has_more": True}, {}, 100, "line item"),
+        ({"data": []}, {"amount_shipping": 1}, 100, "shipping"),
+        ({"data": []}, {"amount_discount": 100}, 100, "discounts"),
+        ({"data": []}, {}, 100, "expanded line item"),
+        ({"data": [{"price": {"id": "a"}}]}, {"amount_tax": 101}, 100, "tax must not exceed"),
+        ({"data": [{"price": {"id": "a"}}]}, {"amount_tax": False}, 100, "amount_tax"),
+        ({"data": [{"price": {"id": "a"}}]}, {}, None, "amount_total"),
     ],
 )
 async def test_checkout_rejects_ambiguous_or_invalid_amounts(
-    sink: MagicMock, line_items: dict, details: dict, total: object
+    sink: MagicMock, line_items: dict, details: dict, total: object, error: str
 ) -> None:
     stripe = stripe_client(checkout_retrieve=AsyncMock(return_value={"line_items": line_items}))
-    with pytest.raises(ValueError, match="Stripe"):
+    with pytest.raises(ValueError, match=error):
         await emit(
             "checkout.session.async_payment_succeeded",
-            {"id": "cs_bad", "mode": "payment", "amount_total": total, "total_details": details, "currency": "usd"},
+            {
+                "id": "cs_bad",
+                "mode": "payment",
+                "payment_status": "paid",
+                "amount_total": total,
+                "total_details": details,
+                "currency": "usd",
+            },
             sink,
             stripe,
         )

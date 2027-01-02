@@ -298,12 +298,91 @@ describe("Stripe webhook mapper", () => {
     });
   });
 
+  it.each([
+    [{}, {}, /mode/],
+    [{ mode: "unknown" }, {}, /mode/],
+    [{ mode: "subscription" }, {}, /subscription ID/],
+    [{ mode: "subscription", subscription: "   " }, {}, /subscription ID/],
+    [{ mode: "subscription", subscription: "sub_1" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "unpaid" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "no_payment_required" }, {}, /payment status/],
+    [{ mode: "payment" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "paid" }, { amount_discount: 1 }, /discounts/],
+  ])("rejects ambiguous successful checkout evidence", async (fields, lineFields, error) => {
+    const target = sink();
+    const stripe = fakeStripe({
+      checkoutRetrieve: async () => ({
+        line_items: { data: [{ ...lineFields, price: { id: "price_1" } }] },
+      }),
+    });
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_bad",
+          amount_total: 100,
+          currency: "usd",
+          ...fields,
+        }),
+        target,
+        stripe,
+      ),
+    ).rejects.toThrow(error);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("ignores setup checkouts without retrieving them", async () => {
+    const target = sink();
+    const checkoutRetrieve = vi.fn();
+    await handleStripeWebhook(
+      event("checkout.session.completed", { id: "cs_setup", mode: "setup" }),
+      target,
+      fakeStripe({ checkoutRetrieve }),
+    );
+    expect(target.events).toHaveLength(0);
+    expect(checkoutRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("ignores setup expiration and maps trial subscriptions without fetching lines", async () => {
+    const target = sink();
+    const checkoutRetrieve = vi.fn();
+    const stripe = fakeStripe({ checkoutRetrieve });
+    await handleStripeWebhook(
+      event("checkout.session.expired", { id: "cs_setup", mode: "setup" }),
+      target,
+      stripe,
+    );
+    await handleStripeWebhook(
+      event("checkout.session.completed", {
+        id: "cs_trial",
+        mode: "subscription",
+        subscription: "sub_1",
+        payment_status: "no_payment_required",
+      }),
+      target,
+      stripe,
+    );
+    for (const mode of ["payment", "subscription"]) {
+      await handleStripeWebhook(
+        event("checkout.session.expired", { id: `cs_${mode}`, mode }),
+        target,
+        stripe,
+      );
+    }
+    expect(target.events.map((item) => item.eventType)).toEqual([
+      "checkout.completed",
+      "checkout.expired",
+      "checkout.expired",
+    ]);
+    expect(checkoutRetrieve).not.toHaveBeenCalled();
+  });
+
   it("records the charged amount excluding tax", async () => {
     const target = sink();
     await handleStripeWebhook(
       event("checkout.session.async_payment_succeeded", {
         id: "cs_discount",
         mode: "payment",
+        payment_status: "paid",
         payment_intent: "pi_discount",
         amount_subtotal: 1000,
         amount_total: 660,
@@ -323,6 +402,7 @@ describe("Stripe webhook mapper", () => {
         event("checkout.session.async_payment_succeeded", {
           id: "cs_discount",
           mode: "payment",
+          payment_status: "paid",
           amount_total: 500,
           total_details: { amount_tax: 0, amount_discount: 500 },
           currency: "usd",
@@ -342,6 +422,7 @@ describe("Stripe webhook mapper", () => {
         event("checkout.session.async_payment_succeeded", {
           id: "cs_missing",
           mode: "payment",
+          payment_status: "paid",
           amount_total: 100,
           currency: "usd",
         }),
@@ -380,6 +461,7 @@ describe("Stripe webhook mapper", () => {
         event("checkout.session.async_payment_succeeded", {
           id: "cs_ambiguous",
           mode: "payment",
+          payment_status: "paid",
           payment_intent: "pi_1",
           amount_total: 1100,
           total_details: { amount_tax: 0, amount_shipping: shipping },

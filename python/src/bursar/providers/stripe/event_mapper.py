@@ -145,11 +145,20 @@ def _checkout_payment_info(
     ):
         raise ValueError("Stripe checkout shipping charges are not supported")
     discount = _value(total_details, "amount_discount")
+    line_discount = _value(line_data[0], "amount_discount") if line_data else None
     if (
         status == "succeeded"
         and _value(session, "mode") == "payment"
-        and discount is not None
-        and require_minor_units(discount, "Stripe checkout session.total_details.amount_discount") != 0
+        and (
+            (
+                discount is not None
+                and require_minor_units(discount, "Stripe checkout session.total_details.amount_discount") != 0
+            )
+            or (
+                line_discount is not None
+                and require_minor_units(line_discount, "Stripe checkout line item.amount_discount") != 0
+            )
+        )
     ):
         raise ValueError("Stripe checkout discounts are not supported for top-ups")
     price_id = _value(price, "id")
@@ -223,6 +232,9 @@ async def _checkout_event(
     stripe: StripeClient,
     logger: ProviderLogger,
 ) -> BillingEvent | None:
+    mode = _value(session, "mode")
+    if mode == "setup":
+        return None
     if event_type == "checkout.session.completed" and _value(session, "payment_status") == "unpaid":
         logger.debug("Stripe Checkout completed with a delayed payment", {"sessionId": _value(session, "id")})
         return None
@@ -235,16 +247,28 @@ async def _checkout_event(
     if event_type == "checkout.session.expired":
         return BillingEvent(**base, event_type=BillingEventType.checkout_expired, customer=customer)
 
-    expanded = await stripe.v1.checkout.sessions.retrieve_async(_value(session, "id"), {"expand": ["line_items"]})
     failed = event_type == "checkout.session.async_payment_failed"
-    subscription_id = _expandable_id(_value(session, "subscription"))
+    if mode not in ("payment", "subscription"):
+        raise ValueError("Stripe checkout mode must be payment or subscription")
+    subscription_id = (_expandable_id(_value(session, "subscription")) or "").strip() or None
+    if not failed and mode == "subscription" and not subscription_id:
+        raise ValueError("Stripe successful subscription checkout requires a subscription ID")
+    payment_status = _value(session, "payment_status")
+    if (
+        not failed
+        and payment_status != "paid"
+        and not (mode == "subscription" and payment_status == "no_payment_required")
+    ):
+        raise ValueError("Stripe successful checkout has an inconsistent payment status")
+
     subscription = None
-    if subscription_id and (failed or _value(session, "mode") == "subscription"):
+    if subscription_id and (failed or mode == "subscription"):
         subscription = _subscription_info(await stripe.v1.subscriptions.retrieve_async(subscription_id))
         if not failed:
             return BillingEvent(
                 **base, event_type=BillingEventType.checkout_completed, customer=customer, subscription=subscription
             )
+    expanded = await stripe.v1.checkout.sessions.retrieve_async(_value(session, "id"), {"expand": ["line_items"]})
     payment = _checkout_payment_info(session, expanded, "failed" if failed else "succeeded")
     if failed:
         return BillingEvent(

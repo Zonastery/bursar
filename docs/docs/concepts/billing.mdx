@@ -61,7 +61,9 @@ trusted custom adapters.
 
 `commerce.offers` defines what customers can buy. Prices are integer minor
 units with a currency and a `tax_behavior`; provider references map the offer
-to provider objects (`price_id` for Stripe and Paddle, `product_id` for Dodo). Bursar infers the built-in reference type from the provider definition.
+to provider objects (`price_id` for Stripe and Paddle, `product_id` for Dodo).
+Bursar infers the built-in reference type from the provider definition. Top-up
+prices must be strictly positive. Subscription prices may be zero.
 
 For credit top-ups, provider payment amounts are recorded before tax with tax
 recorded separately. An `inclusive` catalog price is compared with the total
@@ -72,10 +74,12 @@ the gross payment, with cumulative rounding across partial refunds. This
 assumes a partial refund includes tax in the same proportion as the payment.
 
 Stripe top-up checkout uses one fixed-price line and does not enable promotion
-codes. Successful top-ups with discounts or without an expanded price reference
-are rejected before billing ingestion; an operator must reconcile any payment
-that Stripe has already collected. Credits are granted only when the recorded
-payment matches a valid catalog price and quantity.
+codes. Unpaid completions wait for asynchronous payment confirmation. A paid
+top-up must have exactly one expanded price, with no shipping charge or discount.
+Events that do not meet these conditions are rejected before billing ingestion.
+An operator must reconcile any payment that Stripe has already collected.
+Credits are granted only when the recorded payment matches a valid catalog
+price and quantity.
 
 **Subscription offers** bind a plan to a billing interval, an optional trial,
 and an optional cycle grant — the Pro monthly plan with a 50,000-credit grant:
@@ -98,8 +102,10 @@ offers:
 
 **Topup offers** sell credit packs — `credits_per_unit` credits per unit,
 bounded `quantity`, and a target `bucket`. With an expiry policy,
-`extends_previous` extends the expiry of previous purchase lots; accounting
-lots remain separate:
+`extends_previous` extends the expiry of previous purchase lots. Accounting
+lots remain separate. At the maximum quantity, the total price in minor units
+must fit within the safe integer limit (9,007,199,254,740,991), and the total
+credits must fit `numeric(20,6)` (at most 99,999,999,999,999.999999).
 
 ```yaml
 credits_10k:
@@ -213,7 +219,8 @@ ineligible offer cannot be confirmed from an earlier preview.
 
 Enrollment selects a top-up, quantity and threshold. The trigger compares the
 threshold with spendable allowance plus credits, rather than a card or quote
-snapshot. Status reports the decision, provider and product.
+snapshot. Status reports the decision, provider and product. The configured
+cooldown must be at most 2,147,483,647 seconds.
 
 Run the provider-aware `process_due` / `processDue` sweep to process due
 recharges and inspect its retry results. SQL maintenance alone does not contact
