@@ -172,3 +172,15 @@ const reasonAt = await bursar.entitlements.repeatedUse(
 The Next.js handler accepts the same `exposureCatalog: "active"` option. Only public aliases, source names and kinds come from the active catalog. The assigned revision still determines plan, pricing, operation access, quotas, metrics and feature values. An existing source works even if the assigned revision did not expose it. A source absent from the assigned revision or with an incompatible kind is returned denied: operations and booleans use `not_entitled`, and capacities have zero limit, current and remaining with `capacity_exceeded`. No counter is called for an incompatible capacity. Active catalog opt-outs remove names even for accounts assigned an older revision. These previews are advisory; enforce access when performing work.
 
 Active exposures use the normal active catalog cache and its configured TTL. Publishing or activating through the same Bursar instance invalidates that cache immediately; changes made elsewhere become visible after refresh or cache expiry. New names and opt-outs therefore follow the same cache timing.
+
+Python also supports snapshots and ordered-use previews with the same revision policy:
+
+```python
+snapshot = bursar.entitlements.snapshot(
+    user_id, exposure_catalog="active", counters={"project_slots": count_projects}
+)
+access = bursar.entitlements.check(user_id, "export_report", exposure_catalog="active")
+reason_at = bursar.entitlements.repeated_use(user_id, "export_report", exposure_catalog="active")
+```
+
+Python returns snake_case field names. These previews do not authorize or reserve work.
