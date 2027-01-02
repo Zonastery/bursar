@@ -62,3 +62,11 @@ export function createEntitlementHooks<T extends EntitlementSnapshot>(
   }
   return { queryKey, useEntitlements, useEntitlement };
 }
+
+export { useCheckoutPolling } from "./checkout-polling.js";
+export type {
+  CheckoutPollingOptions,
+  CheckoutPollingOutcome,
+  CheckoutPollingState,
+  CheckoutPollingSummary,
+} from "./checkout-polling.js";

@@ -393,6 +393,45 @@ return Response.json({ checkoutUrl: checkout.url });
 Treat the return URL as navigation only. Credits and subscription access change
 after a verified provider webhook, not when a browser reaches that URL.
 
+### Poll checkout confirmation in React
+
+`useCheckoutPolling` in `@zonastery/bursar/react` polls an authorized application
+endpoint that returns `{ status }` using Bursar's commerce checkout status values.
+It requires React, TanStack Query and a `QueryClientProvider`. It does not parse a
+return URL, authorize a checkout, navigate, or grant credits.
+
+```tsx
+import { useCheckoutPolling } from "@zonastery/bursar/react";
+
+const state = useCheckoutPolling({
+  subject: session ? `user:${session.user.id}` : "guest",
+  intent: checkoutIntentId,
+  load: (id, signal) => fetchCheckoutStatus(id, signal),
+  maxPollMs: 60_000,
+  initialDelayMs: 1_000,
+  maxDelayMs: 8_000,
+});
+```
+
+The example uses a single tenant and assumes the server verifies a guest session
+before returning status. The application must authorize the status endpoint for
+every request. Use a stable subject that distinguishes accounts and tenants. A
+guest scope can be shared because the intent also forms part of the query key.
+Pass null for subject or intent to disable polling, including while identity is loading. Do not log
+query keys, intent IDs or return URLs. The optional `onComplete` callback receives
+only state, attempt and failure counts, and elapsed milliseconds. Callback
+failures cannot affect the result.
+
+The first retry waits `initialDelayMs`. Later delays double up to `maxDelayMs`
+and are capped by the wall-clock deadline. A pending request is aborted while the
+app is unfocused, then resumes against the same deadline on focus. `timed_out`
+is distinct from the commerce terminal statuses `succeeded`, `failed`, and
+`expired`. Transient loader failures retry until the deadline. A shared query
+continues while any observer remains mounted and is discarded after the last
+observer leaves. A loader must honor its abort signal to stop its own I/O. The
+hook still stops waiting and clears its timer if a loader ignores it. Timing
+values must be finite milliseconds between 1 and 2,147,483,647.
+
 ## 3. Verify and ingest raw webhooks
 
 Pass the exact raw body and request headers to commerce before parsing JSON.
