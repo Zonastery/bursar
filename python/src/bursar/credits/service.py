@@ -1012,41 +1012,52 @@ class CreditsService:
 
         def preview() -> list[CanAffordResult]:
             plan, engine, version = self._pricing_snapshot(user_id)
-            payload: list[dict[str, Any]] = []
-            costs: list[Decimal | None] = []
-            for request in requests:
-                estimate = request.estimate
-                if estimate is None and not request.operation_type:
-                    raise ValueError("operation_type is required for an unknown estimate")
-                if isinstance(estimate, UsageMetrics):
-                    if request.operation_type is not None and request.operation_type != estimate.operation:
-                        raise ValueError("operation_type must match the usage metrics operation")
-                    operation = estimate.operation
-                    breakdown = engine.calculate(estimate, rate_card=plan.rate_card)
-                    cost = breakdown.total
-                    measures = breakdown.breakdown["measures"]
-                else:
-                    operation = request.operation_type or "usage"
-                    cost = self._non_negative_amount(estimate) if estimate is not None else None
-                    measures = {}
-                costs.append(cost)
-                payload.append(
-                    {"operation": operation, "estimate": cost, "feature": request.feature, "measures": measures}
-                )
-            rows = self._store.preview_operations(user_id, payload, plan.plan_id, version)
-            if len(rows) != len(requests):
-                raise StoreError("preview_operations returned an unexpected number of rows")
-            return [
-                CanAffordResult(
-                    affordable=row["error_code"] is None,
-                    spendable=row["spendable"],
-                    cost=costs[row["request_index"]],
-                    reason=row["error_code"],
-                )
-                for row in rows
-            ]
+            return self._preview_for_plan(user_id, requests, plan, engine, version)
 
         return self._with_fresh_quote(preview)
+
+    def _preview_for_plan(
+        self,
+        user_id: str,
+        requests: list[CanAffordRequest],
+        plan: GetUserPlanResult,
+        engine: PricingEngine,
+        version: int | None,
+    ) -> list[CanAffordResult]:
+        """Preview against a previously captured plan and immutable pricing revision."""
+        if not 1 <= len(requests) <= 100:
+            raise ValueError("requests must contain between 1 and 100 items")
+        payload: list[dict[str, Any]] = []
+        costs: list[Decimal | None] = []
+        for request in requests:
+            estimate = request.estimate
+            if estimate is None and not request.operation_type:
+                raise ValueError("operation_type is required for an unknown estimate")
+            if isinstance(estimate, UsageMetrics):
+                if request.operation_type is not None and request.operation_type != estimate.operation:
+                    raise ValueError("operation_type must match the usage metrics operation")
+                operation = estimate.operation
+                breakdown = engine.calculate(estimate, rate_card=plan.rate_card)
+                cost = breakdown.total
+                measures = breakdown.breakdown["measures"]
+            else:
+                operation = request.operation_type or "usage"
+                cost = self._non_negative_amount(estimate) if estimate is not None else None
+                measures = {}
+            costs.append(cost)
+            payload.append({"operation": operation, "estimate": cost, "feature": request.feature, "measures": measures})
+        rows = self._store.preview_operations(user_id, payload, plan.plan_id, version)
+        if sorted(row["request_index"] for row in rows) != list(range(len(requests))):
+            raise StoreError("preview_operations returned an unexpected set of rows")
+        return [
+            CanAffordResult(
+                affordable=row["error_code"] is None,
+                spendable=row["spendable"],
+                cost=costs[row["request_index"]],
+                reason=row["error_code"],
+            )
+            for row in sorted(rows, key=lambda row: row["request_index"])
+        ]
 
     def get_available(self, user_id: str) -> AvailableResult:
         """Return advisory ``available = balance − Σ active holds`` for UI display."""

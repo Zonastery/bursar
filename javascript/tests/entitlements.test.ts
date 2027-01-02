@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { loadConfigFromDict, canonicalBursarConfigDict } from "../src/config.js";
 import { generateEntitlements } from "../src/generate-entitlements.js";
 import { createEntitlementsHandler } from "../src/nextjs.js";
@@ -91,8 +92,48 @@ describe("entitlements handler", () => {
       resolveUserId: () => "alice",
     });
     const response = await handler(request);
-    expect(snapshot).toHaveBeenCalledWith("alice", { counters: undefined });
+    expect(snapshot).toHaveBeenCalledWith("alice", {
+      counters: undefined,
+    });
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await response.json()).toEqual(data);
+  });
+
+  it("returns the parsed snapshot and strips keys outside the contract", async () => {
+    const schema = z.object({
+      plan: z.string(),
+      credits: z.object({ available: z.string() }),
+      features: z.object({ publish: z.object({ allowed: z.boolean() }) }),
+    });
+    const snapshot = vi.fn().mockResolvedValue({
+      plan: "pro",
+      credits: { available: "4" },
+      features: { publish: { allowed: true, internal: "hidden" }, old_alias: { allowed: true } },
+      private: "hidden",
+    });
+    const handler = createEntitlementsHandler({
+      bursar: { entitlements: { snapshot } },
+      resolveUserId: () => "alice",
+      schema,
+    });
+    const response = await handler(request);
+    expect(await response.json()).toEqual({
+      plan: "pro",
+      credits: { available: "4" },
+      features: { publish: { allowed: true } },
+    });
+  });
+
+  it("propagates contract mismatches to the host", async () => {
+    const schema = z.object({
+      features: z.object({ publish: z.object({ allowed: z.boolean() }) }),
+    });
+    const snapshot = vi.fn().mockResolvedValue({ features: { old_alias: { allowed: true } } });
+    const handler = createEntitlementsHandler({
+      bursar: { entitlements: { snapshot } },
+      resolveUserId: () => "alice",
+      schema,
+    });
+    await expect(handler(request)).rejects.toBeInstanceOf(z.ZodError);
   });
 });

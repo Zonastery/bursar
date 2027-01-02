@@ -11,6 +11,7 @@ from bursar.commerce.errors import CommerceNotConfiguredError
 from bursar.commerce.service import CommerceService
 from bursar.commerce.types import AutoRechargeInput, CommerceOptions
 from bursar.credits.catalog import CatalogService
+from bursar.credits.entitlement_service import EntitlementService
 from bursar.credits.events import CreditEventEmitter
 from bursar.credits.service import CreditsService as CreditsCapability
 from bursar.credits.service_types import CreditsServiceOptions, PostDeductionContext
@@ -65,6 +66,7 @@ class Bursar:
             options=credits_options,
         )
         self.credits = credits
+        self.entitlements = EntitlementService(credits)
         self.catalog = credits.catalog
         if commerce_options is not None:
             self.catalog._configure_storefront(commerce_options.provider_environment, set(commerce_options.providers))

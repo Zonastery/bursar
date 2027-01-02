@@ -13,7 +13,7 @@ import {
   type ParsedBursarConfig,
   type PriceRule,
 } from "./config.js";
-import { discoverEntitlements } from "./config/exposures.js";
+import { discoverEntitlements, type Exposure } from "./config/exposures.js";
 import { resolveOperationPricing } from "./config/parse-pricing.js";
 import { ConfigError } from "./errors.js";
 import type { ProviderEnvironment } from "./providers/environment.js";
@@ -61,15 +61,26 @@ export class PricingEngine {
     this.exposures = discoverEntitlements(config);
   }
 
+  private supportsExposure(item: Exposure): boolean {
+    if (item.kind === "operation")
+      return Object.hasOwn(this.config.pricing?.operations ?? {}, item.source);
+    const feature = Object.hasOwn(this.config.entitlements.features, item.source)
+      ? this.config.entitlements.features[item.source]
+      : undefined;
+    return feature?.type === (item.kind === "capacity" ? "integer" : "boolean");
+  }
+
   /** Use the assigned revision's plan. A plan denying all operations needs no rate card. */
-  entitlementDescriptors(planKey: string, only?: string) {
+  entitlementDescriptors(planKey: string, only?: string, exposureSource: PricingEngine = this) {
     const plan = this.config.plans[planKey];
     if (!plan) throw new ConfigError(`Unknown plan '${planKey}' in assigned catalog`);
     const pricing = this.config.pricing;
-    const items =
-      only === undefined ? this.exposures : this.exposures.filter(({ name }) => name === only);
+    const exposures = exposureSource.exposures;
+    const items = only === undefined ? exposures : exposures.filter(({ name }) => name === only);
     return items.map((item) => {
-      const variable = { ...item, metrics: undefined };
+      const supported = this.supportsExposure(item);
+      const variable = { ...item, metrics: undefined, supported };
+      if (!supported) return variable;
       if (item.kind !== "operation" || !pricing) return variable;
       const access = plan.allowedOperations;
       // Leave denied operations unpriced. The admission preview supplies the denial reason.
@@ -92,7 +103,7 @@ export class PricingEngine {
         if (measure.default == null) return variable;
         measures[key] = measure.default.toFixed();
       }
-      return { ...item, metrics: { measures } };
+      return { ...item, metrics: { measures }, supported };
     });
   }
 

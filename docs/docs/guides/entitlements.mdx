@@ -53,8 +53,7 @@ storefront projection or the permissions that Bursar enforces.
 
 Apply the bundled SQL migrations and upgrade catalog readers before publishing
 the new configuration. Activate it through your usual catalog workflow.
-The SDK reads the account's assigned revision, including pins. Coordinate changes
-to public keys with rollouts so the client can parse every revision it serves.
+Public names come from the active catalog. The assigned revision, including pins, controls pricing and access.
 
 ## Generate the contract
 
@@ -80,12 +79,16 @@ when the catalog has no public capacities.
 ```ts
 // app/api/entitlements/route.ts
 import { createEntitlementsHandler } from "@zonastery/bursar/nextjs";
-import type { EntitlementCounters } from "@/entitlements.generated";
+import {
+  entitlementsSnapshotSchema,
+  type EntitlementCounters,
+} from "@/entitlements.generated";
 import { auth, bursar, countProjects } from "@/server";
 
 export const GET = createEntitlementsHandler({
   bursar,
   resolveUserId: async () => (await auth())?.user.id ?? null,
+  schema: entitlementsSnapshotSchema,
   counters: {
     project_slots: (userId) => countProjects(userId),
   } satisfies EntitlementCounters,
@@ -96,7 +99,10 @@ The handler accepts an instance or async loader and passes the request to
 `resolveUserId`. Resolve identity from a verified session. A missing identity
 returns HTTP 401. Responses use `Cache-Control: private, no-store`. A missing
 counter or a failed read throws to the application's error boundary. Counters
-must be read-only and return nonnegative safe integers.
+must be read-only and return nonnegative safe integers. The optional schema parses the
+snapshot before returning it, stripping unknown keys according to the schema and
+throwing mismatches to the host error handler. Pair it with active exposures when
+rolling out a contract across accounts assigned to older revisions.
 
 Server code can call `bursar.entitlements.snapshot(userId, { counters })`
 directly. Use `check(userId, "chat")` to read one feature without loading
@@ -141,3 +147,19 @@ are exact decimal strings. Capacity counts are integers. For variable usage,
 `cost: null` means the price depends on inputs still to come. A capacity includes
 the current count, limit and remaining slots. The reason is
 `capacity_exceeded` when no slots remain.
+
+### Catalog revisions
+
+Public exposure names, sources and kinds come from the active catalog. The account's assigned revision controls pricing, operation access, quotas, metrics and feature values. Existing sources work even when the assigned revision did not expose them. An absent source or incompatible kind is denied. Incompatible capacities never invoke the counter. Active catalog opt-outs remove names for every account.
+
+Active exposures use the normal active catalog cache and its configured TTL. Publishing or activating through the same Bursar instance invalidates that cache immediately. Changes made elsewhere become visible after refresh or cache expiry. Preview results remain advisory and do not authorize or reserve work.
+
+Python also supports snapshots and ordered-use previews:
+
+```python
+snapshot = bursar.entitlements.snapshot(user_id, counters={"project_slots": count_projects})
+access = bursar.entitlements.check(user_id, "export_report")
+reason_at = bursar.entitlements.repeated_use(user_id, "export_report")
+```
+
+Python returns snake_case field names.
