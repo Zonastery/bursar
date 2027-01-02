@@ -8,7 +8,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 from bursar.config.availability import offer_is_available
 from bursar.config.parse_commerce import has_provider_binding
-from bursar.config.types import BursarConfig, FeatureValue, SubscriptionOffer, TopupOffer
+from bursar.config.types import BursarConfig, FeatureValue, SubscriptionOffer, TopupOffer, _canonical_decimal
 
 
 class PublicCatalogWindow(TypedDict):
@@ -238,20 +238,12 @@ def project_public_catalog(
     }
 
 
-def _decimal_string(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
-
-
 def project_public_operation_costs(config: BursarConfig) -> dict[str, dict[str, str | None]]:
     """Return fixed prices for exposed operations by plan and public alias.
 
     Denied operations and prices requiring usage inputs return None.
     """
     from bursar.engine import PricingEngine
-    from bursar.metrics import UsageMetrics
 
     engine = PricingEngine(config)
     pricing = config.pricing
@@ -266,26 +258,11 @@ def project_public_operation_costs(config: BursarConfig) -> dict[str, dict[str, 
                 continue
             name = source if operation.expose is True else operation.expose
             costs[name] = None
-            if plan.allowed_operations != "all" and (
-                plan.allowed_operations == "none" or source not in plan.allowed_operations
-            ):
+            metrics = engine._fixed_operation_metrics(plan_key, source)
+            if metrics is None:
                 continue
-            card = engine._resolve_rate_card(pricing, plan.rate_card)
-            price = pricing.operation_pricing(card, source)
-            if (
-                price is None
-                or price.charge is None
-                or price.charge.type != "flat"
-                or price.rules
-                or any(dimension.required for dimension in operation.dimensions.values())
-                or any(measure.default is None for measure in operation.measures.values())
-            ):
-                continue
-            measures = {
-                key: measure.default for key, measure in operation.measures.items() if measure.default is not None
-            }
-            total = engine.calculate(UsageMetrics(operation=source, measures=measures), rate_card=plan.rate_card).total
-            costs[name] = _decimal_string(total)
+            total = engine.calculate(metrics, rate_card=plan.rate_card).total
+            costs[name] = _canonical_decimal(total)
     return result
 
 
@@ -333,7 +310,7 @@ def project_public_auto_recharge_terms(
         return None
     with localcontext() as context:
         context.prec = 50
-        credits = _decimal_string(Decimal(offer["credits_per_unit"]) * quantity)
+        credits = _canonical_decimal(Decimal(offer["credits_per_unit"]) * quantity)
     return {
         "topup_key": key,
         "quantity": quantity,
@@ -341,7 +318,7 @@ def project_public_auto_recharge_terms(
         "amount_minor": amount,
         "currency": offer["price"]["currency"],
         "tax_behavior": offer["price"]["tax_behavior"],
-        "threshold_credits": _decimal_string(recharge.balance_below.default),
+        "threshold_credits": _canonical_decimal(recharge.balance_below.default),
         "max_purchases": recharge.limits.max_purchases,
         "limit_window": _window(recharge.limits.window),
         "cooldown": {"unit": recharge.limits.cooldown.unit, "count": recharge.limits.cooldown.count},

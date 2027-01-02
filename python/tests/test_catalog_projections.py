@@ -1,4 +1,5 @@
 from bursar import load_config_from_dict, project_public_auto_recharge_terms, project_public_operation_costs
+from bursar.engine import PricingEngine
 
 
 def fixture():
@@ -50,6 +51,15 @@ def test_public_operation_costs():
     assert result["restricted"] == {"publish": None, "variable": None}
 
 
+def test_fixed_metrics_do_not_depend_on_exposure():
+    engine = PricingEngine(fixture())
+    hidden = engine._fixed_operation_metrics("free", "hidden")
+    assert hidden is not None and hidden.operation == "hidden"
+    assert engine._fixed_operation_metrics("restricted", "hidden") is None
+    assert engine._fixed_operation_metrics("free", "variable") is None
+    assert engine._fixed_operation_metrics("free", "missing") is None
+
+
 def test_recharge_scope_and_decimal_precision():
     config = fixture()
     terms = project_public_auto_recharge_terms(config, provider_environment="test", providers={"stripe"}, region="US")
@@ -96,3 +106,8 @@ def test_rate_card_defaults_and_required_dimensions():
     )
     result = project_public_operation_costs(config)
     assert result == {"free": {"publish": "12", "contextual": None}, "pro": {"publish": "4", "contextual": None}}
+    engine = PricingEngine(config)
+    metrics = engine._fixed_operation_metrics("pro", "write")
+    assert metrics is not None
+    assert metrics.measures == {"pages": 3}
+    assert engine._fixed_operation_metrics("pro", "contextual") is None
