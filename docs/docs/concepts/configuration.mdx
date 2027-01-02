@@ -151,7 +151,7 @@ const allConfiguredOffers = projectPublicCatalog(config);
 
 Passing a scope with `providerEnvironment` and optional `providers` to `projectPublicCatalog` selects the offers with matching provider bindings instead.
 
-For public pricing and default auto-recharge disclosures, the JavaScript SDK provides separate projections from the same parsed configuration:
+For public pricing and default auto-recharge disclosures, the JavaScript and Python SDKs provide separate projections from the same parsed configuration:
 
 ```ts
 import {
@@ -165,6 +165,17 @@ const recharge = projectPublicAutoRechargeTerms(
   { providers: ["stripe"], providerEnvironment: "test" },
   { region: "US" },
 );
+```
+
+The Python SDK exposes the same projections with snake_case names and output keys:
+
+```python
+from bursar import project_public_auto_recharge_terms, project_public_operation_costs
+
+costs = project_public_operation_costs(config)
+recharge = project_public_auto_recharge_terms(
+    config, provider_environment="test", providers={"stripe"}, region="US"
+)
 ```
 
 `costs` is keyed by plan and exposed operation alias. Values are exact decimal credit strings; `null` means the operation is denied by the plan or cannot be quoted as a fixed price. Hidden operations and non-operation entitlements are omitted. These are catalog prices, not account-specific admission or affordability checks.

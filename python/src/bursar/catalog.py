@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal, localcontext
 from typing import Any, Literal, NotRequired, TypedDict
 
 from bursar.config.availability import offer_is_available
@@ -234,4 +235,115 @@ def project_public_catalog(
         ),
         "plans": plans,
         "topups": topups,
+    }
+
+
+def _decimal_string(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def project_public_operation_costs(config: BursarConfig) -> dict[str, dict[str, str | None]]:
+    """Return fixed prices for exposed operations by plan and public alias.
+
+    Denied operations and prices requiring usage inputs return None.
+    """
+    from bursar.engine import PricingEngine
+    from bursar.metrics import UsageMetrics
+
+    engine = PricingEngine(config)
+    pricing = config.pricing
+    result: dict[str, dict[str, str | None]] = {}
+    for plan_key, plan in config.plans.items():
+        costs: dict[str, str | None] = {}
+        result[plan_key] = costs
+        if pricing is None:
+            continue
+        for source, operation in pricing.operations.items():
+            if not operation.expose:
+                continue
+            name = source if operation.expose is True else operation.expose
+            costs[name] = None
+            if plan.allowed_operations != "all" and (
+                plan.allowed_operations == "none" or source not in plan.allowed_operations
+            ):
+                continue
+            card = engine._resolve_rate_card(pricing, plan.rate_card)
+            price = pricing.operation_pricing(card, source)
+            if (
+                price is None
+                or price.charge is None
+                or price.charge.type != "flat"
+                or price.rules
+                or any(dimension.required for dimension in operation.dimensions.values())
+                or any(measure.default is None for measure in operation.measures.values())
+            ):
+                continue
+            measures = {
+                key: measure.default for key, measure in operation.measures.items() if measure.default is not None
+            }
+            total = engine.calculate(UsageMetrics(operation=source, measures=measures), rate_card=plan.rate_card).total
+            costs[name] = _decimal_string(total)
+    return result
+
+
+class PublicAutoRechargeTerms(TypedDict):
+    topup_key: str
+    quantity: int
+    credits: str
+    amount_minor: int
+    currency: str
+    tax_behavior: Literal["inclusive", "exclusive", "unspecified"]
+    threshold_credits: str
+    max_purchases: int
+    limit_window: PublicCatalogWindow
+    cooldown: dict[str, str | int]
+    max_consecutive_failures: int
+
+
+def project_public_auto_recharge_terms(
+    config: BursarConfig,
+    *,
+    provider_environment: str,
+    providers: set[str] | None = None,
+    region: str | None = None,
+    at: datetime | None = None,
+) -> PublicAutoRechargeTerms | None:
+    """Return available default enrollment terms without provider identifiers."""
+    recharge = config.commerce.auto_recharge
+    if recharge is None or not recharge.eligible_topups:
+        return None
+    key = recharge.eligible_topups[0]
+    catalog = project_public_catalog(
+        config,
+        region=region,
+        at=at,
+        available_only=True,
+        provider_environment=provider_environment,
+        providers=providers,
+    )
+    offer = next((item for item in catalog["topups"] if item["key"] == key), None)
+    if offer is None or "credits_per_unit" not in offer:
+        return None
+    quantity = recharge.quantity.default
+    amount = offer["price"]["amount_minor"] * quantity
+    if amount > 9007199254740991 or amount < 0:
+        return None
+    with localcontext() as context:
+        context.prec = 50
+        credits = _decimal_string(Decimal(offer["credits_per_unit"]) * quantity)
+    return {
+        "topup_key": key,
+        "quantity": quantity,
+        "credits": credits,
+        "amount_minor": amount,
+        "currency": offer["price"]["currency"],
+        "tax_behavior": offer["price"]["tax_behavior"],
+        "threshold_credits": _decimal_string(recharge.balance_below.default),
+        "max_purchases": recharge.limits.max_purchases,
+        "limit_window": _window(recharge.limits.window),
+        "cooldown": {"unit": recharge.limits.cooldown.unit, "count": recharge.limits.cooldown.count},
+        "max_consecutive_failures": recharge.limits.max_consecutive_failures,
     }
