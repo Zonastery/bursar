@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal, localcontext
 from typing import Any, Literal, NotRequired, TypedDict
 
 from bursar.config.availability import offer_is_available
 from bursar.config.parse_commerce import has_provider_binding
-from bursar.config.types import BursarConfig, FeatureValue, SubscriptionOffer, TopupOffer
+from bursar.config.types import BursarConfig, FeatureValue, SubscriptionOffer, TopupOffer, _canonical_decimal
 
 
 class PublicCatalogWindow(TypedDict):
@@ -234,4 +235,92 @@ def project_public_catalog(
         ),
         "plans": plans,
         "topups": topups,
+    }
+
+
+def project_public_operation_costs(config: BursarConfig) -> dict[str, dict[str, str | None]]:
+    """Return fixed prices for exposed operations by plan and public alias.
+
+    Denied operations and prices requiring usage inputs return None.
+    """
+    from bursar.engine import PricingEngine
+
+    engine = PricingEngine(config)
+    pricing = config.pricing
+    result: dict[str, dict[str, str | None]] = {}
+    for plan_key, plan in config.plans.items():
+        costs: dict[str, str | None] = {}
+        result[plan_key] = costs
+        if pricing is None:
+            continue
+        for source, operation in pricing.operations.items():
+            if not operation.expose:
+                continue
+            name = source if operation.expose is True else operation.expose
+            costs[name] = None
+            metrics = engine._fixed_operation_metrics(plan_key, source)
+            if metrics is None:
+                continue
+            total = engine.calculate(metrics, rate_card=plan.rate_card).total
+            costs[name] = _canonical_decimal(total)
+    return result
+
+
+class PublicAutoRechargeTerms(TypedDict):
+    topup_key: str
+    quantity: int
+    credits: str
+    amount_minor: int
+    currency: str
+    tax_behavior: Literal["inclusive", "exclusive", "unspecified"]
+    threshold_credits: str
+    max_purchases: int
+    limit_window: PublicCatalogWindow
+    cooldown: dict[str, str | int]
+    max_consecutive_failures: int
+
+
+def project_public_auto_recharge_terms(
+    config: BursarConfig,
+    *,
+    provider_environment: str,
+    providers: set[str] | None = None,
+    region: str | None = None,
+    at: datetime | None = None,
+) -> PublicAutoRechargeTerms | None:
+    """Return available default enrollment terms without provider identifiers."""
+    recharge = config.commerce.auto_recharge
+    if recharge is None or not recharge.eligible_topups:
+        return None
+    key = recharge.eligible_topups[0]
+    catalog = project_public_catalog(
+        config,
+        region=region,
+        at=at,
+        available_only=True,
+        provider_environment=provider_environment,
+        providers=providers,
+    )
+    offer = next((item for item in catalog["topups"] if item["key"] == key), None)
+    if offer is None or "credits_per_unit" not in offer:
+        return None
+    quantity = recharge.quantity.default
+    amount = offer["price"]["amount_minor"] * quantity
+    if amount > 9007199254740991 or amount < 0:
+        return None
+    with localcontext() as context:
+        context.prec = 50
+        credits = _canonical_decimal(Decimal(offer["credits_per_unit"]) * quantity)
+    return {
+        "topup_key": key,
+        "quantity": quantity,
+        "credits": credits,
+        "amount_minor": amount,
+        "currency": offer["price"]["currency"],
+        "tax_behavior": offer["price"]["tax_behavior"],
+        "threshold_credits": _canonical_decimal(recharge.balance_below.default),
+        "max_purchases": recharge.limits.max_purchases,
+        "limit_window": _window(recharge.limits.window),
+        "cooldown": {"unit": recharge.limits.cooldown.unit, "count": recharge.limits.cooldown.count},
+        "max_consecutive_failures": recharge.limits.max_consecutive_failures,
     }

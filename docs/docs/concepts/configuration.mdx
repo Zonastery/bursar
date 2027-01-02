@@ -151,6 +151,37 @@ const allConfiguredOffers = projectPublicCatalog(config);
 
 Passing a scope with `providerEnvironment` and optional `providers` to `projectPublicCatalog` selects the offers with matching provider bindings instead.
 
+For public pricing and default auto-recharge disclosures, the JavaScript and Python SDKs provide separate projections from the same parsed configuration:
+
+```ts
+import {
+  projectPublicAutoRechargeTerms,
+  projectPublicOperationCosts,
+} from "@zonastery/bursar";
+
+const costs = projectPublicOperationCosts(config);
+const recharge = projectPublicAutoRechargeTerms(
+  config,
+  { providers: ["stripe"], providerEnvironment: "test" },
+  { region: "US" },
+);
+```
+
+The Python SDK exposes the same projections with snake_case names and output keys:
+
+```python
+from bursar import project_public_auto_recharge_terms, project_public_operation_costs
+
+costs = project_public_operation_costs(config)
+recharge = project_public_auto_recharge_terms(
+    config, provider_environment="test", providers={"stripe"}, region="US"
+)
+```
+
+`costs` is keyed by plan and exposed operation alias. Values are exact decimal credit strings; `null` means the operation is denied by the plan or cannot be quoted as a fixed price. Hidden operations and non-operation entitlements are omitted. These are catalog prices, not account-specific admission or affordability checks.
+
+`recharge` describes the first eligible top-up, which is the default selected by enrollment, using its default quantity and threshold. It includes exact credit strings, the safe integer total in minor currency units, tax behavior, and configured limits. It is `null` when auto-recharge is unconfigured, its default offer is unavailable for the specified provider environment, region or time, or the total cannot be represented safely. It does not fall back to another eligible offer. Pass a region where offers have regional restrictions; `at` defaults to the current time. Neither projection includes provider bindings or credentials.
+
 ## Priced receipt metadata
 
 Priced receipts preserve caller metadata, omit top-level null values, and retain

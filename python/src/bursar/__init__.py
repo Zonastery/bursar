@@ -25,7 +25,13 @@ from bursar.bursar import (
     CatalogService,
     CreditsCapability,
 )
-from bursar.catalog import PublicCatalog, project_public_catalog
+from bursar.catalog import (
+    PublicAutoRechargeTerms,
+    PublicCatalog,
+    project_public_auto_recharge_terms,
+    project_public_catalog,
+    project_public_operation_costs,
+)
 from bursar.commerce import (
     ActiveSubscriptionError,
     AutoRechargeEnableInput,
@@ -297,6 +303,9 @@ __all__ = [
     "load_config_file",
     "load_config_from_dict",
     "project_public_catalog",
+    "project_public_operation_costs",
+    "project_public_auto_recharge_terms",
+    "PublicAutoRechargeTerms",
     "retry_bursar_operation",
     "retry_bursar_operation_async",
     "sanitize_telemetry_attributes",

@@ -63,7 +63,7 @@ export interface PublicCatalog {
   topups: PublicCatalogOffer[];
 }
 
-function publicWindow(window: Window): PublicCatalogWindow {
+export function publicWindow(window: Window): PublicCatalogWindow {
   if (window.type === "calendar") {
     return {
       type: window.type,

@@ -20,6 +20,11 @@ export type {
 } from "./config.js";
 export { canonicalBursarConfigDict, loadConfigFromDict, validateCatalogRollout } from "./config.js";
 export { projectPublicCatalog } from "./catalog.js";
+export {
+  projectPublicOperationCosts,
+  projectPublicAutoRechargeTerms,
+} from "./catalog-projections.js";
+export type { PublicAutoRechargeTerms } from "./catalog-projections.js";
 export type {
   PublicCatalog,
   PublicCatalogOffer,
