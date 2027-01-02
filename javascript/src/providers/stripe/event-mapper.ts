@@ -92,8 +92,21 @@ function checkoutPaymentInfo(
   if ((session.total_details?.amount_shipping ?? 0) !== 0) {
     throw new TypeError("Stripe checkout shipping charges are not supported");
   }
+  if (
+    status === "succeeded" &&
+    session.mode === "payment" &&
+    (session.total_details?.amount_discount ?? 0) !== 0
+  ) {
+    throw new TypeError("Stripe checkout discounts are not supported for top-ups");
+  }
   const lineItem = expandedSession.line_items?.data[0];
   const price = lineItem?.price;
+  if (
+    status === "succeeded" &&
+    session.mode === "payment" &&
+    (!price || typeof price.id !== "string" || !price.id.trim())
+  )
+    throw new TypeError("Stripe successful top-up requires one expanded line item with a price ID");
   const paymentIntentId = expandableId(session.payment_intent);
   const taxMinor = requireMinorUnits(
     session.total_details?.amount_tax ?? 0,
@@ -134,7 +147,10 @@ function invoicePaymentId(invoice: Stripe.Invoice): string | null {
 
 function invoiceTaxMinor(invoice: Stripe.Invoice): number {
   return requireMinorUnits(
-    invoice.total_taxes?.reduce((total, item) => total + item.amount, 0) ?? 0,
+    invoice.total_taxes?.reduce(
+      (total, item) => total + requireMinorUnits(item.amount, "Stripe invoice.total_taxes.amount"),
+      0,
+    ) ?? 0,
     "Stripe invoice.total_taxes",
   );
 }

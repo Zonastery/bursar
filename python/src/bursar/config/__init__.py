@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal, localcontext
 from typing import Any
 
 from pydantic import ValidationError
@@ -214,6 +215,13 @@ def _validate_commerce_offers(config: BursarConfig) -> None:
                 raise ValueError(f"commerce.offers.{offer_key}.bucket references unknown bucket")
             if isinstance(offer.expiry, SubscriptionEndExpiry):
                 raise ValueError(f"commerce.offers.{offer_key} top-up cannot use subscription_end expiry")
+            if offer.price.amount_minor * offer.quantity.maximum > MAX_SAFE_INTEGER:
+                raise ValueError(f"commerce.offers.{offer_key} maximum charge exceeds safe integer")
+            # Multiplication must remain exact even at the upper storage boundary.
+            with localcontext() as ctx:
+                ctx.prec = 64
+                if offer.credits_per_unit * offer.quantity.maximum >= Decimal("100000000000000"):
+                    raise ValueError(f"commerce.offers.{offer_key} maximum credits exceed stored credit range")
 
 
 def _validate_auto_recharge(config: BursarConfig) -> None:

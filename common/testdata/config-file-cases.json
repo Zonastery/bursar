@@ -73,6 +73,7 @@
   },
   {
     "name": "yaml_plan_spending",
+    "versions": ["v4"],
     "content": "version: 1\ncatalog:\n  default_plan: on\ncredits:\n  on_signup: \"20\"\npricing:\n  operations:\n    export_report:\n      charge: {type: flat, amount: \"2\"}\nplans:\n  on:\n    display_name: 2025-01-01\n    rank: 12\n    allowed_operations: [export_report]\n    credit_line: \"10\"\n    concurrency: 6\n",
     "accepted": true,
     "amount": "2"

@@ -24,7 +24,15 @@ _PARITY_PATH = Path(__file__).parent / "../../tests/parity/config_validation_cas
 
 def _load_cases() -> list[dict]:
     with _PARITY_PATH.open() as f:
-        return json.load(f)["cases"]
+        cases = json.load(f)["cases"]
+    for case in cases:
+        if "versions" in case:
+            versions = case["versions"]
+            if not isinstance(versions, list) or not versions or any(v not in ("v3", "v4") for v in versions):
+                raise ValueError(f"invalid fixture versions: {case['name']}")
+            if len(set(versions)) != len(versions):
+                raise ValueError(f"duplicate fixture versions: {case['name']}")
+    return [case for case in cases if "versions" not in case or "v4" in case["versions"]]
 
 
 _CASES = _load_cases()

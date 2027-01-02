@@ -134,6 +134,17 @@ func TestStripeAsyncCheckoutFailureAndReferenceExpansion(t *testing.T) {
 	}
 }
 
+func TestStripeCheckoutRejectsMissingTotal(t *testing.T) {
+	resources := &stripeWebhookResourcesStub{checkout: &stripego.CheckoutSession{}}
+	for _, total := range []string{"", `,"amount_total":null`, `,"amount_total":"100"`} {
+		payload := json.RawMessage(`{"id":"cs_1","mode":"payment","currency":"usd"` + total + `}`)
+		event := stripego.Event{ID: "evt_missing", Created: 1, Type: stripego.EventType("checkout.session.async_payment_succeeded"), Data: &stripego.EventData{Raw: payload}}
+		if _, err := mapStripeEvent(t.Context(), event, nil, resources); err == nil {
+			t.Fatalf("invalid total accepted: %s", payload)
+		}
+	}
+}
+
 func TestStripePaymentIntentAllowlistRefundAndDisputeValidation(t *testing.T) {
 	ignored := stripego.Event{ID: "evt_pi", Created: 1, Type: stripego.EventType("payment_intent.succeeded"), Data: &stripego.EventData{Raw: json.RawMessage(`{"id":"pi_1","amount":100,"currency":"usd","metadata":{}}`)}}
 	mapped, err := mapStripeEvent(t.Context(), ignored, nil, nil)

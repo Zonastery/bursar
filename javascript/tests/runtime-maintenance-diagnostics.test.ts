@@ -15,6 +15,19 @@ import { createBursarRuntime } from "../src/storage/runtime.js";
 const TENANT_ID = "00000000-0000-0000-0000-000000000001";
 
 describe("Bursar maintenance", () => {
+  it.each([
+    { has_more: "true" },
+    { has_more: 1 },
+    { counts: { expired_leases: true } },
+    { counts: { expired_leases: "7" } },
+    { counts: { expired_leases: 9007199254740992 } },
+  ])("rejects malformed result values", async (value) => {
+    const maintenance = new BursarMaintenance(async () => [
+      { maintenance_result: { status: "completed", ...value } },
+    ]);
+    await expect(maintenance.runOnce()).rejects.toThrow();
+  });
+
   it("parses tenant and operator results and propagates failures", async () => {
     const query = vi.fn(async (_sql: string, _params?: PostgresParams) => [
       {

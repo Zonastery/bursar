@@ -1,7 +1,58 @@
 {
   "cases": [
     {
-      "name": "paddle_renewal_plan_change_rejected",
+      "name": "topup_maximum_values_at_storage_boundary", "versions": ["v4"],
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "49999999999999.999999", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 4503599627370495, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "topup_maximum_credit_overflow", "versions": ["v4"],
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "50000000000000", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 1, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "topup_maximum_price_overflow", "versions": ["v4"],
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "1", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 4503599627370496, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "paddle_renewal_plan_change_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -12,7 +63,7 @@
       }
     },
     {
-      "name": "plan_authorizes_operation_priced_by_grandparent",
+      "name": "plan_authorizes_operation_priced_by_grandparent", "versions": ["v4"],
       "expect": "accept",
       "config": {
         "version": 1,
@@ -292,7 +343,7 @@
       }
     },
     {
-      "name": "typed_catalog_accepted",
+      "name": "typed_catalog_accepted", "versions": ["v4"],
       "expect": "accept",
       "config": {
         "version": 1,
@@ -478,7 +529,7 @@
       }
     },
     {
-      "name": "numeric_decimal_rejected",
+      "name": "numeric_decimal_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -587,7 +638,7 @@
       }
     },
     {
-      "name": "dimension_matcher_type_mismatch_rejected",
+      "name": "dimension_matcher_type_mismatch_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -633,7 +684,7 @@
       }
     },
     {
-      "name": "numeric_dimension_decimal_matcher_accepted",
+      "name": "numeric_dimension_decimal_matcher_accepted", "versions": ["v4"],
       "expect": "accept",
       "config": {
         "version": 1,
@@ -795,7 +846,7 @@
       }
     },
     {
-      "name": "invalid_graduated_tiers_rejected",
+      "name": "invalid_graduated_tiers_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -994,7 +1045,7 @@
       }
     },
     {
-      "name": "unsafe_auto_recharge_minor_units_rejected",
+      "name": "unsafe_auto_recharge_minor_units_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1104,7 +1155,7 @@
       }
     },
     {
-      "name": "null_inline_charge_is_not_a_price",
+      "name": "null_inline_charge_is_not_a_price", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1144,7 +1195,7 @@
       }
     },
     {
-      "name": "multiple_cards_use_standard_when_inline_priced",
+      "name": "multiple_cards_use_standard_when_inline_priced", "versions": ["v4"],
       "expect": "accept",
       "config": {
         "version": 1,
@@ -1380,7 +1431,7 @@
       }
     },
     {
-      "name": "explicit_standard_price_overrides_inline_charge",
+      "name": "explicit_standard_price_overrides_inline_charge", "versions": ["v4"],
       "expect": "accept",
       "config": {
         "version": 1,
@@ -1430,7 +1481,7 @@
       }
     },
     {
-      "name": "range_matcher_conflicting_lower_bounds",
+      "name": "range_matcher_conflicting_lower_bounds", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1477,7 +1528,7 @@
       }
     },
     {
-      "name": "flat_charge_requires_amount",
+      "name": "flat_charge_requires_amount", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1526,7 +1577,7 @@
       }
     },
     {
-      "name": "admission_references_unknown_operation",
+      "name": "admission_references_unknown_operation", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1574,7 +1625,7 @@
       }
     },
     {
-      "name": "admission_operation_without_pricing_rejected",
+      "name": "admission_operation_without_pricing_rejected", "versions": ["v4"],
       "expect": "reject",
       "config": {
         "version": 1,
@@ -1583,15 +1634,23 @@
         "plans": {"pro": {"display_name": "Pro", "concurrency": {"operations": {"missing": 1}}}}
       }
     },
-    {"name": "plan_credit_line_and_concurrency", "expect": "accept", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "plans": {"pro": {"display_name": "Pro", "credit_line": "10", "concurrency": {"max_in_flight": 2, "operations": {"completion": 1}}}}}},
-    {"name": "plan_concurrency_out_of_range", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "plans": {"pro": {"display_name": "Pro", "concurrency": {"max_in_flight": 2147483648}}}}},
-    {"name": "shorthand_flat_price", "expect": "accept", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 2}}}}},
-    {"name": "fractional_numeric_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 0.5}}}}},
-    {"name": "boolean_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": true}}}}},
-    {"name": "unknown_interval_unit", "expect": "reject", "config": {"version": 1, "catalog": {"past_due_grace": "3 fortnights"}}},
-    {"name": "quota_operation_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"missing": {"limit": 1, "window": "month"}}}}}},
-    {"name": "quota_measure_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"measures": {"a": "job", "b": "job"}, "charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"report": {"limit": 1, "window": "month"}}}}}},
-    {"name": "standard_with_parent_and_inline_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 1}}, "rate_cards": {"standard": {"extends": "other"}, "other": {}}}}},
-    {"name": "operation_price_cannot_be_empty", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {}}, "rate_cards": {"standard": {"operations": {"report": {}}}}}}}
+    {"name": "plan_credit_line_and_concurrency", "versions": ["v4"], "expect": "accept", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "pricing": {"operations": {"completion": {}}, "rate_cards": {"standard": {"operations": {}}}}, "plans": {"pro": {"display_name": "Pro", "credit_line": "10", "concurrency": {"max_in_flight": 2, "operations": {"completion": 1}}}}}},
+    {"name": "plan_concurrency_out_of_range", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "pro"}, "plans": {"pro": {"display_name": "Pro", "concurrency": {"max_in_flight": 2147483648}}}}},
+    {"name": "shorthand_flat_price", "versions": ["v4"], "expect": "accept", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 2}}}}},
+    {"name": "fractional_numeric_price", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 0.5}}}}},
+    {"name": "boolean_price", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": true}}}}},
+    {"name": "unknown_interval_unit", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "catalog": {"past_due_grace": "3 fortnights"}}},
+    {"name": "quota_operation_cannot_be_inferred", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"missing": {"limit": 1, "window": "month"}}}}}},
+    {"name": "quota_measure_cannot_be_inferred", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"measures": {"a": "job", "b": "job"}, "charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"report": {"limit": 1, "window": "month"}}}}}},
+    {"name": "standard_with_parent_and_inline_price", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 1}}, "rate_cards": {"standard": {"extends": "other"}, "other": {}}}}},
+    {"name": "operation_price_cannot_be_empty", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {}}, "rate_cards": {"standard": {"operations": {"report": {}}}}}}},
+    {"name": "duration_int32_max", "versions": ["v4"], "expect": "accept", "config": {"version": 1, "catalog": {"past_due_grace": {"unit": "second", "count": 2147483647}}}},
+    {"name": "duration_exceeds_int32", "versions": ["v4"], "expect": "reject", "config": {"version": 1, "catalog": {"past_due_grace": {"unit": "second", "count": 2147483648}}}},
+    {"name": "stored_credit_six_places_with_zeroes", "expect": "accept", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "0.00000100", "bucket": "default"}]}}}}},
+    {"name": "stored_credit_excess_precision", "expect": "reject", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "0.0000001", "bucket": "default"}]}}}}},
+    {"name": "stored_credit_exceeds_precision", "expect": "reject", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "100000000000000", "bucket": "default"}]}}}}},
+    {"name":"boolean_version_rejected","expect":"reject","config":{"version":true}},
+    {"name":"unicode_decimal_digits_rejected","expect":"reject","config":{"version":1,"credits":{"buckets":{"default":{"priority":0}},"grant_programs":{"signup":{"trigger":"account_created","awards":[{"amount":"0.١","bucket":"default"}]}}}}},
+    {"name":"integral_json_version_accepted", "versions": ["v4"], "expect":"accept", "config":{"version":1.0}}
   ]
 }

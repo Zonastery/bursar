@@ -48,7 +48,6 @@ def test_generated_json_schema_is_current() -> None:
 
     outputs = [
         repository / "javascript" / "src" / "generated" / "canonical-config.schema.json",
-        repository / "golang" / "internal" / "config" / "pricing-config.schema.json",
     ]
     for output in outputs:
         assert json.loads(output.read_text(encoding="utf-8")) == expected

@@ -6,19 +6,21 @@ import json
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from bursar.shared.numbers import NonNegativeSafeInteger
 
 
 class MaintenanceCounts(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    expired_leases: int = Field(default=0, ge=0)
-    expired_credits: int = Field(default=0, ge=0)
-    plan_changes: int = Field(default=0, ge=0)
-    grace_periods: int = Field(default=0, ge=0)
-    rows_purged: int = Field(default=0, ge=0)
-    partitions_created: int = Field(default=0, ge=0)
-    partitions_dropped: int = Field(default=0, ge=0)
+    expired_leases: NonNegativeSafeInteger = 0
+    expired_credits: NonNegativeSafeInteger = 0
+    plan_changes: NonNegativeSafeInteger = 0
+    grace_periods: NonNegativeSafeInteger = 0
+    rows_purged: NonNegativeSafeInteger = 0
+    partitions_created: NonNegativeSafeInteger = 0
+    partitions_dropped: NonNegativeSafeInteger = 0
 
 
 class MaintenanceError(BaseModel):
@@ -33,7 +35,7 @@ class MaintenanceResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     status: Literal["completed", "partial", "busy"]
-    has_more: bool = False
+    has_more: StrictBool = False
     counts: MaintenanceCounts = Field(default_factory=MaintenanceCounts)
     errors: tuple[MaintenanceError, ...] = ()
 

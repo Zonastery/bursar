@@ -298,7 +298,7 @@ describe("Stripe webhook mapper", () => {
     });
   });
 
-  it("uses the amount actually charged after discounts", async () => {
+  it("records the charged amount excluding tax", async () => {
     const target = sink();
     await handleStripeWebhook(
       event("checkout.session.async_payment_succeeded", {
@@ -314,6 +314,58 @@ describe("Stripe webhook mapper", () => {
       fakeStripe(),
     );
     expect(target.events[0]?.payment).toMatchObject({ amountMinor: 600, taxMinor: 60 });
+  });
+
+  it("rejects discounted top-ups before sending them to billing", async () => {
+    const target = sink();
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_discount",
+          mode: "payment",
+          amount_total: 500,
+          total_details: { amount_tax: 0, amount_discount: 500 },
+          currency: "usd",
+        }),
+        target,
+        fakeStripe(),
+      ),
+    ).rejects.toThrow(/discounts are not supported/);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("rejects a successful top-up without an expanded price", async () => {
+    const target = sink();
+    const stripe = fakeStripe({ checkoutRetrieve: async () => ({ line_items: { data: [] } }) });
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_missing",
+          mode: "payment",
+          amount_total: 100,
+          currency: "usd",
+        }),
+        target,
+        stripe,
+      ),
+    ).rejects.toThrow(/expanded line item/);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("accepts discounts on failed subscription checkouts", async () => {
+    const target = sink();
+    await handleStripeWebhook(
+      event("checkout.session.async_payment_failed", {
+        id: "cs_failed",
+        mode: "subscription",
+        amount_total: 100,
+        currency: "usd",
+        total_details: { amount_discount: 10 },
+      }),
+      target,
+      fakeStripe(),
+    );
+    expect(target.events[0]?.eventType).toBe("payment.failed");
   });
 
   it.each([
@@ -454,6 +506,30 @@ describe("Stripe webhook mapper", () => {
       },
     });
   });
+
+  it.each([false, -1, 0.5, null])(
+    "rejects an invalid individual invoice tax amount",
+    async (amount) => {
+      const target = sink();
+      await expect(
+        handleStripeWebhook(
+          event("invoice.payment_failed", {
+            id: "in_invalid_tax",
+            parent: { subscription_details: { subscription: "sub_1" } },
+            subtotal: 100,
+            amount_paid: 0,
+            amount_due: 100,
+            currency: "usd",
+            total_taxes: [{ amount }],
+            payments: { data: [{ payment: { payment_intent: "pi_failed" } }] },
+          }),
+          target,
+          fakeStripe(),
+        ),
+      ).rejects.toThrow(/total_taxes.amount/);
+      expect(target.events).toHaveLength(0);
+    },
+  );
 
   it("retains the invoice identity when a failed invoice has no expanded payment", async () => {
     const target = sink();

@@ -282,6 +282,12 @@ export function parseCommerce(
       bucket,
       extendsPrevious: z.boolean().parse(offer.extends_previous ?? false),
     };
+    if (!Number.isSafeInteger(topupOffer.price.amountMinor * parsedQuantity.maximum))
+      semanticError(`commerce.offers.${offerKey} maximum charge exceeds safe integer`);
+    // Use exact scaled integers: decimal.js multiplication uses a configurable precision.
+    const scaledCredits = BigInt(topupOffer.creditsPerUnit.toFixed(6).replace(".", ""));
+    if (scaledCredits * BigInt(parsedQuantity.maximum) >= 100000000000000000000n)
+      semanticError(`commerce.offers.${offerKey} maximum credits exceed stored credit range`);
     if (parsedExpiry != null) topupOffer.expiry = parsedExpiry;
     offers[offerKey] = topupOffer;
   }

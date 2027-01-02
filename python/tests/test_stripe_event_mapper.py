@@ -561,3 +561,120 @@ async def test_invoice_cycle_classification(sink: MagicMock, reason: object, exp
     del invoice["billing_reason"]
     await emit("invoice.paid", invoice, sink, stripe_client())
     assert sink.ingest_billing_event.call_args.args[0].subscription.cycle_payment is None
+
+
+@pytest.mark.asyncio
+async def test_checkout_records_charged_amount_excluding_tax(sink: MagicMock) -> None:
+    await emit(
+        "checkout.session.async_payment_succeeded",
+        {
+            "id": "cs_discount",
+            "mode": "payment",
+            "payment_intent": "pi_1",
+            "amount_subtotal": 1000,
+            "amount_total": 660,
+            "total_details": {"amount_tax": 60},
+            "currency": "usd",
+        },
+        sink,
+        stripe_client(),
+    )
+    payment = sink.ingest_billing_event.call_args.args[0].payment
+    assert (payment.amount_minor, payment.tax_minor) == (600, 60)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line_items", "details", "total"),
+    [
+        ({"data": [{"price": {"id": "a"}}, {"price": {"id": "b"}}]}, {}, 100),
+        ({"data": [], "has_more": True}, {}, 100),
+        ({"data": []}, {"amount_shipping": 1}, 100),
+        ({"data": []}, {"amount_discount": 100}, 100),
+        ({"data": []}, {}, 100),
+        ({"data": []}, {"amount_tax": 101}, 100),
+        ({"data": []}, {"amount_tax": False}, 100),
+        ({"data": []}, {}, None),
+    ],
+)
+async def test_checkout_rejects_ambiguous_or_invalid_amounts(
+    sink: MagicMock, line_items: dict, details: dict, total: object
+) -> None:
+    stripe = stripe_client(checkout_retrieve=AsyncMock(return_value={"line_items": line_items}))
+    with pytest.raises(ValueError, match="Stripe"):
+        await emit(
+            "checkout.session.async_payment_succeeded",
+            {"id": "cs_bad", "mode": "payment", "amount_total": total, "total_details": details, "currency": "usd"},
+            sink,
+            stripe,
+        )
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_failed_subscription_checkout_can_have_discount(sink: MagicMock) -> None:
+    await emit(
+        "checkout.session.async_payment_failed",
+        {
+            "id": "cs_failed",
+            "mode": "subscription",
+            "amount_total": 100,
+            "total_details": {"amount_discount": 10},
+            "currency": "usd",
+        },
+        sink,
+        stripe_client(),
+    )
+    assert sink.ingest_billing_event.call_args.args[0].event_type.value == "payment.failed"
+
+
+@pytest.mark.asyncio
+async def test_unknown_subscription_status_is_rejected(sink: MagicMock) -> None:
+    with pytest.raises(ValueError, match="subscription status"):
+        await emit(
+            "customer.subscription.updated", {**subscription_fixture(), "status": "invalid"}, sink, stripe_client()
+        )
+    sink.ingest_billing_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payments",
+    [
+        {"data": [{"payment": {"payment_intent": "pi_1"}}, {"payment": {"payment_intent": "pi_2"}}]},
+        {"data": [{"payment": {"payment_intent": "pi_1"}}], "has_more": True},
+        {"data": [{"payment": {"payment_intent": {"id": 42}}}]},
+    ],
+)
+async def test_failed_invoice_ambiguous_payment_keeps_invoice_identity(sink: MagicMock, payments: dict) -> None:
+    await emit(
+        "invoice.payment_failed",
+        {
+            "id": "in_1",
+            "subscription": "sub_1",
+            "amount_paid": 0,
+            "amount_due": 100,
+            "currency": "usd",
+            "payments": payments,
+        },
+        sink,
+        stripe_client(),
+    )
+    event = sink.ingest_billing_event.call_args.args[0]
+    assert event.event_type == "invoice.payment_failed"
+    assert event.invoice.provider_invoice_id == "in_1"
+    assert event.payment is None
+
+
+@pytest.mark.parametrize("amount", [False, -1, 0.5, None])
+def test_invoice_tax_rejects_invalid_components(amount: object) -> None:
+    from bursar.providers.stripe.event_mapper import _invoice_tax_minor
+
+    with pytest.raises(ValueError, match=r"Stripe invoice\.total_taxes\.amount"):
+        _invoice_tax_minor({"total_taxes": [{"amount": amount}]})
+
+
+def test_invoice_tax_accepts_exact_components() -> None:
+    from bursar.providers.stripe.event_mapper import _invoice_tax_minor
+
+    assert _invoice_tax_minor({"total_taxes": [{"amount": 30}, {"amount": "20"}]}) == 50

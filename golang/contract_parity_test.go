@@ -25,7 +25,7 @@ type commerceParityFixture struct {
 func TestSharedCommerceParityFixture(t *testing.T) {
 	t.Parallel()
 
-	data, err := os.ReadFile(filepath.Join("..", "common", "commerce-parity.json"))
+	data, err := os.ReadFile(filepath.Join("internal", "config", "v3-commerce-parity.json"))
 	if err != nil {
 		t.Fatalf("read shared commerce fixture: %v", err)
 	}

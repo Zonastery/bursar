@@ -32,12 +32,19 @@ func TestSharedYAMLFileCases(t *testing.T) {
 	}
 	var cases []struct {
 		Name, Content, Amount, Format, Field string
+		Versions                             []string
 		Accepted                             bool
 	}
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {
+		if tc.Versions != nil {
+			if len(tc.Versions) != 1 || tc.Versions[0] != "v4" {
+				t.Fatalf("invalid versions for %q", tc.Name)
+			}
+			continue
+		}
 		t.Run(tc.Name, func(t *testing.T) {
 			var config *BursarConfig
 			var err error

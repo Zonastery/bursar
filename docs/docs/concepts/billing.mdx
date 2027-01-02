@@ -71,6 +71,12 @@ Refunds are recorded as gross amounts and claw back credits in proportion to
 the gross payment, with cumulative rounding across partial refunds. This
 assumes a partial refund includes tax in the same proportion as the payment.
 
+Stripe top-up checkout uses one fixed-price line and does not enable promotion
+codes. Successful top-ups with discounts or without an expanded price reference
+are rejected before billing ingestion; an operator must reconcile any payment
+that Stripe has already collected. Credits are granted only when the recorded
+payment matches a valid catalog price and quantity.
+
 **Subscription offers** bind a plan to a billing interval, an optional trial,
 and an optional cycle grant — the Pro monthly plan with a 50,000-credit grant:
 
