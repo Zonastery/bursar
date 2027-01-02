@@ -141,3 +141,18 @@ are exact decimal strings. Capacity counts are integers. For variable usage,
 `cost: null` means the price depends on inputs still to come. A capacity includes
 the current count, limit and remaining slots. The reason is
 `capacity_exceeded` when no slots remain.
+
+### Rolling out public exposures
+
+By default snapshots and checks use the account's assigned catalog revision for both public names and policy. A subscription may remain on an older revision until renewal, and pinned accounts remain on their revision. When publishing public exposures for an existing application, opt in to the active catalog's exposure definitions:
+
+```ts
+const options = { exposureCatalog: "active" as const, counters };
+const snapshot = await bursar.entitlements.snapshot(userId, options);
+const access = await bursar.entitlements.check(userId, "export_report", options);
+const reasonAt = await bursar.entitlements.repeatedUse(userId, "export_report", options);
+```
+
+The Next.js handler accepts the same `exposureCatalog: "active"` option. Only public aliases, source names and kinds come from the active catalog. The assigned revision still determines plan, pricing, operation access, quotas, metrics and feature values. An existing source works even if the assigned revision did not expose it. A source absent from the assigned revision or with an incompatible kind is returned denied: operations and booleans use `not_entitled`, and capacities have zero limit, current and remaining with `capacity_exceeded`. No counter is called for an incompatible capacity. Active catalog opt-outs remove names even for accounts assigned an older revision. These previews are advisory; enforce access when performing work.
+
+Active exposures use the normal active catalog cache and its configured TTL. Publishing or activating through the same Bursar instance invalidates that cache immediately; changes made elsewhere become visible after refresh or cache expiry. New names and opt-outs therefore follow the same cache timing.

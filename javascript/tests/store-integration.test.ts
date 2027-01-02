@@ -324,6 +324,110 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     await expect(bursar.entitlements.snapshot(user)).rejects.toThrow(/Missing capacity/);
   });
 
+  it("can use active exposures with a pinned account's assigned policy", async () => {
+    const tenantId = randomUUID();
+    const user = randomUUID();
+    await pool.query("SELECT bursar.create_tenant($1::uuid, $2, 'Rollout', 'test')", [
+      tenantId,
+      `rollout-${tenantId}`,
+    ]);
+    const creditStore = new PostgresStore({
+      postgres: pool,
+      tenantId,
+      providerEnvironment: "test",
+    });
+    const bursar = new Bursar({ creditStore });
+    const old: BursarConfigData = {
+      version: 1,
+      catalog: { default_plan: "pro" },
+      credits: CONFIG.credits,
+      pricing: { operations: { write: { charge: "2.5" }, hidden: { charge: 1 } } },
+      entitlements: {
+        features: {
+          slots: { type: "integer", default: 2 },
+          switched: { type: "boolean", default: true },
+        },
+      },
+      plans: {
+        pro: {
+          display_name: "Pro",
+          allowed_operations: "all",
+          quotas: { write: { limit: 3, window: "month" } },
+        },
+      },
+    };
+    await bursar.catalog.publishAndActivate(old);
+    await bursar.credits.setUserPlan(user, "pro");
+    await bursar.credits.addCredits(user, "10", { idempotencyKey: "fund" });
+    await bursar.catalog.setRevisionPin(user, true);
+    const active = structuredClone(old);
+    active.pricing!.operations!.write!.expose = "publish";
+    active.pricing!.operations!.write!.charge = "9";
+    active.pricing!.operations!.new_op = { charge: 1, expose: "new_action" };
+    active.entitlements!.features!.slots = {
+      type: "integer",
+      default: 9,
+      expose: { as: "books", kind: "capacity" },
+    };
+    active.entitlements!.features!.switched = {
+      type: "integer",
+      default: 4,
+      expose: { as: "changed", kind: "capacity" },
+    };
+    active.entitlements!.features!.new_flag = { type: "boolean", default: true, expose: true };
+    await bursar.catalog.publishAndActivate(active, null, { pro: "new_assignments_only" });
+    expect((await bursar.entitlements.snapshot(user)).features).toEqual({});
+    const slots = vi.fn().mockResolvedValue(1);
+    const switched = vi.fn().mockResolvedValue(0);
+    const options = { exposureCatalog: "active" as const, counters: { slots, switched } };
+    const snapshot = await bursar.entitlements.snapshot(user, options);
+    expect(snapshot.features).toMatchObject({
+      publish: { allowed: true, cost: "2.5", remaining: "3" },
+      books: { allowed: true, current: 1, limit: 2 },
+      changed: { allowed: false, current: 0, limit: 0 },
+      new_flag: { allowed: false, reason: "not_entitled" },
+      new_action: { allowed: false, reason: "not_entitled", cost: null },
+    });
+    expect(switched).not.toHaveBeenCalled();
+    expect(await bursar.entitlements.check(user, "publish", options)).toMatchObject({
+      cost: "2.5",
+    });
+    expect((await bursar.entitlements.repeatedUse(user, "publish", options))(3)).toBe(
+      "quota_exceeded",
+    );
+    expect((await bursar.entitlements.repeatedUse(user, "new_action", options))(0)).toBe(
+      "not_entitled",
+    );
+    const otherTenant = randomUUID();
+    await pool.query("SELECT bursar.create_tenant($1::uuid, $2, 'Other', 'test')", [
+      otherTenant,
+      `other-${otherTenant}`,
+    ]);
+    const other = new Bursar({
+      creditStore: new PostgresStore({
+        postgres: pool,
+        tenantId: otherTenant,
+        providerEnvironment: "test",
+      }),
+    });
+    await other.catalog.publishAndActivate(old);
+    await other.credits.setUserPlan(user, "pro");
+    expect((await other.entitlements.snapshot(user, options)).features).toEqual({});
+
+    const preview = vi.spyOn(creditStore, "previewOperations").mockImplementationOnce(async () => {
+      active.pricing!.operations!.write!.expose = false;
+      await bursar.catalog.publishAndActivate(active, null, { pro: "new_assignments_only" });
+      throw new StaleQuoteError("stale");
+    });
+    const refreshed = await bursar.entitlements.snapshot(user, options);
+    expect(refreshed.features).not.toHaveProperty("publish");
+    expect(preview).toHaveBeenCalledTimes(2);
+    preview.mockRestore();
+    await expect(bursar.entitlements.check(user, "publish", options)).rejects.toThrow(
+      /Unknown public/,
+    );
+  });
+
   it("previews admissions and supports durable job keys and held settlement", async () => {
     const user = "00000000-0000-0000-0000-000000000981";
     const tenantId = "00000000-0000-0000-0000-000000000982";

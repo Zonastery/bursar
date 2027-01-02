@@ -14,7 +14,10 @@ export function createEntitlementsHandler(options: EntitlementsHandlerOptions) {
     const userId = await options.resolveUserId(request);
     if (!userId?.trim()) return Response.json({ error: "Unauthorized" }, { status: 401, headers });
     const client = typeof options.bursar === "function" ? await options.bursar() : options.bursar;
-    const snapshot = await client.entitlements.snapshot(userId, { counters: options.counters });
+    const snapshot = await client.entitlements.snapshot(userId, {
+      counters: options.counters,
+      exposureCatalog: options.exposureCatalog,
+    });
     return Response.json(snapshot, { headers });
   };
 }

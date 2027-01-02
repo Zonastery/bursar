@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { ConfigError } from "../errors.js";
 import type { Entitlement, EntitlementOptions, EntitlementSnapshot } from "../entitlements.js";
 import type { CatalogRuntime } from "./catalog-runtime.js";
@@ -23,9 +24,13 @@ export class EntitlementService {
       const plan = await this.store.getUserPlan(userId);
       if (!plan.planKey) throw new ConfigError("Effective billing plan is unavailable");
       const engine = await this.runtime.engineForPlan(plan);
-      const items = engine.entitlementDescriptors(plan.planKey, only);
-      if (only !== undefined && !items.length)
+      const exposureSource =
+        options.exposureCatalog === "active" ? await this.runtime.engineForPlan(null) : engine;
+      const selected = engine.entitlementDescriptors(plan.planKey, only, exposureSource);
+      if (only !== undefined && !selected.length)
         throw new ConfigError(`Unknown public entitlement '${only}'`);
+      const unsupported = selected.filter((item) => !item.supported);
+      const items = selected.filter((item) => item.supported);
       const operations: Record<string, MeteredEntitlementDescriptor> = {};
       const features: Record<string, Entitlement> = {};
       for (const { name, kind, source, metrics } of items) {
@@ -77,6 +82,30 @@ export class EntitlementService {
             }),
         ),
       ]);
+      for (const item of unsupported) {
+        if (item.kind === "operation") {
+          preview.features[item.name] = {
+            allowed: false,
+            reason: "not_entitled",
+            limit: null,
+            remaining: null,
+            resetsAt: null,
+            cost: null,
+            quotaUnits: new Decimal(1),
+          };
+        } else if (item.kind === "boolean") {
+          features[item.name] = { allowed: false, reason: "not_entitled" };
+        } else {
+          features[item.name] = {
+            allowed: false,
+            reason: "capacity_exceeded",
+            current: 0,
+            limit: 0,
+            remaining: 0,
+            resetsAt: null,
+          };
+        }
+      }
       for (const [name, access] of Object.entries(preview.features)) {
         features[name] = {
           allowed: access.allowed,
@@ -111,8 +140,8 @@ export class EntitlementService {
   }
 
   /** Preview the zero-based nth use without reading unrelated resource counts. */
-  async repeatedUse(userId: string, name: string) {
-    const { preview } = await this.evaluate(userId, {}, name);
+  async repeatedUse(userId: string, name: string, options: EntitlementOptions = {}) {
+    const { preview } = await this.evaluate(userId, options, name);
     const access = preview.features[name];
     if (!access) throw new ConfigError(`Expected an operation for '${name}'`);
     return (offset: number) => meteredEntitlementReasonAt(access, preview.available, offset);
