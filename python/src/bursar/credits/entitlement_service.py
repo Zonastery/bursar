@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any, Literal
 
 from bursar.config.types import BooleanFeature, CapacityExposure, IntegerFeature
@@ -162,7 +162,9 @@ class EntitlementService:
                     if q.operation == source and q.enforcement == "block"
                 ]
                 candidates = [(q, units) for q, units in candidates if units > 0]
-                candidates.sort(key=lambda pair: pair[0].remaining / pair[1])
+                with localcontext() as context:
+                    context.prec = 50
+                    candidates.sort(key=lambda pair: pair[0].remaining / pair[1])
                 quota, units = candidates[0] if candidates else (None, Decimal(1))
                 features[name] = {
                     "allowed": reason is None,
@@ -217,10 +219,14 @@ class EntitlementService:
                 raise ValueError("offset must be a nonnegative safe integer")
             if reason in ("not_entitled", "quota_exceeded", "concurrency_limit"):
                 return reason
-            if remaining is not None and remaining < units * (offset + 1):
-                return "quota_exceeded"
-            if reason == "insufficient_credits" or (cost is not None and cost > 0 and available < cost * (offset + 1)):
-                return "insufficient_credits"
+            with localcontext() as context:
+                context.prec = 50
+                if remaining is not None and remaining < units * (offset + 1):
+                    return "quota_exceeded"
+                if reason == "insufficient_credits" or (
+                    cost is not None and cost > 0 and available < cost * (offset + 1)
+                ):
+                    return "insufficient_credits"
             return None
 
         return reason_at
