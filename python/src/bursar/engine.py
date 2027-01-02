@@ -39,6 +39,37 @@ class PricingEngine:
     def __init__(self, config: BursarConfig) -> None:
         self._config = config
 
+    def _fixed_operation_metrics(self, plan_key: str, source: str) -> UsageMetrics | None:
+        """Return default metrics only when the assigned plan has a fixed operation price."""
+        plan = self._config.plans.get(plan_key)
+        if plan is None:
+            raise ConfigError(f"Unknown plan '{plan_key}' in assigned catalog")
+        pricing = self._config.pricing
+        if pricing is None or source not in pricing.operations:
+            return None
+        if plan.allowed_operations != "all" and (
+            plan.allowed_operations == "none" or source not in plan.allowed_operations
+        ):
+            return None
+        operation = pricing.operations[source]
+        card = self._resolve_rate_card(pricing, plan.rate_card)
+        price = pricing.operation_pricing(card, source)
+        if (
+            price is None
+            or price.charge is None
+            or price.charge.type != "flat"
+            or price.rules
+            or any(dimension.required for dimension in operation.dimensions.values())
+            or any(measure.default is None for measure in operation.measures.values())
+        ):
+            return None
+        return UsageMetrics(
+            operation=source,
+            measures={
+                key: measure.default for key, measure in operation.measures.items() if measure.default is not None
+            },
+        )
+
     @classmethod
     def from_dict(cls, data: dict[str, Any], environment: str | None = None) -> PricingEngine:
         return cls(load_config_from_dict(data, environment))
