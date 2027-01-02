@@ -5,6 +5,10 @@ type EntitlementsClient = { entitlements: Pick<Bursar["entitlements"], "snapshot
 export interface EntitlementsHandlerOptions extends EntitlementOptions {
   bursar: EntitlementsClient | (() => EntitlementsClient | Promise<EntitlementsClient>);
   resolveUserId(request: Request): string | null | Promise<string | null>;
+  /** Parse and validate the snapshot before returning it. */
+  // A parser accepts arbitrary input and may transform it into any JSON response shape.
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns
+  schema?: { parse(input: unknown): unknown };
 }
 
 /** App Router GET handler. Throwing identity providers can use the app's error boundary. */
@@ -18,6 +22,6 @@ export function createEntitlementsHandler(options: EntitlementsHandlerOptions) {
       counters: options.counters,
       exposureCatalog: options.exposureCatalog,
     });
-    return Response.json(snapshot, { headers });
+    return Response.json(options.schema ? options.schema.parse(snapshot) : snapshot, { headers });
   };
 }

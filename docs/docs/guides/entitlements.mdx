@@ -80,12 +80,17 @@ when the catalog has no public capacities.
 ```ts
 // app/api/entitlements/route.ts
 import { createEntitlementsHandler } from "@zonastery/bursar/nextjs";
-import type { EntitlementCounters } from "@/entitlements.generated";
+import {
+  entitlementsSnapshotSchema,
+  type EntitlementCounters,
+} from "@/entitlements.generated";
 import { auth, bursar, countProjects } from "@/server";
 
 export const GET = createEntitlementsHandler({
   bursar,
   resolveUserId: async () => (await auth())?.user.id ?? null,
+  exposureCatalog: "active",
+  schema: entitlementsSnapshotSchema,
   counters: {
     project_slots: (userId) => countProjects(userId),
   } satisfies EntitlementCounters,
@@ -96,7 +101,10 @@ The handler accepts an instance or async loader and passes the request to
 `resolveUserId`. Resolve identity from a verified session. A missing identity
 returns HTTP 401. Responses use `Cache-Control: private, no-store`. A missing
 counter or a failed read throws to the application's error boundary. Counters
-must be read-only and return nonnegative safe integers.
+must be read-only and return nonnegative safe integers. The optional schema parses the
+snapshot before returning it, stripping unknown keys according to the schema and
+throwing mismatches to the host error handler. Pair it with active exposures when
+rolling out a contract across accounts assigned to older revisions.
 
 Server code can call `bursar.entitlements.snapshot(userId, { counters })`
 directly. Use `check(userId, "chat")` to read one feature without loading
@@ -149,8 +157,16 @@ By default snapshots and checks use the account's assigned catalog revision for 
 ```ts
 const options = { exposureCatalog: "active" as const, counters };
 const snapshot = await bursar.entitlements.snapshot(userId, options);
-const access = await bursar.entitlements.check(userId, "export_report", options);
-const reasonAt = await bursar.entitlements.repeatedUse(userId, "export_report", options);
+const access = await bursar.entitlements.check(
+  userId,
+  "export_report",
+  options,
+);
+const reasonAt = await bursar.entitlements.repeatedUse(
+  userId,
+  "export_report",
+  options,
+);
 ```
 
 The Next.js handler accepts the same `exposureCatalog: "active"` option. Only public aliases, source names and kinds come from the active catalog. The assigned revision still determines plan, pricing, operation access, quotas, metrics and feature values. An existing source works even if the assigned revision did not expose it. A source absent from the assigned revision or with an incompatible kind is returned denied: operations and booleans use `not_entitled`, and capacities have zero limit, current and remaining with `capacity_exceeded`. No counter is called for an incompatible capacity. Active catalog opt-outs remove names even for accounts assigned an older revision. These previews are advisory; enforce access when performing work.
