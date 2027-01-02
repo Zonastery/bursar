@@ -14,7 +14,7 @@ import (
 )
 
 func TestCompletePricingConfigurationRoundTrip(t *testing.T) {
-	filename := "internal/config/v3-pricing.example.yaml"
+	filename := "../skills/bursar/assets/pricing.config.example.yaml"
 	config, err := LoadConfigFile(filename)
 	if err != nil {
 		if typed, ok := AsBursarError(err); ok && typed.Unwrap() != nil {
@@ -153,7 +153,7 @@ func TestCatalogRolloutCanonicalRoundTrip(t *testing.T) {
 }
 
 func TestConfigurationSupportsEveryPricingAndWindowVariant(t *testing.T) {
-	base, err := LoadConfigFile("internal/config/v3-pricing.example.yaml")
+	base, err := LoadConfigFile("../skills/bursar/assets/pricing.config.example.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

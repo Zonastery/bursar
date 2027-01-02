@@ -13,7 +13,7 @@ import (
 
 func TestSharedFacadeContract(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile("internal/config/v3-facade-contract.json")
+	data, err := os.ReadFile("../common/facade-contract.json")
 	if err != nil {
 		t.Fatal(err)
 	}

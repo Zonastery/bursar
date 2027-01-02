@@ -46,11 +46,8 @@ def test_generated_json_schema_is_current() -> None:
     repository = Path(__file__).resolve().parents[2]
     expected = canonical_json_schema()
 
-    outputs = [
-        repository / "javascript" / "src" / "generated" / "canonical-config.schema.json",
-    ]
-    for output in outputs:
-        assert json.loads(output.read_text(encoding="utf-8")) == expected
+    output = repository / "javascript" / "src" / "generated" / "canonical-config.schema.json"
+    assert json.loads(output.read_text(encoding="utf-8")) == expected
     for output in (
         repository / "docs" / "pricing-config.schema.json",
         repository / "javascript" / "src" / "generated" / "pricing-config.schema.json",

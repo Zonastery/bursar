@@ -81,9 +81,6 @@ def main() -> None:
     JAVASCRIPT_OUTPUT.write_text(rendered, encoding="utf-8")
     canonical = json.dumps(schema, indent=2) + "\n"
     JAVASCRIPT_CANONICAL_OUTPUT.write_text(canonical, encoding="utf-8")
-    # Go v3 owns a separate, independently versioned schema. See
-    # golang/internal/config/README.md before changing its contract.
-
     # Always target the new migration. Released migrations are immutable.
     migration = _SQL_DIR / "029_catalog_exposure.sql"
     sql = migration.read_text(encoding="utf-8")

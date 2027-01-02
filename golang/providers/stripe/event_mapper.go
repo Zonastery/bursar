@@ -94,12 +94,6 @@ func mapStripeEvent(ctx context.Context, event stripego.Event, raw []byte, resou
 		fetchSubscription := subscriptionID != "" && (failed || session.Mode == stripego.CheckoutSessionModeSubscription)
 		result.Type = bursar.BillingEventCheckoutCompleted
 		if failed || !fetchSubscription {
-			var paymentFields struct {
-				AmountTotal *int64 `json:"amount_total"`
-			}
-			if err := json.Unmarshal(event.Data.Raw, &paymentFields); err != nil || paymentFields.AmountTotal == nil {
-				return nil, stripeWebhookMappingError("Stripe checkout session.amount_total is required")
-			}
 			status := "succeeded"
 			result.Type = bursar.BillingEventPaymentSucceeded
 			if failed {
@@ -455,19 +449,6 @@ func stripeCheckoutPayment(session, expanded *stripego.CheckoutSession, status, 
 	if session == nil || expanded == nil {
 		return nil, stripeWebhookMappingError("Stripe checkout session is required")
 	}
-	if expanded.LineItems != nil && (expanded.LineItems.HasMore || len(expanded.LineItems.Data) > 1) {
-		return nil, stripeWebhookMappingError("Stripe checkout must contain at most one line item")
-	}
-	if session.TotalDetails != nil && session.TotalDetails.AmountShipping != 0 {
-		return nil, stripeWebhookMappingError("Stripe checkout shipping charges are not supported")
-	}
-	successfulTopup := status == "succeeded" && session.Mode == stripego.CheckoutSessionModePayment
-	if successfulTopup && session.TotalDetails != nil && session.TotalDetails.AmountDiscount != 0 {
-		return nil, stripeWebhookMappingError("Stripe checkout discounts are not supported for top-ups")
-	}
-	if successfulTopup && (expanded.LineItems == nil || len(expanded.LineItems.Data) != 1 || expanded.LineItems.Data[0] == nil || expanded.LineItems.Data[0].Price == nil || strings.TrimSpace(expanded.LineItems.Data[0].Price.ID) == "") {
-		return nil, stripeWebhookMappingError("Stripe successful top-up requires one expanded line item with a price ID")
-	}
 	paymentID := stripePaymentIntentID(session.PaymentIntent)
 	if paymentID == "" {
 		paymentID = strings.TrimSpace(session.ID)
@@ -483,13 +464,13 @@ func stripeCheckoutPayment(session, expanded *stripego.CheckoutSession, status, 
 	if _, err := stripeMinorUnits(tax, "Stripe checkout session.total_details.amount_tax", false); err != nil {
 		return nil, err
 	}
-	if _, err := stripeMinorUnits(session.AmountTotal, "Stripe checkout session.amount_total", false); err != nil {
+	amount := session.AmountSubtotal
+	if amount == 0 && session.AmountTotal > tax {
+		amount = session.AmountTotal - tax
+	}
+	if _, err := stripeMinorUnits(amount, "Stripe checkout session.amount_subtotal", false); err != nil {
 		return nil, err
 	}
-	if tax > session.AmountTotal {
-		return nil, stripeWebhookMappingError("Stripe checkout tax must not exceed amount_total")
-	}
-	amount := session.AmountTotal - tax
 	currency, err := stripeCurrency(string(session.Currency), "Stripe checkout session.currency")
 	if err != nil {
 		return nil, err

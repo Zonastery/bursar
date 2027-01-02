@@ -167,7 +167,7 @@ func (p *checkoutProviderStub) HandleWebhook(context.Context, WebhookRequest) (W
 
 func checkoutTestConfig(t *testing.T) map[string]any {
 	t.Helper()
-	data, err := os.ReadFile("internal/config/v3-commerce-parity.json")
+	data, err := os.ReadFile("../common/commerce-parity.json")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,11 +25,6 @@ const configCaseSchema = z.object({
   name: z.string(),
   expect: z.enum(["accept", "reject"]),
   reason: z.string().optional(),
-  versions: z
-    .array(z.enum(["v3", "v4"]))
-    .nonempty()
-    .refine((items) => new Set(items).size === items.length)
-    .optional(),
   config: z.record(z.string(), z.json()),
 });
 const fixture = z
@@ -43,7 +38,7 @@ describe("parity fixture — config_validation_cases", () => {
       JSON.parse(readFileSync(resolve(root, "shorthand.canonical.json"), "utf8")),
     );
   });
-  for (const c of fixture.cases.filter((item) => !item.versions || item.versions.includes("v4"))) {
+  for (const c of fixture.cases) {
     it(c.name, () => {
       if (c.expect === "accept") {
         expect(() => loadConfigFromDict(c.config)).not.toThrow();

@@ -434,42 +434,10 @@ func TestStripeRemainingValidationAndResourceBranches(t *testing.T) {
 	if customer := stripeCheckoutCustomer(&stripego.CheckoutSession{Customer: &stripego.Customer{ID: "cus_1", Deleted: true}, CustomerDetails: &stripego.CheckoutSessionCustomerDetails{Email: "buyer@example.com"}}, "acct_1", nil); customer == nil || customer.Email != "buyer@example.com" {
 		t.Fatalf("checkout customer details = %#v", customer)
 	}
-	validSession := &stripego.CheckoutSession{ID: "cs_1", Mode: stripego.CheckoutSessionModePayment, PaymentIntent: &stripego.PaymentIntent{ID: "pi_1"}, Currency: stripego.CurrencyUSD, AmountTotal: 1200, TotalDetails: &stripego.CheckoutSessionTotalDetails{AmountTax: 200}}
+	validSession := &stripego.CheckoutSession{ID: "cs_1", PaymentIntent: &stripego.PaymentIntent{ID: "pi_1"}, Currency: stripego.CurrencyUSD, AmountTotal: 1200, TotalDetails: &stripego.CheckoutSessionTotalDetails{AmountTax: 200}}
 	validExpanded := &stripego.CheckoutSession{LineItems: &stripego.LineItemList{Data: []*stripego.LineItem{{Price: &stripego.Price{ID: "price_1", Product: &stripego.Product{ID: "prod_1"}}}}}}
 	if payment, err := stripeCheckoutPayment(validSession, validExpanded, "succeeded", "acct_1", nil); err != nil || payment.AmountMinor != 1000 || payment.TaxMinor != 200 || payment.Refs == nil {
 		t.Fatalf("checkout payment = %#v, err = %v", payment, err)
-	}
-	discounted := *validSession
-	discounted.AmountSubtotal = 2000
-	if payment, err := stripeCheckoutPayment(&discounted, validExpanded, "succeeded", "acct_1", nil); err != nil || payment.AmountMinor != 1000 {
-		t.Fatalf("discounted checkout = %#v, err = %v", payment, err)
-	}
-	discounted.TotalDetails = &stripego.CheckoutSessionTotalDetails{AmountDiscount: 1000}
-	if _, err := stripeCheckoutPayment(&discounted, validExpanded, "succeeded", "acct_1", nil); err == nil {
-		t.Fatal("discounted top-up should be rejected")
-	}
-	discounted.Mode = stripego.CheckoutSessionModeSubscription
-	if _, err := stripeCheckoutPayment(&discounted, validExpanded, "failed", "acct_1", nil); err != nil {
-		t.Fatalf("failed subscription discount: %v", err)
-	}
-	if _, err := stripeCheckoutPayment(validSession, &stripego.CheckoutSession{}, "succeeded", "acct_1", nil); err == nil {
-		t.Fatal("successful top-up without an expanded price should be rejected")
-	}
-	for _, invalid := range []*stripego.CheckoutSession{
-		{ID: "cs", Currency: stripego.CurrencyUSD, AmountTotal: 100, TotalDetails: &stripego.CheckoutSessionTotalDetails{AmountTax: 101}},
-		{ID: "cs", Currency: stripego.CurrencyUSD, AmountTotal: 100, TotalDetails: &stripego.CheckoutSessionTotalDetails{AmountShipping: 1}},
-	} {
-		if _, err := stripeCheckoutPayment(invalid, validExpanded, "succeeded", "acct", nil); err == nil {
-			t.Fatal("invalid totals accepted")
-		}
-	}
-	for _, lines := range []*stripego.LineItemList{
-		{Data: []*stripego.LineItem{{}, {}}},
-		{ListMeta: stripego.ListMeta{HasMore: true}},
-	} {
-		if _, err := stripeCheckoutPayment(validSession, &stripego.CheckoutSession{LineItems: lines}, "succeeded", "acct", nil); err == nil {
-			t.Fatal("ambiguous items accepted")
-		}
 	}
 	if got, err := stripeCheckoutStatus(&stripego.CheckoutSession{Status: "unknown"}); err != nil || got != "" {
 		t.Fatalf("unknown checkout status = %q, err = %v", got, err)
