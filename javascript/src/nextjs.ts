@@ -20,7 +20,6 @@ export function createEntitlementsHandler(options: EntitlementsHandlerOptions) {
     const client = typeof options.bursar === "function" ? await options.bursar() : options.bursar;
     const snapshot = await client.entitlements.snapshot(userId, {
       counters: options.counters,
-      exposureCatalog: options.exposureCatalog,
     });
     return Response.json(options.schema ? options.schema.parse(snapshot) : snapshot, { headers });
   };

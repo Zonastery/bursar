@@ -48,14 +48,13 @@ def setup_service():
 
 def test_active_catalog_preserves_assigned_policy_and_denies_unknown():
     service, store = setup_service()
-    assert service.snapshot("user")["features"] == {}
     counter = Mock(return_value=1)
-    snapshot = service.snapshot("user", exposure_catalog="active", counters={"slots": counter})
+    snapshot = service.snapshot("user", counters={"slots": counter})
     assert snapshot["features"]["publish"]["cost"] == "2.5"
     assert snapshot["features"]["books"]["limit"] == 2
     assert snapshot["features"]["new"]["reason"] == "not_entitled"
-    assert service.repeated_use("user", "publish", exposure_catalog="active")(4) == "insufficient_credits"
-    assert service.repeated_use("user", "new", exposure_catalog="active")(0) == "not_entitled"
+    assert service.repeated_use("user", "publish")(4) == "insufficient_credits"
+    assert service.repeated_use("user", "new")(0) == "not_entitled"
     counter.assert_called_once_with("user")
     assert store.preview_operations.called
 
@@ -63,9 +62,9 @@ def test_active_catalog_preserves_assigned_policy_and_denies_unknown():
 def test_errors_on_missing_counter_and_unknown_feature():
     service, _ = setup_service()
     with pytest.raises(Exception, match="Missing capacity"):
-        service.snapshot("user", exposure_catalog="active")
+        service.snapshot("user")
     with pytest.raises(Exception, match="Unknown public"):
-        service.check("user", "absent", exposure_catalog="active")
+        service.check("user", "absent")
 
 
 def test_quota_concurrency_and_repeated_offsets():
@@ -80,23 +79,23 @@ def test_quota_concurrency_and_repeated_offsets():
             window_end="2027-01-31",
         )
     ]
-    access = service.check("user", "publish", exposure_catalog="active")
+    access = service.check("user", "publish")
     assert access["remaining"] == "2"
-    assert service.repeated_use("user", "publish", exposure_catalog="active")(2) == "quota_exceeded"
+    assert service.repeated_use("user", "publish")(2) == "quota_exceeded"
     store.preview_operations.side_effect = lambda user, requests, plan, version: [
         {"request_index": i, "error_code": "concurrency_limit", "spendable": Decimal(10)} for i in range(len(requests))
     ]
-    assert service.check("user", "publish", exposure_catalog="active")["reason"] == "concurrency_limit"
-    assert service.repeated_use("user", "publish", exposure_catalog="active")(0) == "concurrency_limit"
+    assert service.check("user", "publish")["reason"] == "concurrency_limit"
+    assert service.repeated_use("user", "publish")(0) == "concurrency_limit"
 
 
 def test_rejects_invalid_counter_values():
     service, _ = setup_service()
     for bad in [-1, True, 1.5, 9007199254740992]:
         with pytest.raises(ValueError, match="safe integer"):
-            service.snapshot("user", exposure_catalog="active", counters={"slots": lambda _, value=bad: value})
+            service.snapshot("user", counters={"slots": lambda _, value=bad: value})
     with pytest.raises(ValueError, match="offset"):
-        service.repeated_use("user", "publish", exposure_catalog="active")(-1)
+        service.repeated_use("user", "publish")(-1)
 
 
 def test_incompatible_capacity_does_not_read_counter():
@@ -104,7 +103,7 @@ def test_incompatible_capacity_does_not_read_counter():
     assigned = service._credits._pricing_snapshot("user")[1]
     assigned._config.entitlements.features.pop("slots")
     counter = Mock(side_effect=AssertionError("must not call"))
-    books = service.check("user", "books", exposure_catalog="active", counters={"slots": counter})
+    books = service.check("user", "books", counters={"slots": counter})
     assert books == {
         "allowed": False,
         "reason": "capacity_exceeded",
@@ -153,10 +152,9 @@ def test_active_exposures_in_postgres(pg_database_url):
         bursar.credits.add_credits(user, Decimal(10), idempotency_key="fund")
         bursar.catalog.set_revision_pin(user, True)
         bursar.catalog.publish_and_activate(active)
-        assert bursar.entitlements.snapshot(user)["features"] == {}
-        result = bursar.entitlements.snapshot(user, exposure_catalog="active", counters={"slots": lambda _: 1})
+        result = bursar.entitlements.snapshot(user, counters={"slots": lambda _: 1})
         assert result["features"]["publish"]["cost"] == "2.5"
         assert result["features"]["publish"]["remaining"] == "3"
         assert result["features"]["books"]["limit"] == 2
         assert result["features"]["new"]["reason"] == "not_entitled"
-        assert bursar.entitlements.repeated_use(user, "publish", exposure_catalog="active")(3) == "quota_exceeded"
+        assert bursar.entitlements.repeated_use(user, "publish")(3) == "quota_exceeded"

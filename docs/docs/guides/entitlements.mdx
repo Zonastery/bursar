@@ -53,8 +53,7 @@ storefront projection or the permissions that Bursar enforces.
 
 Apply the bundled SQL migrations and upgrade catalog readers before publishing
 the new configuration. Activate it through your usual catalog workflow.
-The SDK reads the account's assigned revision, including pins. Coordinate changes
-to public keys with rollouts so the client can parse every revision it serves.
+Public names come from the active catalog. The assigned revision, including pins, controls pricing and access.
 
 ## Generate the contract
 
@@ -89,7 +88,6 @@ import { auth, bursar, countProjects } from "@/server";
 export const GET = createEntitlementsHandler({
   bursar,
   resolveUserId: async () => (await auth())?.user.id ?? null,
-  exposureCatalog: "active",
   schema: entitlementsSnapshotSchema,
   counters: {
     project_slots: (userId) => countProjects(userId),
@@ -150,37 +148,18 @@ are exact decimal strings. Capacity counts are integers. For variable usage,
 the current count, limit and remaining slots. The reason is
 `capacity_exceeded` when no slots remain.
 
-### Rolling out public exposures
+### Catalog revisions
 
-By default snapshots and checks use the account's assigned catalog revision for both public names and policy. A subscription may remain on an older revision until renewal, and pinned accounts remain on their revision. When publishing public exposures for an existing application, opt in to the active catalog's exposure definitions:
+Public exposure names, sources and kinds come from the active catalog. The account's assigned revision controls pricing, operation access, quotas, metrics and feature values. Existing sources work even when the assigned revision did not expose them. An absent source or incompatible kind is denied. Incompatible capacities never invoke the counter. Active catalog opt-outs remove names for every account.
 
-```ts
-const options = { exposureCatalog: "active" as const, counters };
-const snapshot = await bursar.entitlements.snapshot(userId, options);
-const access = await bursar.entitlements.check(
-  userId,
-  "export_report",
-  options,
-);
-const reasonAt = await bursar.entitlements.repeatedUse(
-  userId,
-  "export_report",
-  options,
-);
-```
+Active exposures use the normal active catalog cache and its configured TTL. Publishing or activating through the same Bursar instance invalidates that cache immediately. Changes made elsewhere become visible after refresh or cache expiry. Preview results remain advisory and do not authorize or reserve work.
 
-The Next.js handler accepts the same `exposureCatalog: "active"` option. Only public aliases, source names and kinds come from the active catalog. The assigned revision still determines plan, pricing, operation access, quotas, metrics and feature values. An existing source works even if the assigned revision did not expose it. A source absent from the assigned revision or with an incompatible kind is returned denied: operations and booleans use `not_entitled`, and capacities have zero limit, current and remaining with `capacity_exceeded`. No counter is called for an incompatible capacity. Active catalog opt-outs remove names even for accounts assigned an older revision. These previews are advisory; enforce access when performing work.
-
-Active exposures use the normal active catalog cache and its configured TTL. Publishing or activating through the same Bursar instance invalidates that cache immediately; changes made elsewhere become visible after refresh or cache expiry. New names and opt-outs therefore follow the same cache timing.
-
-Python also supports snapshots and ordered-use previews with the same revision policy:
+Python also supports snapshots and ordered-use previews:
 
 ```python
-snapshot = bursar.entitlements.snapshot(
-    user_id, exposure_catalog="active", counters={"project_slots": count_projects}
-)
-access = bursar.entitlements.check(user_id, "export_report", exposure_catalog="active")
-reason_at = bursar.entitlements.repeated_use(user_id, "export_report", exposure_catalog="active")
+snapshot = bursar.entitlements.snapshot(user_id, counters={"project_slots": count_projects})
+access = bursar.entitlements.check(user_id, "export_report")
+reason_at = bursar.entitlements.repeated_use(user_id, "export_report")
 ```
 
-Python returns snake_case field names. These previews do not authorize or reserve work.
+Python returns snake_case field names.

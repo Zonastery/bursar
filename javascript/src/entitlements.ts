@@ -26,8 +26,6 @@ export type Entitlement = OperationAccess | BooleanAccess | CapacityAccess;
 export type CapacityCounter = (userId: string) => number | Promise<number>;
 export interface EntitlementOptions {
   counters?: Record<string, CapacityCounter>;
-  /** Use active catalog public exposure definitions with the assigned revision's policy. */
-  exposureCatalog?: "assigned" | "active";
 }
 export interface EntitlementSnapshot {
   plan: string;

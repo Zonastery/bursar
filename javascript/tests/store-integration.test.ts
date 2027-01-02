@@ -243,7 +243,7 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     });
   });
 
-  it("discovers public entitlements from the assigned revision and enforces live quota", async () => {
+  it("discovers active public entitlements while enforcing assigned pricing and live quota", async () => {
     const tenantId = randomUUID();
     const user = randomUUID();
     await pool.query("SELECT bursar.create_tenant($1::uuid, $2, 'Exposure', 'test')", [
@@ -300,11 +300,11 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     const snapshot = await bursar.entitlements.snapshot(user, { counters: { slots } });
     expect(slots).toHaveBeenCalledWith(user);
     expect(snapshot.credits.available).toBe("6.25");
-    expect(Object.keys(snapshot.features).sort()).toEqual(["books", "chat", "mobile", "publish"]);
+    expect(Object.keys(snapshot.features).sort()).toEqual(["books", "chat", "mobile", "renamed"]);
     expect(snapshot.features).toMatchObject({
       books: { allowed: false, reason: "capacity_exceeded", remaining: 0 },
       mobile: { allowed: false, reason: "not_entitled" },
-      publish: { allowed: true, cost: "2.5", remaining: "5" },
+      renamed: { allowed: true, cost: "2.5", remaining: "5" },
       chat: {
         allowed: true,
         cost: null,
@@ -312,11 +312,11 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
         remaining: "99999999999999.999999",
       },
     });
-    const reason = await bursar.entitlements.repeatedUse(user, "publish");
+    const reason = await bursar.entitlements.repeatedUse(user, "renamed");
     expect(reason(0)).toBeNull();
     expect(reason(1)).toBe("quota_exceeded");
     await bursar.credits.holdJob(user, "write", { jobKey: "write-one" });
-    await expect(bursar.entitlements.check(user, "publish")).resolves.toMatchObject({
+    await expect(bursar.entitlements.check(user, "renamed")).resolves.toMatchObject({
       allowed: false,
       reason: "quota_exceeded",
     });
@@ -376,10 +376,9 @@ describe.runIf(DATABASE_URL)("PostgresStore integration — public configuration
     };
     active.entitlements!.features!.new_flag = { type: "boolean", default: true, expose: true };
     await bursar.catalog.publishAndActivate(active, null, { pro: "new_assignments_only" });
-    expect((await bursar.entitlements.snapshot(user)).features).toEqual({});
     const slots = vi.fn().mockResolvedValue(1);
     const switched = vi.fn().mockResolvedValue(0);
-    const options = { exposureCatalog: "active" as const, counters: { slots, switched } };
+    const options = { counters: { slots, switched } };
     const snapshot = await bursar.entitlements.snapshot(user, options);
     expect(snapshot.features).toMatchObject({
       publish: { allowed: true, cost: "2.5", remaining: "3" },

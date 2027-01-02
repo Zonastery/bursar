@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal, localcontext
-from typing import Any, Literal
+from typing import Any
 
 from bursar.config.types import BooleanFeature, CapacityExposure, IntegerFeature
 from bursar.credits.service import CreditsService
@@ -26,18 +26,14 @@ class EntitlementService:
     def _evaluate(  # noqa: C901
         self,
         user_id: str,
-        exposure_catalog: Literal["assigned", "active"],
         counters: Mapping[str, Callable[[str], int]],
         only: str | None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if exposure_catalog not in ("assigned", "active"):
-            raise ValueError("exposure_catalog must be assigned or active")
-
         def preview() -> tuple[dict[str, Any], dict[str, Any]]:  # noqa: C901
             plan, assigned, version = self._credits._pricing_snapshot(user_id)
             if not plan.plan_key:
                 raise ConfigError("Effective billing plan is unavailable")
-            active = self._credits.catalog._snapshot()[0] if exposure_catalog == "active" else assigned
+            active = self._credits.catalog._snapshot()[0]
             source_config = active._config
             assigned_config = assigned._config
             plan_definition = assigned_config.plans.get(plan.plan_key)
@@ -190,25 +186,21 @@ class EntitlementService:
         self,
         user_id: str,
         *,
-        exposure_catalog: Literal["assigned", "active"] = "assigned",
         counters: Mapping[str, Callable[[str], int]] | None = None,
     ) -> dict[str, Any]:
-        return self._evaluate(user_id, exposure_catalog, counters or {}, None)[0]
+        return self._evaluate(user_id, counters or {}, None)[0]
 
     def check(
         self,
         user_id: str,
         name: str,
         *,
-        exposure_catalog: Literal["assigned", "active"] = "assigned",
         counters: Mapping[str, Callable[[str], int]] | None = None,
     ) -> dict[str, Any]:
-        return self._evaluate(user_id, exposure_catalog, counters or {}, name)[0]["features"][name]
+        return self._evaluate(user_id, counters or {}, name)[0]["features"][name]
 
-    def repeated_use(
-        self, user_id: str, name: str, *, exposure_catalog: Literal["assigned", "active"] = "assigned"
-    ) -> Callable[[int], str | None]:
-        _, preview = self._evaluate(user_id, exposure_catalog, {}, name)
+    def repeated_use(self, user_id: str, name: str) -> Callable[[int], str | None]:
+        _, preview = self._evaluate(user_id, {}, name)
         if name not in preview["operations"]:
             raise ConfigError(f"Expected an operation for '{name}'")
         reason, remaining, units, cost = preview["operations"][name]

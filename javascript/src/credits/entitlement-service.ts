@@ -24,8 +24,7 @@ export class EntitlementService {
       const plan = await this.store.getUserPlan(userId);
       if (!plan.planKey) throw new ConfigError("Effective billing plan is unavailable");
       const engine = await this.runtime.engineForPlan(plan);
-      const exposureSource =
-        options.exposureCatalog === "active" ? await this.runtime.engineForPlan(null) : engine;
+      const exposureSource = await this.runtime.engineForPlan(null);
       const selected = engine.entitlementDescriptors(plan.planKey, only, exposureSource);
       if (only !== undefined && !selected.length)
         throw new ConfigError(`Unknown public entitlement '${only}'`);

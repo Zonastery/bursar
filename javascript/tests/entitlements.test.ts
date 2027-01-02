@@ -90,12 +90,10 @@ describe("entitlements handler", () => {
     const handler = createEntitlementsHandler({
       bursar: async () => ({ entitlements: { snapshot } }),
       resolveUserId: () => "alice",
-      exposureCatalog: "active",
     });
     const response = await handler(request);
     expect(snapshot).toHaveBeenCalledWith("alice", {
       counters: undefined,
-      exposureCatalog: "active",
     });
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await response.json()).toEqual(data);
@@ -116,7 +114,6 @@ describe("entitlements handler", () => {
     const handler = createEntitlementsHandler({
       bursar: { entitlements: { snapshot } },
       resolveUserId: () => "alice",
-      exposureCatalog: "active",
       schema,
     });
     const response = await handler(request);
