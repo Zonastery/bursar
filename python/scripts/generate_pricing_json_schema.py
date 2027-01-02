@@ -16,7 +16,6 @@ _SQL_DIR = _ROOT / "src" / "bursar" / "sql"
 OUTPUT = _REPO_ROOT / "docs" / "pricing-config.schema.json"
 JAVASCRIPT_OUTPUT = _REPO_ROOT / "javascript" / "src" / "generated" / "pricing-config.schema.json"
 JAVASCRIPT_CANONICAL_OUTPUT = _REPO_ROOT / "javascript" / "src" / "generated" / "canonical-config.schema.json"
-GO_OUTPUT = _REPO_ROOT / "golang" / "internal" / "config" / "pricing-config.schema.json"
 SQL_SCHEMA_BEGIN = "-- BEGIN GENERATED CATALOG SHAPE SCHEMA"
 SQL_SCHEMA_END = "-- END GENERATED CATALOG SHAPE SCHEMA"
 
@@ -80,11 +79,8 @@ def main() -> None:
     OUTPUT.write_text(rendered, encoding="utf-8")
     JAVASCRIPT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     JAVASCRIPT_OUTPUT.write_text(rendered, encoding="utf-8")
-    GO_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     canonical = json.dumps(schema, indent=2) + "\n"
-    GO_OUTPUT.write_text(canonical, encoding="utf-8")
     JAVASCRIPT_CANONICAL_OUTPUT.write_text(canonical, encoding="utf-8")
-
     # Always target the new migration. Released migrations are immutable.
     migration = _SQL_DIR / "029_catalog_exposure.sql"
     sql = migration.read_text(encoding="utf-8")
@@ -92,7 +88,7 @@ def main() -> None:
     end = sql.index(SQL_SCHEMA_END, start) + len(SQL_SCHEMA_END)
     migration.write_text(sql[:start] + render_sql_shape_schema(schema) + sql[end:], encoding="utf-8")
 
-    sys.stdout.write(f"Wrote {OUTPUT}, {JAVASCRIPT_OUTPUT}, and {GO_OUTPUT}\n")
+    sys.stdout.write(f"Wrote {OUTPUT}, {JAVASCRIPT_OUTPUT}, and {JAVASCRIPT_CANONICAL_OUTPUT}\n")
 
 
 if __name__ == "__main__":

@@ -66,6 +66,24 @@ def test_maintenance_validates_limit_and_busy() -> None:
             maintenance.run_once(limit)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("has_more", "true"),
+        ("has_more", 1),
+        ("counts", {"expired_leases": True}),
+        ("counts", {"expired_leases": "7"}),
+        ("counts", {"expired_leases": 9007199254740992}),
+    ],
+)
+def test_maintenance_rejects_coerced_or_unsafe_result_values(field: str, value: object) -> None:
+    query = Mock(return_value=[{"maintenance_result": {"status": "completed", field: value}}])
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BursarMaintenance(query).run_once()
+
+
 def test_diagnostics_state_is_local_and_active_check_forwards_bound() -> None:
     check_postgres = Mock()
     get_catalog_revision = Mock(return_value=CatalogRevisionSnapshot(id="revision-id", version=4))

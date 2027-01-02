@@ -31,14 +31,13 @@ from pydantic_core import PydanticCustomError, core_schema
 from bursar.errors import ConfigError as ConfigError
 from bursar.shared.numbers import (
     NonNegativeSafeInteger,
-    PositiveSafeInteger,
     SafeInteger,
 )
 
 IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 REGION_RE = re.compile(r"^[A-Z]{2}(?:-[A-Z0-9]{1,3})?$")
-DECIMAL_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+DECIMAL_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 
 
 def _parse_decimal_string(value: Any) -> Decimal:
@@ -60,6 +59,28 @@ DecimalValue = Annotated[
     PlainSerializer(_canonical_decimal, return_type=str),
     WithJsonSchema({"type": "string", "pattern": DECIMAL_RE.pattern, "examples": ["10.5"]}),
 ]
+
+
+def _validate_stored_credit(value: Decimal) -> Decimal:
+    # PostgreSQL stores credits as numeric(20, 6); trailing zeroes are exact.
+    digits = list(value.as_tuple().digits)
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):
+        raise ValueError("must be finite")
+    while digits and digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    if value.copy_abs() >= Decimal("100000000000000") or (digits and exponent < -6):
+        raise ValueError("must fit the stored credit range with at most six decimal places")
+    return value
+
+
+StoredCredit = Annotated[DecimalValue, AfterValidator(_validate_stored_credit)]
+PositiveInt32 = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
+NonNegativeInt32 = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
+Int32 = Annotated[int, Field(strict=True, ge=-2147483648, le=2147483647)]
+
+
 FeatureValue = bool | SafeInteger | str
 
 
@@ -99,18 +120,18 @@ class StrictModel(BaseModel):
 
 class Duration(StrictModel):
     unit: Literal["second", "minute", "hour", "day", "week"]
-    count: PositiveSafeInteger
+    count: PositiveInt32
 
 
 class BillingInterval(StrictModel):
     unit: Literal["day", "week", "month", "year"]
-    count: PositiveSafeInteger = 1
+    count: PositiveInt32 = 1
 
 
 class CalendarWindow(StrictModel):
     type: Literal["calendar"]
     unit: Literal["day", "week", "month", "year"]
-    count: PositiveSafeInteger = 1
+    count: PositiveInt32 = 1
     timezone: str = "UTC"
 
     @field_validator("timezone")
@@ -390,7 +411,7 @@ class RateCard(StrictModel):
 
 
 class BucketDefinition(StrictModel):
-    priority: NonNegativeSafeInteger
+    priority: NonNegativeInt32
     expiry: ExpiryPolicy = Field(default_factory=lambda: NeverExpiry(type="never"))
 
 
@@ -410,7 +431,7 @@ class GrantEligibility(StrictModel):
 
 class GrantAward(StrictModel):
     recipient: Literal["subject", "referrer"] = "subject"
-    amount: DecimalValue = Field(gt=0)
+    amount: StoredCredit = Field(gt=0)
     bucket: str
     expiry: ExpiryPolicy | None = None
 
@@ -432,7 +453,7 @@ class GrantProgram(StrictModel):
     awards: list[GrantAward] = Field(min_length=1)
     availability: Availability | None = None
     eligibility: GrantEligibility = Field(default_factory=GrantEligibility)
-    max_awards_per_subject: PositiveSafeInteger = Field(
+    max_awards_per_subject: PositiveInt32 = Field(
         default=1, description="Account-created programs must award at most once per subject."
     )
     idempotency_scope: Literal["subject", "event"] = Field(
@@ -545,8 +566,8 @@ class PlanConcurrency(StrictModel):
 
 
 class CreditAllowance(StrictModel):
-    amount: DecimalValue = Field(ge=0)
-    priority: NonNegativeSafeInteger = Field(
+    amount: StoredCredit = Field(ge=0)
+    priority: NonNegativeInt32 = Field(
         default=0,
         description="Spend priority shared with credit buckets. Lower values are used first.",
     )
@@ -556,7 +577,7 @@ class CreditAllowance(StrictModel):
 class QuotaDefinition(StrictModel):
     operation: str
     measure: str
-    limit: DecimalValue = Field(ge=0)
+    limit: StoredCredit = Field(ge=0)
     window: Window
     enforcement: Literal["block", "allow"]
     emit_at_percent: list[int] = Field(default_factory=lambda: [100])
@@ -597,7 +618,7 @@ class PlanDefinition(StrictModel):
     features: dict[str, FeatureValue] = Field(default_factory=dict)
     credit_allowance: CreditAllowance | None = None
     quotas: dict[str, QuotaDefinition] = Field(default_factory=dict)
-    credit_line: DecimalValue | None = Field(
+    credit_line: StoredCredit | None = Field(
         default=None, gt=0, description="Maximum credits available below zero; omission requires prepaid spending."
     )
     concurrency: PlanConcurrency | None = Field(
@@ -690,14 +711,14 @@ class OfferPrice(StrictModel):
 class OfferBase(StrictModel):
     display_name: str = Field(min_length=1)
     description: str | None = None
-    sort_order: SafeInteger = 0
+    sort_order: Int32 = 0
     availability: Availability | None = None
     price: OfferPrice
     providers: dict[str, ProviderReference] = Field(min_length=1)
 
 
 class CycleGrant(StrictModel):
-    amount: DecimalValue = Field(gt=0)
+    amount: StoredCredit = Field(gt=0)
     bucket: str
     renewal: Literal["replace_previous", "accumulate"]
     expiry: ExpiryPolicy = Field(default_factory=lambda: SubscriptionEndExpiry(type="subscription_end"))
@@ -712,9 +733,9 @@ class SubscriptionOffer(OfferBase):
 
 
 class QuantityBounds(StrictModel):
-    minimum: PositiveSafeInteger = 1
-    maximum: PositiveSafeInteger = 1
-    default: PositiveSafeInteger = 1
+    minimum: PositiveInt32 = 1
+    maximum: PositiveInt32 = 1
+    default: PositiveInt32 = 1
 
     @model_validator(mode="after")
     def validate_bounds(self) -> QuantityBounds:
@@ -727,7 +748,7 @@ class QuantityBounds(StrictModel):
 
 class TopupOffer(OfferBase):
     type: Literal["topup"]
-    credits_per_unit: DecimalValue = Field(gt=0)
+    credits_per_unit: StoredCredit = Field(gt=0)
     quantity: QuantityBounds = Field(default_factory=QuantityBounds)
     bucket: str
     expiry: ExpiryPolicy | None = None
@@ -738,9 +759,9 @@ CommerceOffer = Annotated[SubscriptionOffer | TopupOffer, Field(discriminator="t
 
 
 class DecimalRange(StrictModel):
-    minimum: DecimalValue = Field(ge=0)
-    maximum: DecimalValue = Field(ge=0)
-    default: DecimalValue = Field(ge=0)
+    minimum: StoredCredit = Field(ge=0)
+    maximum: StoredCredit = Field(ge=0)
+    default: StoredCredit = Field(ge=0)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> DecimalRange:
@@ -750,9 +771,9 @@ class DecimalRange(StrictModel):
 
 
 class IntegerRange(StrictModel):
-    minimum: PositiveSafeInteger
-    maximum: PositiveSafeInteger
-    default: PositiveSafeInteger
+    minimum: PositiveInt32
+    maximum: PositiveInt32
+    default: PositiveInt32
 
     @model_validator(mode="after")
     def validate_bounds(self) -> IntegerRange:
@@ -762,10 +783,10 @@ class IntegerRange(StrictModel):
 
 
 class AutoRechargeLimits(StrictModel):
-    max_purchases: PositiveSafeInteger
+    max_purchases: PositiveInt32
     window: CalendarWindow | RollingWindow
     cooldown: Duration
-    max_consecutive_failures: PositiveSafeInteger = 3
+    max_consecutive_failures: PositiveInt32 = 3
 
 
 class AutoRechargeGuardrails(StrictModel):
@@ -876,6 +897,14 @@ class BursarConfig(StrictModel):
         description="Payment providers, subscription and top-up offers, and purchase guardrails.",
     )
 
+    @field_validator("version", mode="before")
+    @classmethod
+    def strict_version(cls, value: object) -> object:
+        # JSON Schema considers 1.0 an integer, but not the boolean True.
+        if isinstance(value, bool) or not isinstance(value, int | float) or value != 1:
+            raise ValueError("version must be the integer 1")
+        return value
+
     @model_validator(mode="after")
     def unique_exposures(self) -> BursarConfig:
         names: set[str] = set()
@@ -979,8 +1008,8 @@ def _config_json_schema(generator: type[GenerateJsonSchema]) -> dict[str, Any]:
                     prop,
                 )
                 bounded = field in stored_credit_fields.get(definition, ())
-                integer = r"(?:0|[1-9]\d{0,13})" if bounded else r"(?:0|[1-9]\d*)"
-                fraction = r"(?:\.\d{1,6}0*)?" if bounded else r"(?:\.\d+)?"
+                integer = r"(?:0|[1-9][0-9]{0,13})" if bounded else r"(?:0|[1-9][0-9]*)"
+                fraction = r"(?:\.[0-9]{1,6}0*)?" if bounded else r"(?:\.[0-9]+)?"
                 # Negative zero is accepted by the runtime's non-negative check.
                 string["pattern"] = rf"^(?:-0(?:\.0+)?|{integer}{fraction})$"
                 if positive:

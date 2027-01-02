@@ -1,6 +1,137 @@
 {
   "cases": [
     {
+      "name": "auto_recharge_cooldown_at_storage_boundary",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 100, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } },
+          "auto_recharge": {
+            "eligible_topups": ["pack"],
+            "balance_below": { "minimum": "0", "maximum": "10", "default": "5" },
+            "quantity": { "minimum": 1, "maximum": 1, "default": 1 },
+            "limits": { "max_purchases": 1, "window": { "type": "rolling", "duration": { "unit": "day", "count": 1 } },
+              "cooldown": { "unit": "week", "count": 3550 } }
+          }
+        }
+      }
+    },
+    {
+      "name": "auto_recharge_cooldown_seconds_overflow",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 100, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } },
+          "auto_recharge": {
+            "eligible_topups": ["pack"],
+            "balance_below": { "minimum": "0", "maximum": "10", "default": "5" },
+            "quantity": { "minimum": 1, "maximum": 1, "default": 1 },
+            "limits": { "max_purchases": 1, "window": { "type": "rolling", "duration": { "unit": "day", "count": 1 } },
+              "cooldown": { "unit": "week", "count": 3551 } }
+          }
+        }
+      }
+    },
+    {
+      "name": "zero_price_topup_rejected",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "100", "price": { "amount_minor": 0, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "zero_price_subscription_accepted",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "catalog": { "default_plan": "free" },
+        "plans": { "free": { "display_name": "Free", "allowed_operations": "none" } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "free": {
+            "type": "subscription", "display_name": "Free", "plan": "free",
+            "billing_interval": { "unit": "month", "count": 1 },
+            "price": { "amount_minor": 0, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_free" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "topup_maximum_values_at_storage_boundary",
+      "expect": "accept",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "49999999999999.999999", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 4503599627370495, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "topup_maximum_credit_overflow",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "50000000000000", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 1, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
+      "name": "topup_maximum_price_overflow",
+      "expect": "reject",
+      "config": {
+        "version": 1,
+        "credits": { "buckets": { "paid": { "priority": 1 } } },
+        "commerce": {
+          "providers": { "stripe": { "type": "stripe" } },
+          "offers": { "pack": {
+            "type": "topup", "display_name": "Pack", "bucket": "paid",
+            "credits_per_unit": "1", "quantity": { "maximum": 2 },
+            "price": { "amount_minor": 4503599627370496, "currency": "USD" },
+            "providers": { "stripe": { "type": "stripe_price", "price_id": "price_pack" } }
+          } }
+        }
+      }
+    },
+    {
       "name": "paddle_renewal_plan_change_rejected",
       "expect": "reject",
       "config": {
@@ -1592,6 +1723,14 @@
     {"name": "quota_operation_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"missing": {"limit": 1, "window": "month"}}}}}},
     {"name": "quota_measure_cannot_be_inferred", "expect": "reject", "config": {"version": 1, "catalog": {"default_plan": "p"}, "pricing": {"operations": {"report": {"measures": {"a": "job", "b": "job"}, "charge": 1}}}, "plans": {"p": {"display_name": "P", "quotas": {"report": {"limit": 1, "window": "month"}}}}}},
     {"name": "standard_with_parent_and_inline_price", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {"charge": 1}}, "rate_cards": {"standard": {"extends": "other"}, "other": {}}}}},
-    {"name": "operation_price_cannot_be_empty", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {}}, "rate_cards": {"standard": {"operations": {"report": {}}}}}}}
+    {"name": "operation_price_cannot_be_empty", "expect": "reject", "config": {"version": 1, "pricing": {"operations": {"report": {}}, "rate_cards": {"standard": {"operations": {"report": {}}}}}}},
+    {"name": "duration_int32_max", "expect": "accept", "config": {"version": 1, "catalog": {"past_due_grace": {"unit": "second", "count": 2147483647}}}},
+    {"name": "duration_exceeds_int32", "expect": "reject", "config": {"version": 1, "catalog": {"past_due_grace": {"unit": "second", "count": 2147483648}}}},
+    {"name": "stored_credit_six_places_with_zeroes", "expect": "accept", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "0.00000100", "bucket": "default"}]}}}}},
+    {"name": "stored_credit_excess_precision", "expect": "reject", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "0.0000001", "bucket": "default"}]}}}}},
+    {"name": "stored_credit_exceeds_precision", "expect": "reject", "config": {"version": 1, "credits": {"buckets": {"default": {"priority": 0}}, "grant_programs": {"signup": {"trigger": "account_created", "awards": [{"amount": "100000000000000", "bucket": "default"}]}}}}},
+    {"name":"boolean_version_rejected","expect":"reject","config":{"version":true}},
+    {"name":"unicode_decimal_digits_rejected","expect":"reject","config":{"version":1,"credits":{"buckets":{"default":{"priority":0}},"grant_programs":{"signup":{"trigger":"account_created","awards":[{"amount":"0.١","bucket":"default"}]}}}}},
+    {"name":"integral_json_version_accepted", "expect":"accept", "config":{"version":1.0}}
   ]
 }

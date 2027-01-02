@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { loadConfigFromDict, canonicalBursarConfigDict } from "../src/config.js";
 import { generateEntitlements } from "../src/generate-entitlements.js";
 import { createEntitlementsHandler } from "../src/nextjs.js";
@@ -40,6 +43,42 @@ describe("public entitlement discovery", () => {
         expect.objectContaining({ name: "messages", metrics: undefined }),
       ]),
     );
+  });
+
+  it("generates an executable schema for projected snapshots", () => {
+    const directory = mkdtempSync(join(process.cwd(), ".entitlements-test-"));
+    try {
+      writeFileSync(
+        join(directory, "entitlements.ts"),
+        generateEntitlements(loadConfigFromDict(catalog)),
+      );
+      writeFileSync(
+        join(directory, "check.ts"),
+        `
+        import { entitlementsSnapshotSchema as schema } from "./entitlements.ts";
+        const operation = { allowed: true, reason: null, limit: "4", remaining: "3", resetsAt: "2026-01-01T00:00:00Z", cost: "1" };
+        const snapshot = { plan: "pro", credits: { available: "10.25" }, features: {
+          publish: operation, messages: operation, mobile: { allowed: true, reason: null },
+          books: { allowed: true, reason: null, current: 1, limit: 2, remaining: 1, resetsAt: null },
+        } };
+        if (!schema.safeParse(snapshot).success) throw Error("valid snapshot rejected");
+        if (schema.safeParse({ ...snapshot, credits: { available: 10.25 } }).success) throw Error("numeric credit accepted");
+        if (schema.safeParse({ ...snapshot, features: { ...snapshot.features, books: { ...snapshot.features.books, current: -1 } } }).success) throw Error("negative count accepted");
+        if (schema.safeParse({ ...snapshot, features: { ...snapshot.features, books: { ...snapshot.features.books, remaining: 2 } } }).success) throw Error("invalid capacity accepted");
+        if (schema.safeParse({ ...snapshot, features: { ...snapshot.features, mobile: { allowed: true, reason: "not_entitled" } } }).success) throw Error("invalid boolean reason accepted");
+        if (schema.safeParse({ ...snapshot, features: { ...snapshot.features, publish: { ...operation, resetsAt: "later" } } }).success) throw Error("invalid reset accepted");
+        if (schema.safeParse({ ...snapshot, plan: "" }).success) throw Error("empty plan accepted");
+        if (schema.safeParse({ ...snapshot, credits: { available: "-1" } }).success) throw Error("negative credits accepted");
+      `,
+      );
+      const result = spawnSync(process.execPath, [join(directory, "check.ts")], {
+        encoding: "utf8",
+      });
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it.each([

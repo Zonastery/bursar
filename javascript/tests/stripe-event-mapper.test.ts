@@ -298,12 +298,91 @@ describe("Stripe webhook mapper", () => {
     });
   });
 
-  it("uses the amount actually charged after discounts", async () => {
+  it.each([
+    [{}, {}, /mode/],
+    [{ mode: "unknown" }, {}, /mode/],
+    [{ mode: "subscription" }, {}, /subscription ID/],
+    [{ mode: "subscription", subscription: "   " }, {}, /subscription ID/],
+    [{ mode: "subscription", subscription: "sub_1" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "unpaid" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "no_payment_required" }, {}, /payment status/],
+    [{ mode: "payment" }, {}, /payment status/],
+    [{ mode: "payment", payment_status: "paid" }, { amount_discount: 1 }, /discounts/],
+  ])("rejects ambiguous successful checkout evidence", async (fields, lineFields, error) => {
+    const target = sink();
+    const stripe = fakeStripe({
+      checkoutRetrieve: async () => ({
+        line_items: { data: [{ ...lineFields, price: { id: "price_1" } }] },
+      }),
+    });
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_bad",
+          amount_total: 100,
+          currency: "usd",
+          ...fields,
+        }),
+        target,
+        stripe,
+      ),
+    ).rejects.toThrow(error);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("ignores setup checkouts without retrieving them", async () => {
+    const target = sink();
+    const checkoutRetrieve = vi.fn();
+    await handleStripeWebhook(
+      event("checkout.session.completed", { id: "cs_setup", mode: "setup" }),
+      target,
+      fakeStripe({ checkoutRetrieve }),
+    );
+    expect(target.events).toHaveLength(0);
+    expect(checkoutRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("ignores setup expiration and maps trial subscriptions without fetching lines", async () => {
+    const target = sink();
+    const checkoutRetrieve = vi.fn();
+    const stripe = fakeStripe({ checkoutRetrieve });
+    await handleStripeWebhook(
+      event("checkout.session.expired", { id: "cs_setup", mode: "setup" }),
+      target,
+      stripe,
+    );
+    await handleStripeWebhook(
+      event("checkout.session.completed", {
+        id: "cs_trial",
+        mode: "subscription",
+        subscription: "sub_1",
+        payment_status: "no_payment_required",
+      }),
+      target,
+      stripe,
+    );
+    for (const mode of ["payment", "subscription"]) {
+      await handleStripeWebhook(
+        event("checkout.session.expired", { id: `cs_${mode}`, mode }),
+        target,
+        stripe,
+      );
+    }
+    expect(target.events.map((item) => item.eventType)).toEqual([
+      "checkout.completed",
+      "checkout.expired",
+      "checkout.expired",
+    ]);
+    expect(checkoutRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("records the charged amount excluding tax", async () => {
     const target = sink();
     await handleStripeWebhook(
       event("checkout.session.async_payment_succeeded", {
         id: "cs_discount",
         mode: "payment",
+        payment_status: "paid",
         payment_intent: "pi_discount",
         amount_subtotal: 1000,
         amount_total: 660,
@@ -314,6 +393,60 @@ describe("Stripe webhook mapper", () => {
       fakeStripe(),
     );
     expect(target.events[0]?.payment).toMatchObject({ amountMinor: 600, taxMinor: 60 });
+  });
+
+  it("rejects discounted top-ups before sending them to billing", async () => {
+    const target = sink();
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_discount",
+          mode: "payment",
+          payment_status: "paid",
+          amount_total: 500,
+          total_details: { amount_tax: 0, amount_discount: 500 },
+          currency: "usd",
+        }),
+        target,
+        fakeStripe(),
+      ),
+    ).rejects.toThrow(/discounts are not supported/);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("rejects a successful top-up without an expanded price", async () => {
+    const target = sink();
+    const stripe = fakeStripe({ checkoutRetrieve: async () => ({ line_items: { data: [] } }) });
+    await expect(
+      handleStripeWebhook(
+        event("checkout.session.async_payment_succeeded", {
+          id: "cs_missing",
+          mode: "payment",
+          payment_status: "paid",
+          amount_total: 100,
+          currency: "usd",
+        }),
+        target,
+        stripe,
+      ),
+    ).rejects.toThrow(/expanded line item/);
+    expect(target.events).toHaveLength(0);
+  });
+
+  it("accepts discounts on failed subscription checkouts", async () => {
+    const target = sink();
+    await handleStripeWebhook(
+      event("checkout.session.async_payment_failed", {
+        id: "cs_failed",
+        mode: "subscription",
+        amount_total: 100,
+        currency: "usd",
+        total_details: { amount_discount: 10 },
+      }),
+      target,
+      fakeStripe(),
+    );
+    expect(target.events[0]?.eventType).toBe("payment.failed");
   });
 
   it.each([
@@ -328,6 +461,7 @@ describe("Stripe webhook mapper", () => {
         event("checkout.session.async_payment_succeeded", {
           id: "cs_ambiguous",
           mode: "payment",
+          payment_status: "paid",
           payment_intent: "pi_1",
           amount_total: 1100,
           total_details: { amount_tax: 0, amount_shipping: shipping },
@@ -454,6 +588,30 @@ describe("Stripe webhook mapper", () => {
       },
     });
   });
+
+  it.each([false, -1, 0.5, null])(
+    "rejects an invalid individual invoice tax amount",
+    async (amount) => {
+      const target = sink();
+      await expect(
+        handleStripeWebhook(
+          event("invoice.payment_failed", {
+            id: "in_invalid_tax",
+            parent: { subscription_details: { subscription: "sub_1" } },
+            subtotal: 100,
+            amount_paid: 0,
+            amount_due: 100,
+            currency: "usd",
+            total_taxes: [{ amount }],
+            payments: { data: [{ payment: { payment_intent: "pi_failed" } }] },
+          }),
+          target,
+          fakeStripe(),
+        ),
+      ).rejects.toThrow(/total_taxes.amount/);
+      expect(target.events).toHaveLength(0);
+    },
+  );
 
   it("retains the invoice identity when a failed invoice has no expanded payment", async () => {
     const target = sink();
