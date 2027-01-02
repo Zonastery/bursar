@@ -4,7 +4,7 @@ import { z } from "zod";
 import { diagnosticErrorCode, diagnosticErrorType } from "../shared/diagnostics.js";
 
 export const BURSAR_INSTRUMENTATION_SCOPE = "@zonastery/bursar";
-export const BURSAR_INSTRUMENTATION_VERSION = "4.0.1";
+export const BURSAR_INSTRUMENTATION_VERSION = "4.0.2";
 
 export type TelemetryAttributeValue = string | number | boolean;
 export interface TelemetryAttributes {
